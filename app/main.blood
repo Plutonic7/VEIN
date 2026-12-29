@@ -32,20 +32,25 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.
         sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(),
     }
     w.app.measure(metrics(w.sh), std.perf.now_ns())
-    // Starting a server takes a second or two, and the window should not look dead meanwhile.
-    w.draw_frame()
-    let why = try { w.live()? } catch {
-        proto.StartError.NoAnswer => "It did not start in time."
-        proto.StartError.Failed { detail } => detail.clone()
-        proto.ClientError.NotRunning => "It is not running."
-        proto.ClientError.Refused { message, .. } => message.clone()
-        proto.ClientError.Broken { detail } => detail.clone()
-    }
-    w.app.link = .Lost { why }
-    w.dirty = true
+    w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     while !w.quit {
-        w.turn(IDLE_MS)
-        w.app.effects.clear()
+        // Starting a server takes a second or two, and the window should not look dead meanwhile.
+        w.draw_frame()
+        let why = try { w.live()? } catch {
+            proto.StartError.NoAnswer => "It did not start in time."
+            proto.StartError.Failed { detail } => detail.clone()
+            proto.ClientError.NotRunning => reason(.NotRunning)
+            proto.ClientError.Refused { code, message } => reason(.Refused { code, message: message.clone() })
+            proto.ClientError.Broken { detail } => reason(.Broken { detail: detail.clone() })
+        }
+        w.app.lost(why)
+        w.dirty = true
+        // It is not started again unasked: its agents have ended, and the person should know.
+        let again = false
+        while !w.quit && !again {
+            w.turn(IDLE_MS)
+            for e in w.take_effects() { if e is .StartServer { again = true } }
+        }
     }
     w.scene.close()
     w.sh.close()
@@ -59,6 +64,7 @@ needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui
     let s = proto.Session.start(proto.ensure_server(home, server_exe())?)?
     defer proto.Session.close(move s)
     let list = s.post("thread.watch", proto.NoParams {})?
+    let started: i64 = 0
     while !w.quit {
         let events = s.poll()?
         for e in events {
@@ -66,12 +72,20 @@ needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui
                 .Note(n) => w.app.receive(n, std.perf.now_ns())
                 .Answer { id, result } => {
                     if id == list { w.app.set_threads(proto.result_of<Vec<proto.ThreadInfo>>(result)?.clone(), std.perf.now_ns()) }
+                    if id == started {
+                        let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
+                        w.app.ran(r, std.perf.now_ns())
+                    }
                 }
             }
         }
         if !events.is_empty() { w.dirty = true }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
-        for e in w.take_effects() { send(mut s, e)? }
+        for e in w.take_effects() {
+            if e is .Run(p) {
+                started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+            } else { send(mut s, e)? }
+        }
     }
     ""
 }
@@ -91,7 +105,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Resize { id, rows, cols } => { let _ = s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Copy { .. } | .Paste | .OpenUrl { .. } => {}
+        .Run(_) | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer => {}
     }
 }
 
@@ -105,6 +119,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
                 .Paste => if w.sh.clipboard_read() is .Some(text) { w.app.input(w.app.focus, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
+                .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle())); w.dirty = true }
                 other => out.push(move other)
             }
         }
@@ -164,12 +179,13 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     let .Some(at) = w.app.typing_in() else {
         w.to_controls(ev)
-        if shortcut(ev, AtHand {}) is .Some(s) { w.app.shortcut(s, now_ns); w.dirty = true }
+        if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.shortcut(s, now_ns); w.dirty = true }
         return
     }
     let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
     if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text }) is .Some(s) {
-        w.app.shortcut(s, now_ns)
+        // The scene has the same key, and also puts the caret in the form.
+        if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
         w.dirty = true
     } else { w.to_pane(ev, at, now_ns) }
 }
@@ -180,7 +196,9 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 }
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let opens_form = m is .NewThread
     a.update(move m, std.perf.now_ns())
+    if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     move cmds
 }
 

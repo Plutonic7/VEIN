@@ -8,6 +8,7 @@ fn info(id: str, status: proto.Status) -> proto.ThreadInfo {
 fn three() -> App {
     let a = App.new(1240.0, 700.0)
     a.threads = [info("t1", .Working), info("t2", .Working), info("t3", .Working)]
+    a.link = .Live
     a
 }
 
@@ -25,6 +26,9 @@ fn done(mut a: App) -> Vec<str> {
             .Copy { text } => "copy $text"
             .Paste => "paste"
             .OpenUrl { url } => "url $url"
+            .Run(p) => "run ${p.program}${p.args} in ${p.cwd} as '${p.name}'"
+            .PickFolder => "pick"
+            .StartServer => "start"
         })
     }
     a.effects.clear()
@@ -309,4 +313,124 @@ test "a new scale fits every terminal again" {
     a.measure(ui.terminal.CellMetrics { cell_w: a.metrics.cell_w * 2.0, ..a.metrics }, 0)
     a.tick(1_000_000_000)
     assert done(mut a) == ["resize t1", "resize t2"]
+}
+
+fn form(a: App) -> Form {
+    let .New(f) = a.dialog else { assert false; return Form {} }
+    f.clone()
+}
+
+test "a new thread starts in the folder of the open one" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    assert form(a).folder == "C:\\home" && form(a).program == "claude"
+    a.update(.CloseDialog, 0)
+    a.update(.Open { id: "t2" }, 0)
+    a.shortcut(.NewThread, 0)
+    assert form(a).folder == "C:\\code\\t2"
+}
+
+test "create sends the size of the pane it will open in" {
+    let a = two()
+    a.update(.NewThread, 0)
+    a.update(.Folder(" \"C:\\my code\" "), 0)
+    a.update(.Name(" fix login "), 0)
+    a.update(.Create, 0)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    let grid = a.metrics.grid_for(500.0, 664.0)
+    assert p.rows.to_u64() == grid.rows && p.cols.to_u64() == grid.cols
+    assert done(mut a) == ["run claude[] in C:\\my code as 'fix login'"]
+    // A second Enter while the server works must not start a second agent.
+    a.update(.Create, 0)
+    assert done(mut a).is_empty() && form(a).busy
+}
+
+test "another command is split at spaces, and quotes keep words together" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Program(""), 0)
+    a.update(.Create, 0)
+    assert form(a).problem == "Type the command to run." && done(mut a).is_empty()
+    a.update(.Command("  \"C:\\Program Files\\x.exe\"  --say \"two words\" \"\" a\"b c\"d "), 0)
+    a.update(.Create, 0)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    assert p.program == "C:\\Program Files\\x.exe" && p.args == ["--say", "two words", "", "ab cd"]
+}
+
+test "a folder that is not a whole path is refused" {
+    let a = three()
+    a.update(.NewThread, 0)
+    for folder in ["", "code", "C:", "\\code", "..\\x"] {
+        a.update(.Folder(folder.clone()), 0)
+        a.update(.Create, 0)
+        assert form(a).problem == "Give the whole path of the folder, such as C:\\code\\app." && done(mut a).is_empty()
+    }
+    a.update(.Folder("\\\\server\\share\\x"), 0)
+    assert form(a).problem.is_empty()
+    a.update(.Create, 0)
+    assert done(mut a).len() == 1
+}
+
+test "a failed start keeps the form and says why" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Create, 0)
+    let _ = done(mut a)
+    a.ran(.Err("there is no folder X"), 0)
+    assert form(a).problem == "there is no folder X" && !form(a).busy
+    a.update(.Create, 0)
+    let _ = done(mut a)
+    a.ran(.Ok(info("t4", .Working)), 0)
+    assert a.dialog == .None && done(mut a) == ["attach t4"] && a.threads.len() == 4
+    a.receive(note("thread.changed", std.json.encode(info("t4", .Idle))), 0)
+    assert a.threads.len() == 4
+}
+
+test "a thread whose form was closed meanwhile is listed but not opened" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Create, 0)
+    a.update(.CloseDialog, 0)
+    let _ = done(mut a)
+    a.ran(.Ok(info("t4", .Working)), 0)
+    assert a.threads.len() == 4 && a.panes.is_empty()
+}
+
+test "a cancelled folder picker changes nothing" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Browse, 0)
+    assert done(mut a) == ["pick"]
+    a.picked(.None)
+    assert form(a).folder == "C:\\home"
+    a.picked(.Some("D:\\work"))
+    assert form(a).folder == "D:\\work"
+}
+
+test "an old server is named, not shown as empty" {
+    let why = reason(proto.ClientError.Refused { code: -32601, message: "method not found" })
+    assert why == "Vein's server is from an older version. Run \"vein server stop --force\" to end it and its agents, then start it again."
+    assert reason(proto.ClientError.Refused { code: -32000, message: "no" }) == "no"
+}
+
+test "a lost server offers to start again" {
+    let a = two()
+    a.update(.AskStop { id: "t1" }, 0)
+    a.lost("the connection to the server was lost")
+    assert a.panes.is_empty() && a.threads.is_empty() && a.dialog == .None
+    assert a.link == .Lost { why: "the connection to the server was lost" }
+    let _ = done(mut a)
+    a.update(.NewThread, 0)
+    assert a.dialog == .None
+    a.update(.StartServer, 0)
+    assert done(mut a) == ["start"] && a.link == .Starting
+}
+
+test "a problem is shown as a sentence" {
+    assert sentence("there is no folder X") == "There is no folder X." && sentence("Type it.") == "Type it." && sentence("") == ""
 }

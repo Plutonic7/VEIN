@@ -6,14 +6,54 @@ namespace app
 
 extern service Win32 {
     fn open(window: Option<Ptr>, @ptr verb: [u8], @ptr file: [u8], params: Option<Ptr>, folder: Option<Ptr>, show: i32) -> Option<Ptr> = "ShellExecuteW"
+    fn window(host: u64) -> Option<Ptr> = "blood_win_hwnd_for_host"
+    fn init_ole(reserved: Option<Ptr>) -> i32 = "OleInitialize"
+    fn browse(@ptr info: [u8]) -> Option<Ptr> = "SHBrowseForFolderW"
+    fn path_of(item: Option<Ptr>, @ptr mut path: [u8]) -> i32 = "SHGetPathFromIDListW"
+    fn free(item: Option<Ptr>) = "CoTaskMemFree"
 }
 
 priv const SW_SHOWNORMAL: i32 = 1
+/// Only real folders, in a dialog that can be resized and can make new ones.
+priv const BROWSE_FLAGS: u64 = 0x1 | 0x40
+priv const MAX_PATH_BYTES: u64 = 520
 
 /// Opens an address in the browser. `web_link` decides which ones may come here.
 fn open_url(url: str) needs { Win32 } {
     let _ = Win32.open(.None, wide("open").view_of(), wide(url).view_of(), .None, .None, SW_SHOWNORMAL)
 }
+
+/// Asks for a folder in a dialog over the window, and waits for the answer.
+fn pick_folder(host: u64) -> Option<str> needs { Win32 } {
+    let _ = Win32.init_ole(.None)
+    let owner: u64 = match Win32.window(host) { .Some(p) => p.addr, .None => 0 }
+    // A BROWSEINFOW. The parts that are 0 mean the desktop as the top, no title and no callback.
+    let info = std.bytes.Bytes.new()
+    for part in [owner, 0, 0, 0, BROWSE_FLAGS, 0, 0, 0] { push_u64(mut info, part) }
+    let item = Win32.browse(info.view_of())
+    if item is .None { return .None }
+    let path = std.buf.filled<u8>(MAX_PATH_BYTES, 0)
+    let ok = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut path, 0, MAX_PATH_BYTES)
+        Win32.path_of(item, mut into)
+    }
+    Win32.free(item)
+    if ok == 0 { return .None }
+    let text = ""
+    let i: u64 = 0
+    let high: u32 = 0
+    while i + 1 < MAX_PATH_BYTES {
+        let unit = path.get(i).to_u32() | (path.get(i + 1).to_u32() << 8)
+        if unit == 0 { break }
+        if unit >= 0xD800 && unit < 0xDC00 { high = unit } else {
+            text.push(std.text.from_scalar(if unit >= 0xDC00 && unit < 0xE000 { 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00) } else { unit }))
+        }
+        i += 2
+    }
+    .Some(text)
+}
+
+priv fn push_u64(mut out: std.bytes.Bytes, v: u64) { for i in 0..8 { out.push_byte(((v >> (8 * i)) & 255).to_u8()) } }
 
 /// `s` as Windows wants it: UTF-16 with a zero at the end.
 fn wide(s: str) -> std.bytes.Bytes {
