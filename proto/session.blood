@@ -1,0 +1,86 @@
+/// A connection for programs that stay open: it never waits for an answer, and it also takes the
+/// messages that the server sends unasked.
+namespace proto
+
+/// The most one `poll` reads, so that a busy server does not keep the caller from its other work.
+priv const READ_PER_POLL: u64 = 262144
+
+pub enum Event {
+    /// The answer to the request that `post` gave this id.
+    Answer { id: i64, result: jsonrpc.Response },
+    /// A message that nobody asked for.
+    Note(jsonrpc.Notification),
+}
+
+pub linear struct Session {
+    priv fd: std.os.Fd,
+    priv lines: LineBuffer,
+    priv out: std.bytes.Bytes,
+    priv next_id: i64,
+}
+
+/// Takes over a connected client.
+pub fn Session.start(move c: Client) -> Session needs { std.sys.Net } fails { ClientError } {
+    let Client { fd, lines, next_id } = move c
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    if set is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail lost()
+    }
+    Session { fd: move fd, lines, out: std.bytes.Bytes.new(), next_id }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net } {
+    let Session { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Queues a request, which the next `poll` sends, and returns its id.
+pub fn Session.post<P: std.Json>(mut s: Session, method: str, params: P) -> i64 fails { ClientError } {
+    let id = s.next_id
+    s.next_id += 1
+    s.out.push_bytes(std.bytes.of_str(request_line(id, method, params)?))
+    id
+}
+
+/// Sends what is queued and returns what has arrived, without waiting for either. Once the server
+/// has gone, the last messages come first and the call after that fails.
+pub fn Session.poll(mut s: Session) -> Vec<Event> needs { std.sys.Net } fails { ClientError } {
+    s.flush()?
+    let read: u64 = 0
+    let gone = false
+    while read < READ_PER_POLL && !gone {
+        let buf = std.bytes.Bytes.new()
+        let n: Option<u64> = try { .Some(std.sys.Net.recv(s.fd, mut buf)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            std.sys.IoError { .. } => .Some(0),
+        }
+        let .Some(got) = n else { break }
+        gone = got == 0
+        read += got
+        s.lines.push(buf.view_of()) ?? fail ClientError.Broken { detail: "the server's message was too long" }
+    }
+    let events: Vec<Event> = []
+    while s.lines.next() is .Some(line) { events.push(event(line)?) }
+    if gone && events.is_empty() { fail lost() }
+    events
+}
+
+priv fn Session.flush(mut s: Session) needs { std.sys.Net } fails { ClientError } {
+    while s.out.len() > 0 {
+        let n = try { std.sys.Net.send_from(s.fd, s.out, 0)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return,
+            std.sys.IoError { .. } => fail lost(),
+        }
+        s.out.consume(n)
+    }
+}
+
+priv fn event(line: str) -> Event fails { ClientError } {
+    if (try jsonrpc.parse_incoming(line)) is .Ok(.Single(.Notification(n))) { return .Note(n.clone()) }
+    let r = try { jsonrpc.parse_response(line)? } catch { jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() } }
+    let .Some(id) = r.id.as_i64() else { fail .Broken { detail: "the server answered no request" } }
+    .Answer { id, result: move r }
+}
+
+fn lost() -> ClientError { .Broken { detail: "the connection to the server was lost" } }

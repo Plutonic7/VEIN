@@ -1,0 +1,80 @@
+namespace proto
+
+priv const NOTE: str = "{\"jsonrpc\":\"2.0\",\"method\":\"thread.removed\",\"params\":{\"id\":\"t9\"}}"
+
+/// The events that arrive within 2 seconds, as `note <method>` or `answer <id>`, stopping at
+/// `want` of them. The second value is how the connection failed, if it did.
+priv fn collect(mut s: Session, want: u64) -> (Vec<str>, Option<ClientError>) needs { std.sys.Net, std.sys.Clock } {
+    let out: Vec<str> = []
+    let until = std.perf.now_ns() + 2_000_000_000
+    while out.len() < want && std.perf.now_ns() < until {
+        match try s.poll() {
+            .Ok(events) => for e in events {
+                match e { .Answer { id, .. } => out.push("answer $id"), .Note(n) => out.push("note ${n.method}") }
+            }
+            .Err(e) => return (out, .Some(e))
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    (out, .None)
+}
+
+/// Posts one request on a session and collects `want` events.
+priv fn talk(home: str, want: u64) -> (i64, Vec<str>, Option<ClientError>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let s = Session.start(Client.connect(home)?)?
+    defer Session.close(move s)
+    let id = s.post("thread.list", NoParams {})?
+    let (events, failed) = collect(mut s, want)
+    (id, events, failed)
+}
+
+/// How long one `poll` takes when the server has nothing to say, and how many events it gave.
+priv fn idle_poll(home: str) -> (u64, u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let s = Session.start(Client.connect(home)?)?
+    defer Session.close(move s)
+    let from = std.perf.now_ns()
+    let events = s.poll()?
+    ((std.perf.now_ns() - from) / 1_000_000, events.len())
+}
+
+/// Runs `body` against a server that gives `answers` in turn.
+priv fn with_server<T>(answers: Vec<str>, body: |str| -> std.Result<T, ClientError>) -> std.Result<T, ClientError>
+needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("vein-session")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.1.0" }.save(dir.path())?
+    scope {
+        let srv = fork { fake_server(l, answers)? }
+        let got = body(dir.path())
+        let _ = std.tasks.Task.join(move srv)
+        move got
+    }
+}
+
+test "a session returns answers and notes in the order they came" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_server([HELLO_OK, "$NOTE\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[]}"]) { home => try talk(home, 2) }?
+        let (id, events, failed) = got?
+        assert events == ["note thread.removed", "answer $id"]
+        assert failed is .None
+    }
+}
+
+test "poll returns at once when nothing has arrived" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The second answer is never asked for, so the server stays connected and silent.
+        let got = with_server([HELLO_OK, "unused"]) { home => try idle_poll(home) }?
+        let (ms, events) = got?
+        assert events == 0 && ms < 50
+    }
+}
+
+test "a closed connection fails instead of looking quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let got = with_server([HELLO_OK]) { home => try talk(home, 1) }?
+        let (_, events, failed) = got?
+        assert events.is_empty() && failed is .Some(.Broken { .. })
+    }
+}
