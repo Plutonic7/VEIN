@@ -13,6 +13,8 @@ priv const MAX_QUESTION: u64 = 600_000
 /// How many waiting messages are shown, and how much of each.
 priv const MAX_WAITING: u64 = 20
 priv const MAX_PREVIEW: u64 = 1000
+/// How many lines of plain text are kept.
+priv const MAX_PLAIN: u64 = 10
 priv const STOPPED: str = "The person stopped this."
 
 @derive(Copy, Eq, Show) pub enum Agent { Claude, Codex }
@@ -69,8 +71,8 @@ pub struct Talk {
     patches: Vec<(str, str)>,
     /// Whether the agent cannot go on.
     priv over: bool = false,
-    /// How many lines made no sense.
-    odd: u64 = 0,
+    /// The last lines that were not for Vein, such as an error before the program ends.
+    plain: Vec<str>,
 }
 
 pub fn agent_of(name: str) -> Option<Agent> { match name { "claude" => .Some(.Claude), "codex" => .Some(.Codex), _ => .None } }
@@ -85,16 +87,24 @@ pub fn Agent.args(a: Agent) -> Vec<str> {
 
 /// Starts a conversation, with the first lines ready to be sent.
 pub fn Talk.new(agent: Agent, cwd: str) -> Talk {
-    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], patches: [] }
+    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], patches: [], plain: [] }
     match agent { .Claude => t.claude_hello(), .Codex => t.codex_hello() }
     t
 }
 
-/// Takes one line from the agent. One that makes no sense is ignored: newer versions say more.
+/// Takes one line from the agent. One that makes no sense is ignored: newer versions say more. Plain
+/// text is kept for when the program ends.
 pub fn Talk.take(mut t: Talk, line: str) {
+    if !line.starts_with("{") {
+        if line.trim().is_empty() { return }
+        t.plain.push(cut(line, MAX_PREVIEW))
+        if t.plain.len() > MAX_PLAIN { let _ = t.plain.try_remove(0) }
+        return
+    }
     let c = std.json.Cursor.new(std.bytes.of_str(line))
     let got: std.Result<(), std.json.Bad> = match t.agent { .Claude => try t.claude_take(c), .Codex => try t.codex_take(c) }
-    match got { .Ok(_) => {}, .Err(_) => t.odd += 1 }
+    // What it was about cannot be told, and the next line may be fine.
+    if got is .Err(_) { return }
 }
 
 /// Sends a message, or keeps it until the agent is done with the one before.
@@ -106,9 +116,10 @@ pub fn Talk.say(mut t: Talk, text: str) {
 /// Ends the turn, takes back the questions, and drops the messages that are waiting.
 pub fn Talk.interrupt(mut t: Talk) {
     t.drop_queue()
+    // An agent can also ask between turns, for something that runs in the background.
+    while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
     if t.phase != .Busy || t.stopping { return }
     t.stopping = true
-    while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
     match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt() }
 }
 
@@ -142,7 +153,10 @@ pub fn Talk.ended(mut t: Talk, why: str) {
     t.stop_tools()
     t.writing = .None
     t.phase = .Ready
-    if !why.is_empty() { t.note(why) }
+    if why.is_empty() { return }
+    let all = why.clone()
+    for l in t.plain { all.push("\n$l") }
+    t.note(all)
 }
 
 /// Whether the agent has said that it cannot go on. Its program can be ended.
@@ -256,7 +270,7 @@ fn Talk.write(mut t: Talk, piece: str) {
     if piece.is_empty() { return }
     t.spoke = true
     let .Some(n) = t.writing else { t.writing = .Some(t.add(.Agent, "", piece)); return }
-    t.change(n) { mut e => if e.text.len() < MAX_TEXT { e.text.push(piece) } }
+    t.change(n) { mut e => if e.text.len() < MAX_TEXT { e.text = cut("${e.text}$piece", MAX_TEXT) } }
 }
 
 /// The whole of a message that may have come in pieces before.
@@ -301,7 +315,7 @@ fn Talk.open(mut t: Talk, move o: Open) {
 
 /// Yes or no to what `text` describes.
 fn approval(title: str, text: str) -> proto.Ask {
-    proto.Ask { id: "", title: title.clone(), text: cut(text, MAX_ASK), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
+    proto.Ask { id: "", title: visible(title), text: visible(cut(text, MAX_ASK)), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
 }
 
 /// A question with choices, which can also be left without an answer.
@@ -311,11 +325,11 @@ fn question(title: str, text: str, q: std.json.Cursor) -> proto.Ask fails { std.
         let rest = list
         while rest.next_elem()? is .Some(c) {
             let label = c.field("label")?.as_str()?
-            choices.push(proto.Choice { id: label.clone(), label, detail: c.str_or("description", "")? })
+            choices.push(proto.Choice { id: label.clone(), label: visible(label), detail: visible(c.str_or("description", "")?) })
         }
     }
     choices.push(proto.Choice { id: "skip", label: "Do not answer" })
-    proto.Ask { id: "", title: first_line(title), text: cut(text, MAX_ASK), choices }
+    proto.Ask { id: "", title: visible(first_line(title)), text: visible(cut(text, MAX_ASK)), choices }
 }
 
 priv fn Talk.reply(mut t: Talk, o: Open) {
@@ -346,7 +360,7 @@ fn Talk.working(mut t: Talk) {
 
 /// The turn is over. `problem` is why, if it did not end as it should.
 fn Talk.turn_over(mut t: Talk, problem: str) {
-    t.opens.clear()
+    // A question stays open: the agent takes back those that it waits for no longer.
     t.stop_tools()
     t.refused.clear()
     t.writing = .None

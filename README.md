@@ -69,7 +69,8 @@ it can have its own worktree, and other agents can write to it.
 
 - The agent uses the login and the settings of its own command line. Vein passes no approval mode,
   sandbox or model; give them as arguments if you want others.
-- Vein shows the whole request before you allow it. If it is over 64,000 bytes, the card says how much
+- Vein shows the whole request before you allow it. Characters that you would not see, or that could
+  hide others, are written out, such as `␛` or `\u{200b}`. If it is over 64,000 bytes, the card says how much
   is missing; one that is too long to be shown is refused. A click in the half second after a question
   appears does nothing, so that a double click cannot allow the next one.
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.

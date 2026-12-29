@@ -42,7 +42,8 @@ vein read $id --lines 80               # ends with: Question q1: Run npm test ..
 vein answer $id q1 decline             # or allow, one of the choices, or a text where that is offered
 ```
 
-- Read the whole question before you answer it. Allow only what the person you work for would allow. If
+- Read the whole question before you answer it. `read` always shows all of it, however few lines you
+  ask for. Allow only what the person you work for would allow. If
   you are unsure, ask them.
 - `answer` fails if that question is no longer open. Read again; do not send the answer to the next one.
 - A message sent while the agent works waits until it is done. `vein interrupt $id` stops it and drops

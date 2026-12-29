@@ -195,7 +195,7 @@ test "interrupting stops everything" {
 test "trouble is told" {
     let t = claude_at_work()
     t.take("not json at all")
-    assert t.odd == 1
+    assert t.plain == ["not json at all"]
     t.take("{\"type\":\"something_new\",\"x\":1}")
     t.take("{\"type\":\"control_request\",\"request_id\":\"r9\",\"request\":{\"subtype\":\"brand_new\"}}")
     assert t.sending() == ["{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"r9\",\"error\":\"Vein cannot answer this\"}}"]
@@ -207,7 +207,7 @@ test "trouble is told" {
     t.take(may_i("req-1", "tool-1", "Write", WRITE))
     t.ended("The agent has ended.")
     let after = entries(t)
-    assert t.ask() is .None && !after.any({ x => x.step == .Running }) && after[after.len() - 1].text == "The agent has ended."
+    assert t.ask() is .None && !after.any({ x => x.step == .Running }) && after[after.len() - 1].text == "The agent has ended.\nnot json at all"
 }
 
 test "a subagent's text stays out" {
@@ -249,4 +249,50 @@ test "a turn that the agent starts by itself is a turn too" {
     assert t.sending().is_empty() && t.queued() == ["thanks"]
     t.take(DONE)
     assert t.status() == .Working && t.sending().len() == 1 && entries(t).len() == 2
+}
+
+test "nothing in a question is left out or hidden" {
+    let t = claude_at_work()
+    let command = "echo hi #\rdel x\u{1b}[8m\u{202e}\u{200b}\u{a0}y\r\nend"
+    t.take(may_i("r-1", "tool-1", "Bash", "{\"command\":${std.json.encode(command)}}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    let shown = "echo hi #␍del x␛[8m\\u{202e}\\u{200b}\\u{a0}y\nend"
+    assert a.text.contains(shown) && a.title.contains("␍del x␛[8m")
+    let read = t.text(200)
+    assert read.contains(shown) && !read.contains("\u{1b}")
+    // Nor can anything before the question hide it in a terminal.
+    t.take(piece("look \u{1b}[8m"))
+    assert !t.text(200).contains("\u{1b}")
+    // The answer still goes with what was asked.
+    let _ = t.sending()
+    assert t.answer(a.id, ["allow"]) && t.sending()[0].contains(std.json.encode(command))
+}
+
+test "a question outlives the turn it was asked in" {
+    let t = claude_at_work()
+    t.take(may_i("r-1", "tool-1", "Bash", "{\"command\":\"dir\"}"))
+    t.take(DONE)
+    assert t.status() == .Blocked && t.ask() is .Some(_)
+    let _ = t.sending()
+    // Stopping refuses it, although no turn is running.
+    t.interrupt()
+    let sent = t.sending()
+    assert sent.len() == 1 && sent[0].contains("deny") && t.status() == .Idle
+}
+
+test "the agent's own words say why it ended" {
+    let t = claude()
+    t.take("Error: Not logged in. Please run claude login")
+    t.take("{\"type\":\"something_new\"}")
+    t.ended("Claude Code has ended with code 1.")
+    let all = entries(t)
+    assert all.len() == 1 && all[0].text == "Claude Code has ended with code 1.\nError: Not logged in. Please run claude login"
+}
+
+test "a piece that is too long is cut" {
+    let t = claude_at_work()
+    t.take(piece("start "))
+    t.take(piece("x".repeat(1_200_000)))
+    let all = entries(t)
+    assert all[all.len() - 1].text.len() < 101_000 && all[all.len() - 1].text.contains("more bytes are not shown")
 }

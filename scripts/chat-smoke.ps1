@@ -48,7 +48,7 @@ try {
     $t = Vein 0 "run --chat --cwd `"$root`" `"$root\claude.cmd`""
     Vein 0 "send $t `"delete the old file`"" | Out-Null
     Check ((Vein 0 "wait $t --for blocked --timeout 30") -eq 'blocked') 'the question did not come'
-    $seen = Vein 0 "read $t"
+    $seen = Vein 0 "read $t --lines 1"
     Check ($seen -match 'Question q1' -and $seen -match 'del old\.txt' -and $seen -match 'decline') "the question was not shown: $seen"
     Vein 1 "answer $t q0 allow" | Out-Null
     Vein 1 "answer $t q1 perhaps" | Out-Null

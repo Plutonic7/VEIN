@@ -17,16 +17,68 @@ fn cut(text: str, most: u64) -> str {
     "${text[0..at]}\n… ${grouped(text.len() - at)} more bytes are not shown"
 }
 
-/// `text` without its middle if it has many lines.
+/// `text` without its middle if it has many lines. It can be very long, so only its ends are copied.
 fn ends_of(text: str) -> str {
-    let lines: Vec<str> = []
-    for l in text.trim_end().lines() { lines.push(l.clone()) }
-    if lines.len() <= ENDS * 2 { return cut(text.trim_end(), MAX_OUTPUT) }
-    let out = ""
-    for i in 0..ENDS { out.push("${lines[i]}\n") }
-    out.push("… ${lines.len() - ENDS * 2} lines …\n")
-    for i in lines.len() - ENDS..lines.len() { out.push(if i + 1 == lines.len() { lines[i].clone() } else { "${lines[i]}\n" }) }
+    let all = text.trim_end()
+    let bytes = std.bytes.of_str(all)
+    let lines: u64 = 1
+    // Where the first lines end.
+    let head: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 10 { continue }
+        if lines == ENDS { head = i }
+        lines += 1
+    }
+    if lines <= ENDS * 2 { return cut(all, MAX_OUTPUT) }
+    let tail = all.len()
+    let left = ENDS
+    while left > 0 {
+        tail -= 1
+        if bytes[tail] == 10 { left -= 1 }
+    }
+    let first = all[0..head].clone()
+    let last = all[tail..all.len()].clone()
+    let out = "${cut(first, MAX_OUTPUT / 2)}\n… ${counted(lines - ENDS * 2)} …$last"
     cut(out, MAX_OUTPUT)
+}
+
+priv fn counted(n: u64) -> str { if n == 1 { "1 line" } else { "$n lines" } }
+
+/// `text` with every character that a reader would not see, or that would change how the rest is shown,
+/// written out. What a person approves has to be what the agent gets.
+fn visible(text: str) -> str {
+    if !std.bytes.of_str(text).any({ b => (b < 32 && b != 10) || b >= 127 }) { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for c in text.replace("\r\n", "\n").chars() {
+        let n: u32 = c
+        if n == 10 || n == 9 { out.push_str(std.text.from_scalar(c)) }
+        else if n < 32 { out.push_str(std.text.from_scalar(0x2400 + n)) }
+        else if n == 127 { out.push_str("␡") }
+        else if is_unseen(n) { out.push_str("\\u{${hex(n)}}") }
+        else { out.push_str(std.text.from_scalar(c)) }
+    }
+    (move out).into_str_lossy()
+}
+
+/// Characters without a shape of their own, spaces that are not the usual one, and marks that turn the
+/// direction of writing.
+priv fn is_unseen(n: u32) -> bool {
+    if n < 0xa0 { return n >= 0x80 }
+    if n == 0xa0 || n == 0xad || n == 0x34f || n == 0x61c || n == 0x115f || n == 0x1160 || n == 0x1680 { return true }
+    if (n >= 0x17b4 && n <= 0x17b5) || (n >= 0x180b && n <= 0x180f) || (n >= 0x2000 && n <= 0x200f) || (n >= 0x2028 && n <= 0x202f) { return true }
+    if (n >= 0x205f && n <= 0x206f) || n == 0x2800 || n == 0x3000 || n == 0x3164 || (n >= 0xfe00 && n <= 0xfe0f) || n == 0xfeff || n == 0xffa0 { return true }
+    (n >= 0xfff0 && n <= 0xfffb) || (n >= 0xe0000 && n <= 0xe0fff)
+}
+
+priv fn hex(n: u32) -> str {
+    let out = ""
+    let rest = n
+    while rest > 0 {
+        let d = (rest % 16).to_u64()
+        out = "${"0123456789abcdef"[d..d + 1]}$out"
+        rest /= 16
+    }
+    out
 }
 
 /// The first line of `text`, short enough for a title.
@@ -73,7 +125,7 @@ fn raw(c: std.json.Cursor) -> str fails { std.json.Bad } {
     (move b).into_str_lossy()
 }
 
-/// The last `lines` lines of the conversation, with the open question at the end.
+/// The last `lines` lines of the conversation, and after them the whole of the question that is open.
 pub fn Talk.text(t: Talk, lines: u64) -> str {
     let out = ""
     for e in t.entries {
@@ -88,21 +140,27 @@ pub fn Talk.text(t: Talk, lines: u64) -> str {
         }
         out.push("\n")
     }
+    let question = ""
     if t.ask() is .Some(a) {
-        out.push("Question ${a.id}: ${a.title}\n${a.text}\n")
-        for c in a.choices { out.push(if c.detail.is_empty() { "  ${c.id}  ${c.label}\n" } else { "  ${c.id}  ${c.label}: ${c.detail}\n" }) }
-        if a.free { out.push("  or an answer of your own\n") }
+        question.push("Question ${a.id}: ${a.title}\n${a.text}\n")
+        for c in a.choices { question.push(if c.detail.is_empty() { "  ${c.id}  ${c.label}\n" } else { "  ${c.id}  ${c.label}: ${c.detail}\n" }) }
+        if a.free { question.push("  or an answer of your own\n") }
     }
     let all: Vec<str> = []
     for l in out.trim_end().lines() { all.push(l.clone()) }
-    let last = ""
-    for i in all.len() - std.num.min(all.len(), lines)..all.len() { last.push(if i + 1 == all.len() { all[i].clone() } else { "${all[i]}\n" }) }
-    // It has to fit in one message to whoever asked.
-    while std.json.encode(last).len() > MAX_PIECE {
-        let half = std.text.floor_char_boundary(last, last.len() / 2)
-        last = "…${last[half..last.len()]}"
+    let from = all.len() - std.num.min(all.len(), lines)
+    let last = if from > 0 && !question.is_empty() { "… ${counted(from)} above\n" } else { "" }
+    for i in from..all.len() { last.push(if i + 1 == all.len() { all[i].clone() } else { "${all[i]}\n" }) }
+    // This is for a terminal, where some characters would hide or change what comes after them.
+    last = visible(last)
+    // It has to fit in one message to whoever asked, and the question comes first.
+    let room = MAX_PIECE - std.num.min(MAX_PIECE, std.json.encode(question).len())
+    while std.json.encode(last).len() > room && !last.is_empty() {
+        let half = std.text.floor_char_boundary(last, last.len() / 2 + 1)
+        last = if last.len() < 100 { "" } else { "…${last[half..last.len()]}" }
     }
-    last
+    if question.is_empty() { return last }
+    if last.is_empty() { question.trim_end().clone() } else { "$last\n\n${question.trim_end()}" }
 }
 
 priv fn step_word(s: proto.Step) -> str { match s { .Running => "running", .Done => "done", .Failed => "failed", .Declined => "declined" } }

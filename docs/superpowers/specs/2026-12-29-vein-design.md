@@ -45,7 +45,7 @@ Tested with Blood 0.0.26 and LLVM 22.1.8 as portable copies on Windows 11:
 | Can both be used in the window? | Yes, side by side: one turn and one approval each, answered with the keyboard. Colours, the wheel, Shift+Tab and Escape work in Claude Code. |
 | Can the window run git work without blocking? | Yes. A look, a commit and a push run as `vein.exe` in the background; asking after them takes well under a millisecond. |
 | Do chats work with both agents? | Yes. In the window, one approval, one refusal and one interruption each: only the approved file was written. |
-| Can one agent that floods its output slow the others? | No. With a line of 20 MB, no step of the server took 200 ms. |
+| Can one agent that floods its output slow the others? | Hardly. With 5 MB of a tool's output in one line, no step of the server took 200 ms. With 15 MB, one took 0.3 s. |
 | Does writing to an agent's pipe wait for it? | With Blood's library it does, on Windows. Vein has a pipe of its own that never waits. |
 | Does a detached server survive its launcher's terminal closing? | **No.** It is killed with that terminal's Job Object. |
 | Does a server started through WMI survive? | **Yes**, and it still gets the user's `PATH`. |
