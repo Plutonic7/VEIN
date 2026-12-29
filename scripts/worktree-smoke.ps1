@@ -89,6 +89,37 @@ try {
     Vein 0 "rm $c --force" | Out-Null
     Check (-not (Test-Path (Join-Path $trees 'three'))) 'rm --force left the folder'
 
+    # Several that want the same name at once each get a worktree of their own.
+    $starts = 1..4 | ForEach-Object {
+        $s = New-Object Diagnostics.ProcessStartInfo $Vein, "run --worktree same --cwd `"$repo`" cmd.exe /d /c exit"
+        $s.UseShellExecute = $false
+        $s.CreateNoWindow = $true
+        $s.RedirectStandardOutput = $true
+        $s.RedirectStandardError = $true
+        [Diagnostics.Process]::Start($s)
+    }
+    foreach ($p in $starts) {
+        $said = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+        $p.WaitForExit()
+        Check ($p.ExitCode -eq 0) "one of several starts at once failed: $said"
+    }
+    Check (@(Get-ChildItem $trees -Filter 'same*').Count -eq 4) 'several starts at once did not get a worktree each'
+
+    # A file that git cannot read does not keep the others from being seen and committed.
+    $e = New-Thread locked
+    $locked = Join-Path $trees 'locked'
+    Set-Content -Encoding ascii (Join-Path $locked 'a.txt') 'half written'
+    Set-Content -Encoding ascii (Join-Path $locked 'b.txt') 'done'
+    $lock = [IO.File]::Open((Join-Path $locked 'a.txt'), 'Open', 'ReadWrite', 'None')
+    try {
+        $seen = Vein 0 "diff $e --json" | ConvertFrom-Json
+        Check (($seen.files | Where-Object path -eq 'a.txt').left_out -match 'denied') 'the review did not say why a file is left out'
+        Check (($seen.files | Where-Object path -eq 'b.txt').added -eq 1) 'the review did not show the other file'
+        Check ((Vein 0 "commit $e -m locked --snapshot $($seen.snapshot)") -match 'left out a.txt') 'commit did not say what it left out'
+    } finally { $lock.Close() }
+    Check ((Git $locked 'show --format= --name-only HEAD') -eq 'b.txt') 'the commit does not have what was shown'
+    Check ((Vein 3 "rm $e") -match '1 file') 'rm forgot the file that was left out'
+
     # A program outside Vein that has a folder open keeps Windows from deleting it.
     $d = New-Thread four
     $four = Join-Path $trees 'four'
@@ -99,7 +130,7 @@ try {
     } finally { Stop-Process -Id $holder.Id }
 
     Check ((Vein 1 'run --worktree five --cwd "C:\Windows" cmd.exe') -match 'git repository') 'a folder without git was not explained'
-    Write-Output 'ok: worktree, diff, commit, push and rm'
+    Write-Output 'ok: worktree, starts at once, diff, commit, push and rm'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

@@ -93,6 +93,8 @@ work on one repository without touching each other's files or yours.
   thread without a worktree it shows what is not committed in the thread's folder.
 - "Commit all" commits what you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
+- A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
+  "left out" with git's reason. The other files can still be reviewed and committed.
 - "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
   came from. If there is one already, you get its link.
 - Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
