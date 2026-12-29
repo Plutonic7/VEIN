@@ -37,11 +37,11 @@
 **Interfaces:**
 - Produces: `pub enum Agent { Claude, Codex, Antigravity, Cursor, Grok, OpenCode }`; `pub fn Agent.label(a: Agent) -> str`; `pub fn proto.has_agent(version: str, agent: str) -> bool`, false for anything but `claude` and `codex` when the version is before 0.4.0.
 
-- [ ] **Step 1: Failing tests.** `"every agent has a name, a label and arguments"`: `agent_of("agy") == .Some(.Antigravity)`, likewise the others; `agent_of("agent") == .None`; `Agent.Grok.args() == ["agent", "stdio"]`; `Agent.OpenCode.label() == "OpenCode"`. `"an older server does not know the new agents"`: `!has_agent("0.3.0", "agy") && has_agent("0.3.0", "codex") && has_agent("0.4.0", "agy")`.
-- [ ] **Step 2:** `blood test chat` and `blood test proto` side by side. Expected: both fail.
-- [ ] **Step 3: Implement.** `Talk.program` uses `label`. The refusal in `Hub.run` reads `only claude, codex, agy, grok, cursor-agent and opencode can run as a chat`. `vein run --chat` prints `OLD_SERVER` when `has_agent` is false.
-- [ ] **Step 4:** The same tests pass.
-- [ ] **Step 5:** Commit `feat: names for the new agents`.
+- [x] **Step 1: Failing tests.** `"every agent has a name, a label and arguments"`: `agent_of("agy") == .Some(.Antigravity)`, likewise the others; `agent_of("agent") == .None`; `Agent.Grok.args() == ["agent", "stdio"]`; `Agent.OpenCode.label() == "OpenCode"`. `"an older server does not know the new agents"`: `!has_agent("0.3.0", "agy") && has_agent("0.3.0", "codex") && has_agent("0.4.0", "agy")`.
+- [x] **Step 2:** `blood test chat` and `blood test proto` side by side. Expected: both fail.
+- [x] **Step 3: Implement.** `Talk.program` uses `label`. The refusal in `Hub.run` reads `only claude, codex, agy, grok, cursor-agent and opencode can run as a chat`. `vein run --chat` prints `OLD_SERVER` when `has_agent` is false.
+- [x] **Step 4:** The same tests pass.
+- [x] **Step 5:** Commit `feat: names for the new agents`.
 
 ### Task 2: A conversation over the Agent Client Protocol
 
@@ -53,7 +53,7 @@
 
 Requests have the ids 1 (`initialize`), 2 (`session/new`) and from 3 on (`session/prompt`). `session/new` gets the thread's folder and `"mcpServers":[]`.
 
-- [ ] **Step 1: Failing tests,** with lines recorded from Antigravity 1.6.2, shortened, with made-up ids and paths:
+- [x] **Step 1: Failing tests,** with lines recorded from Antigravity 1.6.2, shortened, with made-up ids and paths:
   - `"hello, a session and a message"`: `Idle` after the answer to 2, `Working` after `say`, `Idle` after `stopReason: end_turn`.
   - `"pieces of a message become one entry"`: two `agent_message_chunk` with one `messageId` give one entry, and another `messageId` starts the next.
   - `"a tool runs and ends"`: `tool_call` and then `tool_call_update` with `completed` give one entry with step `Done`, the first title, and the command from `rawInput`. A `diff` in `content` shows its path and new text. An update without a `tool_call` before it makes the entry too.
@@ -62,10 +62,10 @@ Requests have the ids 1 (`initialize`), 2 (`session/new`) and from 3 on (`sessio
   - `"other ways to end"`: `max_tokens`, `max_turn_requests` and `refusal` each leave a note; `cancelled` after an interruption leaves `Stopped.`
   - `"another version of the protocol is not guessed at"`: `protocolVersion: 2` ends the chat with a note.
   - `"what Vein does not offer is refused"`: a request for `fs/read_text_file` gets error `-32601`.
-- [ ] **Step 2:** `blood test chat`. Expected: fail.
-- [ ] **Step 3: Implement.** Updates for another `sessionId` are ignored. Thoughts, plans, usage and commands are ignored. Interrupting sends the notification `session/cancel`.
-- [ ] **Step 4:** `blood test chat` passes.
-- [ ] **Step 5:** Commit `feat: conversations over the Agent Client Protocol`.
+- [x] **Step 2:** `blood test chat`. Expected: fail.
+- [x] **Step 3: Implement.** Updates for another `sessionId` are ignored. Thoughts, plans, usage and commands are ignored. Interrupting sends the notification `session/cancel`.
+- [x] **Step 4:** `blood test chat` passes.
+- [x] **Step 5:** Commit `feat: conversations over the Agent Client Protocol`.
 
 ### Task 3: Approvals
 
@@ -74,7 +74,7 @@ Requests have the ids 1 (`initialize`), 2 (`session/new`) and from 3 on (`sessio
 **Interfaces:**
 - Produces: `Wording.Acp`; `Talk.acp_reply(o: Open)`, `Talk.acp_refuse(o: Open, why: str)`. `Open.keys` holds the ids of the `allow_once` and `reject_once` options, empty where there is none.
 
-- [ ] **Step 1: Failing tests:**
+- [x] **Step 1: Failing tests:**
   - `"allowing picks the option for once"`: offered `allow_always` first and `allow_once` second, `allow` answers with the id of the second. A request id that is a string comes back as a string.
   - `"declining picks the refusal for once"`; without one the answer is `cancelled`. The tool's entry gets the step `Declined`.
   - `"without a way to allow once it can only be declined"`: the question has the one choice `decline`.
@@ -82,10 +82,10 @@ Requests have the ids 1 (`initialize`), 2 (`session/new`) and from 3 on (`sessio
   - `"a request with only an id shows what was said before"`, and with nothing said before it can only be declined.
   - `"a subagent's request is asked too"`: another `sessionId`.
   - `"an interruption answers open requests with cancelled"`, for the one that is open and those behind it, before `session/cancel` is sent.
-- [ ] **Step 2:** `blood test chat`. Expected: fail.
-- [ ] **Step 3: Implement,** with `approval`, `refusal` and `visible` as they are. `refusal` moves from `chat/codex.blood` to `chat/talk.blood`.
-- [ ] **Step 4:** `blood test chat` passes.
-- [ ] **Step 5:** Commit `feat: approvals over the Agent Client Protocol`.
+- [x] **Step 2:** `blood test chat`. Expected: fail.
+- [x] **Step 3: Implement,** with `approval`, `refusal` and `visible` as they are. `refusal` moves from `chat/codex.blood` to `chat/talk.blood`.
+- [x] **Step 4:** `blood test chat` passes.
+- [x] **Step 5:** Commit `feat: approvals over the Agent Client Protocol`.
 
 ### Task 4: The window
 
@@ -94,23 +94,23 @@ Requests have the ids 1 (`initialize`), 2 (`session/new`) and from 3 on (`sessio
 **Interfaces:**
 - Consumes: `chat.agent_of`, `Agent.label`, `proto.has_agent`.
 
-- [ ] **Step 1: Failing tests:**
+- [x] **Step 1: Failing tests:**
   - `"the form offers every agent"`: Claude Code, Codex, Antigravity, Grok Build, OpenCode, PowerShell, Other…, in two rows that fit in the dialog.
   - `"a typed command can be a chat too"`: `C:\bin\cursor-agent.cmd` under Other… offers Chat; `npm run dev` does not.
   - `"an older server is explained"`: a chat with `agy` and server `0.3.0` gives the message that is there for chats and older servers.
   - `"a chat that rests is done, whatever its agent"`: an alert comes for a chat with `opencode`, and still none for a terminal with it.
-- [ ] **Step 2:** `blood test app`. Expected: fail.
-- [ ] **Step 3: Implement.** For a chat with Antigravity the form says: `Antigravity will not ask whether you trust this folder, and may change files in it without asking, depending on its settings.`
-- [ ] **Step 4:** `blood test app` passes.
-- [ ] **Step 5:** Commit `feat: start the new agents from the window`.
+- [x] **Step 2:** `blood test app`. Expected: fail.
+- [x] **Step 3: Implement.** For a chat with Antigravity the form says: `Antigravity will not ask whether you trust this folder, and may change files in it without asking, depending on its settings.`
+- [x] **Step 4:** `blood test app` passes.
+- [x] **Step 5:** Commit `feat: start the new agents from the window`.
 
 ### Task 5: The real programs, and the documentation
 
 **Files:** Modify `scripts/chat-smoke.ps1`, `README.md`, `skills/vein/SKILL.md`, `docs/superpowers/specs/2026-12-29-vein-design.md`.
 
-- [ ] **Step 1:** `chat-smoke.ps1` gets a second stand-in, `opencode.cmd`, that speaks the protocol: one approval declined, one allowed, one interruption with an approval open. Its last check expects the new refusal for `cmd.exe`.
-- [ ] **Step 2:** Build both programs side by side, then run the four smoke scripts side by side. Expected: four times `ok:`.
-- [ ] **Step 3:** With the real `agy`, in a temporary repository: one approval, one refusal, one interruption. Only what was allowed may have happened. Write the result into the design's table.
-- [ ] **Step 4:** The README names the agents, and says: `Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.`
-- [ ] **Step 5:** `blood check`, `blood lint` and `blood test` for each package side by side. Expected: all clean.
-- [ ] **Step 6:** Commit `docs: more agents`, push, and open a pull request into `main`.
+- [x] **Step 1:** `chat-smoke.ps1` gets a second stand-in, `opencode.cmd`, that speaks the protocol: one approval declined, one allowed, one interruption with an approval open. Its last check expects the new refusal for `cmd.exe`.
+- [x] **Step 2:** Build both programs side by side, then run the four smoke scripts side by side. Expected: four times `ok:`.
+- [x] **Step 3:** With the real `agy`, in a temporary repository: one approval, one refusal, one interruption. Only what was allowed may have happened. Write the result into the design's table.
+- [x] **Step 4:** The README names the agents, and says: `Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.`
+- [x] **Step 5:** `blood check`, `blood lint` and `blood test` for each package side by side. Expected: all clean.
+- [x] **Step 6:** Commit `docs: more agents`, push, and open a pull request into `main`.
