@@ -1,0 +1,144 @@
+/// Answers one request line. Every method is listed in `Hub.answer`.
+namespace hub
+
+/// Some agents take an Enter that arrives together with a paste as part of the paste.
+priv const ENTER_DELAY_NS: u64 = 150_000_000
+priv const MAX_SIDE: u16 = 1000
+/// About 30 years. Longer timeouts are cut to this so that the deadline fits its type.
+priv const MAX_TIMEOUT_MS: u64 = 1_000_000_000_000
+
+@derive(Copy) pub struct Conn { pub key: u64, pub authed: bool = false }
+
+/// What to do with the connection a line came from. Each `str` is one line without its newline.
+pub enum Reply {
+    Now(str),
+    /// `Hub.due` will have the answer.
+    Later,
+    /// Send the line, then disconnect.
+    Close(str),
+    /// Send the line, then stop the server.
+    Stop(str),
+}
+
+pub fn Hub.handle(mut h: Hub, mut c: Conn, line: str, now_ns: u64) -> Reply
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let null = jsonrpc.Id.null()
+    let bad = jsonrpc.RpcError.invalid_request()
+    let refused = jsonrpc.RpcError.new(proto.ERR_UNAUTHORIZED, "the first message must be hello with the server's token")
+    let incoming = try { jsonrpc.parse_incoming(line)? } catch {
+        jsonrpc.Error { .. } => return if c.authed { .Now(error_line(null, bad)) } else { .Close(error_line(null, refused)) }
+    }
+    let .Single(.Request(r)) = incoming else {
+        return if c.authed { .Now(error_line(null, bad)) } else { .Close(error_line(null, refused)) }
+    }
+    if !c.authed && (r.method != "hello" || !h.token_matches(r)) { return .Close(error_line(r.id, refused)) }
+    c.authed = true
+    try { h.answer(c, r, now_ns)? } catch { e => .Now(error_line(r.id, e)) }
+}
+
+priv fn Hub.token_matches(h: Hub, r: jsonrpc.Request) -> bool {
+    let p = try { r.decode_params<proto.HelloParams>()? } catch { jsonrpc.RpcError { .. } => return false }
+    std.crypto.ct_eq(std.bytes.of_str(p.token), std.bytes.of_str(h.token))
+}
+
+priv fn Hub.answer(mut h: Hub, c: Conn, r: jsonrpc.Request, now_ns: u64) -> Reply
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { jsonrpc.RpcError } {
+    let done = line_of(jsonrpc.Response.ok_null(r.id.clone()))
+    match r.method {
+        "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid() }))
+        "thread.run" => .Now(result_line(r.id, h.run(r.decode_params<proto.RunParams>()?, now_ns)?))
+        "thread.list" => {
+            let infos: Vec<proto.ThreadInfo> = []
+            for t in h.threads { infos.push(t.info.clone()) }
+            .Now(result_line(r.id, infos))
+        }
+        "thread.read" => {
+            let p = r.decode_params<proto.ReadParams>()?
+            let at = h.index(p.id)?
+            .Now(result_line(r.id, proto.TextResult { text: h.threads[at].text(p.lines) }))
+        }
+        "thread.send" => {
+            let p = r.decode_params<proto.SendParams>()?
+            let at = h.running(p.id)?
+            let bytes = h.threads[at].term.encode_paste(p.text)
+            type_into(mut h.threads[at], bytes.view_of(), now_ns)?
+            h.threads[at].enter_due_ns = .Some(now_ns + ENTER_DELAY_NS)
+            .Now(done)
+        }
+        "thread.keys" => {
+            let p = r.decode_params<proto.KeysParams>()?
+            let at = h.running(p.id)?
+            let bytes = std.bytes.Bytes.new()
+            for name in p.keys {
+                let .Some(key) = parse_key(name) else { fail jsonrpc.RpcError.invalid_params("there is no key called $name") }
+                bytes.push_bytes(h.threads[at].term.encode_key(key, .None).view_of())
+            }
+            type_into(mut h.threads[at], bytes.view_of(), now_ns)?
+            .Now(done)
+        }
+        "thread.wait" => {
+            let p = r.decode_params<proto.WaitParams>()?
+            let _ = h.index(p.id)?
+            let deadline: Option<u64> = if p.timeout_ms == 0 { .None } else { .Some(now_ns + std.num.min(p.timeout_ms, MAX_TIMEOUT_MS) * NS_PER_MS) }
+            let w = Wait { conn: c.key, request: r.id.clone(), thread: p.id.clone(), until: p.until.clone(), deadline_ns: deadline }
+            if h.outcome(w, now_ns) is .Some(line) { return .Now(line.clone()) }
+            h.waits.push(move w)
+            .Later
+        }
+        "thread.kill" => {
+            let at = h.index(r.decode_params<proto.IdParams>()?.id)?
+            h.threads[at].kill()
+            .Now(done)
+        }
+        "thread.remove" => {
+            let id = r.decode_params<proto.IdParams>()?.id.clone()
+            let at = h.index(id)?
+            if h.threads[at].info.status != .Exited { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $id is still running") }
+            if h.threads.try_remove(at) is .Some(t) { Thread.close(move t) }
+            .Now(done)
+        }
+        "server.stop" => {
+            let p = r.decode_params<proto.StopParams>()?
+            let running: u64 = 0
+            for t in h.threads { if t.info.status != .Exited { running += 1 } }
+            if running > 0 && !p.force { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "$running threads are still running") }
+            .Stop(done)
+        }
+        _ => fail jsonrpc.RpcError.method_not_found_name(r.method)
+    }
+}
+
+priv fn Hub.run(mut h: Hub, p: proto.RunParams, now_ns: u64) -> proto.ThreadInfo
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { jsonrpc.RpcError } {
+    if p.rows == 0 || p.cols == 0 || p.rows > MAX_SIDE || p.cols > MAX_SIDE {
+        fail jsonrpc.RpcError.invalid_params("rows and cols must be from 1 to $MAX_SIDE")
+    }
+    let t = try { Thread.spawn("t${h.next_id}", p, now_ns)? } catch {
+        e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, "could not start ${p.program}: $e")
+    }
+    let info = t.info.clone()
+    h.next_id += 1
+    h.threads.push_linear(move t)
+    info
+}
+
+/// Types into a thread. Its status is `Working` until its screen says otherwise, so that a wait
+/// that follows at once does not see the status from before the input.
+priv fn type_into(mut t: Thread, bytes: [u8], now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
+    try { t.write(bytes)? } catch { std.sys.IoError { .. } => fail exited(t.info.id) }
+    t.sent_ns = now_ns
+    t.info.status = .Working
+}
+
+priv fn exited(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id has exited") }
+
+priv fn Hub.index(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+    let .Some(at) = h.find(id) else { fail no_thread(id) }
+    at
+}
+
+priv fn Hub.running(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+    let at = h.index(id)?
+    if h.threads[at].info.status == .Exited { fail exited(id) }
+    at
+}
