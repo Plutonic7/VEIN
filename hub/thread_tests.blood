@@ -1,0 +1,55 @@
+namespace hub
+
+priv const CMD: str = "C:\\Windows\\System32\\cmd.exe"
+
+/// Pumps a thread until its program ends, or for 10 seconds.
+priv fn pump_until_exit(mut t: Thread) needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until && t.info.status != .Exited {
+        if t.pump(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+test "output, thread id and exit code are captured" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = Thread.spawn("t4", proto.RunParams { program: CMD, args: ["/d", "/c", "echo id=%VEIN_THREAD% & exit 7"], cwd: "C:\\" }, std.perf.now_ns())?
+        defer Thread.close(move t)
+        assert t.info.agent == "cmd" && t.info.name == "cmd" && t.info.status == .Working
+        pump_until_exit(mut t)
+        assert t.text(200).contains("id=t4")
+        assert t.info.status == .Exited && t.info.exit_code == .Some(7)
+    }
+}
+
+test "a killed thread keeps its last screen" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = Thread.spawn("t1", proto.RunParams { program: CMD, args: ["/d", "/k", "echo ready"], cwd: "C:\\" }, std.perf.now_ns())?
+        defer Thread.close(move t)
+        let until = std.perf.now_ns() + 10_000_000_000
+        while std.perf.now_ns() < until && !t.text(200).contains("ready") { let _ = t.pump(std.perf.now_ns()) }
+        t.kill()
+        pump_until_exit(mut t)
+        assert t.info.status == .Exited
+        assert t.text(200).contains("ready")
+    }
+}
+
+test "text returns only the last lines and drops blank rows at the end" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = Thread.spawn("t1", proto.RunParams { program: CMD, args: ["/d", "/c", "echo one& echo two& echo three"], cwd: "C:\\" }, std.perf.now_ns())?
+        defer Thread.close(move t)
+        pump_until_exit(mut t)
+        assert t.text(2) == "two\nthree"
+    }
+}
+
+test "a missing program fails to spawn" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let kind = try {
+            let t = Thread.spawn("t1", proto.RunParams { program: "no-such-agent-xyz", args: [], cwd: "C:\\" }, 0)?
+            Thread.close(move t)
+            std.sys.IoKind.Exists
+        } catch { std.sys.IoError { kind, .. } => kind }
+        assert kind == .NotFound
+    }
+}
