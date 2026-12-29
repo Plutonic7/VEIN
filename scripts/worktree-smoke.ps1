@@ -1,0 +1,112 @@
+# Checks a thread's way from a worktree to a push, and that nothing unsaved gets deleted.
+#
+# Uses a repository, a remote and a server of its own, all in a temporary folder.
+param([string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'))
+$ErrorActionPreference = 'Stop'
+$Vein = (Resolve-Path $Vein).Path
+$root = Join-Path ([IO.Path]::GetTempPath()) ("vein-worktree-" + [Guid]::NewGuid().ToString('N'))
+$repo = Join-Path $root 'code'
+$bare = Join-Path $root 'code.git'
+$before = $env:VEIN_HOME
+$env:VEIN_HOME = Join-Path $root 'home'
+
+# Runs a program and gives back its exit code and all that it printed.
+function Invoke-Program([string]$File, [string]$Line) {
+    $start = New-Object Diagnostics.ProcessStartInfo $File, $Line
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($start)
+    $said = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    [pscustomobject]@{ Code = $p.ExitCode; Text = ($out + $said.Result).Trim() }
+}
+# Runs vein and checks its exit code.
+function Vein([int]$Code, [string]$Line) {
+    $r = Invoke-Program $Vein $Line
+    if ($r.Code -ne $Code) { throw "vein $Line ended with $($r.Code) instead of ${Code}: $($r.Text)" }
+    $r.Text
+}
+function Git([string]$Dir, [string]$Line) {
+    $r = Invoke-Program 'git' "-C `"$Dir`" $Line"
+    if ($r.Code -ne 0) { throw "git ${Line}: $($r.Text)" }
+    $r.Text
+}
+function Check([bool]$Ok, [string]$What) { if (-not $Ok) { throw $What } }
+
+# Starts a thread in a new worktree. Its program ends at once unless $Program says otherwise.
+function New-Thread([string]$Name, [string]$Program = 'cmd.exe /d /c exit') {
+    $id = Vein 0 "run --worktree $Name --cwd `"$repo`" $Program"
+    if ($Program -match 'exit$') { Vein 0 "wait $id --for exited --timeout 15" | Out-Null }
+    $id
+}
+function Test-Thread([string]$Id) { (Vein 0 'ls') -match "(?m)^$Id " }
+
+$code = 1
+try {
+    New-Item -ItemType Directory $repo, $bare | Out-Null
+    Git $bare 'init -q --bare -b main' | Out-Null
+    Git $repo 'init -q -b main' | Out-Null
+    Git $repo 'config user.name Test' | Out-Null
+    Git $repo 'config user.email test@example.invalid' | Out-Null
+    Git $repo 'config commit.gpgsign false' | Out-Null
+    Git $repo "remote add origin `"$bare`"" | Out-Null
+    Set-Content -Encoding ascii (Join-Path $repo 'a.txt') 'one'
+    Git $repo 'add -A' | Out-Null
+    Git $repo 'commit -q -m first' | Out-Null
+    $trees = Join-Path $env:VEIN_HOME 'worktrees\code'
+
+    $a = New-Thread fix
+    $fix = Join-Path $trees 'fix'
+    Set-Content -Encoding ascii (Join-Path $fix 'new.txt') 'new'
+    $seen = (Vein 0 "diff $a --json" | ConvertFrom-Json).snapshot
+    Add-Content -Encoding ascii (Join-Path $fix 'new.txt') 'more'
+    Check ((Vein 3 "commit $a -m try --snapshot $seen") -match 'changed') 'an old snapshot was not explained'
+    Check ((Vein 3 "rm $a") -match '1 file') 'rm did not say what would be lost'
+    Check ((Test-Path (Join-Path $fix 'new.txt')) -and (Test-Thread $a)) 'rm deleted unsaved work'
+    Vein 0 "commit $a -m `"Add new`"" | Out-Null
+    Check ((Vein 0 "push $a") -match 'vein/fix') 'push did not name the branch'
+    Check ((Git $bare 'log -1 --format=%s vein/fix') -eq 'Add new') 'the commit did not arrive'
+    Vein 0 "rm $a" | Out-Null
+    Check (-not (Test-Path $fix) -and -not (Test-Thread $a)) 'rm left something behind'
+    Check ((Git $repo 'branch --list vein/fix') -match 'vein/fix') 'rm deleted the branch'
+
+    $b = New-Thread two
+    Set-Content -Encoding ascii (Join-Path $trees 'two\a.txt') 'unsaved'
+    Vein 0 "rm $b --keep" | Out-Null
+    Check ((Test-Path (Join-Path $trees 'two\a.txt')) -and -not (Test-Thread $b)) 'rm --keep did the wrong thing'
+
+    $c = New-Thread three
+    Set-Content -Encoding ascii (Join-Path $trees 'three\a.txt') 'unsaved'
+    $guest = Vein 0 "run --cwd `"$(Join-Path $trees 'three')`" cmd.exe"
+    Check ((Vein 3 "rm $c --force") -match $guest) 'rm deleted the folder of a running thread'
+    Check (Test-Path (Join-Path $trees 'three\a.txt')) 'rm deleted files of a running thread'
+    Vein 1 "rm $guest" | Out-Null
+    Vein 0 "kill $guest" | Out-Null
+    Vein 0 "wait $guest --for exited --timeout 15" | Out-Null
+    Vein 0 "rm $c --force" | Out-Null
+    Check (-not (Test-Path (Join-Path $trees 'three'))) 'rm --force left the folder'
+
+    # A program outside Vein that has a folder open keeps Windows from deleting it.
+    $d = New-Thread four
+    $four = Join-Path $trees 'four'
+    $holder = Start-Process -PassThru -WindowStyle Hidden -WorkingDirectory $four ping.exe '-n 60 127.0.0.1'
+    try {
+        Check ((Vein 0 "rm $d") -match 'four') 'rm did not name the folder that is left'
+        Check (-not (Test-Thread $d)) 'the thread should be gone'
+    } finally { Stop-Process -Id $holder.Id }
+
+    Check ((Vein 1 'run --worktree five --cwd "C:\Windows" cmd.exe') -match 'git repository') 'a folder without git was not explained'
+    Write-Output 'ok: worktree, diff, commit, push and rm'
+    $code = 0
+} catch {
+    Write-Output "FAILED: $_"
+} finally {
+    $ErrorActionPreference = 'Continue'
+    if (Test-Path (Join-Path $env:VEIN_HOME 'server.json')) { Invoke-Program $Vein 'server stop --force' | Out-Null }
+    $env:VEIN_HOME = $before
+    Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+}
+exit $code

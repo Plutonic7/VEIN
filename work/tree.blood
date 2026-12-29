@@ -47,13 +47,15 @@ pub fn start_folder(cwd: str, t: proto.Tree) -> str needs { std.sys.Fs, std.sys.
 }
 
 /// Deletes the worktree's folder and keeps its branch. Fails with `Unsaved` if work would be lost
-/// and `force` is not set.
-pub fn remove_tree(t: proto.Tree, force: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem, Unsaved } {
+/// and `force` is not set. Returns the folder if git is done with it but it is still there.
+pub fn remove_tree(t: proto.Tree, force: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem, Unsaved } {
     if !(std.sys.Fs.exists(t.path) ?? true) {
         // Someone deleted the folder. Git should forget it too, if the repository is still there.
         let _ = git(t.repo, ["worktree", "prune"]) ?? ""
-        return
+        return .None
     }
+    // Without its link to the repository there is nothing git could check or delete.
+    if !is_checkout(t.path) { return .Some(t.path.clone()) }
     if !force {
         let u = unsaved(t.path)?
         if u.files > 0 || u.commits > 0 { fail u }
@@ -61,7 +63,16 @@ pub fn remove_tree(t: proto.Tree, force: bool) needs { std.sys.Fs, std.sys.Env, 
     let args: Vec<str> = ["worktree", "remove"]
     if force { args.push("--force") }
     args.push(t.path.clone())
-    let _ = git(t.repo, args.view_of())?
+    match move try git(t.repo, args.view_of()) {
+        .Ok(_) => .None
+        // Windows does not delete what a program has open, but by then git has let go of the rest.
+        .Err(p) => { if is_checkout(t.path) { fail Problem { message: p.message.clone() } }; .Some(t.path.clone()) }
+    }
+}
+
+/// Whether `path` is the top folder of a checkout.
+priv fn is_checkout(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    (git(path, ["rev-parse", "--show-prefix"]) ?? "none").is_empty()
 }
 
 /// Takes back a worktree that `make_tree` has only just made, and its branch.
@@ -75,7 +86,8 @@ fn unsaved(cwd: str) -> Unsaved needs { std.sys.Env, std.sys.Process } fails { P
     Unsaved { files: unsaved_files(cwd)?, commits: std.num.parse_u64(commits) ?? 0 }
 }
 
-fn unsaved_files(cwd: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { Problem } {
+/// How many files have changes that are not committed.
+pub fn unsaved_files(cwd: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { Problem } {
     let n: u64 = 0
     for part in git_raw(cwd, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], "")?.split("\0") { if !part.is_empty() { n += 1 } }
     n

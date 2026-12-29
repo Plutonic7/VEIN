@@ -22,6 +22,59 @@ priv fn show_diff(mut c: proto.Client, id: str, form: DiffForm) needs { Needs } 
     }
 }
 
+priv fn save_work(mut c: proto.Client, id: str, message: str, snapshot: str) -> u8 needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
+    let cwd = folder_of(thread(mut c, id)?)
+    let made = try { work.commit(cwd, message, snapshot)? } catch {
+        work.Changed {} => return protect("the files have changed since you looked; nothing was committed")
+        _ => ?
+    }
+    say("$made\n")?
+    0
+}
+
+priv fn publish(mut c: proto.Client, id: str, p: work.PrParams) needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
+    let t = thread(mut c, id)?
+    let into = match t.tree { .Some(tree) => tree.into.clone(), .None => "" }
+    say("${work.open_pr(folder_of(t), work.PrParams { title: p.title.clone(), body: p.body.clone(), into, draft: p.draft })?}\n")?
+    let left = work.unsaved_files(folder_of(t))?
+    if left > 0 { std.sys.Stdio.eprintln("vein: ${counted(left, "file")} with changes not committed, so not in the pull request") }
+}
+
+/// Forgets a thread that has ended. Its worktree goes first, so that a refusal changes nothing.
+priv fn remove(mut c: proto.Client, id: str, force: bool, keep: bool) -> u8 needs { Needs } fails { proto.ClientError, work.Problem } {
+    let t = thread(mut c, id)?
+    if t.tree is .Some(tree) && !keep && t.status == .Exited {
+        for other in c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})? {
+            if other.id != id && other.status != .Exited && is_within(other.cwd, tree.path) {
+                return protect("thread ${other.id} is still running in this worktree; end it first, or use --keep")
+            }
+        }
+        let left = try { work.remove_tree(tree, force)? } catch {
+            work.Unsaved { files, commits } => {
+                let what = if files > 0 { "${counted(files, "file")} with changes not committed" } else { "${counted(commits, "commit")} on no branch" }
+                return protect("${tree.path} has $what; use --force to delete it all the same, or --keep to leave the folder")
+            }
+            _ => ?
+        }
+        if left is .Some(path) { std.sys.Stdio.eprintln("vein: the folder $path could not be deleted, perhaps because a program is using it") }
+    }
+    c.tell("thread.remove", proto.IdParams { id: id.clone() })?
+    0
+}
+
+priv fn protect(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $problem")
+    PROTECTED
+}
+
+priv fn counted(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }
+
+/// Whether the folder `path` is `top` or below it.
+priv fn is_within(path: str, top: str) -> bool {
+    let p = path.lower()
+    p == top.lower() || p.starts_with("${top.lower()}\\")
+}
+
 fn stat_line(f: work.FileChange) -> str {
     let size = if f.binary { "binary" } else { "+${f.added} -${f.removed}" }
     let from = if f.was.is_empty() { "" } else { " (was ${f.was})" }
