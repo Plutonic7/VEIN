@@ -1,0 +1,142 @@
+namespace hub
+
+/// Connects once the server has published itself, or fails after 10 seconds.
+priv fn connect_soon(home: str) -> proto.Client needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    loop {
+        match move try proto.Client.connect(home) {
+            .Ok(c) => return move c
+            .Err(e) => { if std.perf.now_ns() > until { fail e } }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn stop(home: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    let c = connect_soon(home)?
+    defer proto.Client.close(move c)
+    c.tell<proto.StopParams>("server.stop", proto.StopParams { force: true })?
+}
+
+/// Runs `cmd.exe /d /c <command>` to its end and returns its id.
+priv fn run_cmd(mut c: proto.Client, command: str) -> str needs { std.sys.Net } fails { proto.ClientError } {
+    let p = proto.RunParams { program: CMD, args: ["/d", "/c", command.clone()], cwd: "C:\\" }
+    let t = c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?
+    let w = proto.WaitParams { id: t.id.clone(), until: [.Exited], timeout_ms: 10000 }
+    let _ = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", w)?
+    t.id.clone()
+}
+
+priv fn echo_over_tcp(home: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    let c = connect_soon(home)?
+    defer proto.Client.close(move c)
+    let id = run_cmd(mut c, "echo over-tcp")?
+    c.call<proto.ReadParams, proto.TextResult>("thread.read", proto.ReadParams { id })?.text
+}
+
+/// A connection that speaks bytes rather than the protocol.
+priv fn dial(home: str) -> std.os.Fd needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    try {
+        proto.Client.close(connect_soon(home)?)
+        let .Some(e) = proto.Endpoint.load(home) else { fail .NotRunning }
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(e.port), .None)?
+    } catch { std.sys.IoError { .. } => fail .Broken { detail: "a raw connection failed" }, _ => ? }
+}
+
+/// Whether the server hangs up on a web page's request, and still serves others.
+priv fn browser_is_dropped(home: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    try {
+        let fd = dial(home)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, b"POST / HTTP/1.1\r\n")?
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut buf)? > 0 {}
+        echo_over_tcp(home)?.contains("over-tcp")
+    } catch { std.sys.IoError { .. } => fail .Broken { detail: "a raw connection failed" }, _ => ? }
+}
+
+/// Floods the server with reads on a connection that never takes an answer. Returns the longest
+/// another client had to wait meanwhile, in milliseconds.
+priv fn slowest_while_flooded(home: str) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    try {
+        let c = connect_soon(home)?
+        defer proto.Client.close(move c)
+        let id = run_cmd(mut c, "for /l %i in (1,1,200) do @echo ${"x".repeat(100)}")?
+        let fd = dial(home)?
+        defer std.sys.Net.close_quiet(move fd)
+        let token = match proto.Endpoint.load(home) { .Some(e) => e.token.clone(), .None => "" }
+        std.sys.Net.send(fd, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"token\":\"$token\"}}\n"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let batch = std.bytes.Bytes.new()
+        batch.push_bytes(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"thread.read\",\"params\":{\"id\":\"$id\"}}\n".repeat(100)))
+        let slowest: u64 = 0
+        for _round in 0..50 {
+            // Once the server hangs up this fails, which is one right way to treat such a client.
+            let _ = std.sys.Net.send_from(fd, batch, 0) ?? 0
+            let before = std.perf.now_ns()
+            let _ = c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})?
+            slowest = std.num.max(slowest, (std.perf.now_ns() - before) / NS_PER_MS)
+        }
+        slowest
+    } catch { std.sys.IoError { .. } => fail .Broken { detail: "a raw connection failed" }, _ => ? }
+}
+
+/// `talk`'s result, after stopping the server whatever happened, so that `serve` returns.
+priv fn then_stop<T>(home: str, move got: std.Result<T, proto.ClientError>) -> T
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    stop(home)?
+    got?
+}
+
+test "run, read and stop over a real connection" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("vein-serve")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        scope {
+            let client = fork { then_stop(home, try echo_over_tcp(home))? }
+            let code = try serve(dir.path(), "0.1.0")
+            assert std.tasks.Task.join(move client)?.contains("over-tcp")
+            assert code? == 0 && proto.Endpoint.load(dir.path()) is .None
+        }
+    }
+}
+
+test "a second server on the same home returns 3" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-second")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let .Some(held) = std.sys.Fs.try_lock_path(std.path.join(dir.path(), "server"))? else { assert false; return }
+        let code = try serve(dir.path(), "0.1.0")
+        std.sys.Fs.Lock.release(move held)
+        assert code? == 3 && proto.Endpoint.load(dir.path()) is .None
+    }
+}
+
+test "a client that never reads does not stall others" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("vein-flood")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        scope {
+            let client = fork { then_stop(home, try slowest_while_flooded(home))? }
+            let code = try serve(dir.path(), "0.1.0")
+            assert std.tasks.Task.join(move client)? < 2000
+            assert code? == 0
+        }
+    }
+}
+
+test "a browser request is dropped" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("vein-web")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        scope {
+            let client = fork { then_stop(home, try browser_is_dropped(home))? }
+            let code = try serve(dir.path(), "0.1.0")
+            assert std.tasks.Task.join(move client)?
+            assert code? == 0
+        }
+    }
+}

@@ -1,0 +1,163 @@
+/// The server: one loop that owns every thread and every connection, on loopback only.
+namespace hub
+
+/// A connection that lets this many bytes pile up unread is closed.
+priv const MAX_UNREAD: u64 = 8388608
+/// One connection gets this many answers before the others have a turn.
+priv const LINES_PER_TURN: u64 = 32
+/// Sent bytes are dropped from the front of `out` once there are this many.
+priv const COMPACT_AT: u64 = 1048576
+priv const IDLE_SLEEP_MS: i64 = 5
+/// How long the answer to `server.stop` may take to leave.
+priv const LAST_WORDS_NS: u64 = 1_000_000_000
+
+/// One client connection.
+priv linear struct Link {
+    fd: std.os.Fd,
+    conn: Conn,
+    lines: proto.LineBuffer,
+    out: std.bytes.Bytes,
+    /// How much of `out` the client has taken.
+    sent: u64 = 0,
+    /// Close once `out` is sent.
+    closing: bool = false,
+    broken: bool = false,
+}
+
+/// Runs the server for `home` until a client stops it. Returns 0 then, or 3 at once if another
+/// server already runs there.
+pub fn serve(home: str, version: str) -> u8
+needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc }
+fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    let .Some(lock) = std.sys.Fs.try_lock_path(std.path.join(home, "server"))? else { return 3 }
+    let links = Vec.new_linear<Link>()
+    let outcome = try run(home, version, mut links)
+    // The lock goes before the last answer does, so that whoever reads it can start a new server.
+    std.sys.Fs.Lock.release(move lock)
+    let until = std.perf.now_ns() + LAST_WORDS_NS
+    for i in 0..links.len() {
+        while links[i].closing && !links[i].broken && links[i].sent < links[i].out.len() && std.perf.now_ns() < until {
+            if flush(mut links[i]) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+    }
+    Vec.drain_with(move links) { move link => close(move link) }
+    outcome?
+    0
+}
+
+/// Listens, publishes the endpoint and serves until `server.stop`, whose answer is left in
+/// `links`. A published endpoint always has a listener behind it.
+priv fn run(home: str, version: str, mut links: Vec<Link>)
+needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc }
+fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let token = try { proto.new_token()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+    let hub = Hub.new(token, version)
+    defer Hub.close(move hub)
+    proto.Endpoint { port: std.sys.Net.local_port(listener)?, token, pid: std.sys.Process.pid(), version: version.clone() }.save(home)?
+    defer proto.Endpoint.remove(home)
+    let next_key: u64 = 1
+    loop {
+        let busy = accept(listener, next_key, mut links)
+        if busy { next_key += 1 }
+        for i in 0..links.len() {
+            let (moved, stop) = turn(mut links[i], mut hub)
+            if stop { return }
+            busy = busy || moved
+        }
+        let now = std.perf.now_ns()
+        if hub.step(now) > 0 { busy = true }
+        for done in hub.due(now) {
+            for i in 0..links.len() { if links[i].conn.key == done.0 { queue(mut links[i], done.1); busy = true } }
+        }
+        let i: u64 = 0
+        while i < links.len() {
+            if flush(mut links[i]) > 0 { busy = true }
+            if is_over(links[i]) {
+                hub.forget(links[i].conn.key)
+                if links.try_remove(i) is .Some(link) { close(move link) }
+            } else { i += 1 }
+        }
+        if !busy { std.sys.Clock.sleep(std.time.millis(IDLE_SLEEP_MS)) }
+    }
+}
+
+/// Takes one new connection, if there is one.
+priv fn accept(listener: std.os.Fd, key: u64, mut links: Vec<Link>) -> bool needs { std.sys.Net } {
+    let got = try std.sys.Net.accept_nonblocking(listener)
+    match move got {
+        .Ok(fd) => {
+            links.push_linear(Link { fd: move fd, conn: Conn { key }, lines: proto.LineBuffer.new(), out: std.bytes.Bytes.new() })
+            true
+        }
+        // Nobody is calling, or the caller gave up already.
+        .Err(_) => false
+    }
+}
+
+/// Answers the requests that have arrived on one connection. Returns whether there were any
+/// bytes or requests, and whether the server is to stop.
+priv fn turn(mut link: Link, mut hub: Hub) -> (bool, bool)
+needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, pty.PtySys, std.os.Libc } {
+    if link.closing || link.broken { return (false, false) }
+    let answered: u64 = 0
+    while answered < LINES_PER_TURN {
+        let .Some(line) = link.lines.next() else { break }
+        answered += 1
+        match hub.handle(mut link.conn, line, std.perf.now_ns()) {
+            .Now(text) => queue(mut link, text)
+            .Later => {}
+            .Close(text) => { queue(mut link, text); link.closing = true; return (true, false) }
+            .Stop(text) => { queue(mut link, text); link.closing = true; return (true, true) }
+        }
+    }
+    if answered == LINES_PER_TURN { return (true, false) }
+    let got = receive(mut link)
+    (answered > 0 || got > 0, false)
+}
+
+/// Reads what has arrived. Marks the link broken when the client has gone or breaks the rules.
+priv fn receive(mut link: Link) -> u64 needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        let n = std.sys.Net.recv(link.fd, mut buf)?
+        if n == 0 { link.broken = true }
+        link.lines.push(buf.view_of())?
+        n
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0,
+        std.sys.IoError { .. } | proto.LineTooLong { .. } => { link.broken = true; 0 },
+    }
+}
+
+priv fn queue(mut link: Link, line: str) {
+    link.out.push_bytes(std.bytes.of_str(line))
+    link.out.push_bytes([10])
+}
+
+/// Sends as much as the client will take now. Returns the bytes sent.
+priv fn flush(mut link: Link) -> u64 needs { std.sys.Net } {
+    if link.broken || link.sent == link.out.len() { return 0 }
+    let n = try { std.sys.Net.send_from(link.fd, link.out, link.sent)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0,
+        std.sys.IoError { .. } => { link.broken = true; 0 },
+    }
+    link.sent += n
+    if link.sent == link.out.len() || link.sent > COMPACT_AT {
+        link.out.consume(link.sent)
+        link.sent = 0
+    }
+    n
+}
+
+priv fn is_over(link: Link) -> bool {
+    link.broken || link.out.len() - link.sent > MAX_UNREAD || (link.closing && link.sent == link.out.len())
+}
+
+priv fn close(move link: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move link
+    std.sys.Net.close_quiet(move fd)
+}
