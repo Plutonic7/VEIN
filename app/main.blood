@@ -6,6 +6,8 @@ priv const START_H: f32 = 760.0
 /// How long to wait for the person when there is nothing to draw. The server's messages wait too.
 priv const IDLE_MS: u64 = 5
 priv const EVENTS: u64 = 64
+/// How long closing the window waits for a commit or a push.
+priv const CLOSING_NS: u64 = 10_000_000_000
 
 /// The window and what is needed to run it.
 struct Win {
@@ -68,6 +70,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let s = proto.Session.start(proto.ensure_server(home, server_exe())?)?
     defer proto.Session.close(move s)
+    let jobs = Jobs.new()
+    defer Jobs.finish(move jobs, CLOSING_NS)
     let list = s.post("thread.watch", proto.NoParams {})?
     let started: i64 = 0
     // Requests for a size that the server has not answered, and their threads.
@@ -88,7 +92,9 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 }
             }
         }
-        if !events.is_empty() { w.dirty = true }
+        let ended = jobs.step()
+        for e in ended { w.app.finished(e.0, e.1, std.perf.now_ns()) }
+        if !events.is_empty() || !ended.is_empty() { w.dirty = true }
         if w.app.link == .Live { w.alert() }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
         for e in w.take_effects() {
@@ -96,6 +102,9 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
             } else if e is .Resize { id, rows, cols } {
                 sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
+            } else if e is .Cli { job, args } {
+                let exe = server_exe()
+                try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else { send(mut s, e)? }
         }
     }
@@ -116,7 +125,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer => {}
+        .Run(_) | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } => {}
     }
 }
 

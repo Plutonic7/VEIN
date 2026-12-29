@@ -1,0 +1,85 @@
+/// Runs `vein.exe` in the background for what git has a part in, which can take a while.
+namespace app
+
+/// How much of a command's output is taken in one step.
+priv const TAKE: u64 = 1048576
+
+/// What a command is run for.
+@derive(Eq, Show)
+enum Job { Start, Look { id: str }, Commit { id: str }, Push { id: str }, Pr { id: str }, Remove { id: str } }
+
+/// How a command ended. `problem` is what it said was wrong, without its name in front.
+@derive(Eq, Show) struct Done { code: u8, out: str, problem: str }
+
+priv linear struct Task { job: Job, child: std.sys.IoChild, out: std.bytes.Bytes, err: std.bytes.Bytes }
+
+linear struct Jobs { priv tasks: Vec<Task> }
+
+fn Jobs.new() -> Jobs { Jobs { tasks: Vec.new_linear<Task>() } }
+
+fn Jobs.start(mut j: Jobs, job: Job, exe: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    cmd.env = .Some(own_env(std.sys.Env.vars().view_of()))
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    let child = std.sys.spawn_io(cmd, how)?
+    j.tasks.push(Task { job: job.clone(), child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+}
+
+/// The window's own variables, but not the thread that it may have been started from.
+fn own_env(vars: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vars { if !v.0.starts_with("=") && v.0.upper() != "VEIN_THREAD" { out.push("${v.0}=${v.1}") } }
+    out
+}
+
+/// Takes what the commands have written, without waiting, and returns those that have ended.
+fn Jobs.step(mut j: Jobs) -> Vec<(Job, Done)> needs { std.sys.Process } {
+    let out: Vec<(Job, Done)> = []
+    let i: u64 = 0
+    while i < j.tasks.len() {
+        let code: Option<u8> = match j.tasks[i].child.try_wait() ?? .Some(.Unknown) {
+            .Some(.Code { code }) => .Some(code)
+            .Some(_) => .Some(255)
+            .None => .None
+        }
+        // When it has ended, the rest of what it wrote is still there to be read.
+        j.tasks[i].read(code is .Some(_))
+        let .Some(c) = code else { i += 1; continue }
+        if j.tasks.try_remove(i) is .Some(t) {
+            let Task { job, child, out: said, err } = move t
+            std.sys.IoChild.abort(move child)
+            out.push((move job, Done { code: c, out: (move said).into_str_lossy(), problem: problem_in((move err).into_str_lossy()) }))
+        }
+    }
+    out
+}
+
+priv fn Task.read(mut t: Task, all: bool) {
+    loop {
+        let n = t.child.read_stdout_within(mut t.out, 0) ?? 0
+        let m = t.child.read_stderr_within(mut t.err, 0) ?? 0
+        if n + m == 0 || !all { return }
+    }
+}
+
+priv fn problem_in(err: str) -> str {
+    let text = err.replace("\r\n", "\n").trim().clone()
+    if text.starts_with("vein: ") { text[6..text.len()].clone() } else { text }
+}
+
+/// Ends the commands when the window closes. One that is changing something may finish first, for
+/// at most `within_ns`.
+fn Jobs.finish(move j: Jobs, within_ns: u64) needs { std.sys.Process, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    while j.tasks.any({ t => !(t.job is .Look { .. }) }) && std.perf.now_ns() - from < within_ns {
+        let _ = j.step()
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let Jobs { tasks } = move j
+    Vec.drain_with(move tasks) { move t =>
+        let Task { child, .. } = move t
+        std.sys.IoChild.abort(move child)
+    }
+}

@@ -1,0 +1,87 @@
+namespace app
+
+priv const CMD: str = "C:\\Windows\\System32\\cmd.exe"
+priv const PING: str = "C:\\Windows\\System32\\ping.exe"
+
+priv fn ms_since(from: u64) -> u64 { (std.perf.now_ns() - from) / 1_000_000 }
+
+/// Polls until something ends, for at most 15 seconds.
+priv fn ended(mut j: Jobs) -> Vec<(Job, Done)> needs { std.sys.Process, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    while ms_since(from) < 15000 {
+        let got = j.step()
+        if !got.is_empty() { return got }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    []
+}
+
+test "a command's output, code and problem arrive" {
+    provide { std.sys.Host } {
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        j.start(.Start, CMD, ["/d", "/c", "echo t7& echo vein: some folder& echo vein: it broke>&2& exit 3"])?
+        let got = ended(mut j)
+        assert got.len() == 1 && got[0].0 == .Start
+        assert got[0].1 == (Done { code: 3, out: "t7\r\nvein: some folder\r\n", problem: "it broke" })
+        assert j.step().is_empty()
+    }
+}
+
+test "long output arrives whole" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-task")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("long.txt")?
+        let text = "日本 0123456789\r\n".repeat(60000)
+        std.sys.write_text(file, text)?
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        j.start(.Look { id: "t1" }, CMD, ["/d", "/c", "type", file.clone()])?
+        let got = ended(mut j)
+        assert got.len() == 1 && got[0].1.code == 0 && got[0].1.out == text
+    }
+}
+
+test "looking after a command that says nothing takes no time" {
+    provide { std.sys.Host } {
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        j.start(.Look { id: "t1" }, PING, ["-n", "30", "127.0.0.1"])?
+        let from = std.perf.now_ns()
+        for _ in 0..100 { assert j.step().is_empty() }
+        assert ms_since(from) < 500
+    }
+}
+
+test "closing stops a look at once and lets a push finish" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-task")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("done.txt")?
+        let j = Jobs.new()
+        let look = try j.start(.Look { id: "t1" }, PING, ["-n", "30", "127.0.0.1"])
+        let push = try j.start(.Push { id: "t2" }, CMD, ["/d", "/c", "ping -n 2 127.0.0.1 >nul& echo x>$file"])
+        let from = std.perf.now_ns()
+        Jobs.finish(move j, 10_000_000_000)
+        assert look is .Ok(_) && push is .Ok(_) && std.sys.Fs.exists(file)? && ms_since(from) < 8000
+        let k = Jobs.new()
+        let long = try k.start(.Push { id: "t2" }, PING, ["-n", "30", "127.0.0.1"])
+        let from = std.perf.now_ns()
+        Jobs.finish(move k, 200_000_000)
+        assert long is .Ok(_) && ms_since(from) < 3000
+    }
+}
+
+test "a program that is not there is an error" {
+    provide { std.sys.Host } {
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        assert (try j.start(.Start, "C:\\none\\vein.exe", [])) is .Err(_)
+        assert j.step().is_empty()
+    }
+}
+
+test "commands do not take this window for the thread it was started from" {
+    assert own_env([("PATH", "x"), ("Vein_Thread", "t1"), ("VEIN_HOME", "h"), ("=C:", "C:\\")]) == ["PATH=x", "VEIN_HOME=h"]
+}

@@ -81,7 +81,7 @@ try {
     $c = New-Thread three
     Set-Content -Encoding ascii (Join-Path $trees 'three\a.txt') 'unsaved'
     $guest = Vein 0 "run --cwd `"$(Join-Path $trees 'three')`" cmd.exe"
-    Check ((Vein 3 "rm $c --force") -match $guest) 'rm deleted the folder of a running thread'
+    Check ((Vein 1 "rm $c --force") -match $guest) 'rm deleted the folder of a running thread'
     Check (Test-Path (Join-Path $trees 'three\a.txt')) 'rm deleted files of a running thread'
     Vein 1 "rm $guest" | Out-Null
     Vein 0 "kill $guest" | Out-Null
