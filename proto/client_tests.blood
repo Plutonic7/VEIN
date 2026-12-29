@@ -1,0 +1,85 @@
+namespace proto
+
+/// Accepts one connection and answers each line it receives with the next of `answers`.
+/// Returns the lines it received.
+priv fn fake_server(l: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move c)
+    let got: Vec<str> = []
+    let lines = LineBuffer.new()
+    for a in answers {
+        loop {
+            if lines.next() is .Some(line) { got.push(line.clone()); break }
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Net.recv(c, mut buf)? == 0 { return got }
+            lines.push(buf.view_of()) ?? ()
+        }
+        std.sys.Net.send(c, std.bytes.of_str("$a\n"))?
+    }
+    got
+}
+
+priv const HELLO_OK: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"0.1.0\",\"pid\":7}}"
+
+priv fn read_t1(home: str) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let c = Client.connect(home)?
+    defer Client.close(move c)
+    c.call<ReadParams, TextResult>("thread.read", ReadParams { id: "t1" })?.text
+}
+
+/// Serves `answers` on a real port named by a `server.json`, and returns what `read_t1` gave
+/// and what the server received.
+priv fn exchange(answers: Vec<str>) -> (std.Result<str, ClientError>, Vec<str>)
+needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("vein-client")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.1.0" }.save(dir.path())?
+    scope {
+        let srv = fork { fake_server(l, answers)? }
+        let got = try read_t1(dir.path())
+        let seen: Vec<str> = match move std.tasks.Task.join(move srv) { .Ok(v) => v, .Err(_) => [] }
+        (move got, move seen)
+    }
+}
+
+test "connect sends the token first and call returns the decoded result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, seen) = exchange([HELLO_OK, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"hi\"}}"])?
+        assert got == .Ok("hi")
+        assert seen[0].contains("\"hello\"") && seen[0].contains("\"tok\"")
+        assert seen[1].contains("thread.read") && seen[1].contains("\"t1\"")
+    }
+}
+
+test "an error reply becomes Refused with its code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, _) = exchange([HELLO_OK, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32002,\"message\":\"no thread t1\"}}"])?
+        assert got == .Err(.Refused { code: ERR_NO_THREAD, message: "no thread t1" })
+    }
+}
+
+test "connecting with a stale server.json reports NotRunning" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-stale")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert (try read_t1(dir.path())) == .Err(.NotRunning)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(l)
+        std.sys.Net.close_quiet(move l)
+        Endpoint { port: port?, token: "tok", pid: 7, version: "0.1.0" }.save(dir.path())?
+        assert (try read_t1(dir.path())) == .Err(.NotRunning)
+    }
+}
+
+test "a port that accepts but never answers reports NotRunning instead of hanging" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-mute")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.1.0" }.save(dir.path())?
+        assert (try read_t1(dir.path())) == .Err(.NotRunning)
+    }
+}

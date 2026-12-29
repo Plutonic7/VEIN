@@ -1,0 +1,109 @@
+/// All the threads, and the callers waiting on them. Time is passed in, and nothing here blocks
+/// or touches a socket.
+namespace hub
+
+priv const NS_PER_MS: u64 = 1_000_000
+/// Statuses are worked out at most this often, because that means reading every screen.
+priv const REFRESH_NS: u64 = 50_000_000
+/// How many rows of a screen are read to work out its status.
+priv const STATUS_LINES: u64 = 60
+
+pub linear struct Hub {
+    priv token: str,
+    priv version: str,
+    /// Where the server keeps its state. Empty when there is no server around the hub.
+    priv home: str,
+    priv threads: Vec<Thread>,
+    priv waits: Vec<Wait>,
+    priv next_id: u64 = 1,
+    priv refreshed_ns: u64 = 0,
+}
+
+/// An unanswered `thread.wait`.
+priv struct Wait {
+    conn: u64,
+    request: jsonrpc.Id,
+    thread: str,
+    until: Vec<proto.Status>,
+    deadline_ns: Option<u64>,
+}
+
+pub fn Hub.new(token: str, version: str, home: str = "") -> Hub {
+    Hub { token: token.clone(), version: version.clone(), home: home.clone(), threads: Vec.new_linear<Thread>(), waits: [] }
+}
+
+/// Ends every thread's program.
+pub fn Hub.close(move h: Hub) needs { pty.PtySys, std.os.Libc } {
+    let Hub { threads, .. } = move h
+    Vec.drain_with(move threads) { move t => Thread.close(move t) }
+}
+
+/// Moves output onto the screens, presses Enter where one is due and updates the statuses.
+/// Returns the bytes read, so a caller knows whether to pause before the next step.
+pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc } {
+    let total: u64 = 0
+    for i in 0..h.threads.len() {
+        total += h.threads[i].pump(now_ns)
+        if h.threads[i].enter_due_ns is .Some(due) && now_ns >= due {
+            h.threads[i].enter_due_ns = .None
+            // Failing means the program has ended, which the next pump reports.
+            h.threads[i].write([13]) ?? ()
+        }
+    }
+    if now_ns >= h.refreshed_ns + REFRESH_NS {
+        h.refreshed_ns = now_ns
+        for i in 0..h.threads.len() { refresh(mut h.threads[i], now_ns) }
+    }
+    total
+}
+
+priv fn refresh(mut t: Thread, now_ns: u64) {
+    if t.info.status == .Exited { return }
+    let since_send = ms_between(t.sent_ns, now_ns)
+    // Nothing has changed since the last input, so the screen may still show what it answered.
+    if since_send < REACT_MS && t.last_output_ns <= t.sent_ns { return }
+    let screen = Screen { title: t.term.title().clone(), text: t.text(STATUS_LINES), quiet_ms: ms_between(t.last_output_ns, now_ns) }
+    t.info.status = settle(t.info.status, detect(t.info.agent, screen), since_send)
+}
+
+priv fn ms_between(from_ns: u64, to_ns: u64) -> u64 { if to_ns > from_ns { (to_ns - from_ns) / NS_PER_MS } else { 0 } }
+
+/// Takes the waits that are over, each as its connection's key and the line to send there.
+pub fn Hub.due(mut h: Hub, now_ns: u64) -> Vec<(u64, str)> {
+    let done: Vec<(u64, str)> = []
+    let i: u64 = 0
+    while i < h.waits.len() {
+        if h.outcome(h.waits[i], now_ns) is .Some(line) {
+            done.push((h.waits[i].conn, line.clone()))
+            let _ = h.waits.try_remove(i)
+        } else { i += 1 }
+    }
+    done
+}
+
+/// Drops the waits of a connection that has closed.
+pub fn Hub.forget(mut h: Hub, key: u64) { h.waits.retain { w => w.conn != key } }
+
+/// The answer to `w`, or `.None` while it should go on waiting. An exited thread will never
+/// reach another status, so it ends every wait.
+fn Hub.outcome(h: Hub, w: Wait, now_ns: u64) -> Option<str> {
+    let .Some(at) = h.find(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
+    let info = h.threads[at].info.clone()
+    let reached = info.status == .Exited || w.until.contains(info.status)
+    let late = match w.deadline_ns { .Some(d) => now_ns >= d, .None => false }
+    if !reached && !late { return .None }
+    .Some(result_line(w.request, proto.WaitResult { info, timed_out: !reached }))
+}
+
+fn Hub.find(h: Hub, id: str) -> Option<u64> { h.threads.find_index { t => t.info.id == id } }
+
+priv fn no_thread(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_NO_THREAD, "there is no thread $id") }
+
+priv fn result_line<T: std.Json>(id: jsonrpc.Id, value: T) -> str { line_of(jsonrpc.Response.ok(id.clone(), value)) }
+
+priv fn error_line(id: jsonrpc.Id, e: jsonrpc.RpcError) -> str { line_of(jsonrpc.Response.err(id.clone(), e.clone())) }
+
+priv fn line_of(r: jsonrpc.Response) -> str {
+    // Encoding fails only for a response built wrongly here, and the caller still needs an answer.
+    jsonrpc.encode_response(r) ?? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}"
+}

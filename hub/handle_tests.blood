@@ -1,0 +1,55 @@
+namespace hub
+
+test "a caller without the token is refused and disconnected" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("secret", "0.1.0")
+        defer Hub.close(move h)
+        for line in [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"thread.list\"}"
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"token\":\"wrong\"}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\"}"
+            "{\"jsonrpc\":\"2.0\",\"method\":\"thread.list\"}"
+            "GET / HTTP/1.1"
+        ] {
+            let c = Conn { key: 1 }
+            let text = match h.handle(mut c, line, 0) { .Close(t) => t.clone(), _ => "stayed connected" }
+            assert text.contains("-32001") && !c.authed
+        }
+    }
+}
+
+test "the right token authorizes the connection" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("secret", "0.1.0")
+        defer Hub.close(move h)
+        let c = Conn { key: 1 }
+        let text = shown(h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"token\":\"secret\"}}", 0))
+        assert text.contains("\"version\":\"0.1.0\"") && c.authed
+    }
+}
+
+test "bad requests are answered with an error" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("secret", "0.1.0")
+        defer Hub.close(move h)
+        let c = Conn { key: 1, authed: true }
+        assert shown(h.handle(mut c, "not json", 0)).starts_with("now ")
+        assert ask(mut h, "no.such.method", "{}", 0).contains("-32601")
+        assert ask(mut h, "thread.read", "{}", 0).contains("-32602")
+        for size in ["\"rows\":0", "\"cols\":65535"] {
+            assert ask(mut h, "thread.run", "{\"program\":\"cmd\",\"args\":[],\"cwd\":\"C:\\\\\",$size}", 0).contains("-32602")
+        }
+        assert ask(mut h, "thread.run", "{\"program\":\"no-such-agent-xyz\",\"args\":[],\"cwd\":\"C:\\\\\"}", 0).contains("-32003")
+    }
+}
+
+test "an unknown thread id is an error, not a crash" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("secret", "0.1.0")
+        defer Hub.close(move h)
+        for call in [("thread.read", "{\"id\":\"t9\"}"), ("thread.send", "{\"id\":\"t9\",\"text\":\"x\"}"), ("thread.keys", "{\"id\":\"t9\",\"keys\":[]}"), ("thread.wait", "{\"id\":\"t9\",\"until\":[]}"), ("thread.kill", "{\"id\":\"t9\"}"), ("thread.remove", "{\"id\":\"t9\"}")] {
+            let text = ask(mut h, call.0, call.1, 0)
+            assert text.starts_with("now ") && text.contains("-32002") && text.contains("t9")
+        }
+    }
+}

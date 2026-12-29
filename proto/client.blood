@@ -1,0 +1,129 @@
+/// Calls the server over loopback TCP.
+namespace proto
+
+/// How long a server may take to answer the handshake. A `server.json` left by a crash can name
+/// a port that another program now uses.
+priv const HELLO_TIMEOUT_NS: u64 = 5_000_000_000
+
+@derive(Eq, Show)
+pub enum ClientError {
+    /// Nothing that speaks this protocol is listening.
+    NotRunning,
+    /// The server answered with an error; `code` is one of the `ERR_` constants or JSON-RPC's own.
+    Refused { code: i32, message: str },
+    /// The connection failed partway, or the answer made no sense.
+    Broken { detail: str },
+}
+
+/// For methods that take no parameters.
+@derive(Copy, Eq, std.Json) pub struct NoParams {}
+
+pub linear struct Client {
+    priv fd: std.os.Fd,
+    priv lines: LineBuffer,
+    priv next_id: i64,
+}
+
+/// Connects to the server published in `home` and sends it the token.
+pub fn Client.connect(home: str) -> Client needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { ClientError } {
+    let .Some(e) = Endpoint.load(home) else { fail .NotRunning }
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(e.port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    } catch { std.sys.IoError { .. } => fail .NotRunning }
+    let c = Client { fd: move fd, lines: LineBuffer.new(), next_id: 1 }
+    match move try hello(mut c, e.token) {
+        .Ok(_) => move c
+        .Err(err) => { Client.close(move c); fail err }
+    }
+}
+
+/// Waits for the first line without blocking, so a silent stranger cannot hang the caller.
+priv fn first_line(mut c: Client) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, LineTooLong } {
+    std.sys.Net.set_nonblocking(c.fd, true)?
+    let deadline = std.perf.now_ns() + HELLO_TIMEOUT_NS
+    while std.perf.now_ns() < deadline {
+        if c.lines.next() is .Some(line) {
+            std.sys.Net.set_nonblocking(c.fd, false)?
+            return .Some(line.clone())
+        }
+        let n: Option<u64> = try { .Some(c.fill()?) } catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, _ => ? }
+        match n {
+            .Some(got) if got == 0 => return .None
+            .Some(_) => {}
+            .None => std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+    .None
+}
+
+priv fn hello(mut c: Client, token: str) needs { std.sys.Net, std.sys.Clock } fails { ClientError } {
+    let id = c.send_request("hello", HelloParams { token: token.clone() })?
+    let got = try { first_line(mut c)? } catch { std.sys.IoError { .. } | LineTooLong { .. } => .None }
+    let .Some(line) = got else { fail .NotRunning }
+    let _ = decode<HelloResult>(id, line)?
+}
+
+/// Calls `method` and waits for its answer, however long that takes.
+pub fn Client.call<P: std.Json, R: std.Json>(mut c: Client, method: str, params: P) -> R needs { std.sys.Net } fails { ClientError } {
+    let (id, line) = c.round_trip(method, params)?
+    decode<R>(id, line)?
+}
+
+/// Calls a `method` that has nothing to answer but success.
+pub fn Client.tell<P: std.Json>(mut c: Client, method: str, params: P) needs { std.sys.Net } fails { ClientError } {
+    let (id, line) = c.round_trip(method, params)?
+    let _ = response(id, line)?
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Client.round_trip<P: std.Json>(mut c: Client, method: str, params: P) -> (i64, str) needs { std.sys.Net } fails { ClientError } {
+    let id = c.send_request(method, params)?
+    loop {
+        if c.lines.next() is .Some(line) { return (id, line.clone()) }
+        let n = try { c.fill()? } catch {
+            std.sys.IoError { .. } => fail .Broken { detail: "the connection to the server was lost" },
+            LineTooLong { .. } => fail .Broken { detail: "the server's answer was too long" },
+        }
+        if n == 0 { fail .Broken { detail: "the server closed the connection" } }
+    }
+}
+
+priv fn Client.send_request<P: std.Json>(mut c: Client, method: str, params: P) -> i64 needs { std.sys.Net } fails { ClientError } {
+    let id = c.next_id
+    c.next_id += 1
+    try {
+        let r = jsonrpc.Request.with_params(jsonrpc.Id.int(id), method.clone(), params)?
+        let text = jsonrpc.encode_request(r)?
+        std.sys.Net.send(c.fd, std.bytes.of_str("$text\n"))?
+    } catch {
+        jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() },
+        std.sys.IoError { .. } => fail .Broken { detail: "the connection to the server was lost" },
+    }
+    id
+}
+
+/// Reads whatever has arrived. Returns 0 once the server has closed the connection.
+priv fn Client.fill(mut c: Client) -> u64 needs { std.sys.Net } fails { std.sys.IoError, LineTooLong } {
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv(c.fd, mut buf)?
+    c.lines.push(buf.view_of())?
+    n
+}
+
+priv fn response(id: i64, line: str) -> jsonrpc.Response fails { ClientError } {
+    let r = try { jsonrpc.parse_response(line)? } catch {
+        jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() }
+    }
+    if r.error() is .Some(e) { fail .Refused { code: e.code, message: e.message.clone() } }
+    if r.id.as_i64() != .Some(id) { fail .Broken { detail: "the server answered a different request" } }
+    r
+}
+
+priv fn decode<R: std.Json>(id: i64, line: str) -> R fails { ClientError } {
+    let r = response(id, line)?
+    try { r.decode_result<R>()? } catch { jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() } }
+}

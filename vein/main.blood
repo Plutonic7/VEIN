@@ -1,0 +1,110 @@
+/// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
+namespace vein
+
+priv const VERSION: str = "0.1.0"
+priv const FAILED: u8 = 1
+priv const BAD_USAGE: u8 = 2
+priv const TIMED_OUT: u8 = 124
+
+bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys } {
+        try { command_line()? } catch {
+            proto.ClientError.NotRunning => complain("the server is not running")
+            proto.ClientError.Refused { message, .. } => complain(message)
+            proto.ClientError.Broken { detail } => complain(detail)
+            StartError.NoAnswer => complain("the server did not start; run `vein serve` in its own terminal instead")
+            StartError.Failed { detail } => complain("could not start the server: $detail; run `vein serve` in its own terminal instead")
+            std.sys.IoError { .. } => complain("reading or writing failed")
+        }
+    }
+}
+
+priv fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $problem")
+    FAILED
+}
+
+priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, StartError, std.sys.IoError } {
+    let cwd = std.sys.cwd()?
+    let cmd = match parse(std.os.args(), cwd, std.sys.Env.var_non_empty("VEIN_THREAD")) {
+        .Ok(c) => c
+        .Err(problem) => { std.sys.Stdio.eprintln("vein: $problem"); return BAD_USAGE }
+    }
+    let .Some(named) = proto.home_dir() else { return complain("neither VEIN_HOME nor LOCALAPPDATA is set") }
+    let home = absolute(named, cwd)
+    match cmd {
+        .Help => { say(HELP)?; 0 }
+        .Version => { say("vein $VERSION\n")?; 0 }
+        .Serve { home: given } => {
+            let code = hub.serve(match given { .Some(g) => absolute(g, cwd), .None => home }, VERSION)?
+            if code != 0 { std.sys.Stdio.eprintln("vein: a server is already running here") }
+            code
+        }
+        .Run(p) => {
+            p.program = found(p.program, cwd)
+            let c = ensure_server(home)?
+            defer proto.Client.close(move c)
+            say("${c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id}\n")?
+            0
+        }
+        other => {
+            let c = proto.Client.connect(home)?
+            defer proto.Client.close(move c)
+            ask(mut c, other)?
+        }
+    }
+}
+
+/// The full path of `program` on the caller's `PATH`, which may be newer than the server's. A
+/// program that is not found keeps its name, and the server explains the problem.
+priv fn found(program: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(program, .BinaryOnly) is .Some(path) { return absolute(path, cwd) }
+    if std.sys.which(program, .AllowScripts) is .Some(path) { return absolute(path, cwd) }
+    program.clone()
+}
+
+/// Commands that only make sense while a server is running.
+priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { proto.ClientError, std.sys.IoError } {
+    match cmd {
+        .List { json } => {
+            let threads = c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})?
+            if json { say("${std.json.encode(threads)}\n")? } else { for t in threads { say("${row(t)}\n")? } }
+        }
+        .Read { id, lines } => {
+            let text = c.call<proto.ReadParams, proto.TextResult>("thread.read", proto.ReadParams { id: id.clone(), lines })?.text
+            say("$text\n")?
+        }
+        .Send { id, text } => c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?
+        .Keys { id, keys } => c.tell("thread.keys", proto.KeysParams { id: id.clone(), keys: keys.clone() })?
+        .Wait { id, until, timeout_ms } => {
+            let p = proto.WaitParams { id: id.clone(), until: until.clone(), timeout_ms }
+            let r = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?
+            say("${status_name(r.info.status)}\n")?
+            if r.timed_out { return TIMED_OUT }
+        }
+        .Kill { id } => c.tell("thread.kill", proto.IdParams { id: id.clone() })?
+        .Remove { id } => c.tell("thread.remove", proto.IdParams { id: id.clone() })?
+        .ServerStatus => say("running\n")?
+        .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
+        .Run(_) | .Serve { .. } | .Help | .Version => {}
+    }
+    0
+}
+
+priv fn status_name(s: proto.Status) -> str {
+    match s { .Working => "working", .Blocked => "blocked", .Idle => "idle", .Exited => "exited" }
+}
+
+/// One line of `vein ls`.
+priv fn row(t: proto.ThreadInfo) -> str {
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${t.cwd}"
+}
+
+priv fn padded(s: str, width: u64) -> str {
+    let have = std.text.char_count(s)
+    if have >= width { s.clone() } else { "$s${" ".repeat(width - have)}" }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(text)? }
