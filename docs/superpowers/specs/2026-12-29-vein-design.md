@@ -42,6 +42,7 @@ Tested with Blood 0.0.26 and LLVM 22.1.8 as portable copies on Windows 11:
 | Do ConPTY terminals work? | Yes, including two at once owned by one server struct. |
 | Does Blood's window and terminal widget work? | Yes. A window with a switch and a terminal pane drew correctly. |
 | Do Claude Code 2.1.358 and Codex 0.179.0 render? | Yes, both startup screens came through. |
+| Can both be used in the window? | Yes, side by side: one turn and one approval each, answered with the keyboard. Colours, the wheel, Shift+Tab and Escape work in Claude Code. |
 | Does a detached server survive its launcher's terminal closing? | **No.** It is killed with that terminal's Job Object. |
 | Does a server started through WMI survive? | **Yes**, and it still gets the user's `PATH`. |
 

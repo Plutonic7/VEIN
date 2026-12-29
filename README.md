@@ -4,7 +4,7 @@ Vein runs coding agents such as Claude Code, Codex and OpenCode in terminals tha
 you close the window you started them from. It shows which ones are working, which are waiting for
 you and which are done, and lets agents start and message each other.
 
-This is the first of four parts: the server and the command line. A desktop window, git worktrees
+Two of four parts are done: the server with its command line, and the desktop window. Git worktrees
 with diffs and pull requests, and chat threads come next. The design is in
 `docs/superpowers/specs/`.
 
@@ -22,13 +22,42 @@ language that is still in pre-alpha.
    powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.26
    ```
 
-3. In a new terminal, build and put `vein.exe` somewhere on your `PATH`:
+3. In a new terminal, build both programs and put them in one folder on your `PATH`:
 
    ```powershell
    blood build vein.main -o vein.exe
+   blood build app.main -o vein-app.exe
    ```
 
-## Use
+## The window
+
+Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
+window or with `vein run`. Click a thread to open it, or "Beside" to put it next to the one that is
+open. Closing the window leaves the threads running; "Stop" ends one.
+
+| Keys | What they do |
+| --- | --- |
+| Ctrl+Shift+N | New thread |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread |
+| Ctrl+Shift+J | Next thread that needs you |
+| Ctrl+Shift+W | Close the pane; its thread keeps running |
+| Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
+| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
+
+Everything else goes to the program in the focused pane.
+
+The taskbar button flashes and Windows shows a notification when a thread that you are not looking
+at needs you or ends, and when Claude Code or Codex has been done for two seconds. The thread stays
+marked in the sidebar until you open it. Vein never answers an agent's question for you.
+
+Limits:
+
+- Clicking a notification does not bring the window forward.
+- Programs cannot write to the clipboard through the terminal.
+- A thread shown in two windows takes the size of the last one resized.
+- A new agent whose first task takes less than ten seconds finishes without a notification.
+
+## The command line
 
 ```text
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
@@ -81,6 +110,7 @@ blood check
 blood lint
 blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 ```
 
 ## Credits
