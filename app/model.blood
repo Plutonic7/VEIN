@@ -39,6 +39,9 @@ enum Effect {
     /// Like `Attach`, for a conversation.
     Follow { id: str },
     Detach { id: str },
+    Say { id: str, text: str },
+    Answer { id: str, ask: str, answer: Vec<str> },
+    Interrupt { id: str },
     Input { id: str, bytes: std.bytes.Bytes },
     Resize { id: str, rows: u16, cols: u16 },
     Kill { id: str },
@@ -88,6 +91,8 @@ struct App {
     review: Option<Review> = .None,
     /// The thread that was reviewed last, and the message that was typed there.
     put_away: Option<(str, str)> = .None,
+    /// Messages that were not finished when their conversation was closed.
+    drafts: Vec<Draft>,
     /// Threads with an alert that the person has not looked at yet.
     unseen: Vec<str>,
     w: f32,
@@ -104,7 +109,7 @@ struct App {
 /// A line of the list. `depth` is 1 or more for a thread that another thread started.
 struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, depth: u64, open: bool, unseen: bool }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     match m {
@@ -112,7 +117,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .OpenBeside { id } => a.open(id, true, now_ns)
         .ClosePane { at } => {
             if at >= a.panes.len() { return }
-            a.effects.push(.Detach { id: a.panes[at].id.clone() })
+            a.leave(at)
             a.drop_pane(at, now_ns)
         }
         .Focus { at } => a.set_focus(at, now_ns)
@@ -148,7 +153,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .Review(sub) => a.review_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
-        .Talk { id, sub } => a.talk_msg(id, sub)
+        .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
 
@@ -246,6 +251,7 @@ fn App.lost(mut a: App, why: str) {
     a.later.clear()
     a.review = .None
     a.put_away = .None
+    a.drafts.clear()
     a.running.clear()
     a.focus = 0
     a.dialog = .None
@@ -312,6 +318,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.unseen.retain { u => u != id }
             if a.review is .Some(r) && r.id == id { a.end_review() }
             if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
+            a.drafts.retain { d => d.id != id }
         }
         "chat.news" => {
             let news = n.decode_params<proto.ChatNews>()?
@@ -503,13 +510,22 @@ priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
     if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
     let count = a.panes.len()
     let (at, r) = a.place(beside)
-    if at < count { a.effects.push(.Detach { id: a.panes[at].id.clone() }) }
+    if at < count { a.leave(at) }
     let grid = a.metrics.grid_for(r.w, r.h)
     let pane = Pane { id: id.clone(), term: a.terminal(grid.rows, grid.cols, false, now_ns), w: r.w, h: r.h }
     if at < count { a.panes[at] = move pane } else { a.panes.push(move pane) }
     a.start(at)
     a.set_focus(at, now_ns)
     a.fit(now_ns)
+}
+
+/// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
+priv fn App.leave(mut a: App, at: u64) {
+    a.effects.push(.Detach { id: a.panes[at].id.clone() })
+    let kept: Vec<(Vec<str>, str)> = []
+    if a.panes[at].talk is .Some(t) && !t.draft().is_empty() { kept.push((t.lines.clone(), t.line.clone())) }
+    let id = a.panes[at].id.clone()
+    for k in kept { a.keep_draft(id, k.0.view_of(), k.1) }
 }
 
 /// Asks the server for what pane `at` shows, once it is known what kind of thread that is.
@@ -519,7 +535,10 @@ priv fn App.start(mut a: App, at: u64) {
     if a.panes[at].started { return }
     a.panes[at].started = true
     if a.threads[t].chat {
-        a.panes[at].talk = .Some(TalkView.new(a.panes[at].w))
+        let talk = TalkView.new(a.panes[at].w)
+        for d in a.drafts { if d.id == id { talk.lines = d.lines.clone(); talk.line = d.line.clone() } }
+        a.drafts.retain { d => d.id != id }
+        a.panes[at].talk = .Some(move talk)
         a.effects.push(.Follow { id })
     } else {
         let grid = a.metrics.grid_for(a.panes[at].w, a.panes[at].h)

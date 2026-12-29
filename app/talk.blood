@@ -1,10 +1,15 @@
-/// A conversation on screen: its rows, and what part of them is in view.
+/// A conversation on screen: its rows and what part of them is in view, the message that is being
+/// written, and the question that is open.
 namespace app
 
 /// Rows are drawn this far beyond what is in view.
 priv const BEYOND: f32 = 200.0
 /// This close to the end counts as being at the end.
 priv const NEAR_END: f32 = 4.0
+/// A question is not answered so soon after it appeared: the click was meant for what was there before.
+priv const TOO_SOON_NS: u64 = 500_000_000
+/// The longest message, as JSON, that fits in one line to the server.
+priv const MAX_MESSAGE: u64 = 900_000
 
 struct TalkView {
     entries: Vec<proto.Entry>,
@@ -19,22 +24,47 @@ struct TalkView {
     /// The width of the pane, and the height that the rows have.
     w: f32,
     h: f32 = 0.0,
+    /// The message that is being written: its earlier lines, and the one in the field.
+    lines: Vec<str>,
+    line: str = "",
+    /// The start of each message that waits until the agent is done.
+    queued: Vec<str>,
+    ask: Option<proto.Ask> = .None,
+    /// When that question appeared.
+    asked_ns: u64 = 0,
+    /// What has been chosen so far where several choices are allowed, and an answer in one's own words.
+    picked: Vec<str>,
+    own: str = "",
+    /// An answer is on its way.
+    answering: bool = false,
+    /// Why the server did not take the last message or answer.
+    problem: str = "",
 }
 
-fn TalkView.new(w: f32) -> TalkView { TalkView { entries: [], rows: [], heights: [], list: ui.VList.from(1, 0, [], [], 0.0, BEYOND), opened: [], w } }
+fn TalkView.new(w: f32) -> TalkView { TalkView { entries: [], rows: [], heights: [], list: ui.VList.from(1, 0, [], [], 0.0, BEYOND), opened: [], w, lines: [], queued: [], picked: [] } }
 
 /// Takes what is new in the conversation.
 fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
-    let _ = now_ns
     let changed: Vec<u64> = []
     for e in n.entries {
         changed.push(e.n)
         let at = t.entries.find_index({ o => o.n >= e.n }) ?? t.entries.len()
-        if at < t.entries.len() && t.entries[at].n == e.n { t.entries[at] = e.clone() } else { let _ = try t.entries.insert(at, e.clone()) }
+        if at < t.entries.len() && t.entries[at].n == e.n { t.entries[at] = e.clone() } else { t.entries.insert(at, e.clone()) ?? () }
     }
     t.entries.retain { e => e.n >= n.first }
     if !changed.is_empty() || (!t.rows.is_empty() && t.rows[0].n < n.first) { t.lay_rows(changed.view_of()) }
+    if !n.whole { return }
+    t.queued = n.queued.clone()
+    if id_of(t.ask) != id_of(n.ask) {
+        t.asked_ns = now_ns
+        t.picked = []
+        t.own = ""
+        t.answering = false
+    }
+    t.ask = n.ask.clone()
 }
+
+priv fn id_of(ask: Option<proto.Ask>) -> str { match ask { .Some(a) => a.id.clone(), .None => "" } }
 
 /// Shows or hides what tool `n` was given and said.
 fn TalkView.toggle(mut t: TalkView, n: u64) {
@@ -71,7 +101,7 @@ priv fn TalkView.lay_rows(mut t: TalkView, changed: [u64]) {
         from = to
     }
     let heads: Vec<bool> = [false for _ in t.rows]
-    t.list = ui.VList.from(std.num.max(t.rows.len(), 1), 0, t.heights.clone(), heads, t.h, BEYOND)
+    t.list = ui.VList.from(std.num.max(t.rows.len(), 1), 0, t.heights, heads, t.h, BEYOND)
     if t.at_end { t.to_end(); return }
     let above: i64 = 0
     let same = false
@@ -132,19 +162,131 @@ fn TalkView.text_of(t: TalkView, n: u64) -> str {
     ""
 }
 
+@derive(Eq, Show)
 enum TalkMsg {
     /// Show or hide what a tool said.
     Toggle { n: u64 },
     Copy { n: u64 },
+    Page { down: bool },
+    /// The line in the field.
+    Line(str),
+    /// Start another line, and take the last one back.
+    Break,
+    Back,
+    Paste(str),
+    Send,
+    Answer { ask: str, choice: str },
+    /// Choose or leave out one of several.
+    Pick { ask: str, choice: str },
+    Own(str),
+    SendPicked { ask: str },
+    Interrupt,
 }
 
-fn App.talk_msg(mut a: App, id: str, m: TalkMsg) {
+/// What went to the server, of which it says whether it was taken.
+@derive(Eq, Show) enum Sent { Message { text: str }, Answer, Interrupt }
+
+/// A message that was not finished when its conversation was closed.
+struct Draft { id: str, lines: Vec<str>, line: str }
+
+fn App.talk_msg(mut a: App, id: str, m: TalkMsg, now_ns: u64) {
+    let working = match a.thread(id) { .Some(at) => a.threads[at].status == .Working || a.threads[at].status == .Blocked, .None => false }
+    if m == .Interrupt { if working { a.effects.push(.Interrupt { id: id.clone() }) }; return }
+    let out: Vec<Effect> = []
+    a.talk_with(id) { mut t => if t.take(id, m, now_ns) is .Some(e) { out.push(move e) } }
+    for e in move out { a.effects.push(move e) }
+}
+
+priv fn TalkView.take(mut t: TalkView, id: str, m: TalkMsg, now_ns: u64) -> Option<Effect> {
     match m {
-        .Toggle { n } => a.talk_with(id) { mut t => t.toggle(n) }
-        .Copy { n } => {
-            let text = ""
-            a.talk_with(id) { mut t => text = t.text_of(n) }
-            a.effects.push(.Copy { text })
+        .Toggle { n } => t.toggle(n)
+        .Copy { n } => return .Some(.Copy { text: t.text_of(n) })
+        .Page { down } => t.wheel(if down { t.h * 0.9 } else { t.h * -0.9 })
+        .Line(text) => t.line = text.clone()
+        .Break => { t.lines.push(t.line.clone()); t.line = "" }
+        .Back => if t.line.is_empty() && t.lines.try_remove(std.num.max(t.lines.len(), 1) - 1) is .Some(last) { t.line = last }
+        .Paste(text) => {
+            let parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for i in 0..parts.len() {
+                if i > 0 { t.lines.push(t.line.clone()); t.line = "" }
+                t.line = "${t.line}${parts[i]}"
+            }
         }
+        .Send => return t.send(id)
+        .Answer { ask, choice } => return t.reply(id, ask, [choice.clone()], now_ns)
+        .Pick { ask, choice } => {
+            if id_of(t.ask) != ask { return .None }
+            if t.picked.contains(choice) { t.picked.retain { p => p != choice } } else { t.picked.push(choice.clone()) }
+        }
+        .Own(text) => t.own = text.clone()
+        .SendPicked { ask } => {
+            let .Some(a) = t.ask else { return .None }
+            // In the order in which they were offered.
+            let answer: Vec<str> = [c.id.clone() for c in a.choices if t.picked.contains(c.id)]
+            if !t.own.trim().is_empty() { answer.push(t.own.trim().clone()) }
+            return t.reply(id, ask, answer.view_of(), now_ns)
+        }
+        .Interrupt => {}
     }
+    .None
+}
+
+/// All that has been written, with its line breaks.
+fn TalkView.draft(t: TalkView) -> str {
+    let text = ""
+    for l in t.lines { text.push("$l\n") }
+    text.push(t.line)
+    text
+}
+
+priv fn TalkView.send(mut t: TalkView, id: str) -> Option<Effect> {
+    let text = t.draft()
+    if text.trim().is_empty() || (t.ask is .Some(_)) { return .None }
+    if std.json.encode(text).len() > MAX_MESSAGE { t.problem = "The message is too long to be sent."; return .None }
+    t.lines = []
+    t.line = ""
+    t.problem = ""
+    t.to_end()
+    .Some(.Say { id: id.clone(), text })
+}
+
+/// Answers the question `ask`, unless that is not what the person can have meant.
+priv fn TalkView.reply(mut t: TalkView, id: str, ask: str, answer: [str], now_ns: u64) -> Option<Effect> {
+    if t.answering || answer.is_empty() || id_of(t.ask) != ask || now_ns < t.asked_ns + TOO_SOON_NS { return .None }
+    t.answering = true
+    t.problem = ""
+    .Some(.Answer { id: id.clone(), ask: ask.clone(), answer: answer.to_vec() })
+}
+
+/// Puts a message back before what has been typed since.
+priv fn put_back(text: str, mut lines: Vec<str>, mut line: str) {
+    let all: Vec<str> = [l.clone() for l in text.split("\n")]
+    if lines.is_empty() && line.is_empty() { line = all.pop() ?? "" }
+    for l in lines { all.push(l.clone()) }
+    lines = all
+}
+
+/// The server has taken what was sent to thread `id`, or says why not.
+fn App.said(mut a: App, id: str, what: Sent, r: std.Result<(), str>) {
+    let .Err(why) = r else { return }
+    if a.pane_of(id) is .None && what is .Message { text } {
+        a.keep_draft(id, [], "")
+        for i in 0..a.drafts.len() { if a.drafts[i].id == id { put_back(text, mut a.drafts[i].lines, mut a.drafts[i].line) } }
+    }
+    a.talk_with(id) { mut t =>
+        t.answering = false
+        t.problem = why.clone()
+        if what is .Message { text } { put_back(text, mut t.lines, mut t.line) }
+    }
+}
+
+/// Remembers what was being written to thread `id`, unless something is remembered already.
+fn App.keep_draft(mut a: App, id: str, lines: [str], line: str) {
+    if !a.drafts.any({ d => d.id == id }) { a.drafts.push(Draft { id: id.clone(), lines: lines.to_vec(), line: line.clone() }) }
+}
+
+/// Where a message is typed: in the focused pane, if it is a conversation and nothing covers it.
+fn App.message_field(a: App) -> Option<ui.Id> {
+    if a.dialog != .None || (a.review is .Some(_)) || a.panes.is_empty() || (a.panes[a.focus].talk is .None) { return .None }
+    .Some(talk_id(a.panes[a.focus].id).child("foot").child("message").child("field"))
 }

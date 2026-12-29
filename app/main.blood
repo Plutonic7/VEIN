@@ -21,6 +21,8 @@ struct Win {
     y: f32 = 0.0,
     cursor: ui.PointerCursor = .Default,
     title: str = "Vein",
+    /// The field that was last given the keyboard for a message.
+    field: Option<ui.Id> = .None,
     alerts: Alerts,
     /// Whether there is an icon to take away when the window closes.
     alerted: bool = false,
@@ -78,6 +80,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let started: i64 = 0
     // Requests for a size that the server has not answered, and their threads.
     let sizes: Vec<(i64, str)> = []
+    // Messages and answers of which the server has not said yet whether it took them.
+    let told: Vec<(i64, str, Sent)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -87,6 +91,11 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 .Answer { id, result } => {
                     if id == list { w.app.set_threads(proto.result_of<Vec<proto.ThreadInfo>>(result)?.clone(), std.perf.now_ns()) }
                     if sizes.find_index({ r => r.0 == id }) is .Some(at) { w.app.size_taken(sizes[at].1); let _ = sizes.try_remove(at) }
+                    if told.find_index({ r => r.0 == id }) is .Some(at) {
+                        let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(e.message.clone()), .None => .Ok(()) }
+                        w.app.said(told[at].1, told[at].2, r)
+                        let _ = told.try_remove(at)
+                    }
                     if id == started {
                         let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
                         w.app.ran(r, std.perf.now_ns())
@@ -104,6 +113,12 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
             } else if e is .Resize { id, rows, cols } {
                 sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
+            } else if e is .Say { id, text } {
+                told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Message { text: text.clone() }))
+            } else if e is .Answer { id, ask, answer } {
+                told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer))
+            } else if e is .Interrupt { id } {
+                told.push((s.post("chat.interrupt", proto.IdParams { id: id.clone() })?, id.clone(), Sent.Interrupt))
             } else if e is .Cli { job, args } {
                 let exe = server_exe()
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
@@ -128,7 +143,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } => {}
+        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } => {}
     }
 }
 
@@ -180,6 +195,20 @@ fn Win.turn(mut w: Win, ms: u64) needs { ui.WindowHost } {
     for i in 0..n { w.route(events.get(i)) }
     w.app.tick(std.perf.now_ns())
     if w.wants_frame() && !w.quit { w.draw_frame() }
+    w.keep_field()
+}
+
+/// Gives the keyboard to the message field of a conversation that has just come to the front, or
+/// that was clicked beside its controls.
+priv fn Win.keep_field(mut w: Win) {
+    let want = w.app.message_field()
+    if want is .Some(id) && (w.field != want || w.scene.focused().is_none()) {
+        // It has to have been drawn before.
+        if w.scene.rect_of(id) is .None { return }
+        w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+        w.dirty = true
+    }
+    w.field = want
 }
 
 priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
@@ -223,6 +252,15 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     let .Some(at) = w.app.typing_in() else {
+        // A field takes one line, so text with more of them does not go through it.
+        if w.app.message_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
+            let text = w.sh.clipboard_read() ?? ""
+            if text.contains("\n") {
+                w.app.update(.Talk { id: w.app.panes[w.app.focus].id.clone(), sub: .Paste(text) }, now_ns)
+                w.dirty = true
+                return
+            }
+        }
         w.to_controls(ev)
         if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.shortcut(s, now_ns); w.dirty = true }
         return
@@ -242,8 +280,11 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let opens_form = m is .NewThread
+    // After a button of a conversation, what is typed is the message again.
+    let types = match m { .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     a.update(move m, std.perf.now_ns())
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
+    if types && a.message_field() is .Some(id) { cmds.focus(id) }
     move cmds
 }
 

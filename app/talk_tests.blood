@@ -68,3 +68,147 @@ test "a tool opens and closes in its place" {
     t.toggle(2)
     assert t.rows.len() == 3
 }
+
+const SECOND: u64 = 1_000_000_000
+
+/// An app in which the working chat `t2` is open and has asked nothing.
+fn chatting() -> App {
+    let a = with_chat()
+    a.update(.Open { id: "t2" }, 0)
+    let _ = done(mut a)
+    a
+}
+
+fn talk_of(a: App) -> TalkView { match a.panes[0].talk { .Some(t) => t.clone(), .None => TalkView.new(0.0) } }
+
+fn does(mut a: App, m: TalkMsg, now_ns: u64) { a.update(.Talk { id: "t2", sub: m.clone() }, now_ns) }
+
+fn asks(mut a: App, ask: Option<proto.Ask>, now_ns: u64) {
+    a.threads[1].status = if ask is .Some(_) { .Blocked } else { .Working }
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: [], ask: ask.clone(), queued: [], whole: true })), now_ns)
+}
+
+fn approve(id: str, text: str) -> proto.Ask {
+    proto.Ask { id: id.clone(), title: "Run rm", text: text.clone(), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
+}
+
+priv fn colours(many: bool, free: bool) -> proto.Ask {
+    let c: Vec<proto.Choice> = [proto.Choice { id: "Red", label: "Red", detail: "Warm" }, proto.Choice { id: "Blue", label: "Blue" }, proto.Choice { id: "skip", label: "Do not answer" }]
+    proto.Ask { id: "q1", title: "Colour", text: "Which?", choices: c, many, free }
+}
+
+test "a message with several lines" {
+    let a = chatting()
+    does(mut a, .Line("one"), 0)
+    does(mut a, .Break, 0)
+    assert talk_of(a).lines == ["one"] && talk_of(a).line.is_empty()
+    does(mut a, .Line("two "), 0)
+    does(mut a, .Paste("three\r\n\tfour\nfive"), 0)
+    assert talk_of(a).lines == ["one", "two three", "\tfour"] && talk_of(a).line == "five"
+    does(mut a, .Line(""), 0)
+    does(mut a, .Back, 0)
+    assert talk_of(a).lines == ["one", "two three"] && talk_of(a).line == "\tfour"
+    does(mut a, .Send, 0)
+    assert done(mut a) == ["say t2 one\ntwo three\n\tfour"]
+    assert talk_of(a).lines.is_empty() && talk_of(a).line.is_empty()
+    // Nothing to send, and nothing to take back.
+    does(mut a, .Send, 0)
+    does(mut a, .Back, 0)
+    assert done(mut a).is_empty()
+}
+
+test "a message that was not sent stays" {
+    let a = chatting()
+    does(mut a, .Line("first"), 0)
+    does(mut a, .Send, 0)
+    does(mut a, .Line("typed since"), 0)
+    a.said("t2", .Message { text: "first" }, .Err("thread t2 has ended"))
+    assert talk_of(a).lines == ["first"] && talk_of(a).line == "typed since" && talk_of(a).problem.contains("has ended")
+    let b = chatting()
+    b.said("t2", .Message { text: "one\ntwo" }, .Err("no"))
+    assert talk_of(b).lines == ["one"] && talk_of(b).line == "two"
+    does(mut b, .Send, 0)
+    assert talk_of(b).problem.is_empty()
+    b.said("t2", .Message { text: "one\ntwo" }, .Ok(()))
+    assert talk_of(b).lines.is_empty() && done(mut b) == ["say t2 one\ntwo"]
+    // One that no line to the server can hold is not sent at all.
+    does(mut b, .Paste("x".repeat(1_000_000)), 0)
+    does(mut b, .Send, 0)
+    assert done(mut b).is_empty() && talk_of(b).line.len() == 1_000_000 && !talk_of(b).problem.is_empty()
+}
+
+test "what was typed is there again when the conversation is" {
+    let a = chatting()
+    does(mut a, .Paste("one\ntwo"), 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.Open { id: "t2" }, 0)
+    assert talk_of(a).lines == ["one"] && talk_of(a).line == "two"
+    a.update(.ClosePane { at: 0 }, 0)
+    a.said("t2", .Message { text: "zero" }, .Err("no"))
+    a.update(.Open { id: "t2" }, 0)
+    assert talk_of(a).lines == ["zero", "one"] && talk_of(a).line == "two"
+}
+
+test "a question is answered on purpose" {
+    let a = chatting()
+    asks(mut a, .Some(approve("q1", "rm a")), 10 * SECOND)
+    does(mut a, .Answer { ask: "q1", choice: "allow" }, 10 * SECOND + 400_000_000)
+    assert done(mut a).is_empty()
+    does(mut a, .Answer { ask: "q1", choice: "allow" }, 11 * SECOND)
+    assert done(mut a) == ["answer t2 q1 [allow]"] && talk_of(a).answering
+    // Until the server has answered, and after that until it has said what comes next.
+    does(mut a, .Answer { ask: "q1", choice: "allow" }, 12 * SECOND)
+    a.said("t2", .Answer, .Ok(()))
+    does(mut a, .Answer { ask: "q1", choice: "allow" }, 12 * SECOND)
+    assert done(mut a).is_empty()
+    // The next question comes in the same place. A click on what was drawn before is not for it.
+    asks(mut a, .Some(approve("q2", "rm b")), 13 * SECOND)
+    does(mut a, .Answer { ask: "q1", choice: "allow" }, 15 * SECOND)
+    does(mut a, .Answer { ask: "q2", choice: "allow" }, 13 * SECOND + 100_000_000)
+    assert done(mut a).is_empty()
+    // The same question again is not a new one.
+    asks(mut a, .Some(approve("q2", "rm b")), 14 * SECOND)
+    does(mut a, .Answer { ask: "q2", choice: "decline" }, 14 * SECOND + 1)
+    assert done(mut a) == ["answer t2 q2 [decline]"]
+    a.said("t2", .Answer, .Err("question q2 is not open"))
+    assert !talk_of(a).answering && !talk_of(a).problem.is_empty()
+}
+
+test "no message while a question is open" {
+    let a = chatting()
+    does(mut a, .Line("go on"), 0)
+    asks(mut a, .Some(approve("q1", "rm a")), 0)
+    does(mut a, .Send, SECOND)
+    assert done(mut a).is_empty() && talk_of(a).line == "go on"
+    asks(mut a, .None, 0)
+    does(mut a, .Send, SECOND)
+    assert done(mut a) == ["say t2 go on"]
+}
+
+test "choosing several" {
+    let a = chatting()
+    asks(mut a, .Some(colours(true, true)), 0)
+    does(mut a, .SendPicked { ask: "q1" }, SECOND)
+    assert done(mut a).is_empty()
+    does(mut a, .Pick { ask: "q1", choice: "Blue" }, SECOND)
+    does(mut a, .Pick { ask: "q1", choice: "Red" }, SECOND)
+    does(mut a, .Pick { ask: "q1", choice: "Blue" }, SECOND)
+    does(mut a, .Pick { ask: "q1", choice: "Blue" }, SECOND)
+    does(mut a, .Own(" Green "), SECOND)
+    does(mut a, .SendPicked { ask: "q1" }, SECOND)
+    assert done(mut a) == ["answer t2 q1 [Red, Blue, Green]"]
+    let b = chatting()
+    asks(mut b, .Some(colours(false, true)), 0)
+    does(mut b, .Own("Green"), SECOND)
+    does(mut b, .SendPicked { ask: "q1" }, SECOND)
+    assert done(mut b) == ["answer t2 q1 [Green]"]
+}
+
+test "escape stops the agent" {
+    let a = chatting()
+    does(mut a, .Interrupt, 0)
+    assert done(mut a) == ["interrupt t2"]
+    a.threads[1].status = .Idle
+    does(mut a, .Interrupt, 0)
+    assert done(mut a).is_empty()
+}
