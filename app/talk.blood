@@ -1,0 +1,150 @@
+/// A conversation on screen: its rows, and what part of them is in view.
+namespace app
+
+/// Rows are drawn this far beyond what is in view.
+priv const BEYOND: f32 = 200.0
+/// This close to the end counts as being at the end.
+priv const NEAR_END: f32 = 4.0
+
+struct TalkView {
+    entries: Vec<proto.Entry>,
+    rows: Vec<TalkRow>,
+    /// The height of each row, in the list's units. It is a guess until the row has been drawn.
+    heights: Vec<i64>,
+    list: ui.VList,
+    /// The tools whose output is shown.
+    opened: Vec<u64>,
+    /// Whether the end stays in view when something is added.
+    at_end: bool = true,
+    /// The width of the pane, and the height that the rows have.
+    w: f32,
+    h: f32 = 0.0,
+}
+
+fn TalkView.new(w: f32) -> TalkView { TalkView { entries: [], rows: [], heights: [], list: ui.VList.from(1, 0, [], [], 0.0, BEYOND), opened: [], w } }
+
+/// Takes what is new in the conversation.
+fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
+    let _ = now_ns
+    let changed: Vec<u64> = []
+    for e in n.entries {
+        changed.push(e.n)
+        let at = t.entries.find_index({ o => o.n >= e.n }) ?? t.entries.len()
+        if at < t.entries.len() && t.entries[at].n == e.n { t.entries[at] = e.clone() } else { let _ = try t.entries.insert(at, e.clone()) }
+    }
+    t.entries.retain { e => e.n >= n.first }
+    if !changed.is_empty() || (!t.rows.is_empty() && t.rows[0].n < n.first) { t.lay_rows(changed.view_of()) }
+}
+
+/// Shows or hides what tool `n` was given and said.
+fn TalkView.toggle(mut t: TalkView, n: u64) {
+    if t.opened.contains(n) { t.opened.retain { o => o != n } } else { t.opened.push(n) }
+    // What the person has just opened should not be scrolled past.
+    t.at_end = false
+    t.lay_rows([n])
+    t.at_end = t.is_at_end()
+}
+
+/// Makes the rows of the `changed` entries again, and leaves what is in view where it is.
+priv fn TalkView.lay_rows(mut t: TalkView, changed: [u64]) {
+    let shown = t.list.shown()
+    let top: (u64, u64) = if t.rows.is_empty() { (0, 0) } else { (t.rows[shown.anchor].n, t.rows[shown.anchor].part) }
+    let old = std.mem.replace(mut t.rows, [])
+    let tall = std.mem.replace(mut t.heights, [])
+    let from: u64 = 0
+    for e in t.entries {
+        // Those of entries that are gone.
+        while from < old.len() && old[from].n < e.n { from += 1 }
+        let to = from
+        while to < old.len() && old[to].n == e.n { to += 1 }
+        if from < to && !changed.any({ c => c == e.n }) {
+            for i in from..to { t.rows.push(old[i].clone()); t.heights.push(tall[i]) }
+        } else {
+            let made = blocks(e, t.opened.contains(e.n))
+            for i in 0..made.len() {
+                // A message that is being written keeps the height that it had until it is drawn again.
+                let known = from + i < to && old[from + i].kind == made[i].kind
+                t.heights.push(if known { tall[from + i] } else { guess(made[i], t.w) })
+                t.rows.push(made[i].clone())
+            }
+        }
+        from = to
+    }
+    let heads: Vec<bool> = [false for _ in t.rows]
+    t.list = ui.VList.from(std.num.max(t.rows.len(), 1), 0, t.heights.clone(), heads, t.h, BEYOND)
+    if t.at_end { t.to_end(); return }
+    let above: i64 = 0
+    let same = false
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if r.n > top.0 || (r.n == top.0 && r.part >= top.1) { same = r.n == top.0 && r.part == top.1; break }
+        above += t.heights[i]
+    }
+    let _ = t.list.scroll_to(above + if same { ui.engine.units(0.0 - shown.top) } else { 0 })
+}
+
+/// About how high a row will be.
+priv fn guess(r: TalkRow, w: f32) -> i64 {
+    let per_line = std.num.max<f32>((w - 80.0) / 7.0, 10.0).to_u64()
+    let lines: u64 = 0
+    for l in r.text.split("\n") { lines += 1 + l.len() / per_line }
+    ui.engine.units(lines.to_f32() * 18.0 + 8.0)
+}
+
+/// Row `row` was drawn `h` points high. True if that is news.
+fn TalkView.measured(mut t: TalkView, row: u64, h: f32) -> bool {
+    if row >= t.rows.len() || t.heights[row] == ui.engine.units(h) { return false }
+    t.heights[row] = ui.engine.units(h)
+    let _ = t.list.resize(row, h)
+    if t.at_end { t.to_end() }
+    true
+}
+
+/// The space for the rows is `h` points high now.
+fn TalkView.sized(mut t: TalkView, h: f32) {
+    if h == t.h { return }
+    t.h = h
+    t.lay_rows([])
+}
+
+fn TalkView.wheel(mut t: TalkView, dy: f32) {
+    let _ = t.list.scroll_by(dy)
+    t.at_end = t.is_at_end()
+}
+
+fn TalkView.to_end(mut t: TalkView) {
+    t.at_end = true
+    let _ = t.list.scroll_to(t.most())
+}
+
+/// How far the rows can be scrolled.
+priv fn TalkView.most(t: TalkView) -> i64 {
+    let all: i64 = 0
+    for h in t.heights { all += h }
+    std.num.max<i64>(all - ui.engine.units(t.h), 0)
+}
+
+priv fn TalkView.is_at_end(t: TalkView) -> bool { t.list.offset() + ui.engine.units(NEAR_END) >= t.most() }
+
+/// All of message `n`, as it was written.
+fn TalkView.text_of(t: TalkView, n: u64) -> str {
+    for e in t.entries { if e.n == n { return e.text.clone() } }
+    ""
+}
+
+enum TalkMsg {
+    /// Show or hide what a tool said.
+    Toggle { n: u64 },
+    Copy { n: u64 },
+}
+
+fn App.talk_msg(mut a: App, id: str, m: TalkMsg) {
+    match m {
+        .Toggle { n } => a.talk_with(id) { mut t => t.toggle(n) }
+        .Copy { n } => {
+            let text = ""
+            a.talk_with(id) { mut t => text = t.text_of(n) }
+            a.effects.push(.Copy { text })
+        }
+    }
+}

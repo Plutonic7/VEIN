@@ -18,6 +18,7 @@ fn done(mut a: App) -> Vec<str> {
     for e in a.effects {
         out.push(match e {
             .Attach { id, .. } => "attach $id"
+            .Follow { id } => "follow $id"
             .Detach { id } => "detach $id"
             .Input { id, bytes } => "input $id ${bytes.to_str() ?? "?"}"
             .Resize { id, .. } => "resize $id"
@@ -529,6 +530,7 @@ test "a thread in a worktree of its own is started with vein run" {
     assert args[2] == "Fix login"
     a.effects.clear()
     a.finished(.Start, done_with(0, "t9\r\n", ""), 0)
+    a.receive(note("thread.changed", std.json.encode(info("t9", .Idle))), 0)
     assert a.dialog == .None && done(mut a) == ["attach t9"]
 }
 
@@ -581,4 +583,95 @@ test "what goes wrong with a removal is said, after an open dialog" {
     a.update(.CloseDialog, 0)
     a.tick(0)
     assert a.dialog == .Notice { why: "the folder C:\\v\\fix could not be deleted" }
+}
+
+/// Like `three`, but `t2` is a chat.
+fn with_chat() -> App {
+    let a = three()
+    a.threads[1].chat = true
+    a
+}
+
+fn chat_news(id: str, text: str) -> jsonrpc.Notification {
+    let e = proto.Entry { n: 1, kind: .Agent, text: text.clone() }
+    note("chat.news", std.json.encode(proto.ChatNews { id: id.clone(), first: 1, entries: [e], queued: [], whole: true }))
+}
+
+test "a chat opens as a chat" {
+    let a = with_chat()
+    a.update(.Open { id: "t2" }, 0)
+    assert done(mut a) == ["follow t2"] && (a.panes[0].talk is .Some(_))
+    // Nothing that is meant for a terminal goes there.
+    a.input(0, .Paste("a"), 0)
+    a.resized(900.0, 500.0, 0)
+    a.tick(10_000_000_000)
+    assert done(mut a).is_empty()
+    a.receive(chat_news("t2", "hello"), 0)
+    let .Some(t) = a.panes[0].talk else { assert false; return }
+    assert t.rows.len() == 1 && t.rows[0].text == "hello" && t.w == a.panes[0].w
+    a.update(.Open { id: "t1" }, 0)
+    assert done(mut a) == ["detach t2", "attach t1"]
+    a.receive(chat_news("t2", "too late"), 0)
+    a.lost("gone")
+    assert a.panes.is_empty()
+}
+
+test "a thread that is not known yet waits until its kind is" {
+    let a = three()
+    a.update(.Open { id: "t9" }, 0)
+    a.input(0, .Paste("a"), 0)
+    assert a.panes.len() == 1 && done(mut a).is_empty()
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: true, ..info("t9", .Idle) })), 0)
+    assert done(mut a) == ["follow t9"]
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: true, ..info("t9", .Working) })), 0)
+    assert done(mut a).is_empty()
+    a.update(.Open { id: "t8" }, 0)
+    a.receive(note("thread.changed", std.json.encode(info("t8", .Idle))), 0)
+    assert done(mut a) == ["detach t9", "attach t8"]
+}
+
+test "keys and clicks go to the right pane" {
+    let a = with_chat()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let r = pane_rects(a.w, a.h, 2)
+    assert a.typing_in() is .None
+    assert a.pointer(ui.engine.EV_DOWN, r[0].x + 10.0, 200.0, 0) == .Pane { at: 0 } && a.typing_in() == .Some(0)
+    let _ = a.pointer(ui.engine.EV_UP, r[0].x + 10.0, 200.0, 0)
+    // The scene gets the press on a chat, for its buttons, and the chat gets the focus.
+    assert a.pointer(ui.engine.EV_DOWN, r[1].x + 10.0, 200.0, 0) == .Controls && a.focus == 1 && (a.typing_in() is .None)
+    let _ = a.pointer(ui.engine.EV_UP, r[1].x + 10.0, 200.0, 0)
+    let many: Vec<proto.Entry> = [proto.Entry { n, kind: .Agent, text: "m" } for n in 1..60]
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: many, queued: [], whole: true })), 0)
+    a.talk_with("t2") { mut t => t.sized(300.0) }
+    a.wheel(r[0].x + 10.0, 100.0, -200.0)
+    let .Some(still) = a.panes[1].talk else { assert false; return }
+    assert still.at_end
+    a.wheel(r[1].x + 10.0, 100.0, -200.0)
+    let .Some(moved) = a.panes[1].talk else { assert false; return }
+    assert !moved.at_end
+}
+
+test "the form offers a chat" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    let .New(first) = a.dialog else { assert false; return }
+    assert !first.chat && first.can_chat()
+    a.update(.Chat { on: true }, 0)
+    a.update(.Create, 0)
+    let sent = false
+    for e in a.effects { if e is .Run(p) { sent = p.chat && p.program == "claude" } }
+    assert sent
+    let _ = done(mut a)
+    // A shell cannot, whatever was chosen before.
+    a.dialog = .New(Form { program: "powershell", folder: "C:\\x", chat: true })
+    let .New(shell) = a.dialog else { assert false; return }
+    assert !shell.can_chat()
+    a.update(.Create, 0)
+    for e in a.effects { if e is .Run(p) { assert !p.chat } }
+    let _ = done(mut a)
+    a.dialog = .New(Form { program: "codex", folder: "C:\\x", name: "fix", chat: true, own_tree: true })
+    a.update(.Create, 0)
+    assert done(mut a)[0].contains("[run, --chat, --worktree, fix,")
 }

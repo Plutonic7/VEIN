@@ -1,0 +1,134 @@
+/// A message's Markdown as rows, one for each block.
+namespace app
+
+/// The most lines and bytes of one row. Longer text becomes several, so that only what is in view has
+/// to be laid out.
+priv const ROW_LINES: u64 = 40
+priv const ROW_BYTES: u64 = 4000
+
+@derive(Copy, Eq, Show) enum RowKind { Person, Text, Heading, Item, Quote, Code, Tool, Output, Note }
+
+/// One row of a conversation: part `part` of entry `n`. `mark` stands before the text of a list's
+/// item, which is `depth` lists deep.
+@derive(Eq, Show)
+struct TalkRow { n: u64, part: u64 = 0, kind: RowKind, text: str, step: proto.Step = .Done, mark: str = "", depth: u64 = 0 }
+
+/// The rows of an entry. What a tool was given and said is there only while it is `open`.
+fn blocks(e: proto.Entry, open: bool) -> Vec<TalkRow> {
+    let rows: Vec<TalkRow> = []
+    match e.kind {
+        .Person => add(mut rows, .Person, e.text)
+        .Note => add(mut rows, .Note, e.text)
+        .Tool => {
+            rows.push(TalkRow { n: e.n, kind: .Tool, text: clean(e.title), step: e.step })
+            if open { add(mut rows, .Output, if e.text.is_empty() { "Nothing to show." } else { e.text.clone() }) }
+        }
+        .Agent => markdown(e.text, mut rows)
+    }
+    for i in 0..rows.len() { rows[i].n = e.n; rows[i].part = i }
+    rows
+}
+
+priv fn add(mut rows: Vec<TalkRow>, kind: RowKind, text: str) {
+    for p in pieces(clean(text)) { rows.push(TalkRow { n: 0, kind, text: p.clone() }) }
+}
+
+/// Where the reader of a message is: how deep in quotes and lists, and what stands before the next text.
+priv struct Place { quotes: u64 = 0, lists: u64 = 0, mark: str = "" }
+
+priv fn Place.put(mut p: Place, mut rows: Vec<TalkRow>, kind: RowKind, text: str) {
+    for piece in pieces(clean(text)) {
+        rows.push(TalkRow { n: 0, kind, text: piece.clone(), mark: p.mark.clone(), depth: p.lists })
+        p.mark = ""
+    }
+}
+
+priv fn markdown(text: str, mut rows: Vec<TalkRow>) {
+    let p = Place {}
+    md.parse_events(text, .Gfm) { batch, mut inlines =>
+        for ev in batch.events {
+            match ev {
+                .Quote { count } => p.quotes += count
+                .EndQuote { count } => p.quotes -= std.num.min(count, p.quotes)
+                .EndList { count, .. } => { p.lists -= std.num.min(count, p.lists); p.mark = "" }
+                .EndItem => p.mark = ""
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { p.lists += 1 }
+                    let mark = match kind { .Bullet => "•", .Ordered { start } => "$start." }
+                    p.mark = match task { .None => mark.clone(), .Unchecked => "☐", .Checked => "☑" }
+                }
+                .Heading { text, .. } => p.put(mut rows, .Heading, words_of(mut inlines, text.slice(batch.text)))
+                .Para { text, .. } => {
+                    let kind: RowKind = if p.quotes > 0 { .Quote } else if p.lists > 0 { .Item } else { .Text }
+                    p.put(mut rows, kind, words_of(mut inlines, text.slice(batch.text)))
+                }
+                .Rule => p.put(mut rows, .Text, "———")
+                .Raw { text } => p.put(mut rows, .Text, std.text.from_utf8_lossy(text.slice(batch.text)).trim_end())
+                .Code { text, .. } | .Table { text, .. } => p.put(mut rows, .Code, std.text.from_utf8_lossy(text.slice(batch.text)).trim_end())
+            }
+        }
+    }
+}
+
+/// The text of a paragraph. The window has one look for all of it, so code keeps its marks and a link
+/// is followed by its address.
+priv fn words_of(mut inlines: md.Inlines, text: [u8]) -> str {
+    let out = ""
+    let links: Vec<(str, u64)> = []
+    inlines.parse(text) { i =>
+        match i {
+            .Text { text } | .Html { text } | .Autolink { text, .. } => out.push(std.text.from_utf8_lossy(text))
+            .Code { text } => out.push("`${std.text.from_utf8_lossy(text)}`")
+            .Open { .. } | .Close { .. } => {}
+            .Link { dest, .. } | .Image { dest, .. } => links.push((std.text.from_utf8_lossy(dest), out.len()))
+            .EndLink | .EndImage => {
+                if links.try_remove(links.len() - 1) is .Some(l) && out[l.1..out.len()] != l.0 { out.push(" (${l.0})") }
+            }
+            .Break { kind } => out.push(if kind is .Hard { "\n" } else { " " })
+        }
+    }
+    out
+}
+
+/// `text` in parts that are short enough for a row.
+priv fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let lines: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\n' {
+            lines += 1
+            if lines == ROW_LINES { out.push(text[from..at].clone()); from = at + 1; lines = 0 }
+        } else if at - from >= ROW_BYTES {
+            let end = std.text.floor_char_boundary(text, at)
+            out.push(text[from..end].clone())
+            from = end
+            lines = 0
+        }
+        at += 1
+    }
+    if from < text.len() || out.is_empty() { out.push(text[from..text.len()].clone()) }
+    out
+}
+
+/// `text` without the characters that would change how the rest is shown, such as colours for a
+/// terminal, or the marks that turn the direction of writing and could hide what a command does.
+fn clean(text: str) -> str {
+    let plain = !std.bytes.of_str(text).any({ b => (b < 32 && b != 10) || b == 127 || b == 0xe2 || b == 0xc2 })
+    if plain { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    // 1 after an escape character, 2 inside a sequence that it began.
+    let escape: u64 = 0
+    for c in text.chars() {
+        let n: u32 = c
+        if escape == 1 { escape = if c == '[' { 2 } else { 0 }; continue }
+        if escape == 2 { if n >= 0x40 && n <= 0x7e { escape = 0 }; continue }
+        if n == 27 { escape = 1; continue }
+        if n == 9 { out.push_str("    "); continue }
+        if n == 13 || (n < 32 && n != 10) || (n >= 127 && n < 160) { continue }
+        let turns = n == 0x200e || n == 0x200f || (n >= 0x202a && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069)
+        out.push_str(if turns { "\u{fffd}" } else { std.text.from_scalar(c) })
+    }
+    (move out).into_str_lossy()
+}
