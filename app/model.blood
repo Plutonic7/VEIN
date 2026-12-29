@@ -44,7 +44,15 @@ enum Effect {
 @derive(Eq, Show) enum Dialog { None, New(Form), Stop { id: str } }
 
 /// One open thread. `w` and `h` are the size its terminal was last given.
-struct Pane { id: str, term: ui.terminal.PaneState, w: f32, h: f32 }
+struct Pane {
+    id: str,
+    term: ui.terminal.PaneState,
+    w: f32,
+    h: f32,
+    /// The size that the server was last asked for, and how many such requests it has not answered.
+    asked: Option<vt.GridSize> = .None,
+    unanswered: u64 = 0,
+}
 
 struct App {
     threads: Vec<proto.ThreadInfo>,
@@ -225,13 +233,35 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         }
         "thread.screen" => {
             let s = n.decode_params<proto.ScreenResult>()?
-            if a.pane_of(s.id) is .Some(at) {
-                a.panes[at].term = a.terminal(s.rows.to_u64(), s.cols.to_u64(), at == a.focus, now_ns)
-                show(mut a.panes[at].term, s.data, now_ns)
-            }
+            if a.pane_of(s.id) is .Some(at) { redraw(mut a.panes[at], s, now_ns) }
         }
         _ => {}
     }
+}
+
+/// Shows a whole screen. The size of the terminal follows it, because another window may have asked
+/// for that size. But a screen from before the server took the size of this window is old, and
+/// then the terminal goes back to that size next.
+priv fn redraw(mut p: Pane, s: proto.ScreenResult, now_ns: u64) {
+    if p.term.term.size() != (vt.GridSize { rows: s.rows.to_u64(), cols: s.cols.to_u64() }) { p.term.term.resize(s.rows.to_u64(), s.cols.to_u64()) }
+    // The output before it may have stopped inside an escape sequence, which this cancels.
+    p.term.term.feed([0x18])
+    show(mut p.term, s.data, now_ns)
+    if p.unanswered > 0 && p.term.pending_resize is .None && p.asked is .Some(size) && size != p.term.term.size() {
+        p.term.pending_resize = .Some(size)
+        p.term.pending_resize_at_ns = .Some(0)
+    }
+}
+
+/// The server has answered a request for a size, so screens from now on have it.
+fn App.size_taken(mut a: App, id: str) {
+    if a.pane_of(id) is .Some(at) && a.panes[at].unanswered > 0 { a.panes[at].unanswered -= 1 }
+}
+
+priv fn App.ask_size(mut a: App, at: u64, size: vt.GridSize) {
+    a.panes[at].asked = .Some(size)
+    a.panes[at].unanswered += 1
+    a.effects.push(.Resize { id: a.panes[at].id.clone(), rows: size.rows.to_u16(), cols: size.cols.to_u16() })
 }
 
 /// Draws output from the server. The program's questions to its terminal are answered there, so
@@ -254,7 +284,7 @@ fn App.tick(mut a: App, now_ns: u64) {
         let acts: Vec<ui.terminal.PaneAction> = []
         a.panes[i].term.tick(now_ns, mut acts)
         // A program that wants to hear about a new size hears it from the server's terminal.
-        for act in acts { if act is .ResizePty { size, .. } { a.effects.push(resize_of(a.panes[i].id, size)) } }
+        for act in acts { if act is .ResizePty { size, .. } { a.ask_size(i, size) } }
     }
 }
 
@@ -278,7 +308,7 @@ fn App.input(mut a: App, at: u64, inp: ui.terminal.PaneInput, now_ns: u64) {
             .CopyText(text) => a.effects.push(.Copy { text: text.clone() })
             .RequestPaste => a.effects.push(.Paste)
             .OpenLink(target) => if web_link(target) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
-            .ResizePty { size, .. } => a.effects.push(resize_of(a.panes[at].id, size))
+            .ResizePty { size, .. } => a.ask_size(at, size)
             _ => {}
         }
     }
@@ -358,8 +388,6 @@ fn App.measure(mut a: App, m: ui.terminal.CellMetrics, now_ns: u64) {
         a.input(i, .Resize { width_pt: a.panes[i].w, height_pt: a.panes[i].h }, now_ns)
     }
 }
-
-priv fn resize_of(id: str, size: vt.GridSize) -> Effect { .Resize { id: id.clone(), rows: size.rows.to_u16(), cols: size.cols.to_u16() } }
 
 fn App.pane_of(a: App, id: str) -> Option<u64> { a.panes.find_index { p => p.id == id } }
 

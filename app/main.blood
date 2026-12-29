@@ -26,10 +26,10 @@ struct Win {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, Win32 } { run() }
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: SIDE_W + MIN_PANE_W, min_h_pt: 300.0 })
     if !sh.is_open() { return 1 }
     let w = Win {
@@ -64,12 +64,14 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.
 
 /// Runs the window with a connection, until the window closes. Fails when the connection does.
 fn Win.live(mut w: Win) -> str
-needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
-    let .Some(home) = proto.home_dir() else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
+needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
+    let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let s = proto.Session.start(proto.ensure_server(home, server_exe())?)?
     defer proto.Session.close(move s)
     let list = s.post("thread.watch", proto.NoParams {})?
     let started: i64 = 0
+    // Requests for a size that the server has not answered, and their threads.
+    let sizes: Vec<(i64, str)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -78,6 +80,7 @@ needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui
                 .Note(n) => w.app.receive(n, std.perf.now_ns())
                 .Answer { id, result } => {
                     if id == list { w.app.set_threads(proto.result_of<Vec<proto.ThreadInfo>>(result)?.clone(), std.perf.now_ns()) }
+                    if sizes.find_index({ r => r.0 == id }) is .Some(at) { w.app.size_taken(sizes[at].1); let _ = sizes.try_remove(at) }
                     if id == started {
                         let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
                         w.app.ran(r, std.perf.now_ns())
@@ -91,6 +94,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui
         for e in w.take_effects() {
             if e is .Run(p) {
                 started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+            } else if e is .Resize { id, rows, cols } {
+                sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
             } else { send(mut s, e)? }
         }
     }
@@ -109,10 +114,9 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Attach { id, rows, cols } => { let _ = s.post("thread.attach", proto.SizeParams { id: id.clone(), rows, cols })? }
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
-        .Resize { id, rows, cols } => { let _ = s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer => {}
+        .Run(_) | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer => {}
     }
 }
 
