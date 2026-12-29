@@ -30,3 +30,60 @@ test "a conversation as text" {
 test "agents are known by name" {
     assert agent_of("claude") == .Some(.Claude) && agent_of("codex") == .Some(.Codex) && agent_of("cmd") is .None
 }
+
+/// Everything a new follower is told, and how many pieces that took.
+priv fn told(t: Talk) -> (Vec<proto.ChatNews>, u64) {
+    let seen = Seen.new()
+    let all: Vec<proto.ChatNews> = []
+    let most: u64 = 0
+    while t.news("t1", mut seen) is .Some(n) { most = std.num.max(most, std.json.encode(n).len()); all.push(n.clone()) }
+    (all, most)
+}
+
+test "news is in pieces that fit" {
+    let t = Talk.new(.Claude, "C:\\code")
+    for _ in 0..2000 { t.note("\u{1}".repeat(1000)) }
+    let (all, most) = told(t)
+    let n: u64 = 0
+    for i in 0..all.len() {
+        assert all[i].whole == (i + 1 == all.len())
+        for e in all[i].entries { n += 1; assert e.n == n && e.text.len() == 1000 }
+    }
+    assert n == 2000 && all.len() > 10 && most < 1000000
+}
+
+test "news has only what is new" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    let seen = Seen.new()
+    let .Some(nothing) = t.news("t1", mut seen) else { assert false; return }
+    assert nothing.whole && nothing.entries.is_empty() && nothing.id == "t1" && t.news("t1", mut seen) is .None
+    t.say("Make a.txt")
+    t.say("${"x".repeat(5000)}")
+    let .Some(first) = t.news("t1", mut seen) else { assert false; return }
+    assert first.entries.len() == 1 && first.queued.len() == 1 && first.queued[0].len() < 1100
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"dir\"},\"tool_use_id\":\"x\"}}")
+    let .Some(asked) = t.news("t1", mut seen) else { assert false; return }
+    assert asked.entries.is_empty() && asked.ask is .Some(_) && t.news("t1", mut seen) is .None
+    assert t.answer(open_ask(t), ["allow"])
+    let .Some(answered) = t.news("t1", mut seen) else { assert false; return }
+    assert answered.ask is .None && answered.first == 1
+}
+
+test "a question that is too long to show is refused" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    t.say("go")
+    let _ = t.sending()
+    let label = "x".repeat(700000)
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"a\",\"header\":\"b\",\"options\":[{\"label\":\"$label\"}]}]},\"tool_use_id\":\"x\"}}")
+    let sent = t.sending()
+    assert t.ask() is .None && sent.len() == 1 && sent[0].contains("deny")
+}
+
+test "very long lines are read in one answer that fits" {
+    let t = Talk.new(.Claude, "C:\\code")
+    for _ in 0..40 { t.note("\u{1}".repeat(90000)) }
+    let text = t.text(1000)
+    assert std.json.encode(text).len() < 1000000 && text.len() > 10000
+}

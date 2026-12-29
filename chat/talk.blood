@@ -6,6 +6,13 @@ namespace chat
 priv const MAX_ENTRIES: u64 = 2000
 priv const MAX_BYTES: u64 = 8_000_000
 
+/// The most bytes of entries in one message, which has to stay below `proto.MAX_LINE`.
+const MAX_PIECE: u64 = 900_000
+/// A question that is longer than this as JSON cannot be shown, and is refused.
+priv const MAX_QUESTION: u64 = 600_000
+/// How many waiting messages are shown, and how much of each.
+priv const MAX_WAITING: u64 = 20
+priv const MAX_PREVIEW: u64 = 1000
 priv const STOPPED: str = "The person stopped this."
 
 @derive(Copy, Eq, Show) pub enum Agent { Claude, Codex }
@@ -166,6 +173,46 @@ pub fn Talk.since(t: Talk, rev: u64) -> (u64, u64, Vec<proto.Entry>) {
     (t.rev, if t.entries.is_empty() { t.next_n } else { t.entries[0].n }, out)
 }
 
+/// How much of a conversation someone has been told.
+pub struct Seen { rev: u64 = 0, ask: str = "", queued: Vec<str>, whole: bool = false }
+
+pub fn Seen.new() -> Seen { Seen { queued: [] } }
+
+/// What is new since `seen`, for thread `id`, or `.None`. Entries come in the order in which they
+/// changed. If they do not all fit in one message, the next call has more.
+pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
+    let ask = t.ask()
+    let ask_id = match ask { .Some(a) => a.id.clone(), .None => "" }
+    let queued: Vec<str> = []
+    for i in 0..std.num.min(t.queue.len(), MAX_WAITING) { queued.push(cut(t.queue[i], MAX_PREVIEW)) }
+    let changed: Vec<u64> = []
+    for i in 0..t.entries.len() { if t.revs[i] > seen.rev { changed.push(i) } }
+    if changed.is_empty() && seen.whole && seen.ask == ask_id && seen.queued == queued { return .None }
+    changed.sort_by { a, b => t.revs[a].cmp(t.revs[b]) }
+    let news = proto.ChatNews { id: id.clone(), first: if t.entries.is_empty() { t.next_n } else { t.entries[0].n }, entries: [], queued: [], whole: true }
+    let size: u64 = 0
+    for i in changed {
+        let more = std.json.encode(t.entries[i]).len()
+        if !news.entries.is_empty() && size + more > MAX_PIECE { news.whole = false; break }
+        size += more
+        seen.rev = t.revs[i]
+        news.entries.push(t.entries[i].clone())
+    }
+    // The question and the messages that wait get a message of their own if they do not fit either.
+    if !news.entries.is_empty() && size + std.json.encode(ask).len() + std.json.encode(queued).len() > MAX_PIECE { news.whole = false }
+    seen.whole = news.whole
+    if news.whole {
+        seen.ask = ask_id
+        seen.queued = queued.clone()
+        news.ask = ask
+        news.queued = queued
+    }
+    .Some(news)
+}
+
+/// The program's name, for a person.
+pub fn Talk.program(t: Talk) -> str { match t.agent { .Claude => "Claude Code", .Codex => "Codex" } }
+
 fn Talk.send(mut t: Talk, line: str) { t.out.push(line.clone()) }
 
 /// A note about something that went wrong, which agents can say more than once.
@@ -244,6 +291,7 @@ priv fn Talk.stop_tools(mut t: Talk) { while !t.tools.is_empty() { t.end_tool(t.
 /// Asks the person. The questions get ids that are never used again.
 fn Talk.open(mut t: Talk, move o: Open) {
     if t.stopping { t.refuse(o, STOPPED); return }
+    if o.asks.any({ a => std.json.encode(a).len() > MAX_QUESTION }) { t.refuse(o, "The question is too long to be shown."); return }
     for i in 0..o.asks.len() {
         t.asked += 1
         o.asks[i].id = "q${t.asked}"
@@ -256,8 +304,8 @@ fn approval(title: str, text: str) -> proto.Ask {
     proto.Ask { id: "", title: title.clone(), text: cut(text, MAX_ASK), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
 }
 
-/// A question with choices, which can also be left without an answer, and if `free` with one of your own.
-fn question(title: str, text: str, q: std.json.Cursor, many: bool, free: bool) -> proto.Ask fails { std.json.Bad } {
+/// A question with choices, which can also be left without an answer.
+fn question(title: str, text: str, q: std.json.Cursor) -> proto.Ask fails { std.json.Bad } {
     let choices: Vec<proto.Choice> = []
     if q.opt_field("options")? is .Some(list) {
         let rest = list
@@ -267,7 +315,7 @@ fn question(title: str, text: str, q: std.json.Cursor, many: bool, free: bool) -
         }
     }
     choices.push(proto.Choice { id: "skip", label: "Do not answer" })
-    proto.Ask { id: "", title: title.clone(), text: cut(text, MAX_ASK), choices, many, free }
+    proto.Ask { id: "", title: first_line(title), text: cut(text, MAX_ASK), choices }
 }
 
 priv fn Talk.reply(mut t: Talk, o: Open) {

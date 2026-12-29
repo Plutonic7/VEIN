@@ -1,0 +1,150 @@
+namespace hub
+
+/// A stand-in for Claude Code. It keeps every line it is sent in `got.txt`, and the message decides
+/// what it does.
+priv const AGENT: str = "$$out = [Console]::OpenStandardOutput()
+function Say($$s) { $$b = [Text.Encoding]::UTF8.GetBytes($$s + \"`n\"); $$out.Write($$b, 0, $$b.Length); $$out.Flush() }
+while ($$null -ne ($$line = [Console]::In.ReadLine())) {
+  Add-Content -LiteralPath \"$$PSScriptRoot\\got.txt\" -Value $$line -Encoding utf8
+  if ($$line.Contains('\"initialize\"')) { Say '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}' }
+  elseif ($$line.Contains('\"behavior\"')) { Say '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"All done.\"}' }
+  elseif ($$line.Contains('please ask')) { Say '{\"type\":\"control_request\",\"request_id\":\"r-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"dir\"},\"tool_use_id\":\"x\"}}' }
+  elseif ($$line.Contains('env')) { Say ('{\"type\":\"result\",\"is_error\":false,\"result\":\"' + $$env:VEIN_THREAD + ' [' + $$env:CLAUDECODE + $$env:CLAUDE_CODE_SESSION_ID + ']\"}') }
+  elseif ($$line.Contains('long')) { Say ('{\"type\":\"noise\",\"x\":\"' + ('y' * 20000000) + '\"}'); Say '{\"type\":\"result\",\"is_error\":false,\"result\":\"Still here.\"}' }
+  elseif ($$line.Contains('endless')) { $$b = [Text.Encoding]::UTF8.GetBytes('y' * 1000000); foreach ($$i in 1..80) { $$out.Write($$b, 0, $$b.Length) } }
+  elseif ($$line.Contains('leave')) { [Console]::Error.WriteLine('Out of credit'); exit 3 }
+}
+"
+
+/// Puts the stand-in into `dir` and returns its path.
+fn stand_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir\\agent.ps1", AGENT)?
+    std.sys.write_text("$dir\\claude.cmd", "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0agent.ps1\"\r\n")?
+    "$dir\\claude.cmd"
+}
+
+fn chat_params(program: str) -> str { std.json.encode(proto.RunParams { program: program.clone(), args: [], cwd: "C:\\", chat: true }) }
+
+priv fn ask_now(mut h: Hub, method: str, params: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, method, params, std.perf.now_ns()) }
+
+priv fn say_to(mut h: Hub, text: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask_now(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}") }
+
+test "a chat runs, asks and is answered" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-chat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let program = stand_in(tmp.path())?
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        let info = ask_now(mut h, "thread.run", chat_params(program))
+        assert info.contains("\"id\":\"t1\"") && info.contains("\"chat\":true") && info.contains("\"name\":\"claude\"")
+        start(mut h, CMD, ["/d", "/c", "echo hi"])
+        assert say_to(mut h, "please ask").contains("null") && ask_now(mut h, "chat.follow", "{\"id\":\"t1\"}").contains("null")
+        let news = notices_until(mut h, "\"ask\":{", 20000)
+        let last = news[news.len() - 1]
+        assert last.conn == 7 && last.output && last.line.contains("chat.news") && last.line.contains("Bash dir") && last.line.contains("\"q1\"")
+        assert ask_now(mut h, "thread.list", "{}").contains("Blocked") && say_to(mut h, "more").contains("vein answer")
+        assert ask_now(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q0\",\"answer\":[\"allow\"]}").contains("-32007")
+        assert ask_now(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"maybe\"]}").contains("-32007")
+        let shown = ask_now(mut h, "thread.read", "{\"id\":\"t1\"}")
+        assert shown.contains("Question q1: Bash dir") && shown.contains("decline")
+        assert ask_now(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}").contains("null")
+        assert ask_now(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}").contains("-32007")
+        assert step_until(mut h, "thread.read", "t1", "All done.")
+        let got = std.sys.Fs.read_text("${tmp.path()}\\got.txt")?
+        assert got.contains("\"behavior\":\"allow\"") && !got.contains("\"more\"")
+        for method in ["thread.keys", "thread.input", "thread.attach", "thread.resize"] {
+            assert ask_now(mut h, method, "{\"id\":\"t1\",\"keys\":[\"enter\"],\"data\":\"\",\"rows\":10,\"cols\":10}").contains("thread t1 is a chat")
+        }
+        assert ask_now(mut h, "chat.follow", "{\"id\":\"t2\"}").contains("thread t2 is a terminal")
+        // Both kinds are in one list, in the order in which they were started.
+        let list = ask_now(mut h, "thread.list", "{}")
+        assert list.contains("\"t1\"") && (list.find("\"t1\"")?) < (list.find("\"t2\"")?)
+        assert ask_now(mut h, "thread.kill", "{\"id\":\"t1\"}").contains("null") && ask_now(mut h, "thread.list", "{}").contains("Exited")
+        assert say_to(mut h, "more").contains("has exited") && ask_now(mut h, "thread.remove", "{\"id\":\"t1\"}").contains("null")
+        assert !ask_now(mut h, "thread.list", "{}").contains("\"t1\"")
+    }
+}
+
+test "a chat does not look like a part of another session" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        assert chat_env(["CLAUDECODE=1", "claude_code_session_id=x", "CLAUDE_CODE_SSE_PORT=5", "CLAUDE_CONFIG_DIR=C:\\c", "Path=C:\\w", "=C:=C:\\", "VEIN_THREAD=t9"], "t1", "") == ["CLAUDE_CONFIG_DIR=C:\\c", "Path=C:\\w", "VEIN_THREAD=t1"]
+        let tmp = std.test.TempDir.with_prefix("vein-chat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        let _ = ask_now(mut h, "thread.run", chat_params(stand_in(tmp.path())?))
+        let _ = say_to(mut h, "env")
+        assert step_until(mut h, "thread.read", "t1", "t1 []")
+    }
+}
+
+test "a chat that cannot start says why" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-chat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        assert ask_now(mut h, "thread.run", chat_params(CMD)).contains("only claude and codex can run as a chat")
+        assert ask_now(mut h, "thread.run", chat_params("C:\\none\\claude.exe")).contains("there is no program called C:\\\\none\\\\claude.exe")
+        let program = stand_in(tmp.path())?
+        let nowhere = std.json.encode(proto.RunParams { program: program.clone(), args: [], cwd: "C:\\none", chat: true })
+        assert ask_now(mut h, "thread.run", nowhere).contains("there is no folder C:\\\\none")
+        let _ = ask_now(mut h, "thread.run", chat_params(program))
+        let _ = say_to(mut h, "leave")
+        assert step_until(mut h, "thread.read", "t1", "Out of credit")
+        let text = ask_now(mut h, "thread.read", "{\"id\":\"t1\"}")
+        assert text.contains("Claude Code has ended with code 3.") && ask_now(mut h, "thread.list", "{}").contains("\"exit_code\":3")
+    }
+}
+
+/// Steps until the chat has said `needle`, and returns the milliseconds that the longest step took.
+priv fn slowest_step(mut h: Hub, needle: str) -> u64
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let slowest: u64 = 0
+    let until = std.perf.now_ns() + 30_000_000_000
+    while std.perf.now_ns() < until && !ask_now(mut h, "thread.read", "{\"id\":\"t1\"}").contains(needle) {
+        let from = std.perf.now_ns()
+        if h.step(from) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        slowest = std.num.max(slowest, (std.perf.now_ns() - from) / MS)
+    }
+    slowest
+}
+
+test "a very long line does not stop the agent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-chat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        let _ = ask_now(mut h, "thread.run", chat_params(stand_in(tmp.path())?))
+        let _ = say_to(mut h, "long")
+        let slowest = slowest_step(mut h, "Still here.")
+        assert ask_now(mut h, "thread.read", "{\"id\":\"t1\"}").contains("Still here.") && slowest < 200
+        let _ = say_to(mut h, "endless")
+        assert step_until(mut h, "thread.read", "t1", "more at once than Vein can take") && ask_now(mut h, "thread.list", "{}").contains("Exited")
+    }
+}
+
+test "a lagging follower gets the newest state" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-chat")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        let _ = ask_now(mut h, "thread.run", chat_params(stand_in(tmp.path())?))
+        let _ = ask_now(mut h, "chat.follow", "{\"id\":\"t1\"}")
+        let _ = notices_until(mut h, "\"whole\":true", 5000)
+        h.hold(7, true, std.perf.now_ns())
+        let _ = say_to(mut h, "env")
+        assert step_until(mut h, "thread.read", "t1", "t1 []") && h.notices().is_empty()
+        h.hold(7, false, std.perf.now_ns())
+        let got = notices_until(mut h, "t1 []", 5000)
+        assert got.len() == 1 && got[0].line.contains("\"text\":\"env\"")
+        let _ = ask_now(mut h, "thread.detach", "{\"id\":\"t1\"}")
+        let _ = say_to(mut h, "env")
+        assert notices_until(mut h, "", 1000).is_empty()
+    }
+}

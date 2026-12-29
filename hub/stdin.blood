@@ -1,0 +1,57 @@
+/// A child process whose input never makes the server wait. The library's own pipe waits until the
+/// child has read, and one agent that hangs would stop every thread.
+namespace hub
+
+@derive(Copy) @repr(transparent) struct Ptr { priv addr: u64 }
+
+/// The calls to Windows that only the server makes.
+pub extern service HubSys {
+    priv fn create_pipe(mut read: u64, mut write: u64, attributes: Option<Ptr>, size: u32) -> i32 = "CreatePipe"
+    priv fn set_state(pipe: u64, mut mode: u32, most: Option<Ptr>, timeout: Option<Ptr>) -> i32 = "SetNamedPipeHandleState"
+    priv fn write_file(file: Option<Ptr>, @ptr bytes: [u8], len: u32, mut written: u32, overlapped: Option<Ptr>) -> i32 = "WriteFile"
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    priv fn std_handle(which: i32) -> Option<Ptr> = "GetStdHandle"
+    priv fn set_std_handle(which: i32, handle: Option<Ptr>) -> i32 = "SetStdHandle"
+}
+
+priv const STDIN: i32 = -10
+priv const PIPE_NOWAIT: u32 = 1
+priv const PIPE_SIZE: u32 = 65536
+
+/// The server's end of a program's input.
+linear struct Feed { priv handle: u64 }
+
+/// Starts `cmd` with its output and errors in pipes, and its input in one of Vein's own.
+fn spawn_fed(cmd: std.sys.Command) -> (std.sys.IoChild, Feed) needs { std.sys.Process, HubSys } fails { std.sys.IoError } {
+    let read: u64 = 0
+    let write: u64 = 0
+    if HubSys.create_pipe(mut read, mut write, .None, PIPE_SIZE) == 0 { fail std.sys.io(.Other { code: 0 }, cmd.program) }
+    let mode = PIPE_NOWAIT
+    let _ = HubSys.set_state(write, mut mode, .None, .None)
+    // The library gives the child a copy of this process's own input.
+    let own = HubSys.std_handle(STDIN)
+    let _ = HubSys.set_std_handle(STDIN, .Some(Ptr { addr: read }))
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Inherit
+    let got = try std.sys.spawn_io(cmd, how)
+    let _ = HubSys.set_std_handle(STDIN, own)
+    let _ = HubSys.close_handle(read)
+    match move got {
+        .Ok(child) => (move child, Feed { handle: write })
+        .Err(e) => { let _ = HubSys.close_handle(write); fail e }
+    }
+}
+
+/// Writes as much as there is room for now and returns how much, or `.None` if the program has gone.
+fn Feed.write(mut f: Feed, bytes: [u8]) -> Option<u64> needs { HubSys } {
+    if bytes.len == 0 { return .Some(0) }
+    let done: u32 = 0
+    let len = std.num.min(bytes.len, PIPE_SIZE.to_u64())
+    if HubSys.write_file(.Some(Ptr { addr: f.handle }), bytes[0..len], len.to_u32(), mut done, .None) == 0 { return .None }
+    .Some(done.to_u64())
+}
+
+fn Feed.close(move f: Feed) needs { HubSys } {
+    let Feed { handle } = move f
+    let _ = HubSys.close_handle(handle)
+}
