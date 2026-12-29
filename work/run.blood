@@ -1,0 +1,59 @@
+/// Runs `git` and `gh`, one command at a time, and waits for each.
+namespace work
+
+/// What went wrong, for a person to read. Nearly always in the words of `git` or `gh`.
+@derive(Eq, Show) pub struct Problem { pub message: str }
+
+/// Variables that would send git to another repository than the folder it runs in. Git sets them for
+/// the hooks it runs, and an agent may have been started from one.
+priv const MISLEADING: [str; 5] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]
+
+/// What a command printed, without the line breaks at the end.
+fn git(cwd: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } { git_raw(cwd, args, "")?.trim_end().clone() }
+
+/// What a command printed. It uses the file `index` as its index, unless that is empty.
+fn git_raw(cwd: str, args: [str], index: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    // Names are given as they are, and paths may be longer than old Windows programs allow.
+    let all: Vec<str> = ["-c", "core.quotepath=off", "-c", "core.longpaths=true"]
+    for a in args { all.push(a.clone()) }
+    let set: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0")]
+    if !index.is_empty() { set.push(("GIT_INDEX_FILE", index.clone())) }
+    run("git", all, cwd, set.view_of())?
+}
+
+/// Runs `program` in `cwd` without any input, so that it cannot wait for an answer.
+fn run(program: str, args: Vec<str>, cwd: str, set: [(str, str)]) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars() {
+        let name = v.0.upper()
+        if name.is_empty() || name.contains("=") || MISLEADING.any({ m => m == name }) || set.any({ s => s.0 == name }) { continue }
+        env.push("${v.0}=${v.1}")
+    }
+    for s in set { env.push("${s.0}=${s.1}") }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail Problem { message: not_started(program, cwd, e) } }
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail Problem { message: complaint(program, out) }
+}
+
+priv fn not_started(program: str, cwd: str, e: std.sys.IoError) -> str {
+    if e.kind == .NotDir || e.path == cwd { return "there is no folder $cwd" }
+    if e.kind == .NotFound { return "$program is not installed, or not on PATH" }
+    "could not run $program: $e"
+}
+
+/// What a command that failed had to say, without git's remarks about line endings.
+fn complaint(program: str, out: std.sys.Output) -> str {
+    let said = if out.stderr.trim().is_empty() { out.stdout.clone() } else { out.stderr.clone() }
+    let kept = ""
+    for line in said.replace("\r\n", "\n").split("\n") {
+        if line.starts_with("warning: in the working copy of ") { continue }
+        kept.push("$line\n")
+    }
+    let text = kept.trim()
+    if text.is_empty() { return "$program failed and did not say why (${out.status})" }
+    if text.starts_with("fatal: ") { text[7..text.len()].clone() } else { text.clone() }
+}

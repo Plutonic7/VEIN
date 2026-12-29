@@ -1,7 +1,9 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"
+/// The one version whose server does not know about worktrees.
+priv const BEFORE_TREES: str = "0.1.0"
 priv const FAILED: u8 = 1
 priv const BAD_USAGE: u8 = 2
 priv const TIMED_OUT: u8 = 124
@@ -16,6 +18,7 @@ pub fn main() -> u8 {
             proto.ClientError.Broken { detail } => complain(detail)
             proto.StartError.NoAnswer => complain("the server did not start; run `vein serve` in its own terminal instead")
             proto.StartError.Failed { detail } => complain("could not start the server: $detail; run `vein serve` in its own terminal instead")
+            work.Problem { message } => complain(message)
             std.sys.IoError { .. } => complain("reading or writing failed")
         }
     }
@@ -26,7 +29,7 @@ priv fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
     FAILED
 }
 
-priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, std.sys.IoError } {
+priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
     let cwd = std.sys.cwd()?
     let cmd = match parse(std.os.args(), cwd, std.sys.Env.var_non_empty("VEIN_THREAD")) {
         .Ok(c) => c
@@ -46,6 +49,19 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
             let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
             defer proto.Client.close(move c)
             say("${c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id}\n")?
+            0
+        }
+        .RunInTree { run, name, base } => {
+            let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
+            defer proto.Client.close(move c)
+            if c.version == BEFORE_TREES { return complain("the running server is from an older version; stop it with vein server stop --force first") }
+            let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
+            let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
+            let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
+                proto.ClientError.Refused { message, .. } => { work.undo_tree(tree); return complain(message) }
+                _ => ?
+            }
+            say("${info.id}\n")?
             0
         }
         other => {
@@ -79,7 +95,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { std.sys.Net, std.sys.St
         .Remove { id } => c.tell("thread.remove", proto.IdParams { id: id.clone() })?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .Serve { .. } | .Help | .Version => {}
+        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Help | .Version => {}
     }
     0
 }
