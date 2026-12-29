@@ -1,0 +1,177 @@
+/// Text for people: a conversation as plain text, a tool's input, and long text made shorter.
+namespace chat
+
+/// The most bytes of one message, and of one question, that are kept.
+const MAX_TEXT: u64 = 100_000
+const MAX_ASK: u64 = 64_000
+/// How many lines of what a tool was given or said are kept at each end, and the most bytes of it.
+priv const ENDS: u64 = 20
+priv const MAX_OUTPUT: u64 = 16_000
+/// The most bytes of a title.
+priv const MAX_TITLE: u64 = 200
+
+/// `text`, cut after `most` bytes with a word about how much is missing.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let at = std.text.floor_char_boundary(text, most)
+    "${text[0..at]}\n… ${grouped(text.len() - at)} more bytes are not shown"
+}
+
+/// `text` without its middle if it has many lines. It can be very long, so only its ends are copied.
+fn ends_of(text: str) -> str {
+    let all = text.trim_end()
+    let bytes = std.bytes.of_str(all)
+    let lines: u64 = 1
+    // Where the first lines end.
+    let head: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 10 { continue }
+        if lines == ENDS { head = i }
+        lines += 1
+    }
+    if lines <= ENDS * 2 { return cut(all, MAX_OUTPUT) }
+    let tail = all.len()
+    let left = ENDS
+    while left > 0 {
+        tail -= 1
+        if bytes[tail] == 10 { left -= 1 }
+    }
+    let first = all[0..head].clone()
+    let last = all[tail..all.len()].clone()
+    let out = "${cut(first, MAX_OUTPUT / 2)}\n… ${counted(lines - ENDS * 2)} …$last"
+    cut(out, MAX_OUTPUT)
+}
+
+priv fn counted(n: u64) -> str { if n == 1 { "1 line" } else { "$n lines" } }
+
+/// `text` with every character that a reader would not see, or that would change how the rest is shown,
+/// written out. What a person approves has to be what the agent gets.
+fn visible(text: str) -> str {
+    if !std.bytes.of_str(text).any({ b => (b < 32 && b != 10) || b >= 127 }) { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    for c in text.replace("\r\n", "\n").chars() {
+        let n: u32 = c
+        if n == 10 || n == 9 { out.push_str(std.text.from_scalar(c)) }
+        else if n < 32 { out.push_str(std.text.from_scalar(0x2400 + n)) }
+        else if n == 127 { out.push_str("␡") }
+        else if is_unseen(n) { out.push_str("\\u{${hex(n)}}") }
+        else { out.push_str(std.text.from_scalar(c)) }
+    }
+    (move out).into_str_lossy()
+}
+
+/// Characters without a shape of their own, spaces that are not the usual one, and marks that turn the
+/// direction of writing.
+priv fn is_unseen(n: u32) -> bool {
+    if n < 0xa0 { return n >= 0x80 }
+    if n == 0xa0 || n == 0xad || n == 0x34f || n == 0x61c || n == 0x115f || n == 0x1160 || n == 0x1680 { return true }
+    if (n >= 0x17b4 && n <= 0x17b5) || (n >= 0x180b && n <= 0x180f) || (n >= 0x2000 && n <= 0x200f) || (n >= 0x2028 && n <= 0x202f) { return true }
+    if (n >= 0x205f && n <= 0x206f) || n == 0x2800 || n == 0x3000 || n == 0x3164 || (n >= 0xfe00 && n <= 0xfe0f) || n == 0xfeff || n == 0xffa0 { return true }
+    (n >= 0xfff0 && n <= 0xfffb) || (n >= 0xe0000 && n <= 0xe0fff)
+}
+
+priv fn hex(n: u32) -> str {
+    let out = ""
+    let rest = n
+    while rest > 0 {
+        let d = (rest % 16).to_u64()
+        out = "${"0123456789abcdef"[d..d + 1]}$out"
+        rest /= 16
+    }
+    out
+}
+
+/// The first line of `text`, short enough for a title.
+fn first_line(text: str) -> str {
+    for l in text.lines() {
+        if l.trim().is_empty() { continue }
+        let line = l.trim()
+        return if line.len() > MAX_TITLE { "${line[0..std.text.floor_char_boundary(line, MAX_TITLE)]}…" } else { line.clone() }
+    }
+    ""
+}
+
+/// Every field of a JSON object as `name: value`, except those in `hidden` and empty ones.
+fn fields(c: std.json.Cursor, hidden: [str]) -> str fails { std.json.Bad } {
+    let out = ""
+    let rest = c
+    while rest.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if hidden.any({ h => h == key }) || f.value.kind()? is .Null { continue }
+        let value = if f.value.kind()? is .Str { f.value.as_str()? } else { raw(f.value)? }
+        if !out.is_empty() { out.push("\n") }
+        out.push(if value.contains("\n") { "$key:\n$value" } else { "$key: $value" })
+    }
+    out
+}
+
+/// A tool's result, which is text or a list of parts.
+fn parts_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { return c.as_str()? }
+    let out = ""
+    let rest = c
+    while rest.next_elem()? is .Some(part) {
+        if !out.is_empty() { out.push("\n") }
+        let kind = part.str_or("type", "")?
+        out.push(if kind == "text" { part.str_or("text", "")? } else { "[$kind]" })
+    }
+    out
+}
+
+/// The JSON of `c` exactly as it came.
+fn raw(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(c.raw()?)
+    (move b).into_str_lossy()
+}
+
+/// The last `lines` lines of the conversation, and after them the whole of the question that is open.
+pub fn Talk.text(t: Talk, lines: u64) -> str {
+    let out = ""
+    for e in t.entries {
+        match e.kind {
+            .Person => for l in e.text.lines() { out.push("> $l\n") }
+            .Agent => out.push("${e.text}\n")
+            .Tool => {
+                out.push("[${step_word(e.step)}] ${e.title}\n")
+                for l in e.text.lines() { out.push("    $l\n") }
+            }
+            .Note => out.push("-- ${e.text}\n")
+        }
+        out.push("\n")
+    }
+    let question = ""
+    if t.ask() is .Some(a) {
+        question.push("Question ${a.id}: ${a.title}\n${a.text}\n")
+        for c in a.choices { question.push(if c.detail.is_empty() { "  ${c.id}  ${c.label}\n" } else { "  ${c.id}  ${c.label}: ${c.detail}\n" }) }
+        if a.free { question.push("  or an answer of your own\n") }
+    }
+    let all: Vec<str> = []
+    for l in out.trim_end().lines() { all.push(l.clone()) }
+    let from = all.len() - std.num.min(all.len(), lines)
+    let last = if from > 0 && !question.is_empty() { "… ${counted(from)} above\n" } else { "" }
+    for i in from..all.len() { last.push(if i + 1 == all.len() { all[i].clone() } else { "${all[i]}\n" }) }
+    // This is for a terminal, where some characters would hide or change what comes after them.
+    last = visible(last)
+    // It has to fit in one message to whoever asked, and the question comes first.
+    let room = MAX_PIECE - std.num.min(MAX_PIECE, std.json.encode(question).len())
+    while std.json.encode(last).len() > room && !last.is_empty() {
+        let half = std.text.floor_char_boundary(last, last.len() / 2 + 1)
+        last = if last.len() < 100 { "" } else { "…${last[half..last.len()]}" }
+    }
+    if question.is_empty() { return last }
+    if last.is_empty() { question.trim_end().clone() } else { "$last\n\n${question.trim_end()}" }
+}
+
+priv fn step_word(s: proto.Step) -> str { match s { .Running => "running", .Done => "done", .Failed => "failed", .Declined => "declined" } }
+
+/// `n` with a comma between every three digits.
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

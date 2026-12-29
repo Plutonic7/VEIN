@@ -1,18 +1,19 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.2.0"
+priv const VERSION: str = "0.3.0"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
+priv const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
 priv const FAILED: u8 = 1
 priv const BAD_USAGE: u8 = 2
 priv const PROTECTED: u8 = 3
 priv const TIMED_OUT: u8 = 124
 
-bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc }
+bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc, hub.HubSys }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys } {
         try { command_line()? } catch {
             proto.ClientError.NotRunning => complain("the server is not running")
             proto.ClientError.Refused { message, .. } => complain(message)
@@ -49,13 +50,14 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
             p.program = proto.find_program(p.program, cwd)
             let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
             defer proto.Client.close(move c)
+            if p.chat && !proto.has_chats(c.version) { return complain(OLD_SERVER) }
             say("${c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id}\n")?
             0
         }
         .RunInTree { run, name, base } => {
             let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
             defer proto.Client.close(move c)
-            if c.version == BEFORE_TREES { return complain("the running server is from an older version; stop it with vein server stop --force first") }
+            if c.version == BEFORE_TREES || (run.chat && !proto.has_chats(c.version)) { return complain(OLD_SERVER) }
             let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
             let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
             let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
@@ -86,6 +88,8 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         }
         .Send { id, text } => c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?
         .Keys { id, keys } => c.tell("thread.keys", proto.KeysParams { id: id.clone(), keys: keys.clone() })?
+        .Answer { id, ask, answer } => c.tell("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?
+        .Interrupt { id } => c.tell("chat.interrupt", proto.IdParams { id: id.clone() })?
         .Wait { id, until, timeout_ms } => {
             let p = proto.WaitParams { id: id.clone(), until: until.clone(), timeout_ms }
             let r = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?

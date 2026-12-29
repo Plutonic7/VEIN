@@ -44,10 +44,11 @@ Tested with Blood 0.0.26 and LLVM 22.1.8 as portable copies on Windows 11:
 | Do Claude Code 2.1.358 and Codex 0.179.0 render? | Yes, both startup screens came through. |
 | Can both be used in the window? | Yes, side by side: one turn and one approval each, answered with the keyboard. Colours, the wheel, Shift+Tab and Escape work in Claude Code. |
 | Can the window run git work without blocking? | Yes. A look, a commit and a push run as `vein.exe` in the background; asking after them takes well under a millisecond. |
+| Do chats work with both agents? | Yes. In the window, one approval, one refusal and one interruption each: only the approved file was written. |
+| Can one agent that floods its output slow the others? | Hardly. With 5 MB of a tool's output in one line, no step of the server took 200 ms. With 15 MB, one took 0.3 s. |
+| Does writing to an agent's pipe wait for it? | With Blood's library it does, on Windows. Vein has a pipe of its own that never waits. |
 | Does a detached server survive its launcher's terminal closing? | **No.** It is killed with that terminal's Job Object. |
 | Does a server started through WMI survive? | **Yes**, and it still gets the user's `PATH`. |
-
-Not tested yet: chat threads.
 
 ## Risks
 
@@ -63,6 +64,6 @@ Each one ends with something usable.
 1. **Core**: the server, terminal threads, status and CLI. `docs/superpowers/plans/2026-12-29-vein-1-core.md`
 2. **Window**: thread list, live terminal panes, input, alerts. Adds output streaming to the protocol.
 3. **Git**: worktrees, diff review, commit, push, PR. `docs/superpowers/plans/2026-12-29-vein-3-git.md`
-4. **Chat threads**: Claude Code over `--input-format stream-json`, Codex over `codex app-server`.
+4. **Chat threads**: Claude Code over `--input-format stream-json`, Codex over `codex app-server`. `docs/superpowers/plans/2026-12-29-vein-4-chat.md`
 
-Plans 2 to 4 are written once the plan before them works, because each depends on interfaces that the earlier one settles.
+Plans 2 to 4 were each written once the plan before them worked, because each depends on interfaces that the earlier one settled.

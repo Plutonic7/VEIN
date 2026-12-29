@@ -29,6 +29,27 @@ vein read $id --lines 80
 - `idle` says that the agent stopped, not that it succeeded. Read its answer.
 - Put the whole message in one `send`. It presses Enter for you.
 
+## Talk to it without a terminal
+
+Claude Code and Codex can also run as a chat. There is no screen to interpret: `read` shows the
+conversation, and at the end the question that is open.
+
+```bash
+id=$(vein run --chat codex)
+vein send $id "Run the test suite and fix what fails."
+vein wait $id --timeout 900            # blocked: it asks something
+vein read $id --lines 80               # ends with: Question q1: Run npm test ... allow, decline
+vein answer $id q1 decline             # or allow, one of the choices, or a text where that is offered
+```
+
+- Read the whole question before you answer it. `read` always shows all of it, however few lines you
+  ask for. Allow only what the person you work for would allow. If
+  you are unsure, ask them.
+- `answer` fails if that question is no longer open. Read again; do not send the answer to the next one.
+- A message sent while the agent works waits until it is done. `vein interrupt $id` stops it and drops
+  the messages that wait.
+- `keys` does not work here, and Claude Code does not ask whether you trust the folder.
+
 ## Give it its own checkout
 
 Two agents that edit the same folder get in each other's way. In a git repository, start each one in

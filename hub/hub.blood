@@ -16,11 +16,15 @@ pub linear struct Hub {
     /// Where the server keeps its state. Empty when there is no server around the hub.
     priv home: str,
     priv threads: Vec<Thread>,
+    /// The conversations. They share their numbers with the threads in terminals.
+    chats: Vec<Chat>,
     priv waits: Vec<Wait>,
     /// Connections that follow every thread's status.
     priv watchers: Vec<u64>,
     /// Windows that show a thread live.
     priv viewers: Vec<Viewer>,
+    /// Windows that show a conversation.
+    followers: Vec<Follower>,
     /// The threads as the watchers last heard of them.
     priv announced: Vec<proto.ThreadInfo>,
     /// Messages for connections, not sent yet.
@@ -39,18 +43,19 @@ priv struct Wait {
 }
 
 pub fn Hub.new(token: str, version: str, home: str = "") -> Hub {
-    Hub { token: token.clone(), version: version.clone(), home: home.clone(), threads: Vec.new_linear<Thread>(), waits: [], watchers: [], viewers: [], announced: [], waiting: [] }
+    Hub { token: token.clone(), version: version.clone(), home: home.clone(), threads: Vec.new_linear<Thread>(), chats: Vec.new_linear<Chat>(), waits: [], watchers: [], viewers: [], followers: [], announced: [], waiting: [] }
 }
 
 /// Ends every thread's program.
-pub fn Hub.close(move h: Hub) needs { pty.PtySys, std.os.Libc } {
-    let Hub { threads, .. } = move h
+pub fn Hub.close(move h: Hub) needs { pty.PtySys, std.os.Libc, std.sys.Process, HubSys } {
+    let Hub { threads, chats, .. } = move h
+    Vec.drain_with(move chats) { move c => Chat.close(move c) }
     Vec.drain_with(move threads) { move t => Thread.close(move t) }
 }
 
 /// Moves output onto the screens, types what is waiting to be typed and updates the statuses.
 /// Returns the bytes read, so a caller knows whether to pause before the next step.
-pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc } {
+pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Process, HubSys } {
     let total: u64 = 0
     for i in 0..h.threads.len() {
         total += h.threads[i].pump(now_ns)
@@ -58,6 +63,8 @@ pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc 
         h.threads[i].advance(now_ns) ?? ()
         h.relay(i, now_ns)
     }
+    for i in 0..h.chats.len() { total += h.chats[i].pump() }
+    h.tell_followers(now_ns)
     if now_ns >= h.refreshed_ns + REFRESH_NS {
         h.refreshed_ns = now_ns
         for i in 0..h.threads.len() { refresh(mut h.threads[i], now_ns) }
@@ -98,17 +105,25 @@ pub fn Hub.forget(mut h: Hub, key: u64) {
     h.waits.retain { w => w.conn != key }
     h.watchers.retain { conn => conn != key }
     h.viewers.retain { v => v.conn != key }
+    h.followers.retain { f => f.conn != key }
 }
 
 /// The answer to `w`, or `.None` while it should go on waiting. An exited thread will never
 /// reach another status, so it ends every wait.
 fn Hub.outcome(h: Hub, w: Wait, now_ns: u64) -> Option<str> {
-    let .Some(at) = h.find(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
-    let info = h.threads[at].info.clone()
+    let .Some(info) = h.info_of(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
     let reached = info.status == .Exited || w.until.contains(info.status)
     let late = match w.deadline_ns { .Some(d) => now_ns >= d, .None => false }
     if !reached && !late { return .None }
     .Some(result_line(w.request, proto.WaitResult { info, timed_out: !reached }))
+}
+
+fn Hub.find_chat(h: Hub, id: str) -> Option<u64> { h.chats.find_index { c => c.info.id == id } }
+
+fn Hub.info_of(h: Hub, id: str) -> Option<proto.ThreadInfo> {
+    if h.find_chat(id) is .Some(at) { return .Some(h.chats[at].info.clone()) }
+    if h.find(id) is .Some(at) { return .Some(h.threads[at].info.clone()) }
+    .None
 }
 
 fn Hub.find(h: Hub, id: str) -> Option<u64> { h.threads.find_index { t => t.info.id == id } }

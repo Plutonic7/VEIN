@@ -1,0 +1,248 @@
+/// Codex's side: `codex app-server`, JSON-RPC with one message per line.
+namespace chat
+
+/// The ids of Vein's requests. Turns count up from the last one.
+priv const HELLO_ID: str = "1"
+priv const THREAD_ID: str = "2"
+priv const FIRST_TURN: u64 = 3
+priv const STOP_ID: str = "\"stop\""
+/// Fields of a request that say nothing to a person. Vein never agrees to a rule for later, so what
+/// Codex proposes there is left out too.
+priv const HIDDEN: [str; 12] = [
+    "threadId", "turnId", "itemId", "approvalId", "startedAtMs", "environmentId", "commandActions", "availableDecisions", "reason"
+    "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "serverName"
+]
+
+fn Talk.codex_hello(mut t: Talk) {
+    t.send("{\"id\":$HELLO_ID,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"vein\",\"title\":\"Vein\",\"version\":\"1\"}}}")
+}
+
+fn Talk.codex_say(mut t: Talk, text: str) {
+    t.turns += 1
+    t.turn = ""
+    t.send("{\"id\":${t.turn_request()},\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(t.thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}}")
+}
+
+priv fn Talk.turn_request(t: Talk) -> str { "${FIRST_TURN + t.turns - 1}" }
+
+/// Without its id a turn cannot be stopped, so this waits until it is known.
+fn Talk.codex_interrupt(mut t: Talk) {
+    if t.turn.is_empty() { return }
+    t.send("{\"id\":$STOP_ID,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${std.json.encode(t.thread)},\"turnId\":${std.json.encode(t.turn)}}}")
+}
+
+fn Talk.codex_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
+    let method = c.str_or("method", "")?
+    let id = match c.opt_field("id")? { .Some(v) => raw(v)?, .None => "" }
+    if method.is_empty() { t.codex_answered(id, c)?; return }
+    let p = c.field("params")?
+    if !id.is_empty() { t.codex_asked(id, method, p); return }
+    if method == "serverRequest/resolved" {
+        let gone = raw(p.field("requestId")?)?
+        t.opens.retain { o => o.request != gone }
+        return
+    }
+    // What a subagent says is for the agent that started it.
+    if p.str_or("threadId", "")? != t.thread { return }
+    match method {
+        "turn/started" => { t.working(); t.codex_turn(p.field("turn")?)? }
+        "turn/completed" => t.codex_over(p.field("turn")?)?
+        "item/started" => t.codex_item(p.field("item")?, false)?
+        "item/completed" => t.codex_item(p.field("item")?, true)?
+        "item/agentMessage/delta" => t.write(p.str_or("delta", "")?)
+        "error" => if !p.bool_or("willRetry", false)? { t.trouble(p.field("error")?.str_or("message", "")?) }
+        _ => {}
+    }
+}
+
+/// An answer to one of Vein's own requests.
+priv fn Talk.codex_answered(mut t: Talk, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_field("error")? is .Some(e) {
+        let why = e.str_or("message", "Codex gave an error without a reason")?
+        if id == HELLO_ID || id == THREAD_ID { t.finish(why) } else if id == t.turn_request() { t.turn_over(why) }
+        return
+    }
+    let r = c.field("result")?
+    if id == HELLO_ID {
+        t.send("{\"method\":\"initialized\"}")
+        t.send("{\"id\":$THREAD_ID,\"method\":\"thread/start\",\"params\":{\"cwd\":${std.json.encode(t.cwd)}}}")
+    } else if id == THREAD_ID {
+        t.thread = r.field("thread")?.field("id")?.as_str()?
+        t.ready()
+    } else if id == t.turn_request() { t.codex_turn(r.field("turn")?)? }
+}
+
+/// The turn's id, which comes twice.
+priv fn Talk.codex_turn(mut t: Talk, turn: std.json.Cursor) fails { std.json.Bad } {
+    if !t.turn.is_empty() || t.status() == .Idle { return }
+    t.turn = turn.str_or("id", "")?
+    if t.stopping { t.codex_interrupt() }
+}
+
+priv fn Talk.codex_over(mut t: Talk, turn: std.json.Cursor) fails { std.json.Bad } {
+    let problem = match turn.str_or("status", "")? {
+        "failed" => match turn.opt_field("error")? { .Some(e) => e.str_or("message", "The turn failed.")?, .None => "The turn failed." }
+        "interrupted" => "The turn was interrupted."
+        _ => ""
+    }
+    t.turn = ""
+    t.patches.clear()
+    t.turn_over(problem)
+}
+
+priv fn Talk.codex_item(mut t: Talk, item: std.json.Cursor, done: bool) fails { std.json.Bad } {
+    let id = item.str_or("id", "")?
+    let kind = item.str_or("type", "")?
+    if kind == "agentMessage" {
+        if done { t.wrote(item.str_or("text", "")?) } else { t.writing = .None }
+        return
+    }
+    let (title, text) = match kind {
+        "commandExecution" => {
+            let command = plain_command(item)?
+            ("Run ${first_line(command)}", if command.trim().contains("\n") { command.clone() } else { "" })
+        }
+        "fileChange" => {
+            let patch = patch_of(item)?
+            if !t.patches.any({ p => p.0 == id }) { t.patches.push((id.clone(), patch.1.clone())) }
+            patch
+        }
+        "mcpToolCall" => ("${item.str_or("server", "")?} ${item.str_or("tool", "")?}", match item.opt_field("arguments")? { .Some(a) => if a.kind()? is .Object { fields(a, [])? } else { raw(a)? }, .None => "" })
+        "webSearch" => ("Search ${first_line(item.str_or("query", "")?)}", "")
+        _ => return
+    }
+    if !t.tools.any({ x => x.0 == id }) { t.start_tool(id, title, text) }
+    if done { t.end_tool(id, step_of(item.str_or("status", "completed")?), outcome(item)?) }
+}
+
+priv fn step_of(status: str) -> proto.Step { match status { "completed" => .Done, "declined" => .Declined, _ => .Failed } }
+
+/// What a tool call came to: its output, or what went wrong.
+priv fn outcome(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = item.str_or("aggregatedOutput", "")?
+    if item.opt_field("exitCode")? is .Some(code) && raw(code)? != "0" { out.push("\nexit code ${raw(code)?}") }
+    if item.opt_field("result")? is .Some(r) && r.opt_field("content")? is .Some(parts) { out.push(parts_text(parts)?) }
+    if item.opt_field("error")? is .Some(e) { out.push(e.str_or("message", "")?) }
+    out
+}
+
+/// The command without the shell around it, if Codex says what it is.
+priv fn plain_command(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let whole = c.str_or("command", "")?
+    let .Some(actions) = c.opt_field("commandActions")? else { return whole }
+    let inner = ""
+    let rest = actions
+    while rest.next_elem()? is .Some(a) {
+        if !inner.is_empty() { inner.push("\n") }
+        inner.push(a.str_or("command", "")?)
+    }
+    if inner.trim().is_empty() { whole } else { inner }
+}
+
+/// A title for changed files, and each one's path and diff.
+priv fn patch_of(item: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let out = ""
+    let first = ""
+    let n: u64 = 0
+    let rest = item.field("changes")?
+    while rest.next_elem()? is .Some(f) {
+        n += 1
+        let path = f.str_or("path", "")?
+        let kind = f.field("kind")?
+        if n == 1 { first = path.clone() } else { out.push("\n") }
+        out.push("${kind.str_or("type", "change")?} $path")
+        if kind.opt_field("move_path")? is .Some(to) { out.push(" -> ${to.as_str()?}") }
+        out.push("\n${f.str_or("diff", "")?}")
+    }
+    (if n == 1 { "Edit $first" } else { "Edit $n files" }, out)
+}
+
+priv fn Talk.codex_asked(mut t: Talk, id: str, method: str, p: std.json.Cursor) {
+    match try t.codex_question(id, method, p) {
+        .Ok(true) => {}
+        _ => t.send("{\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}")
+    }
+}
+
+/// False if Vein does not know what is asked.
+priv fn Talk.codex_question(mut t: Talk, id: str, method: str, p: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let item = p.str_or("itemId", "")?
+    let o = Open { request: id.clone(), wording: .CodexDecision, tool: "", input: "", asks: [], keys: [], given: [] }
+    let why = p.str_or("reason", "")?
+    if !why.is_empty() { why.push("\n\n") }
+    let what = fields(p, HIDDEN)?
+    match method {
+        "item/commandExecution/requestApproval" => {
+            o.tool = item
+            let a = approval("Run ${first_line(plain_command(p)?)}", "$why$what")
+            // Without a command, as for the network alone, the title would say nothing.
+            if a.title == "Run " { a.title = "Codex asks for permission" }
+            o.asks.push(a)
+        }
+        "item/fileChange/requestApproval" => {
+            o.tool = item.clone()
+            if t.patches.find_index({ x => x.0 == item }) is .Some(at) {
+                let title = match t.tools.find_index({ x => x.0 == item }) { .Some(i) => t.title_of(t.tools[i].1), .None => "Edit files" }
+                o.asks.push(approval(title, "$why${if what.is_empty() { "" } else { "$what\n\n" }}${t.patches[at].1}"))
+            } else {
+                o.asks.push(refusal("Edit files", "${why}Codex has not said which files, so this cannot be allowed."))
+            }
+        }
+        "item/permissions/requestApproval" => {
+            o.wording = .CodexPermissions
+            o.input = raw(p.field("permissions")?)?
+            o.asks.push(approval("Codex asks for more permissions", "$why$what"))
+        }
+        "item/tool/requestUserInput" => {
+            o.wording = .CodexInput
+            let rest = p.field("questions")?
+            while rest.next_elem()? is .Some(q) {
+                o.keys.push(q.field("id")?.as_str()?)
+                let a = question(q.str_or("header", "")?, q.field("question")?.as_str()?, q)?
+                a.free = q.bool_or("isOther", false)? || q.opt_field("options")? is .None
+                o.asks.push(a)
+            }
+            if o.asks.is_empty() { return false }
+        }
+        "mcpServer/elicitation/request" => {
+            o.wording = .CodexForm
+            o.asks.push(refusal("${p.str_or("serverName", "A tool")?} asks for something", "$what\n\nVein cannot fill this in."))
+        }
+        _ => return false
+    }
+    t.open(move o)
+    true
+}
+
+/// A request that can only be refused.
+priv fn refusal(title: str, text: str) -> proto.Ask {
+    let a = approval(title, text)
+    a.choices = [proto.Choice { id: "decline", label: "Decline" }]
+    a
+}
+
+fn Talk.codex_reply(mut t: Talk, o: Open) {
+    let result = match o.wording {
+        .CodexPermissions => "{\"permissions\":${o.input},\"scope\":\"turn\"}"
+        .CodexInput => {
+            let answers = ""
+            for i in 0..o.keys.len() {
+                if i > 0 { answers.push(",") }
+                answers.push("${std.json.encode(o.keys[i])}:{\"answers\":${std.json.encode(o.given[i])}}")
+            }
+            "{\"answers\":{$answers}}"
+        }
+        _ => "{\"decision\":\"accept\"}"
+    }
+    t.send("{\"id\":${o.request},\"result\":$result}")
+}
+
+fn Talk.codex_refuse(mut t: Talk, o: Open) {
+    let result = match o.wording {
+        .CodexPermissions => "{\"permissions\":{},\"scope\":\"turn\"}"
+        .CodexInput => "{\"answers\":{}}"
+        .CodexForm => "{\"action\":\"decline\"}"
+        _ => "{\"decision\":\"decline\"}"
+    }
+    t.send("{\"id\":${o.request},\"result\":$result}")
+}

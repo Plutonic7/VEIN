@@ -3,11 +3,8 @@
 Vein runs coding agents such as Claude Code, Codex and OpenCode in terminals that keep going when
 you close the window you started them from. It shows which ones are working, which are waiting for
 you and which are done, and lets agents start and message each other. An agent can work in its own
-git worktree, and you can review, commit and publish what it did.
-
-Three of four parts are done: the server with its command line, the desktop window, and git
-worktrees with diffs and pull requests. Chat threads come next. The design is in
-`docs/superpowers/specs/`.
+git worktree, and you can review, commit and publish what it did. Claude Code and Codex can also run
+as a conversation in the window, without a terminal. The design is in `docs/superpowers/specs/`.
 
 Vein runs on Windows 11 (x64) and is written in [Blood](https://github.com/anomalyco/blood), a
 language that is still in pre-alpha.
@@ -49,7 +46,8 @@ open. Closing the window leaves the threads running; "Stop" ends one.
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
 
-Everything else goes to the program in the focused pane.
+Everything else goes to the program in the focused pane. In a chat, Enter sends the message,
+Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
 
 The taskbar button flashes and Windows shows a notification when a thread that you are not looking
 at needs you or ends, and when Claude Code or Codex has been done for two seconds. The thread stays
@@ -61,6 +59,26 @@ Limits:
 - Programs cannot write to the clipboard through the terminal.
 - A thread shown in two windows takes the size of the last one resized.
 - A new agent whose first task takes less than ten seconds finishes without a notification.
+
+## Chats
+
+Choose "Chat" when you start Claude Code or Codex, or use `vein run --chat`. The window then shows the
+messages, what each tool was given and said, and a card with buttons when the agent asks for
+something. Everything else about a thread stays the same: it keeps running when you close the window,
+it can have its own worktree, and other agents can write to it.
+
+- The agent uses the login and the settings of its own command line. Vein passes no approval mode,
+  sandbox or model; give them as arguments if you want others.
+- Vein shows the whole request before you allow it. Characters that you would not see, or that could
+  hide others, are written out, such as `␛` or `\u{200b}`. If it is over 64,000 bytes, the card says how much
+  is missing; one that is too long to be shown is refused. A click in the half second after a question
+  appears does nothing, so that a double click cannot allow the next one.
+- Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
+- A message that you send while the agent works waits until it is done. Interrupting the agent drops
+  the messages that wait, and the conversation says so.
+- The text is plain: no bold, no links to click, and no selecting with the mouse. "Copy" copies a whole
+  message.
+- A conversation is kept as long as the server runs and its thread is there.
 
 ## Worktrees and reviews
 
@@ -88,10 +106,13 @@ work on one repository without touching each other's files or yours.
 ```text
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
 vein run --worktree NAME [--base REF] ... <program> [args...]
+vein run --chat ... claude|codex [args...]
 vein ls [--json]
 vein read <id> [--lines N]
 vein send <id> <text>
 vein keys <id> <key>...
+vein answer <id> <question> <answer>...
+vein interrupt <id>
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
 vein diff <id> [--json | --stat]
 vein commit <id> -m TEXT [--snapshot ID]
@@ -122,6 +143,14 @@ vein commit $id -m "Fix the login"
 vein pr $id                       # pushes and prints the link
 ```
 
+```powershell
+$id = vein run --chat codex
+vein send $id "Run the tests"
+vein wait $id                     # blocked: it asks something
+vein read $id                     # ends with the question, its id and what can be answered
+vein answer $id q1 allow
+```
+
 Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait timed out.
 
 `skills/vein/SKILL.md` teaches an agent to use these commands.
@@ -138,7 +167,9 @@ Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait t
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
   ends them.
-- Claude Code and Codex are recognised by their window title and the last lines of their screen. An
+- A chat is `claude -p` with JSON over its pipes, or `codex app-server`. Their protocols can change with
+  an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
+- In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
   update to either can change those. Any other program counts as idle after two quiet seconds.
 
 ## Test
@@ -150,6 +181,7 @@ blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
+powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 ```
 
 ## Credits

@@ -1,0 +1,111 @@
+namespace chat
+
+test "a long conversation stays small" {
+    let t = Talk.new(.Claude, "C:\\code")
+    for i in 0..5000 { t.note("note $i") }
+    let (rev, first, all) = t.since(0)
+    assert all.len() == 2000 && first == 3001 && all[0].n == 3001 && all[1999].text == "note 4999"
+    let (same, _, none) = t.since(rev)
+    assert same == rev && none.is_empty()
+    t.note("one more")
+    let (_, moved, one) = t.since(rev)
+    assert moved == 3002 && one.len() == 1 && one[0].n == 5001
+    for i in 0..200 { t.note("${"é".repeat(60000)}$i") }
+    let size: u64 = 0
+    for e in t.since(0).2 { size += e.text.len(); assert e.text.len() <= 100100 }
+    assert size <= 8_000_000
+}
+
+test "a conversation as text" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    t.say("Make a.txt\nnow")
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"dir\"},\"tool_use_id\":\"x\"}}")
+    let text = t.text(200)
+    assert text.starts_with("> Make a.txt\n") && text.contains("Question ${open_ask(t)}: Bash dir\n")
+    assert text.contains("  allow") && text.ends_with("  decline  Decline")
+    // However few lines are asked for, the question is whole.
+    let short = t.text(1)
+    assert short.contains("Question ${open_ask(t)}: Bash dir\n") && short.contains("command: dir") && !short.contains("Make a.txt")
+    assert short.starts_with("… 1 line above\n> now\n")
+}
+
+test "agents are known by name" {
+    assert agent_of("claude") == .Some(.Claude) && agent_of("codex") == .Some(.Codex) && agent_of("cmd") is .None
+}
+
+/// Everything a new follower is told, and how many pieces that took.
+priv fn told(t: Talk) -> (Vec<proto.ChatNews>, u64) {
+    let seen = Seen.new()
+    let all: Vec<proto.ChatNews> = []
+    let most: u64 = 0
+    while t.news("t1", mut seen) is .Some(n) { most = std.num.max(most, std.json.encode(n).len()); all.push(n.clone()) }
+    (all, most)
+}
+
+test "news is in pieces that fit" {
+    let t = Talk.new(.Claude, "C:\\code")
+    for _ in 0..2000 { t.note("\u{1}".repeat(1000)) }
+    let (all, most) = told(t)
+    let n: u64 = 0
+    for i in 0..all.len() {
+        assert all[i].whole == (i + 1 == all.len())
+        for e in all[i].entries { n += 1; assert e.n == n && e.text.len() == 1000 }
+    }
+    assert n == 2000 && all.len() > 10 && most < 1000000
+}
+
+test "news has only what is new" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    let seen = Seen.new()
+    let .Some(nothing) = t.news("t1", mut seen) else { assert false; return }
+    assert nothing.whole && nothing.entries.is_empty() && nothing.id == "t1" && t.news("t1", mut seen) is .None
+    t.say("Make a.txt")
+    t.say("${"x".repeat(5000)}")
+    let .Some(first) = t.news("t1", mut seen) else { assert false; return }
+    assert first.entries.len() == 1 && first.queued.len() == 1 && first.queued[0].len() < 1100
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"dir\"},\"tool_use_id\":\"x\"}}")
+    let .Some(asked) = t.news("t1", mut seen) else { assert false; return }
+    assert asked.entries.is_empty() && asked.ask is .Some(_) && t.news("t1", mut seen) is .None
+    assert t.answer(open_ask(t), ["allow"])
+    let .Some(answered) = t.news("t1", mut seen) else { assert false; return }
+    assert answered.ask is .None && answered.first == 1
+}
+
+test "a question that is too long to show is refused" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    t.say("go")
+    let _ = t.sending()
+    let label = "x".repeat(700000)
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"question\":\"a\",\"header\":\"b\",\"options\":[{\"label\":\"$label\"}]}]},\"tool_use_id\":\"x\"}}")
+    let sent = t.sending()
+    assert t.ask() is .None && sent.len() == 1 && sent[0].contains("deny")
+}
+
+test "very long lines are read in one answer that fits" {
+    let t = Talk.new(.Claude, "C:\\code")
+    for _ in 0..40 { t.note("\u{1}".repeat(90000)) }
+    let text = t.text(1000)
+    assert std.json.encode(text).len() < 1000000 && text.len() > 10000
+}
+
+test "a long question is read whole" {
+    let t = Talk.new(.Claude, "C:\\code")
+    t.take("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"vein-1\",\"response\":{}}}")
+    for _ in 0..20 { t.note("\u{1}".repeat(90000)) }
+    let command = "first line\n${"echo ok\n".repeat(2000)}last line"
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":${std.json.encode(command)}},\"tool_use_id\":\"x\"}}")
+    let text = t.text(80)
+    assert text.contains("Question q1: ") && text.contains("first line\n") && text.contains("last line") && text.contains("  allow")
+    assert std.json.encode(text).len() < 1_000_000
+}
+
+test "the ends of a long text" {
+    let text = "a\r\n${"line\n".repeat(100)}z\n\n"
+    let cut = ends_of(text)
+    assert cut.starts_with("a") && cut.ends_with("line\nz") && cut.contains("\n… 62 lines …\n")
+    assert ends_of("one\ntwo\n") == "one\ntwo" && ends_of("").is_empty()
+    assert ends_of("line\n".repeat(41)).contains("… 1 line …") && !ends_of("line\n".repeat(40)).contains("…")
+}

@@ -1,0 +1,216 @@
+/// An agent that is spoken to over pipes and not in a terminal.
+namespace hub
+
+/// The longest line an agent may send. Whole files come in one line, but not this much.
+priv const MAX_AGENT_LINE: u64 = 67108864
+/// A chat takes at most this much in one step, so that the other threads have their turn.
+priv const MAX_STEP: u64 = 1048576
+/// How much of what the agent complained about is kept.
+priv const MAX_ERR: u64 = 4000
+/// With these, Claude Code marks the programs that it starts itself. An agent that found them would
+/// take itself for a part of the session that Vein was started from.
+priv const MARKS: [str; 4] = ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT"]
+priv const MARK_STARTS: [str; 7] = [
+    "CLAUDE_CODE_SESSION", "CLAUDE_CODE_CHILD", "CLAUDE_CODE_MESSAGING", "CLAUDE_CODE_ENTRYPOINT"
+    "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_STARTER", "CLAUDE_CODE_SSE"
+]
+
+linear struct Chat {
+    info: proto.ThreadInfo,
+    talk: chat.Talk,
+    /// The program, or nothing once it has ended.
+    priv running: Vec<Running>,
+    /// What the agent has still to be sent, and how much of it has gone.
+    priv out: std.bytes.Bytes,
+    priv sent: u64 = 0,
+    /// The start of a line whose end has not come yet.
+    priv part: std.bytes.Bytes,
+    priv err: std.bytes.Bytes,
+}
+
+priv linear struct Running { child: std.sys.IoChild, feed: Feed }
+
+/// Starts Claude Code or Codex the way that programs talk to it.
+fn Chat.spawn(id: str, p: proto.RunParams, home: str) -> Chat needs { std.sys.Process, std.sys.Env, std.sys.Fs, HubSys } fails { std.sys.IoError } {
+    let name = agent_name(p.program)
+    let .Some(agent) = chat.agent_of(name) else { fail std.sys.io(.Invalid, p.program) }
+    if !(std.sys.Fs.exists(p.cwd) ?? false) { fail std.sys.io(.NotDir, p.cwd) }
+    let args = p.args.clone()
+    for a in agent.args() { args.push(a.clone()) }
+    let launch = resolve(p.program, args)?
+    let vars: Vec<str> = []
+    for v in std.sys.Env.vars() { vars.push("${v.0}=${v.1}") }
+    let cmd = std.sys.command(launch.program)
+    cmd.args = launch.args.clone()
+    cmd.raw_win_args = launch.raw.clone()
+    cmd.cwd = p.cwd.clone()
+    cmd.env = .Some(chat_env(vars.view_of(), id, home))
+    let (child, feed) = spawn_fed(cmd)?
+    let running = Vec.new_linear<Running>()
+    running.push_linear(Running { child: move child, feed: move feed })
+    Chat {
+        info: proto.ThreadInfo {
+            id: id.clone(), name: if p.name.is_empty() { name.clone() } else { p.name.clone() }
+            agent: name, cwd: p.cwd.clone(), status: .Working, parent: p.parent.clone(), tree: p.tree.clone(), chat: true
+        }
+        talk: chat.Talk.new(agent, p.cwd), running: move running
+        out: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), err: std.bytes.Bytes.new()
+    }
+}
+
+/// The variables for an agent: the server's own without those marks, and the thread it is.
+fn chat_env(vars: [str], id: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vars {
+        let name = std.text.ascii_upper_str(v.split("=")[0])
+        if name.is_empty() || name == "VEIN_THREAD" || (name == "VEIN_HOME" && !home.is_empty()) { continue }
+        if MARKS.any({ m => m == name }) || MARK_STARTS.any({ m => name.starts_with(m) }) { continue }
+        out.push(v.clone())
+    }
+    out.push("VEIN_THREAD=$id")
+    if !home.is_empty() { out.push("VEIN_HOME=$home") }
+    out
+}
+
+/// Sends what is waiting and takes what the agent has said. Returns the bytes read.
+fn Chat.pump(mut c: Chat) -> u64 needs { std.sys.Process, HubSys } {
+    if c.running.is_empty() { return 0 }
+    c.push_out()
+    // Asked first, because what it wrote before it ended is still to be read.
+    let exit = c.running[0].child.try_wait() ?? .Some(.Unknown)
+    let got: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while got < MAX_STEP {
+        let n = c.running[0].child.read_stdout_within(mut buf, 0) ?? 0
+        if n == 0 { break }
+        got += n
+    }
+    let complained = c.running[0].child.read_stderr_within(mut c.err, 0) ?? 0
+    if c.err.len() > MAX_ERR { c.err.consume(c.err.len() - MAX_ERR) }
+    if !c.take(buf.view_of()) {
+        c.end("${c.talk.program()} sent more at once than Vein can take.")
+    } else if c.talk.finished() { c.end("") } else if exit is .Some(e) && got + complained == 0 {
+        // The last line may have no end.
+        if c.part.len() > 0 { c.talk.take(std.text.from_utf8_lossy(c.part.view_of()).trim()) }
+        let code: Option<u32> = match e { .Code { code } => .Some(code.to_u32()), _ => .None }
+        c.info.exit_code = code
+        let said = std.text.from_utf8_lossy(c.err.view_of()).trim().clone()
+        let how = match code { .Some(0) => ".", .Some(n) => " with code $n.", .None => "." }
+        c.end("${c.talk.program()} has ended$how${if said.is_empty() { "" } else { "\n$said" }}")
+    } else { c.info.status = c.talk.status() }
+    got + complained
+}
+
+priv fn Chat.push_out(mut c: Chat) needs { HubSys } {
+    for line in c.talk.sending() {
+        c.out.push_bytes(std.bytes.of_str(line))
+        c.out.push_bytes([10])
+    }
+    while c.sent < c.out.len() {
+        // Without a reader the program has ended, or is about to.
+        let n = c.running[0].feed.write(c.out.view_of()[c.sent..c.out.len()]) ?? 0
+        if n == 0 { return }
+        c.sent += n
+    }
+    c.out.clear()
+    c.sent = 0
+}
+
+/// Passes on the lines in `bytes`. False if one is too long.
+priv fn Chat.take(mut c: Chat, bytes: [u8]) -> bool {
+    let from: u64 = 0
+    for at in 0..bytes.len {
+        if bytes[at] != 10 { continue }
+        c.part.push_bytes(bytes[from..at])
+        from = at + 1
+        c.talk.take(std.text.from_utf8_lossy(c.part.view_of()).trim())
+        c.part.clear()
+    }
+    c.part.push_bytes(bytes[from..bytes.len])
+    c.part.len() <= MAX_AGENT_LINE
+}
+
+/// Ends the program and everything it started. What was said stays readable, with `why` at the end.
+priv fn Chat.end(mut c: Chat, why: str) needs { std.sys.Process, HubSys } {
+    if c.running.try_remove(0) is .Some(r) { Running.close(move r) }
+    c.talk.ended(why)
+    c.info.status = .Exited
+    c.part = std.bytes.Bytes.new()
+    c.out = std.bytes.Bytes.new()
+}
+
+fn Chat.kill(mut c: Chat) needs { std.sys.Process, HubSys } { if !c.running.is_empty() { c.end("") } }
+
+fn Chat.close(move c: Chat) needs { std.sys.Process, HubSys } {
+    let Chat { running, .. } = move c
+    Vec.drain_with(move running) { move r => Running.close(move r) }
+}
+
+priv fn Running.close(move r: Running) needs { std.sys.Process, HubSys } {
+    let Running { child, feed } = move r
+    Feed.close(move feed)
+    std.sys.IoChild.abort(move child)
+}
+
+/// Someone who follows a conversation.
+struct Follower {
+    conn: u64,
+    thread: str,
+    seen: chat.Seen,
+    /// Nothing more is sent before this.
+    next_ns: u64 = 0,
+    /// The connection has too much unread, so nothing more is sent for now.
+    held: bool = false,
+}
+
+/// Tells the followers what is new, each at most one piece at a time.
+fn Hub.tell_followers(mut h: Hub, now_ns: u64) {
+    for i in 0..h.followers.len() {
+        if h.followers[i].held || now_ns < h.followers[i].next_ns { continue }
+        let id = h.followers[i].thread.clone()
+        let .Some(at) = h.find_chat(id) else { continue }
+        let .Some(news) = h.chats[at].talk.news(id, mut h.followers[i].seen) else { continue }
+        if news.whole { h.followers[i].next_ns = now_ns + REFRESH_NS }
+        h.waiting.push(Notice { conn: h.followers[i].conn, thread: id, output: true, line: note_line("chat.news", news) })
+    }
+}
+
+/// Answers the methods that only chats have, and the common ones for chats.
+fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request) -> str needs { std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let id = h.chats[at].info.id.clone()
+    let done = line_of(jsonrpc.Response.ok_null(r.id.clone()))
+    let over = h.chats[at].info.status == .Exited
+    match r.method {
+        "chat.follow" => {
+            h.followers.retain { f => f.conn != conn || f.thread != id }
+            h.followers.push(Follower { conn, thread: id, seen: chat.Seen.new() })
+        }
+        "chat.answer" => {
+            let p = r.decode_params<proto.AnswerParams>()?
+            if over { fail exited(id) }
+            if !h.chats[at].talk.answer(p.ask, p.answer.view_of()) {
+                fail jsonrpc.RpcError.new(proto.ERR_STALE, "question ${p.ask} is not open, or does not allow that answer; see vein read $id")
+            }
+        }
+        "chat.interrupt" => { if over { fail exited(id) }; h.chats[at].talk.interrupt() }
+        "thread.read" => return result_line(r.id, proto.TextResult { text: h.chats[at].talk.text(std.num.min(r.decode_params<proto.ReadParams>()?.lines, MAX_READ_LINES)) })
+        "thread.send" => {
+            let p = r.decode_params<proto.SendParams>()?
+            if over { fail exited(id) }
+            if h.chats[at].talk.ask() is .Some(a) {
+                fail jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread $id is asking something; see vein read $id, then answer with vein answer $id ${a.id}")
+            }
+            if p.text.trim().is_empty() { fail jsonrpc.RpcError.invalid_params("the message is empty") }
+            h.chats[at].talk.say(p.text)
+        }
+        "thread.kill" => h.chats[at].kill()
+        "thread.remove" => {
+            if !over { fail still_running(id) }
+            if h.chats.try_remove(at) is .Some(c) { Chat.close(move c) }
+            h.followers.retain { f => f.thread != id }
+        }
+        _ => fail jsonrpc.RpcError.invalid_params("thread $id is a chat; use vein send, vein answer and vein interrupt")
+    }
+    if r.method != "thread.remove" && !(h.chats[at].info.status == .Exited) { h.chats[at].info.status = h.chats[at].talk.status() }
+    done
+}

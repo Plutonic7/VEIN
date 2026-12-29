@@ -1,0 +1,147 @@
+/// Claude Code's side: `claude -p --input-format stream-json`.
+namespace chat
+
+priv const HELLO: str = "vein-1"
+/// The fields of a tool's input that say best what it is about.
+priv const TELLING: [str; 8] = ["file_path", "notebook_path", "path", "command", "pattern", "url", "query", "description"]
+
+fn Talk.claude_hello(mut t: Talk) { t.send("{\"type\":\"control_request\",\"request_id\":\"$HELLO\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}") }
+
+fn Talk.claude_say(mut t: Talk, text: str) {
+    t.send("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]},\"parent_tool_use_id\":null,\"session_id\":\"default\"}")
+}
+
+fn Talk.claude_interrupt(mut t: Talk) { t.send("{\"type\":\"control_request\",\"request_id\":\"vein-stop\",\"request\":{\"subtype\":\"interrupt\"}}") }
+
+fn Talk.claude_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
+    // What a subagent says is for the agent that started it.
+    let inner = c.opt_str("parent_tool_use_id")? is .Some(_)
+    match c.str_or("type", "")? {
+        "control_response" => if c.field("response")?.str_or("request_id", "")? == HELLO { t.ready() }
+        "control_request" => t.claude_asked(c)?
+        "control_cancel_request" => {
+            let id = std.json.encode(c.str_or("request_id", "")?)
+            t.opens.retain { o => o.request != id }
+        }
+        "stream_event" => if !inner { t.working(); t.claude_piece(c.field("event")?)? }
+        "assistant" => if !inner { t.working(); t.claude_said(c.field("message")?.field("content")?)? }
+        "user" => if !inner { t.claude_results(c.field("message")?.field("content")?)? }
+        "result" => t.claude_over(c)?
+        _ => {}
+    }
+}
+
+priv fn Talk.claude_piece(mut t: Talk, e: std.json.Cursor) fails { std.json.Bad } {
+    match e.str_or("type", "")? {
+        "content_block_start" => t.writing = .None
+        "content_block_delta" => {
+            let d = e.field("delta")?
+            if d.str_or("type", "")? == "text_delta" { t.write(d.str_or("text", "")?) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Talk.claude_said(mut t: Talk, content: std.json.Cursor) fails { std.json.Bad } {
+    let rest = content
+    while rest.next_elem()? is .Some(b) {
+        match b.str_or("type", "")? {
+            "text" => t.wrote(b.str_or("text", "")?)
+            "tool_use" => {
+                let input = b.field("input")?
+                t.start_tool(b.str_or("id", "")?, claude_title(b.str_or("name", "")?, input)?, fields(input, [])?)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Talk.claude_results(mut t: Talk, content: std.json.Cursor) fails { std.json.Bad } {
+    // What a person said comes back as plain text, which is known already.
+    if !(content.kind()? is .Array) { return }
+    let rest = content
+    while rest.next_elem()? is .Some(b) {
+        if b.str_or("type", "")? != "tool_result" { continue }
+        let text = match b.opt_field("content")? { .Some(said) => parts_text(said)?, .None => "" }
+        t.end_tool(b.str_or("tool_use_id", "")?, if b.bool_or("is_error", false)? { .Failed } else { .Done }, text)
+    }
+}
+
+priv fn Talk.claude_over(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
+    let said = c.str_or("result", "") ?? ""
+    let problem = ""
+    if c.bool_or("is_error", false)? {
+        problem = said.clone()
+        if problem.is_empty() && c.opt_field("errors")? is .Some(list) {
+            let rest = list
+            while rest.next_elem()? is .Some(e) { problem = e.as_str()? }
+        }
+        if problem.is_empty() { problem = "Claude Code ended the turn: ${c.str_or("subtype", "error")?}" }
+    } else if !t.spoke { t.wrote(said) }
+    t.turn_over(problem)
+}
+
+priv fn Talk.claude_asked(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
+    let request = std.json.encode(c.field("request_id")?.as_str()?)
+    let r = c.field("request")?
+    let tool = r.str_or("tool_name", "")?
+    let shown = r.str_or("subtype", "")? == "can_use_tool" && (try t.claude_permission(request, tool, r)) is .Ok(_)
+    if !shown { t.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$request,\"error\":\"Vein cannot answer this\"}}") }
+}
+
+priv fn Talk.claude_permission(mut t: Talk, request: str, name: str, r: std.json.Cursor) fails { std.json.Bad } {
+    let input = r.field("input")?
+    let o = Open { request: request.clone(), wording: .ClaudeTool, tool: r.str_or("tool_use_id", "")?, input: raw(input)?, asks: [], keys: [], given: [] }
+    if name == "AskUserQuestion" {
+        o.wording = .ClaudeChoice
+        let rest = input.field("questions")?
+        while rest.next_elem()? is .Some(q) {
+            let text = q.field("question")?.as_str()?
+            o.keys.push(text.clone())
+            let a = question(q.str_or("header", "")?, text, q)?
+            a.many = q.bool_or("multiSelect", false)?
+            a.free = true
+            o.asks.push(a)
+        }
+        if o.asks.is_empty() { fail std.json.Bad { at: 0, expected: "a question", found: .Other } }
+    } else {
+        let why = r.str_or("decision_reason", "") ?? ""
+        let what = fields(input, [])?
+        o.asks.push(approval(claude_title(name, input)?, if why.is_empty() { what } else { "$why\n\n$what" }))
+    }
+    t.open(move o)
+}
+
+fn Talk.claude_reply(mut t: Talk, o: Open) {
+    let input = o.input.clone()
+    if o.wording == .ClaudeChoice {
+        let answers = ""
+        for i in 0..o.keys.len() {
+            if i > 0 { answers.push(",") }
+            answers.push("${std.json.encode(o.keys[i])}:${std.json.encode(joined(o.given[i]))}")
+        }
+        let end: Option<u64> = try input.rfind("}")
+        input = "${input[0..end ?? 0]},\"answers\":{$answers}}"
+    }
+    t.claude_decide(o.request, "{\"behavior\":\"allow\",\"updatedInput\":$input}")
+}
+
+fn Talk.claude_refuse(mut t: Talk, o: Open, why: str) { t.claude_decide(o.request, "{\"behavior\":\"deny\",\"message\":${std.json.encode(why)}}") }
+
+priv fn Talk.claude_decide(mut t: Talk, request: str, decision: str) {
+    t.send("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$request,\"response\":$decision}}")
+}
+
+priv fn joined(words: Vec<str>) -> str {
+    let out = ""
+    for w in words { out.push(if out.is_empty() { w.clone() } else { ", $w" }) }
+    out
+}
+
+/// A tool call in a few words.
+priv fn claude_title(name: str, input: std.json.Cursor) -> str fails { std.json.Bad } {
+    for key in TELLING {
+        if input.opt_field(key)? is .Some(v) && v.kind()? is .Str { return "$name ${first_line(v.as_str()?)}" }
+    }
+    name.clone()
+}

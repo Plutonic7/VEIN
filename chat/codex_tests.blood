@@ -1,0 +1,174 @@
+namespace chat
+
+/// A conversation with Codex that is ready for a message.
+priv fn codex() -> Talk {
+    let t = Talk.new(.Codex, "C:\\code")
+    t.take("{\"id\":1,\"result\":{\"userAgent\":\"x\"}}")
+    t.take("{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\"}}}")
+    let _ = t.sending()
+    t
+}
+
+/// The same, in the middle of the turn `tu-1`.
+priv fn codex_at_work() -> Talk {
+    let t = codex()
+    t.say("Make a.txt")
+    let _ = t.sending()
+    t.take("{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\",\"status\":\"inProgress\"}}}")
+    t.take(said("turn/started", "\"turn\":{\"id\":\"tu-1\",\"status\":\"inProgress\"}"))
+    t
+}
+
+priv fn said(method: str, params: str, thread: str = "th-1") -> str { "{\"method\":\"$method\",\"params\":{\"threadId\":\"$thread\",$params},\"emittedAtMs\":1}" }
+
+priv fn asked(id: u64, method: str, params: str) -> str { "{\"method\":\"$method\",\"id\":$id,\"params\":{\"threadId\":\"th-1\",\"turnId\":\"tu-1\",$params}}" }
+
+priv fn over(status: str, error: str = "null") -> str { said("turn/completed", "\"turn\":{\"id\":\"tu-1\",\"status\":\"$status\",\"error\":$error}") }
+
+priv const COMMAND: str = "\"command\":\"\\\"C:\\\\\\\\WINDOWS\\\\\\\\powershell.exe\\\" -Command 'New-Item a.txt'\",\"cwd\":\"C:\\\\code\",\"commandActions\":[{\"type\":\"unknown\",\"command\":\"New-Item a.txt\"}]"
+
+priv fn ran(method: str, status: str, more: str = "") -> str { said(method, "\"item\":{\"type\":\"commandExecution\",\"id\":\"c-1\",$COMMAND,\"status\":\"$status\"$more}") }
+
+test "a codex turn with an approval" {
+    let t = Talk.new(.Codex, "C:\\code")
+    t.say("Make a.txt")
+    let first = t.sending()
+    assert first.len() == 1 && first[0].starts_with("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"vein\"")
+    t.take("{\"id\":1,\"result\":{\"userAgent\":\"x\"}}")
+    assert t.sending() == ["{\"method\":\"initialized\"}", "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"cwd\":\"C:\\\\code\"}}"]
+    assert entries(t).is_empty()
+    t.take("{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\"}}}")
+    assert t.sending() == ["{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":\"th-1\",\"input\":[{\"type\":\"text\",\"text\":\"Make a.txt\"}]}}"]
+    assert t.status() == .Working
+    t.take("{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\",\"status\":\"inProgress\"}}}")
+    t.take(said("item/started", "\"item\":{\"type\":\"userMessage\",\"id\":\"u-1\",\"content\":[]}"))
+    t.take(said("item/started", "\"item\":{\"type\":\"agentMessage\",\"id\":\"m-1\",\"text\":\"\"}"))
+    t.take(said("item/agentMessage/delta", "\"itemId\":\"m-1\",\"delta\":\"I will\""))
+    t.take(said("item/agentMessage/delta", "\"itemId\":\"m-1\",\"delta\":\" do it.\""))
+    assert entries(t).len() == 2 && entries(t)[1].text == "I will do it."
+    t.take(said("item/completed", "\"item\":{\"type\":\"agentMessage\",\"id\":\"m-1\",\"text\":\"I will do it.\"}"))
+    t.take(ran("item/started", "inProgress"))
+    t.take(asked(0, "item/commandExecution/requestApproval", "\"kind\":\"command\",\"itemId\":\"c-1\",\"startedAtMs\":5,\"reason\":\"May I write?\",$COMMAND,\"proposedExecpolicyAmendment\":[\"New-Item\"]"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Run New-Item a.txt" && a.text.contains("May I write?") && a.text.contains("powershell.exe\" -Command 'New-Item a.txt'")
+    assert a.text.contains("cwd: C:\\code") && !a.text.contains("th-1") && !a.text.contains("Amendment") && !a.text.contains("startedAt")
+    assert t.status() == .Blocked && t.answer(a.id, ["allow"])
+    assert t.sending() == ["{\"id\":0,\"result\":{\"decision\":\"accept\"}}"]
+    t.take(ran("item/completed", "completed", ",\"aggregatedOutput\":\"made\\r\\n\",\"exitCode\":0"))
+    t.take(over("completed"))
+    let e = entries(t)
+    assert e.len() == 3 && e[2].kind == .Tool && e[2].title == "Run New-Item a.txt" && e[2].step == .Done && e[2].text.contains("made")
+    assert t.status() == .Idle
+}
+
+test "no means no to codex too" {
+    let t = codex_at_work()
+    t.take(ran("item/started", "inProgress"))
+    t.take(asked(7, "item/commandExecution/requestApproval", "\"itemId\":\"c-1\",\"kind\":\"stdin\",$COMMAND"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("kind: stdin") && t.answer(a.id, ["decline"])
+    assert t.sending() == ["{\"id\":7,\"result\":{\"decision\":\"decline\"}}"]
+    t.take(ran("item/completed", "declined", ",\"aggregatedOutput\":null,\"exitCode\":null"))
+    assert entries(t)[1].step == .Declined
+    // What another client or codex itself has settled is no longer asked.
+    t.take(asked(8, "item/commandExecution/requestApproval", "\"itemId\":\"c-2\",$COMMAND"))
+    t.take(said("serverRequest/resolved", "\"requestId\":8"))
+    assert t.ask() is .None
+}
+
+test "codex files are shown as a patch" {
+    let t = codex_at_work()
+    let changes = "\"changes\":[{\"path\":\"C:\\\\code\\\\a.txt\",\"kind\":{\"type\":\"add\"},\"diff\":\"hello\\n\"},{\"path\":\"C:\\\\code\\\\b.txt\",\"kind\":{\"type\":\"update\",\"move_path\":null},\"diff\":\"@@ -1 +1 @@\\n-old\\n+new\\n\"}]"
+    t.take(said("item/started", "\"item\":{\"type\":\"fileChange\",\"id\":\"f-1\",$changes,\"status\":\"inProgress\"}"))
+    t.take(asked(1, "item/fileChange/requestApproval", "\"itemId\":\"f-1\",\"startedAtMs\":5,\"reason\":\"Outside the folder\",\"grantRoot\":null"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Edit 2 files" && a.text.starts_with("Outside the folder\n")
+    assert a.text.contains("add C:\\code\\a.txt\nhello\n") && a.text.contains("update C:\\code\\b.txt\n@@ -1 +1 @@\n-old\n+new")
+    assert t.answer(a.id, ["allow"])
+    t.take(said("item/completed", "\"item\":{\"type\":\"fileChange\",\"id\":\"f-1\",$changes,\"status\":\"failed\"}"))
+    assert entries(t)[1].title == "Edit 2 files" && entries(t)[1].step == .Failed && entries(t)[1].text.contains("+new")
+    // Without the files there is nothing to approve.
+    t.take(asked(2, "item/fileChange/requestApproval", "\"itemId\":\"f-9\",\"startedAtMs\":5"))
+    let .Some(b) = t.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.choices[0].id == "decline"
+}
+
+test "codex asks for permissions" {
+    let t = codex_at_work()
+    let want = "{\"network\":{\"enabled\":true}}"
+    t.take(asked(4, "item/permissions/requestApproval", "\"itemId\":\"p-1\",\"cwd\":\"C:\\\\code\",\"reason\":\"To download\",\"permissions\":$want"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("To download") && a.text.contains(want)
+    assert t.answer(a.id, ["allow"]) && t.sending() == ["{\"id\":4,\"result\":{\"permissions\":$want,\"scope\":\"turn\"}}"]
+    t.take(asked(5, "item/permissions/requestApproval", "\"itemId\":\"p-1\",\"permissions\":$want"))
+    assert t.answer(open_ask(t), ["decline"]) && t.sending() == ["{\"id\":5,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}"]
+}
+
+test "codex questions" {
+    let t = codex_at_work()
+    let questions = "\"isBlocking\":true,\"itemId\":\"i\",\"questions\":[{\"id\":\"one\",\"header\":\"Colour\",\"question\":\"Which colour?\",\"isOther\":false,\"isSecret\":false,\"options\":[{\"label\":\"Red\",\"description\":\"Like a rose\"}]},{\"id\":\"two\",\"header\":\"Key\",\"question\":\"Which key?\",\"isOther\":false,\"isSecret\":true,\"options\":null}]"
+    t.take(asked(3, "item/tool/requestUserInput", questions))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Colour" && a.text == "Which colour?" && !a.free && !t.answer(a.id, ["Green"]) && t.answer(a.id, ["Red"])
+    let .Some(b) = t.ask() else { assert false; return }
+    assert b.free && t.answer(b.id, ["hunter2"])
+    assert t.sending() == ["{\"id\":3,\"result\":{\"answers\":{\"one\":{\"answers\":[\"Red\"]},\"two\":{\"answers\":[\"hunter2\"]}}}}"]
+    assert !t.text(100).contains("hunter2")
+    t.take(asked(4, "item/tool/requestUserInput", questions))
+    assert t.answer(open_ask(t), ["skip"]) && t.ask() is .None && t.sending() == ["{\"id\":4,\"result\":{\"answers\":{}}}"]
+}
+
+test "what cannot be shown is refused" {
+    let t = codex_at_work()
+    t.take(asked(5, "mcpServer/elicitation/request", "\"serverName\":\"files\",\"mode\":\"form\",\"message\":\"Your name?\",\"requestedSchema\":{}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "files asks for something" && a.text.contains("Your name?") && a.choices.len() == 1 && !t.answer(a.id, ["allow"])
+    assert t.answer(a.id, ["decline"]) && t.sending() == ["{\"id\":5,\"result\":{\"action\":\"decline\"}}"]
+    t.take(asked(6, "item/brand/new", "\"x\":1"))
+    assert t.ask() is .None && t.sending() == ["{\"id\":6,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}"]
+}
+
+test "codex stops and fails" {
+    let t = codex()
+    t.say("one")
+    let _ = t.sending()
+    t.interrupt()
+    assert t.sending().is_empty()
+    t.take("{\"id\":3,\"result\":{\"turn\":{\"id\":\"tu-1\",\"status\":\"inProgress\"}}}")
+    t.take(said("turn/started", "\"turn\":{\"id\":\"tu-1\",\"status\":\"inProgress\"}"))
+    assert t.sending() == ["{\"id\":\"stop\",\"method\":\"turn/interrupt\",\"params\":{\"threadId\":\"th-1\",\"turnId\":\"tu-1\"}}"]
+    t.take(over("interrupted"))
+    assert t.status() == .Idle && entries(t)[1].text == "Stopped."
+    t.say("two")
+    assert t.sending()[0].contains("\"id\":4,")
+    t.take(said("error", "\"turnId\":\"tu-2\",\"willRetry\":true,\"error\":{\"message\":\"Trying again\"}"))
+    assert entries(t).len() == 3
+    t.take(said("error", "\"turnId\":\"tu-2\",\"willRetry\":false,\"error\":{\"message\":\"No more credit\"}"))
+    t.take(over("failed", "{\"message\":\"No more credit\"}"))
+    assert t.status() == .Idle && entries(t).len() == 4 && entries(t)[3].text == "No more credit"
+    t.say("three")
+    t.take("{\"id\":5,\"error\":{\"code\":-32600,\"message\":\"Thread is busy\"}}")
+    assert t.status() == .Idle && entries(t)[5].text == "Thread is busy" && !t.finished()
+}
+
+test "a codex that cannot start a thread says why" {
+    let t = Talk.new(.Codex, "C:\\code")
+    t.say("hello")
+    t.take("{\"id\":1,\"result\":{}}")
+    t.take("{\"id\":2,\"error\":{\"code\":-32603,\"message\":\"Not signed in\"}}")
+    let e = entries(t)
+    assert t.finished() && t.status() == .Idle && e.len() == 2 && e[0].text == "Not signed in" && e[1].text == "Not sent: hello"
+}
+
+test "other codex threads stay out, and other tools are shown" {
+    let t = codex_at_work()
+    t.take(said("item/completed", "\"item\":{\"type\":\"agentMessage\",\"id\":\"m-7\",\"text\":\"from below\"}", "th-2"))
+    t.take(said("turn/completed", "\"turn\":{\"id\":\"tu-7\",\"status\":\"completed\",\"error\":null}", "th-2"))
+    assert t.status() == .Working && entries(t).len() == 1
+    t.take(said("item/started", "\"item\":{\"type\":\"mcpToolCall\",\"id\":\"x\",\"server\":\"files\",\"tool\":\"find\",\"arguments\":{\"name\":\"a\"},\"status\":\"inProgress\"}"))
+    t.take(said("item/completed", "\"item\":{\"type\":\"mcpToolCall\",\"id\":\"x\",\"server\":\"files\",\"tool\":\"find\",\"arguments\":{\"name\":\"a\"},\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"found\"}]},\"error\":null}"))
+    t.take(said("item/completed", "\"item\":{\"type\":\"webSearch\",\"id\":\"w\",\"query\":\"blood lists\"}"))
+    let e = entries(t)
+    assert e.len() == 3 && e[1].title == "files find" && e[1].text == "name: a\n\nfound" && e[1].step == .Done
+    assert e[2].title == "Search blood lists" && e[2].step == .Done
+}

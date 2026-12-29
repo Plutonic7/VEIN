@@ -1,0 +1,48 @@
+namespace hub
+
+const PING: str = "C:\\Windows\\System32\\ping.exe"
+const SORT: str = "C:\\Windows\\System32\\sort.exe"
+
+test "a program that does not read holds nobody up" {
+    provide { std.sys.Host, HubSys } {
+        let cmd = std.sys.command(PING)
+        cmd.args = ["-n", "30", "127.0.0.1"]
+        let (child, pipe) = spawn_fed(cmd)?
+        let from = std.perf.now_ns()
+        let total: u64 = 0
+        let big = std.bytes.Bytes.new()
+        big.push_bytes(std.bytes.of_str("x".repeat(1000000)))
+        for _ in 0..20 { total += pipe.write(big.view_of()) ?? 0 }
+        let took = (std.perf.now_ns() - from) / 1000000
+        std.sys.IoChild.abort(move child)
+        let after = pipe.write(big.view_of())
+        Feed.close(move pipe)
+        assert took < 200 && total < 1000000 && after is .None
+    }
+}
+
+/// Writes `bytes` as the program takes them, and returns how much it took.
+priv fn write_until(mut pipe: Feed, bytes: [u8], until: u64) -> u64 needs { HubSys, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < bytes.len && std.perf.now_ns() < until {
+        let n = pipe.write(bytes[sent..bytes.len]) ?? 0
+        sent += n
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    sent
+}
+
+test "all of a long text arrives, and closing the pipe ends it" {
+    provide { std.sys.Host, HubSys } {
+        let (child, pipe) = spawn_fed(std.sys.command(SORT))?
+        let text = std.bytes.Bytes.new()
+        for i in 0..20000 { text.push_bytes(std.bytes.of_str("line ${100000 + i}\r\n")) }
+        let until = std.perf.now_ns() + 10_000_000_000
+        let sent = write_until(mut pipe, text.view_of(), until)
+        Feed.close(move pipe)
+        let out = std.bytes.Bytes.new()
+        while std.perf.now_ns() < until && (child.read_stdout_within(mut out, 1_000_000_000) ?? 0) > 0 {}
+        std.sys.IoChild.abort(move child)
+        assert sent == text.len() && out.view_of() == text.view_of()
+    }
+}
