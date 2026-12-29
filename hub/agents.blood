@@ -1,0 +1,131 @@
+/// What is known about how agents belong together: the subagents that run inside a thread's program,
+/// and what agents have said to each other. All of it is only in memory.
+namespace hub
+
+/// How many messages are kept, and how much of each.
+const MAX_SAID: u64 = 500
+priv const MAX_SAID_TEXT: u64 = 4000
+/// More subagents than this in one thread are not shown.
+priv const MAX_SUBS: u64 = 500
+/// How much of what a subagent is for is kept.
+priv const MAX_TASK: u64 = 200
+priv const MAX_AGENT_ID: u64 = 64
+
+struct Sub {
+    info: proto.SubInfo,
+    /// What other agents call it, or empty.
+    name: str = "",
+    /// The file that has its conversation.
+    path: str = "",
+}
+
+struct Said { message: proto.Message, at_ns: u64 }
+
+/// Tells `conn` about subagents and messages from now on, and answers what there is now.
+fn Hub.watch_agents(mut h: Hub, conn: u64, now_ns: u64) -> proto.Agents {
+    if !h.agent_watchers.contains(conn) { h.agent_watchers.push(conn) }
+    proto.Agents {
+        subs: [s.info.clone() for s in h.subs]
+        messages: [proto.Message { ago_ms: ms_between(m.at_ns, now_ns), ..m.message.clone() } for m in h.said]
+    }
+}
+
+priv fn Hub.tell_agents<P: std.Json>(mut h: Hub, thread: str, method: str, params: P) {
+    if h.agent_watchers.is_empty() { return }
+    let line = note_line(method, params)
+    for conn in h.agent_watchers { h.waiting.push(Notice { conn, thread: thread.clone(), output: false, line: line.clone() }) }
+}
+
+/// Keeps a message from one agent to another, if both are known and it is not to itself.
+fn Hub.heard_between(mut h: Hub, from: str, to: str, text: str, now_ns: u64) {
+    if from != to && h.is_agent(from) && h.is_agent(to) { h.heard(from, to, text, now_ns) }
+}
+
+fn Hub.heard(mut h: Hub, from: str, to: str, text: str, now_ns: u64) {
+    h.said_n += 1
+    let m = proto.Message { n: h.said_n, from: from.clone(), to: to.clone(), text: start_of(text, MAX_SAID_TEXT) }
+    h.tell_agents(from, "agents.message", m)
+    h.said.push(Said { message: move m, at_ns: now_ns })
+    if h.said.len() > MAX_SAID { let _ = h.said.try_remove(0) }
+}
+
+priv fn start_of(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..std.text.floor_char_boundary(text, most)]}…" } }
+
+priv fn Hub.is_agent(h: Hub, id: str) -> bool { (h.info_of(id) is .Some(_)) || (h.sub(id) is .Some(_)) }
+
+fn Hub.sub(h: Hub, id: str) -> Option<u64> { h.subs.find_index { s => s.info.id == id } }
+
+/// Takes what the program of a thread tells about its subagents. The reports can come in any order,
+/// and more than once.
+fn Hub.report(mut h: Hub, p: proto.Report, now_ns: u64) fails { jsonrpc.RpcError } {
+    let .Some(info) = h.info_of(p.thread) else { fail no_thread(p.thread) }
+    match p.what {
+        .Said => {
+            let from = if p.by.is_empty() { p.thread.clone() } else { "${p.thread}/${p.by}" }
+            if h.called(p.thread, p.to) is .Some(to) { h.heard_between(from, to, p.text, now_ns) }
+        }
+        .Resting => for i in 0..h.subs.len() {
+            let s = h.subs[i].info
+            // Only the thread's own are sure to be in the list.
+            if s.parent == p.thread && !p.running.any({ r => "${p.thread}/$r" == s.id }) { h.end_sub(i) }
+        }
+        .Started | .Stopped | .Named => {
+            if !is_agent_id(p.agent) || (!p.by.is_empty() && !is_agent_id(p.by)) { fail jsonrpc.RpcError.invalid_params("the subagent has no usable id") }
+            let id = "${p.thread}/${p.agent}"
+            let at = h.sub(id) ?? h.subs.len()
+            let known = at < h.subs.len()
+            if !known {
+                if h.subs.count({ s => s.info.thread == p.thread }) >= MAX_SUBS { return }
+                h.subs.push(Sub { info: proto.SubInfo { id, thread: p.thread.clone(), parent: p.thread.clone(), kind: "", task: "", done: p.done } })
+            }
+            let was = h.subs[at].info.clone()
+            if !p.kind.is_empty() { h.subs[at].info.kind = start_of(p.kind, MAX_TASK) }
+            if !p.task.is_empty() { h.subs[at].info.task = start_of(p.task, MAX_TASK) }
+            if !p.name.is_empty() { h.subs[at].name = p.name.clone() }
+            if !p.path.is_empty() { h.subs[at].path = p.path.clone() }
+            if p.what == .Named && !p.by.is_empty() && p.by != p.agent { h.subs[at].info.parent = "${p.thread}/${p.by}" }
+            if p.what == .Started { h.subs[at].info.done = false }
+            if p.what == .Stopped || info.status == .Exited { h.subs[at].info.done = true }
+            if !known || h.subs[at].info != was { let now = h.subs[at].info.clone(); h.tell_agents(p.thread, "agents.sub", now) }
+        }
+    }
+}
+
+/// The agent that agents in `thread` call `name`.
+priv fn Hub.called(h: Hub, thread: str, name: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    for s in h.subs { if s.info.thread == thread && (s.info.id == "$thread/$name" || s.name == name) { return .Some(s.info.id.clone()) } }
+    if name == "main" { .Some(thread.clone()) } else { .None }
+}
+
+/// These ids become part of others, so not every text will do.
+priv fn is_agent_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_AGENT_ID { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn Hub.end_sub(mut h: Hub, at: u64) {
+    if h.subs[at].info.done { return }
+    h.subs[at].info.done = true
+    let now = h.subs[at].info.clone()
+    h.tell_agents(now.thread, "agents.sub", now)
+}
+
+/// Ends the subagents of threads whose program has ended.
+fn Hub.end_subs(mut h: Hub) {
+    for i in 0..h.subs.len() {
+        if h.subs[i].info.done { continue }
+        let over = match h.info_of(h.subs[i].info.thread) { .Some(t) => t.status == .Exited, .None => true }
+        if over { h.end_sub(i) }
+    }
+}
+
+/// Forgets what belonged to thread `id`, which has been removed.
+fn Hub.forget_agents(mut h: Hub, id: str) {
+    h.subs.retain { s => s.info.thread != id }
+    h.said.retain { m => !proto.is_part_of(m.message.from, id) && !proto.is_part_of(m.message.to, id) }
+}
