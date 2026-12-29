@@ -14,6 +14,10 @@ pub linear struct Thread {
     pub drawn: bool = false,
     pub enter_due_ns: Option<u64> = .None,
     pub queue: Vec<Input>,
+    /// What the program has printed since `take_fresh`.
+    priv fresh: std.bytes.Bytes,
+    /// Whether it has left a full-screen program since then, which brings back a screen no window has.
+    priv uncovered: bool = false,
     priv child: pty.Pty,
 }
 
@@ -35,7 +39,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { std.sys.IoErr
             agent, cwd: p.cwd.clone(), status: .Working, parent: p.parent.clone()
         }
         term: vt.Terminal.new(p.rows.to_u64(), p.cols.to_u64())
-        last_output_ns: now_ns, sent_ns: now_ns, started_ns: now_ns, queue: [], child: move child
+        last_output_ns: now_ns, sent_ns: now_ns, started_ns: now_ns, queue: [], fresh: std.bytes.Bytes.new(), child: move child
     }
 }
 
@@ -48,7 +52,10 @@ pub fn Thread.pump(mut t: Thread, now_ns: u64) -> u64 needs { pty.PtySys, std.os
     // A read error other than "nothing yet" means the pipe has gone; `try_wait` below settles it.
     let n = t.child.read_within(mut buf, std.time.millis(0)) ?? 0
     if n > 0 {
+        let was_full = t.term.is_alt_screen()
         t.term.feed(buf.view_of())
+        t.fresh.push_bytes(buf.view_of())
+        t.uncovered = t.uncovered || (was_full && !t.term.is_alt_screen())
         t.last_output_ns = now_ns
         let events: Vec<vt.Event> = []
         t.term.drain_events(mut events)
@@ -63,6 +70,22 @@ pub fn Thread.pump(mut t: Thread, now_ns: u64) -> u64 needs { pty.PtySys, std.os
         t.queue.clear()
     }
     0
+}
+
+/// Takes what has been printed since the last time, and whether windows need the whole screen.
+fn Thread.take_fresh(mut t: Thread) -> (std.bytes.Bytes, bool) {
+    let uncovered = t.uncovered
+    t.uncovered = false
+    (std.mem.replace(mut t.fresh, std.bytes.Bytes.new()), uncovered)
+}
+
+/// Changes the size of the screen, and returns whether it was different before.
+fn Thread.resize(mut t: Thread, rows: u16, cols: u16) -> bool needs { pty.PtySys } {
+    if t.term.rows() == rows.to_u64() && t.term.cols() == cols.to_u64() { return false }
+    t.term.resize(rows.to_u64(), cols.to_u64())
+    // Failing means the program has ended, and then only its last screen changes shape.
+    t.child.resize(pty.WinSize.new(rows, cols)) ?? ()
+    true
 }
 
 pub fn Thread.write(mut t: Thread, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {

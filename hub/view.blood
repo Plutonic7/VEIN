@@ -1,0 +1,70 @@
+/// The windows that show a thread live. Each gets the whole screen first and the program's output
+/// from then on, and the whole screen again whenever output alone would leave it wrong.
+namespace hub
+
+/// Output goes out in messages of at most this many bytes.
+priv const MAX_CHUNK: u64 = 65536
+/// How long a screen waits for the end of an escape sequence that may never come.
+priv const WHOLE_WAIT_NS: u64 = 500_000_000
+
+struct Viewer {
+    conn: u64,
+    thread: str,
+    /// Since when the window needs the whole screen.
+    stale_ns: Option<u64>,
+    /// The connection has too much unread, so nothing more is sent for now.
+    held: bool = false,
+}
+
+/// Shows thread `at` in a window of `conn`, at that window's size.
+fn Hub.attach(mut h: Hub, conn: u64, at: u64, rows: u16, cols: u16, now_ns: u64) needs { pty.PtySys } {
+    let id = h.threads[at].info.id.clone()
+    h.detach(conn, id)
+    h.resize(conn, at, rows, cols, now_ns)
+    h.viewers.push(Viewer { conn, thread: id, stale_ns: .Some(now_ns) })
+}
+
+fn Hub.detach(mut h: Hub, conn: u64, id: str) { h.viewers.retain { v => v.conn != conn || v.thread != id } }
+
+/// Gives thread `at` a new size. The other windows that show it need the screen again.
+fn Hub.resize(mut h: Hub, conn: u64, at: u64, rows: u16, cols: u16, now_ns: u64) needs { pty.PtySys } {
+    if !h.threads[at].resize(rows, cols) { return }
+    let id = h.threads[at].info.id.clone()
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].thread == id && h.viewers[i].conn != conn { h.viewers[i].stale_ns = .Some(now_ns) }
+    }
+}
+
+/// Stops sending screens and output to `conn`, which has too much unread, or starts again with
+/// the screens as they are by then.
+fn Hub.hold(mut h: Hub, conn: u64, held: bool, now_ns: u64) {
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].conn == conn { h.viewers[i].held = held; h.viewers[i].stale_ns = .Some(now_ns) }
+    }
+}
+
+/// Passes on what thread `at` has printed since the last time.
+fn Hub.relay(mut h: Hub, at: u64, now_ns: u64) {
+    let (fresh, redraw) = h.threads[at].take_fresh()
+    let id = h.threads[at].info.id.clone()
+    let screen: Option<str> = .None
+    for i in 0..h.viewers.len() {
+        if h.viewers[i].thread != id || h.viewers[i].held { continue }
+        if redraw && h.viewers[i].stale_ns is .None { h.viewers[i].stale_ns = .Some(now_ns) }
+        let conn = h.viewers[i].conn
+        if h.viewers[i].stale_ns is .Some(since) {
+            if !is_whole(h.threads[at].term) && now_ns < since + WHOLE_WAIT_NS { continue }
+            if screen is .None { screen = .Some(note_line("thread.screen", screen_of(id, h.threads[at].term))) }
+            h.waiting.push(Notice { conn, thread: id.clone(), output: true, line: (screen ?? "").clone() })
+            h.viewers[i].stale_ns = .None
+        } else {
+            let from: u64 = 0
+            while from < fresh.len() {
+                let to = std.num.min(from + MAX_CHUNK, fresh.len())
+                let data = std.enc.base64_str(fresh.view_of()[from..to], .Standard)
+                h.waiting.push(Notice { conn, thread: id.clone(), output: true, line: note_line("thread.output", proto.BytesParams { id: id.clone(), data }) })
+                from = to
+            }
+        }
+    }
+}
