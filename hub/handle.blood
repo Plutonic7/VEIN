@@ -1,8 +1,6 @@
 /// Answers one request line. Every method is listed in `Hub.answer`.
 namespace hub
 
-/// Some agents take an Enter that arrives together with a paste as part of the paste.
-priv const ENTER_DELAY_NS: u64 = 150_000_000
 priv const MAX_SIDE: u16 = 1000
 /// About 30 years. Longer timeouts are cut to this so that the deadline fits its type.
 priv const MAX_TIMEOUT_MS: u64 = 1_000_000_000_000
@@ -60,9 +58,13 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fail
         "thread.send" => {
             let p = r.decode_params<proto.SendParams>()?
             let at = h.running(p.id)?
+            // The question may have come up a moment ago, and Enter would answer it.
+            let _ = h.threads[at].pump(now_ns)
+            if h.threads[at].is_asking() {
+                fail jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread ${p.id} is asking something; see vein read ${p.id}, then answer with vein keys")
+            }
             let bytes = h.threads[at].term.encode_paste(p.text)
-            type_into(mut h.threads[at], bytes.view_of(), now_ns)?
-            h.threads[at].enter_due_ns = .Some(now_ns + ENTER_DELAY_NS)
+            try { h.threads[at].type_in(Input { bytes, message: true }, now_ns)? } catch { std.sys.IoError { .. } => fail exited(p.id) }
             .Now(done)
         }
         "thread.keys" => {
@@ -73,7 +75,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fail
                 let .Some(key) = parse_key(name) else { fail jsonrpc.RpcError.invalid_params("there is no key called $name") }
                 bytes.push_bytes(h.threads[at].term.encode_key(key, .None).view_of())
             }
-            type_into(mut h.threads[at], bytes.view_of(), now_ns)?
+            try { h.threads[at].type_in(Input { bytes, message: false }, now_ns)? } catch { std.sys.IoError { .. } => fail exited(p.id) }
             .Now(done)
         }
         "thread.wait" => {
@@ -113,21 +115,21 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs } fails { jsonrpc.RpcEr
     if p.rows == 0 || p.cols == 0 || p.rows > MAX_SIDE || p.cols > MAX_SIDE {
         fail jsonrpc.RpcError.invalid_params("rows and cols must be from 1 to $MAX_SIDE")
     }
-    let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home)? } catch {
-        e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, "could not start ${p.program}: $e")
-    }
+    let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
     let info = t.info.clone()
     h.next_id += 1
     h.threads.push_linear(move t)
     info
 }
 
-/// Types into a thread. Its status is `Working` until its screen says otherwise, so that a wait
-/// that follows at once does not see the status from before the input.
-priv fn type_into(mut t: Thread, bytes: [u8], now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
-    try { t.write(bytes)? } catch { std.sys.IoError { .. } => fail exited(t.info.id) }
-    t.sent_ns = now_ns
-    t.info.status = .Working
+/// Says why a program did not start, and what to change.
+priv fn why_not(p: proto.RunParams, e: std.sys.IoError) -> str {
+    if e.kind == .NotDir { return "there is no folder ${p.cwd}" }
+    if e.kind == .NotFound { return "there is no program called ${p.program}" }
+    if e.kind == .Invalid && unsafe_in(p.args) is .Some(c) {
+        return "${p.program} is a batch file, and Windows cannot safely pass one an argument that contains $c; leave it out, or give the text with vein send afterwards"
+    }
+    "could not start ${p.program}: $e"
 }
 
 priv fn exited(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id has exited") }

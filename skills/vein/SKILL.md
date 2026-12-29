@@ -22,6 +22,8 @@ vein read $id --lines 80
 - `blocked` means it is asking something, often whether you trust the folder or approve a command.
   Read the screen first, then answer with keys: `vein keys $id down enter`. Approve only what the
   person you work for would approve. If you are unsure, ask them.
+- `send` fails while the thread is blocked. If `wait` says `blocked` right after a `send`, the message
+  may not have arrived: answer the question, then look at the screen before you send it again.
 - Exit code 124 means the time ran out and the agent is still working. Read its screen, then wait
   again.
 - `idle` says that the agent stopped, not that it succeeded. Read its answer.
@@ -36,6 +38,9 @@ vein read $id
 
 A program that Vein does not know counts as idle after two quiet seconds. For one that ends, use
 `vein wait $id --for exited`.
+
+Variables set in your shell do not reach the thread. Prefer `send` to long arguments: agents installed
+as `.cmd` files refuse some characters.
 
 ## Clean up
 
