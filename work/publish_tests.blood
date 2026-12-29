@@ -138,3 +138,57 @@ test "what gh is told and what it answers" {
     assert link_in("a pull request for branch \"x\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7") == .Some("https://github.com/o/r/pull/7")
     assert link_in("see https://docs.github.com/help") == .None
 }
+
+test "what is staged while a hook runs is not committed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        std.sys.Fs.make_dir_all("$repo\\.git\\hooks")?
+        // An agent has an index of its own in mind, which is the repository's.
+        put("$repo\\.git\\hooks\\pre-commit", "#!/bin/sh\necho unseen > unseen.txt\nenv -u GIT_INDEX_FILE git add unseen.txt\necho made > made.txt\ngit add made.txt\n")?
+        put("$repo\\a.txt", "seen\n")?
+        assert try_commit(repo, snapshot(repo)?) == "committed"
+        assert git(repo, ["show", "--format=", "--name-only", "HEAD"])? == "a.txt\nmade.txt"
+        assert git(repo, ["status", "--porcelain"])? == "?? unseen.txt"
+        assert !"${std.sys.Fs.list("$repo\\.git")?}".contains("vein")
+    }
+}
+
+test "a push goes where git is set to push" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let upstream = with_origin(repo)?
+        for name in ["fork", "other"] {
+            let bare = "$repo-$name.git"
+            std.sys.Fs.make_dir_all(bare)?
+            let _ = git(bare, ["init", "-q", "--bare", "-b", "main"])?
+            let _ = git(repo, ["remote", "add", name.clone(), bare])?
+        }
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let _ = git(repo, ["config", "remote.pushDefault", "fork"])?
+        let _ = push(t.path)?
+        assert git(upstream, ["branch"])? == "" && git("$repo-fork.git", ["branch"])?.contains("vein/x")
+        let u = new_tree(repo, "y", "", tmp.path())?
+        let _ = git(repo, ["config", "branch.vein/y.pushRemote", "other"])?
+        let _ = push(u.path)?
+        assert !git("$repo-fork.git", ["branch"])?.contains("vein/y") && git("$repo-other.git", ["branch"])?.contains("vein/y")
+    }
+}
+
+test "nothing is pushed for a pull request that gh cannot open" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let bare = with_origin(repo)?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\c.txt", "1\n")?
+        save(t.path, "one")?
+        // The remote is a folder, so gh fails whether or not it is installed and signed in.
+        assert (try open_pr(t.path, PrParams { title: "x", body: "", into: "main", draft: false })) is .Err(_)
+        assert git(bare, ["branch"])? == ""
+    }
+}

@@ -12,40 +12,24 @@ pub struct PrParams { pub title: str, pub body: str, pub into: str, pub draft: b
 /// with `Changed`, unless `seen` is empty, if the files are no longer as in the snapshot `seen`.
 pub fn commit(cwd: str, message: str, seen: str) -> str needs { Tools } fails { Problem, Changed } {
     let top = top_of(cwd)?
-    let now = snapshot(top)?
-    if !seen.is_empty() && now != seen { fail Changed {} }
+    let index = beside(index_of(top)?)
+    let text = "$index.txt"
+    defer {
+        std.sys.Fs.remove(index) ?? ()
+        std.sys.Fs.remove(text) ?? ()
+    }
+    // From here on nothing that happens to the files or to what is staged gets into the commit.
+    if staged_in(top, index)? != seen && !seen.is_empty() { fail Changed {} }
     let conflicts = with_conflicts(top)?
     if !conflicts.is_empty() { fail Problem { message: "these files still have merge conflicts: $conflicts" } }
     let merging = (try git(top, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])) is .Ok(_)
     if unsaved_files(top)? == 0 && !merging { fail Problem { message: "there is nothing to commit" } }
-    let index = index_of(top)?
-    let old = beside(index)
-    let text = "$old.txt"
-    defer {
-        std.sys.Fs.remove(old) ?? ()
-        std.sys.Fs.remove(text) ?? ()
-    }
-    let had = std.sys.Fs.exists(index) ?? false
-    if had { copy(index, old)? }
     // In a file, a message can be long and hold anything.
     let _ = try { std.sys.write_text(text, message)? } catch { e => fail Problem { message: "could not write $text: $e" } }
-    let done = try staged_commit(top, now, text)
-    match done {
-        .Ok(true) => git(top, ["rev-parse", "--short", "HEAD"])?
-        other => {
-            // What was staged before is staged again.
-            if had { copy(old, index)? } else { std.sys.Fs.remove(index) ?? () }
-            match other { .Err(p) => fail Problem { message: p.message.clone() }, .Ok(_) => fail Changed {} }
-        }
-    }
-}
-
-/// Stages everything and commits it. False if a file changed after `snapshot` was taken.
-priv fn staged_commit(top: str, snapshot: str, message_file: str) -> bool needs { Tools } fails { Problem } {
-    let _ = git(top, ["add", "-A"])?
-    if git(top, ["write-tree"])? != snapshot { return false }
-    let _ = git(top, ["commit", "-q", "-F", message_file.clone()])?
-    true
+    let _ = git_raw(top, ["commit", "-q", "-F", text.clone()], index)?
+    // The repository's own index follows. If a program is using it, the next commit sees to that.
+    let _ = git(top, ["reset", "-q"]) ?? ""
+    git(top, ["rev-parse", "--short", "HEAD"])?
 }
 
 /// The files with a conflict in which git's marks still are.
@@ -80,9 +64,12 @@ priv fn branch_of(top: str) -> str needs { Tools } fails { Problem } {
 }
 
 priv fn remote_for(top: str, branch: str) -> str needs { Tools } fails { Problem } {
-    let own = git(top, ["config", "branch.$branch.remote"]) ?? ""
-    // A branch can follow another one in the same repository, which git calls ".".
-    if !own.is_empty() && own != "." { return own }
+    // The same order as git's own.
+    for name in ["branch.$branch.pushRemote", "remote.pushDefault", "branch.$branch.remote"] {
+        let set = git(top, ["config", name.clone()]) ?? ""
+        // A branch can follow another one in the same repository, which git calls ".".
+        if !set.is_empty() && set != "." { return set }
+    }
     let all = git(top, ["remote"])?.split("\n")
     if all.any({ r => r == "origin" }) { return "origin" }
     if all.len() > 1 { fail Problem { message: "this repository has several remotes; push once with git push -u to choose one" } }
@@ -95,15 +82,17 @@ priv fn remote_for(top: str, branch: str) -> str needs { Tools } fails { Problem
 pub fn open_pr(cwd: str, p: PrParams) -> str needs { Tools } fails { Problem } {
     let top = top_of(cwd)?
     let branch = branch_of(top)?
-    // This is found out before anything is pushed, and so is whether gh works at all.
-    let into = if !p.into.is_empty() { p.into.clone() } else {
-        gh(top, ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"])?.trim().clone()
+    let into = p.into.clone()
+    if branch != into {
+        // Asked in any case, so that nothing is pushed if gh does not work here.
+        let usual = gh(top, ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"])?.trim().clone()
+        if into.is_empty() { into = usual }
     }
     if branch == into { fail Problem { message: "$into is the branch this would be merged into; start the thread in a worktree" } }
     let _ = push(top)?
     let got = try gh(top, pr_args(p))
     let said = match got { .Ok(out) => out.clone(), .Err(e) => e.message.clone() }
-    if got is .Err(_) && !said.contains("already exists") { fail Problem { message: said } }
+    if got is .Err(_) && !said.contains("already exists") { fail Problem { message: "$branch is pushed, but there is no pull request: $said" } }
     let .Some(link) = link_in(said) else { fail Problem { message: "gh gave no link: ${said.trim()}" } }
     link
 }
