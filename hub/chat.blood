@@ -35,7 +35,9 @@ fn Chat.spawn(id: str, p: proto.RunParams, home: str) -> Chat needs { std.sys.Pr
     let name = proto.agent_name(p.program)
     let .Some(agent) = chat.agent_of(name) else { fail std.sys.io(.Invalid, p.program) }
     if !(std.sys.Fs.exists(p.cwd) ?? false) { fail std.sys.io(.NotDir, p.cwd) }
-    let args = p.args.clone()
+    let args = hook_args(p.program, p.args.view_of(), home)
+    let subagents = !args.is_empty()
+    for a in p.args { args.push(a.clone()) }
     for a in agent.args() { args.push(a.clone()) }
     let launch = resolve(p.program, args)?
     let vars: Vec<str> = []
@@ -51,7 +53,7 @@ fn Chat.spawn(id: str, p: proto.RunParams, home: str) -> Chat needs { std.sys.Pr
     Chat {
         info: proto.ThreadInfo {
             id: id.clone(), name: if p.name.is_empty() { name.clone() } else { p.name.clone() }
-            agent: name, cwd: p.cwd.clone(), status: .Working, parent: p.parent.clone(), tree: p.tree.clone(), chat: true
+            agent: name, cwd: p.cwd.clone(), status: .Working, parent: p.parent.clone(), tree: p.tree.clone(), chat: true, subagents
         }
         talk: chat.Talk.new(agent, p.cwd), running: move running
         out: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), err: std.bytes.Bytes.new()
@@ -163,13 +165,18 @@ struct Follower {
     held: bool = false,
 }
 
+fn Hub.follow(mut h: Hub, conn: u64, id: str) {
+    h.followers.retain { f => f.conn != conn || f.thread != id }
+    h.followers.push(Follower { conn, thread: id.clone(), seen: chat.Seen.new() })
+}
+
 /// Tells the followers what is new, each at most one piece at a time.
 fn Hub.tell_followers(mut h: Hub, now_ns: u64) {
     for i in 0..h.followers.len() {
         if h.followers[i].held || now_ns < h.followers[i].next_ns { continue }
         let id = h.followers[i].thread.clone()
-        let .Some(at) = h.find_chat(id) else { continue }
-        let .Some(news) = h.chats[at].talk.news(id, mut h.followers[i].seen) else { continue }
+        let got: Option<proto.ChatNews> = if h.find_chat(id) is .Some(at) { h.chats[at].talk.news(id, mut h.followers[i].seen) } else if h.sub(id) is .Some(at) && h.subs[at].file is .Some(f) { f.talk.news(id, mut h.followers[i].seen) } else { .None }
+        let .Some(news) = got else { continue }
         if news.whole { h.followers[i].next_ns = now_ns + REFRESH_NS }
         h.waiting.push(Notice { conn: h.followers[i].conn, thread: id, output: true, line: note_line("chat.news", news) })
     }
@@ -181,10 +188,7 @@ fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u
     let done = line_of(jsonrpc.Response.ok_null(r.id.clone()))
     let over = h.chats[at].info.status == .Exited
     match r.method {
-        "chat.follow" => {
-            h.followers.retain { f => f.conn != conn || f.thread != id }
-            h.followers.push(Follower { conn, thread: id, seen: chat.Seen.new() })
-        }
+        "chat.follow" => h.follow(conn, id)
         "chat.answer" => {
             let p = r.decode_params<proto.AnswerParams>()?
             if over { fail exited(id) }

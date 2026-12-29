@@ -10,6 +10,11 @@ priv const MAX_SUBS: u64 = 500
 /// How much of what a subagent is for is kept.
 priv const MAX_TASK: u64 = 200
 priv const MAX_AGENT_ID: u64 = 64
+/// How often the files of subagents are looked at, and how much of one is read at once.
+priv const LOOK_NS: u64 = 250_000_000
+priv const MAX_LOOK: u64 = 1048576
+/// A longer line is left out.
+priv const MAX_KEPT_LINE: u64 = 67108864
 
 struct Sub {
     info: proto.SubInfo,
@@ -17,7 +22,13 @@ struct Sub {
     name: str = "",
     /// The file that has its conversation.
     path: str = "",
+    /// What has been read of that file, while someone follows it.
+    file: Option<Tail> = .None,
 }
+
+/// A conversation in a file that still grows. `at` is how much of the file has been read, and `part` the
+/// start of a line whose end has not come yet.
+struct Tail { talk: chat.Talk, at: u64 = 0, part: std.bytes.Bytes }
 
 struct Said { message: proto.Message, at_ns: u64 }
 
@@ -74,6 +85,8 @@ fn Hub.report(mut h: Hub, p: proto.Report, now_ns: u64) fails { jsonrpc.RpcError
             let id = "${p.thread}/${p.agent}"
             let at = h.sub(id) ?? h.subs.len()
             let known = at < h.subs.len()
+            // Claude Code has helpers of its own, of which it only tells the end, without a kind.
+            if !known && p.what == .Stopped && p.kind.is_empty() { return }
             if !known {
                 if h.subs.count({ s => s.info.thread == p.thread }) >= MAX_SUBS { return }
                 h.subs.push(Sub { info: proto.SubInfo { id, thread: p.thread.clone(), parent: p.thread.clone(), kind: "", task: "", done: p.done } })
@@ -127,5 +140,50 @@ fn Hub.end_subs(mut h: Hub) {
 /// Forgets what belonged to thread `id`, which has been removed.
 fn Hub.forget_agents(mut h: Hub, id: str) {
     h.subs.retain { s => s.info.thread != id }
+    h.followers.retain { f => !proto.is_part_of(f.thread, id) }
     h.said.retain { m => !proto.is_part_of(m.message.from, id) && !proto.is_part_of(m.message.to, id) }
+}
+
+/// Reads on in the conversations that someone follows, and lets go of the others. Returns the bytes read.
+fn Hub.read_subs(mut h: Hub, now_ns: u64) -> u64 needs { std.sys.Fs } {
+    if now_ns < h.looked_ns + LOOK_NS { return 0 }
+    h.looked_ns = now_ns
+    let total: u64 = 0
+    for i in 0..h.subs.len() {
+        let id = h.subs[i].info.id.clone()
+        if !h.followers.any({ f => f.thread == id }) { h.subs[i].file = .None; continue }
+        let file = std.mem.replace(mut h.subs[i].file, .None) ?? Tail { talk: chat.Talk.new(.Claude, ""), part: std.bytes.Bytes.new() }
+        let got = file.read_on(h.subs[i].path)
+        // The rest should not have to wait.
+        if got == MAX_LOOK { h.looked_ns = 0 }
+        // What it was doing when it ended came to nothing.
+        if got == 0 && h.subs[i].info.done { file.talk.ended("") }
+        total += got
+        h.subs[i].file = .Some(move file)
+    }
+    total
+}
+
+priv fn Tail.read_on(mut f: Tail, path: str) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0 }
+    // The file may not be there yet.
+    let buf = std.bytes.Bytes.new()
+    let got = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.read_at(fd, f.at, MAX_LOOK, mut buf)?
+    } catch { std.sys.IoError { .. } => 0 }
+    f.at += got
+    let bytes = buf.view_of()
+    let from: u64 = 0
+    for at in 0..bytes.len {
+        if bytes[at] != 10 { continue }
+        f.part.push_bytes(bytes[from..at])
+        from = at + 1
+        f.talk.replay(std.text.from_utf8_lossy(f.part.view_of()).trim())
+        f.part.clear()
+    }
+    f.part.push_bytes(bytes[from..bytes.len])
+    if f.part.len() > MAX_KEPT_LINE { f.part.clear() }
+    got
 }

@@ -9,6 +9,9 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
 priv fn seen(mut h: Hub, now_ns: u64) -> str
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "agents.watch", "{}", now_ns) }
 
+/// A line of a subagent's file.
+priv fn said(text: str) -> str { "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}\n" }
+
 priv fn count_of(text: str, needle: str) -> u64 { text.split(needle).len() - 1 }
 
 test "a message between threads is kept and told" {
@@ -121,6 +124,17 @@ test "subagents are found by their id and by their name" {
     }
 }
 
+test "the end of something that never started is not shown" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        // Claude Code has helpers of its own, which have no kind.
+        assert tell(mut h, "Stopped", "\"agent\":\"a1\"").contains("null")
+        assert seen(mut h, 0).contains("\"subs\":[]")
+    }
+}
+
 test "a report has to make sense" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let h = Hub.new("s", "0.5.0")
@@ -143,11 +157,38 @@ test "subagents end with their thread and go with it" {
         let _ = tell(mut h, "Said", "\"to\":\"a1\",\"text\":\"one\"")
         let _ = ask(mut h, "thread.kill", "{\"id\":\"t1\"}", 0)
         let got = notices_until(mut h, "\"done\":true", 10000)
-        assert got[got.len() - 1].line.contains("t1/a1")
+        assert got[got.len() - 1].line.contains("\"id\":\"t1/a1\"") && got[got.len() - 1].line.contains("\"done\":true")
         // An end that is told late does not bring it back.
         let _ = tell(mut h, "Started", "\"agent\":\"a1\"")
         assert seen(mut h, 0).contains("\"done\":true")
         assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", 0).contains("null")
         assert seen(mut h, 0).contains("\"subs\":[],\"messages\":[]")
+    }
+}
+
+test "a subagent's conversation is read while someone follows it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein sub")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}\\agent-a1.jsonl"
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0).contains("there is no thread t1/a1")
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\",\"path\":${std.json.encode(file)}")
+        // The file can come later than the subagent.
+        assert ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0).contains("null")
+        assert notices_until(mut h, "chat.news", 2000).any({ n => n.line.contains("\"id\":\"t1/a1\"") })
+        std.sys.write_text(file, "${said("uno")}{\"type\":\"assis")?
+        assert notices_until(mut h, "uno", 2000).any({ n => n.line.contains("uno") })
+        std.sys.write_text(file, "${said("uno")}${said("due")}")?
+        assert notices_until(mut h, "due", 2000).any({ n => n.line.contains("due") && !n.line.contains("uno") })
+        let _ = ask(mut h, "thread.detach", "{\"id\":\"t1/a1\"}", 0)
+        std.sys.write_text(file, "${said("uno")}${said("due")}${said("tre")}")?
+        assert notices_until(mut h, "tre", 400).is_empty()
+        assert h.subs[0].file is .None
+        // Someone who comes later gets all of it.
+        let _ = ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0)
+        assert notices_until(mut h, "tre", 2000).any({ n => n.line.contains("uno") })
     }
 }

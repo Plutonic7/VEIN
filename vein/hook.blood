@@ -1,0 +1,98 @@
+/// `vein hook`: passes on what Claude Code says about its subagents. Claude Code runs it, so it says
+/// nothing and never fails.
+namespace vein
+
+/// The longest event that is read. It can hold all that a subagent wrote.
+priv const MAX_EVENT: u64 = 67108864
+/// How long the file that says what a subagent is for may take to appear.
+priv const META_NS: u64 = 1_000_000_000
+/// How long the server may take to answer.
+priv const ANSWER_NS: u64 = 2_000_000_000
+
+/// Passes on the event on stdin to the server that thread `thread` belongs to.
+fn pass_on(thread: str, home: str) needs { Needs } {
+    if thread.is_empty() || std.sys.Stdio.is_tty(0) { return }
+    let raw = try std.sys.Stdio.read_all_bytes(MAX_EVENT)
+    let .Ok(bytes) = raw else { return }
+    let .Some(p) = report_of(thread, std.text.from_utf8_lossy(bytes.view_of())) else { return }
+    if p.what == .Started {
+        let until = std.perf.now_ns() + META_NS
+        while p.task.is_empty() && std.perf.now_ns() < until {
+            p.task = task_beside(p.path)
+            if p.task.is_empty() { std.sys.Clock.sleep(std.time.millis(50)) }
+        }
+    }
+    // Without a server nobody wants to know.
+    if (try tell_server(home, p)) is .Err(_) { return }
+}
+
+/// Does not wait for ever, as `Client.tell` would.
+priv fn tell_server(home: str, p: proto.Report) needs { Needs } fails { proto.ClientError } {
+    let s = proto.Session.start(proto.Client.connect(home)?)?
+    defer proto.Session.close(move s)
+    let _ = s.post("agents.report", p)?
+    let until = std.perf.now_ns() + ANSWER_NS
+    while s.poll()?.is_empty() && std.perf.now_ns() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// What the event tells about the subagents of `thread`, or `.None` if that is nothing.
+fn report_of(thread: str, event: str) -> Option<proto.Report> {
+    let got: std.Result<Option<proto.Report>, std.json.Bad> = try read_event(thread, std.json.Cursor.new(std.bytes.of_str(event)))
+    match got { .Ok(p) => p.clone(), .Err(_) => .None }
+}
+
+priv fn read_event(thread: str, c: std.json.Cursor) -> Option<proto.Report> fails { std.json.Bad } {
+    let agent = c.str_or("agent_id", "") ?? ""
+    let p = proto.Report { thread: thread.clone(), what: .Started, running: [] }
+    match c.str_or("hook_event_name", "")? {
+        "SubagentStart" | "SubagentStop" => {
+            if agent.is_empty() { return .None }
+            if c.str_or("hook_event_name", "")? == "SubagentStop" { p.what = .Stopped }
+            p.agent = agent
+            p.kind = c.str_or("agent_type", "")?
+            p.path = c.str_or("agent_transcript_path", "")?
+            let main = c.str_or("transcript_path", "")?
+            if p.path.is_empty() && main.ends_with(".jsonl") { p.path = "${main[0..main.len() - 6]}\\subagents\\agent-${p.agent}.jsonl" }
+        }
+        "Stop" => {
+            p.what = .Resting
+            let .Some(list) = c.opt_field("background_tasks")? else { return .None }
+            let rest = list
+            while rest.next_elem()? is .Some(t) { if t.str_or("type", "")? == "subagent" { p.running.push(t.str_or("id", "")?) } }
+        }
+        "PostToolUse" => {
+            let input = c.field("tool_input")?
+            let answer = c.field("tool_response")?
+            p.by = agent
+            match c.str_or("tool_name", "")? {
+                "Agent" => {
+                    p.what = .Named
+                    p.agent = answer.field("agentId")?.as_str()?
+                    p.name = input.str_or("name", "")?
+                    p.task = input.str_or("description", "")?
+                    p.kind = input.str_or("subagent_type", "")?
+                    p.done = answer.str_or("status", "")? != "async_launched"
+                }
+                "SendMessage" => {
+                    if !answer.bool_or("success", true)? { return .None }
+                    p.what = .Said
+                    p.to = answer.str_or("resumedAgentId", "") ?? ""
+                    if p.to.is_empty() { p.to = input.str_or("to", "")? }
+                    // Some messages are not text, but every one has a summary.
+                    p.text = input.str_or("message", "") ?? ""
+                    if p.text.is_empty() { p.text = input.str_or("summary", "")? }
+                }
+                _ => return .None
+            }
+        }
+        _ => return .None
+    }
+    .Some(move p)
+}
+
+/// What the subagent with the conversation at `path` is for, or empty while that is not known.
+fn task_beside(path: str) -> str needs { std.sys.Fs } {
+    if !path.ends_with(".jsonl") { return "" }
+    let text = std.sys.Fs.read_text("${path[0..path.len() - 6]}.meta.json") ?? ""
+    std.json.Cursor.new(std.bytes.of_str(text)).str_or("description", "") ?? ""
+}
