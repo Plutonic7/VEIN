@@ -1,0 +1,199 @@
+namespace app
+
+fn info(id: str, status: proto.Status) -> proto.ThreadInfo {
+    proto.ThreadInfo { id: id.clone(), name: "name-$id", agent: "claude", cwd: "C:\\code\\$id", status }
+}
+
+/// A window of 1240 by 700 points that knows threads `t1` to `t3`, all working, and shows none.
+fn three() -> App {
+    let a = App.new(1240.0, 700.0)
+    a.threads = [info("t1", .Working), info("t2", .Working), info("t3", .Working)]
+    a
+}
+
+/// The effects since the last call, one word each.
+fn done(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.effects {
+        out.push(match e {
+            .Attach { id, .. } => "attach $id"
+            .Detach { id } => "detach $id"
+            .Input { id, bytes } => "input $id ${bytes.to_str() ?? "?"}"
+            .Resize { id, .. } => "resize $id"
+            .Kill { id } => "kill $id"
+            .Remove { id } => "remove $id"
+        })
+    }
+    a.effects.clear()
+    out
+}
+
+fn note(method: str, params: str) -> jsonrpc.Notification { jsonrpc.Notification { method: method.clone(), params: .Some(params.clone()) } }
+
+fn output(id: str, text: str) -> jsonrpc.Notification {
+    note("thread.output", "{\"id\":\"$id\",\"data\":\"${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\"}")
+}
+
+fn shows(a: App, at: u64, text: str) -> bool {
+    for i in 0..a.panes[at].term.term.rows() { if a.panes[at].term.term.row_text(i).contains(text) { return true } }
+    false
+}
+
+test "opening a thread attaches it once, at the size of its pane" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let .Attach { rows, cols, .. } = a.effects[0] else { assert false; return }
+    let grid = a.metrics.grid_for(1000.0, 664.0)
+    assert rows.to_u64() == grid.rows && cols.to_u64() == grid.cols && a.effects.len() == 1
+    let _ = done(mut a)
+    a.update(.Open { id: "t2" }, 0)
+    assert done(mut a) == ["detach t1", "attach t2"]
+    a.update(.Open { id: "t2" }, 0)
+    assert done(mut a).is_empty()
+}
+
+test "beside adds a column, and an open thread is only focused" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    assert a.panes.len() == 2 && a.focus == 1
+    let _ = done(mut a)
+    a.update(.OpenBeside { id: "t1" }, 0)
+    assert a.panes.len() == 2 && a.focus == 0 && done(mut a).is_empty()
+}
+
+test "a thread that would make the panes too narrow replaces the focused one" {
+    let a = three()
+    a.resized(900.0, 700.0, 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.update(.OpenBeside { id: "t3" }, 0)
+    assert a.panes.len() == 2 && done(mut a) == ["detach t2", "attach t3"]
+}
+
+test "a pane that shares its width tells the program" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.tick(1_000_000_000)
+    assert done(mut a) == ["resize t1"]
+    a.update(.ClosePane { at: 1 }, 1_000_000_000)
+    a.tick(2_000_000_000)
+    assert done(mut a) == ["detach t2", "resize t1"]
+}
+
+test "output reaches only its own pane and is never answered" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.receive(output("t2", "hi\x1b[c\x1b[6n"), 0)
+    assert shows(a, 1, "hi") && !shows(a, 0, "hi")
+    assert done(mut a).is_empty()
+}
+
+test "a new screen replaces everything shown before" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.receive(output("t1", "old text"), 0)
+    let data = std.enc.base64_str(b"\x1bcnew text", .Standard)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":30,\"cols\":100,\"data\":\"$data\"}"), 0)
+    assert shows(a, 0, "new text") && !shows(a, 0, "old")
+}
+
+test "thread changes and removals update the list, and a removed thread closes its pane" {
+    let a = three()
+    a.update(.Open { id: "t2" }, 0)
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Blocked))), 0)
+    a.receive(note("thread.changed", std.json.encode(info("t4", .Idle))), 0)
+    assert a.threads.len() == 4 && a.threads[1].status == .Blocked && a.threads[3].id == "t4"
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
+    assert a.threads.len() == 3 && a.panes.is_empty()
+}
+
+test "a child is listed under its parent" {
+    let a = three()
+    a.threads[2].parent = .Some("t1")
+    let r = a.rows()
+    assert r[0].id == "t1" && r[1].id == "t3" && r[1].depth == 1 && r[2].id == "t2" && r[2].depth == 0
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.rows().all { row => row.depth == 0 }
+}
+
+test "threads that name each other as parent are still listed" {
+    let a = three()
+    a.threads[0].parent = .Some("t2")
+    a.threads[1].parent = .Some("t1")
+    assert a.rows().len() == 3
+}
+
+test "each status has its own words" {
+    let a = three()
+    a.threads = [info("t1", .Working), info("t2", .Blocked), info("t3", .Idle), info("t4", .Exited), info("t5", .Exited)]
+    a.threads[3].exit_code = .Some(0)
+    a.threads[4].exit_code = .Some(1)
+    let words: Vec<str> = []
+    for r in a.rows() { words.push(r.word.clone()) }
+    assert words == ["Working", "Needs you", "Idle", "Ended", "Ended (1)"]
+    assert a.rows()[0].title == "name-t1" && a.rows()[0].detail == "t1 · claude"
+}
+
+test "stopping asks first" {
+    let a = three()
+    a.update(.AskStop { id: "t1" }, 0)
+    assert done(mut a).is_empty() && a.dialog == .Stop { id: "t1" }
+    a.update(.Stop, 0)
+    assert done(mut a) == ["kill t1"] && a.dialog == .None
+    a.update(.AskStop { id: "t1" }, 0)
+    a.update(.CloseDialog, 0)
+    a.update(.Stop, 0)
+    assert done(mut a).is_empty()
+}
+
+test "the first screen shows who needs you" {
+    let a = App.new(1240.0, 700.0)
+    a.set_threads([info("t1", .Idle), info("t2", .Blocked), info("t3", .Blocked)], 0)
+    assert done(mut a) == ["attach t2"] && a.link == .Live
+    let b = App.new(1240.0, 700.0)
+    b.set_threads([info("t1", .Idle), info("t2", .Working), info("t3", .Exited)], 0)
+    assert done(mut b) == ["attach t2"]
+    let c = App.new(1240.0, 700.0)
+    c.set_threads([], 0)
+    assert done(mut c).is_empty() && c.panes.is_empty()
+}
+
+test "closing the last column moves the focus to the one before it" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.update(.Focus { at: 0 }, 0)
+    assert a.focus == 0
+    a.update(.Focus { at: 1 }, 0)
+    a.update(.ClosePane { at: 1 }, 0)
+    assert a.focus == 0 && a.panes.len() == 1 && a.panes[0].id == "t1"
+}
+
+test "removing a thread asks the server, and messages that make no sense are ignored" {
+    let a = three()
+    a.update(.Remove { id: "t1" }, 0)
+    assert done(mut a) == ["remove t1"] && a.threads.len() == 3
+    a.receive(note("thread.changed", "{\"id\":4}"), 0)
+    a.receive(note("thread.output", "{\"id\":\"t1\",\"data\":\"***\"}"), 0)
+    a.receive(note("thread.unknown", "[]"), 0)
+    a.receive(jsonrpc.Notification { method: "thread.removed", params: .None }, 0)
+    assert a.threads.len() == 3
+}
+
+test "another window's size is shown and not fought over" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":10,\"cols\":50,\"data\":\"eA==\"}"), 0)
+    a.tick(1_000_000_000)
+    assert a.panes[0].term.term.rows() == 10 && a.panes[0].term.term.cols() == 50 && done(mut a).is_empty()
+    a.resized(1240.0, 600.0, 1_000_000_000)
+    a.tick(2_000_000_000)
+    assert done(mut a) == ["resize t1"]
+}
