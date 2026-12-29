@@ -24,6 +24,7 @@ Two pull requests, in that order.
 
 - Closing, splitting or moving a pane ends an agent or loses a message that was being written.
 - Vein changes Claude Code's settings files, or turns off hooks that a person has set.
+- What Vein adds to Claude Code costs tokens.
 - A slow or missing Vein server holds up Claude Code or one of its subagents, or sends it back to work.
 - The diagram shows an agent as running when nobody knows whether it is.
 
@@ -69,15 +70,24 @@ Two pull requests, in that order.
 - The start does not say what the subagent is for. That is in `agent-<id>.meta.json` beside its conversation (`description`), and may come a little later.
 - A subagent can be resumed, and then starts again under the same `agent_id`.
 
-**How Vein hears of it.** When Vein starts Claude Code in a terminal, it adds `--settings` with hooks for these two events that run `vein` itself. If the person gave `--settings` too, Vein adds nothing and the diagram says that subagents are not shown. The command reads the event, passes it to the server that `VEIN_THREAD` belongs to, prints nothing and always ends with 0 within two seconds, also when no server answers. In chats, Claude Code's own messages say the same without hooks.
+**How Vein hears of it.** When Vein starts Claude Code, in a terminal or as a chat, it adds `--settings` with a file of hooks that run `vein hook`. If the person gave `--settings` too, Vein adds nothing and the diagram says that subagents are not shown. The command reads the event, passes it to the server that `VEIN_THREAD` belongs to, prints nothing and ends with 0, also when no server answers. The hooks run in the background, so Claude Code never waits for them, and nothing they do reaches the model. These events are used:
 
-**The diagram** takes the place of the panes, like a review, with a button above the list and Ctrl+Shift+G. Boxes hold the name, the status and the program; lines lead from an agent to those it started. Agents with no parent stand side by side at the top. It scrolls when it does not fit.
+| Event | What it tells |
+| --- | --- |
+| `SubagentStart`, `SubagentStop` | Which subagent runs, and where its conversation is |
+| `PostToolUse` for `Agent` | Its name, and which agent started it |
+| `PostToolUse` for `SendMessage` | A message from one agent to another |
+| `Stop` | Which subagents still run at the end of a turn. Any other has ended, also one whose end was missed |
 
-**A click** on an agent with a thread opens it and goes back to the panes. A click on a subagent opens its conversation, read-only: messages and tool calls, following along while it runs.
+**The diagram** takes the place of the panes, like a review, with a button above the list and Ctrl+Shift+G. Boxes hold the name, the status and the program. Agents with no parent stand side by side at the top, and go on in the next row when there is no more room. What an agent started hangs below it in a column, a little further right, with a line to it. It scrolls when it does not fit.
+
+**Messages** (added 2026-12-29, after looking at how other tools show it). Between two agents of which one has sent the other something runs a second, curved line, with an arrow at each end that has received something and the number of messages in its middle. It is bright when a message has just been sent, and fades within a few seconds. A click on the number shows the messages of those two in a panel at the side. What counts as a message is a `vein send` from inside a thread, and Claude Code's `SendMessage`. What a person types is none. The server keeps the last 500 in memory, each up to 4,000 characters, and writes none to disk. A timeline could be made from the same messages later.
+
+**A click** on an agent with a thread opens it and goes back to the panes. A click on a subagent opens its conversation in a pane, read-only: messages and tool calls, following along while it runs. It comes from the file in which Claude Code keeps it, which is read only while a window shows it.
 
 **Ends.** A finished subagent turns grey and stays until its parent's thread is removed. When the program of a thread ends, its subagents have ended too. The server keeps this in memory.
 
-**Limits**, also in the README: threads that ran before the update show no subagents; the built-in subagent that reads web pages does not announce itself; an administrator can forbid hooks.
+**Limits**, also in the README: threads that ran before the update show no subagents; the built-in subagent that reads web pages does not announce itself; agents that talk through files or other programs have no message lines; an administrator can forbid hooks.
 
 ## Left to the builder
 
