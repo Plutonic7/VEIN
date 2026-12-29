@@ -1,0 +1,94 @@
+namespace app
+
+const S: u64 = 1_000_000_000
+
+fn job(status: proto.Status) -> proto.ThreadInfo { proto.ThreadInfo { name: "fix login", ..info("t1", status) } }
+
+/// Alerts that already know of the thread `fix login`, which is working.
+fn watching() -> Alerts {
+    let a = Alerts.new()
+    assert a.step([job(.Working)], [], 0).is_empty()
+    a
+}
+
+test "blocked alerts at once, one time" {
+    let a = watching()
+    assert a.step([job(.Blocked)], [], S) == [Alert { id: "t1", title: "fix login needs you", body: "C:\\code\\t1" }]
+    assert a.step([job(.Blocked)], [], 9 * S).is_empty()
+    assert a.step([job(.Working)], [], 10 * S).is_empty()
+    assert a.step([job(.Blocked)], [], 11 * S).len() == 1
+}
+
+test "nothing alerts for a thread in view" {
+    let a = watching()
+    assert a.step([job(.Blocked)], ["t1"], S).is_empty()
+    assert a.step([job(.Blocked)], [], 2 * S).is_empty()
+    assert a.step([job(.Working)], ["t1"], 3 * S).is_empty() && a.step([job(.Idle)], ["t1"], 4 * S).is_empty()
+    assert a.step([job(.Idle)], ["t1"], 6 * S).is_empty() && a.step([job(.Idle)], [], 9 * S).is_empty()
+}
+
+test "finished alerts only after two quiet seconds" {
+    let a = watching()
+    assert a.step([job(.Idle)], [], S).is_empty()
+    assert a.step([job(.Idle)], [], S + 1_900_000_000).is_empty()
+    assert a.step([job(.Idle)], [], 3 * S) == [Alert { id: "t1", title: "fix login is done", body: "C:\\code\\t1" }]
+    assert a.step([job(.Idle)], [], 9 * S).is_empty()
+    // Work that goes on after a short rest was not done.
+    let _ = a.step([job(.Working)], [], 10 * S)
+    let _ = a.step([job(.Idle)], [], 20 * S)
+    assert a.step([job(.Working)], [], 21 * S).is_empty() && a.step([job(.Working)], [], 30 * S).is_empty()
+}
+
+test "what was already true when the window opened does not alert" {
+    let a = Alerts.new()
+    let all = [info("t1", .Blocked), info("t2", .Idle), info("t3", .Exited)]
+    assert a.step(all, [], 0).is_empty() && a.step(all, [], 9 * S).is_empty()
+}
+
+test "a new agent that only shows its prompt is not done" {
+    let a = Alerts.new()
+    let _ = a.step([], [], 0)
+    let _ = a.step([job(.Working)], [], S)
+    assert a.step([job(.Idle)], [], 5 * S).is_empty() && a.step([job(.Idle)], [], 9 * S).is_empty()
+    let _ = a.step([job(.Working)], [], 10 * S)
+    let _ = a.step([job(.Idle)], [], 11 * S)
+    assert a.step([job(.Idle)], [], 13 * S).len() == 1
+    // One that was given its task at the start works longer than a start takes.
+    let b = Alerts.new()
+    let _ = b.step([], [], 0)
+    let _ = b.step([job(.Working)], [], S)
+    let _ = b.step([job(.Idle)], [], 12 * S)
+    assert b.step([job(.Idle)], [], 14 * S).len() == 1
+}
+
+test "a new thread that needs a person at once alerts" {
+    let a = Alerts.new()
+    let _ = a.step([], [], 0)
+    assert a.step([job(.Blocked)], [], S).len() == 1
+}
+
+test "a shell going quiet is not news, but every end is" {
+    let a = Alerts.new()
+    let shell = proto.ThreadInfo { agent: "powershell", ..job(.Working) }
+    let _ = a.step([shell.clone()], [], 0)
+    let _ = a.step([proto.ThreadInfo { status: .Idle, ..shell.clone() }], [], 20 * S)
+    assert a.step([proto.ThreadInfo { status: .Idle, ..shell.clone() }], [], 30 * S).is_empty()
+    assert a.step([proto.ThreadInfo { status: .Exited, exit_code: .Some(1), ..shell.clone() }], [], 31 * S)[0].title == "fix login ended with code 1"
+    let b = watching()
+    assert b.step([proto.ThreadInfo { exit_code: .Some(0), ..job(.Exited) }], [], S)[0].title == "fix login ended"
+    // It has been removed, and its id could not mean another thread.
+    assert b.step([], [], 2 * S).is_empty()
+}
+
+test "an alerted thread stays marked until it is seen" {
+    let a = three()
+    a.alerted("t2")
+    a.alerted("t2")
+    a.alerted("t3")
+    assert a.title() == "(2) Vein" && a.rows()[1].unseen && !a.rows()[0].unseen
+    a.update(.Open { id: "t2" }, 0)
+    a.saw(["t2"])
+    assert a.title() == "(1) Vein"
+    a.receive(note("thread.removed", "{\"id\":\"t3\"}"), 0)
+    assert a.title() == "Vein"
+}
