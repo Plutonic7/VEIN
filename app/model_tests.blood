@@ -22,6 +22,9 @@ fn done(mut a: App) -> Vec<str> {
             .Resize { id, .. } => "resize $id"
             .Kill { id } => "kill $id"
             .Remove { id } => "remove $id"
+            .Copy { text } => "copy $text"
+            .Paste => "paste"
+            .OpenUrl { url } => "url $url"
         })
     }
     a.effects.clear()
@@ -196,4 +199,114 @@ test "another window's size is shown and not fought over" {
     a.resized(1240.0, 600.0, 1_000_000_000)
     a.tick(2_000_000_000)
     assert done(mut a) == ["resize t1"]
+}
+
+/// Two panes: `t1` from x = 240, `t2` from x = 740.
+priv fn two() -> App {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a
+}
+
+test "a drag stays with the pane it began in" {
+    let a = two()
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Pane { at: 0 } && a.focus == 0
+    assert a.pointer(ui.engine.EV_MOVE, 100.0, 300.0, 0) == .Pane { at: 0 }
+    assert a.pointer(ui.engine.EV_UP, 100.0, 300.0, 0) == .Pane { at: 0 }
+    assert a.pointer(ui.engine.EV_DOWN, 100.0, 300.0, 0) == .Controls
+    assert a.pointer(ui.engine.EV_UP, 800.0, 300.0, 0) == .Controls && a.focus == 0
+    assert a.pointer(ui.engine.EV_MOVE, 800.0, 300.0, 0) == .Pane { at: 1 }
+}
+
+test "a dialog keeps the pointer and the keys from the terminals" {
+    let a = two()
+    a.update(.AskStop { id: "t1" }, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Controls && a.focus == 1
+    assert a.typing_in() == .None
+    a.shortcut(.ClosePane, 0)
+    a.shortcut(.NextThread, 0)
+    a.shortcut(.Paste, 0)
+    assert done(mut a).is_empty() && a.panes.len() == 2
+    a.update(.CloseDialog, 0)
+    assert a.typing_in() == .Some(1)
+}
+
+test "the thread keys go round the list" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let open: Vec<str> = []
+    for s in [Shortcut.NextThread, .NextThread, .NextThread, .PrevThread] {
+        a.shortcut(s, 0)
+        open.push(a.panes[0].id.clone())
+    }
+    assert open == ["t2", "t3", "t1", "t3"]
+}
+
+test "next blocked goes round the list" {
+    let a = three()
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes.is_empty()
+    a.threads[0].status = .Blocked
+    a.threads[2].status = .Blocked
+    a.update(.Open { id: "t1" }, 0)
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes[0].id == "t3"
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes[0].id == "t1"
+}
+
+test "copying takes the selected text and ends the selection" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.receive(output("t1", "hello there"), 0)
+    let m = vt.KeyMods {}
+    a.input(0, .PointerDown { button: .Left, col: 0, row: 0, x_pt: 10.0, y_pt: 10.0, clicks: .Double, mods: m }, 1)
+    a.input(0, .PointerUp { button: .Left, col: 0, row: 0, x_pt: 10.0, y_pt: 10.0, mods: m }, 2)
+    assert a.has_selection()
+    a.shortcut(.Copy, 3)
+    assert done(mut a) == ["copy hello"] && !a.has_selection()
+    a.shortcut(.Copy, 4)
+    assert done(mut a).is_empty()
+}
+
+test "a long paste goes out in pieces" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.shortcut(.Paste, 0)
+    assert done(mut a) == ["paste"]
+    a.input(0, .Paste("x".repeat(10000)), 0)
+    assert a.effects.len() == 3
+    let total: u64 = 0
+    for e in a.effects { if e is .Input { bytes, .. } { assert bytes.len() <= 4096; total += bytes.len() } }
+    assert total == 10000
+}
+
+test "only the focused pane of a focused window has a live cursor" {
+    let a = two()
+    assert !a.panes[0].term.focused && a.panes[1].term.focused
+    a.activate(false, 0)
+    assert !a.panes[1].term.focused
+    a.update(.Focus { at: 0 }, 0)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":30,\"cols\":60,\"data\":\"eA==\"}"), 0)
+    assert !a.panes[0].term.focused
+    a.activate(true, 0)
+    assert a.panes[0].term.focused && !a.panes[1].term.focused
+}
+
+test "only web links are opened" {
+    assert web_link(.Url("https://example.com/a")) == .Some("https://example.com/a")
+    assert web_link(.Url("HTTP://example.com")) is .Some(_)
+    assert web_link(.Url("file:///C:/x.exe")) == .None && web_link(.Url("ms-settings:")) == .None
+    assert web_link(.File { path: "C:\\x.exe", line: .None, col: .None }) == .None
+}
+
+test "a new scale fits every terminal again" {
+    let a = two()
+    a.measure(ui.terminal.CellMetrics { cell_w: a.metrics.cell_w * 2.0, ..a.metrics }, 0)
+    a.tick(1_000_000_000)
+    assert done(mut a) == ["resize t1", "resize t2"]
 }
