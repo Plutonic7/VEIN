@@ -283,3 +283,142 @@ test "a request that the turn has left behind is taken back" {
     t.take(ended_with("end_turn"))
     assert t.ask() is .None && t.status() == .Idle && t.sending() == [taken_back()]
 }
+
+test "a card shows what the request says and what was said before" {
+    let said_before = "\"toolCallId\":\"c-1\",\"title\":\"ls\",\"rawInput\":{\"command\":\"ls\"}"
+    // Another title for the same call.
+    let t = acp_at_work()
+    t.take(update("tool_call", said_before))
+    t.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Delete C:\\\\code\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Delete C:\\code" && a.text.contains("command: ls") && a.text.contains("Said before")
+    // An empty input does not hide the one that is known.
+    let u = acp_at_work()
+    u.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{\"command\":\"rm -rf x\"}"))
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{}"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.text.contains("command: rm -rf x")
+    // The newest title counts, even if the conversation keeps an older one.
+    let v = acp_at_work()
+    v.take(update("tool_call", said_before))
+    v.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"title\":\"Delete C:\\\\code\""))
+    v.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(c) = v.ask() else { assert false; return }
+    assert c.title == "Delete C:\\code" && entries(v)[1].title == "ls"
+    // A title alone is said to be all there is.
+    let w = acp_at_work()
+    w.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Look around\""))
+    let .Some(d) = w.ask() else { assert false; return }
+    assert d.text.contains("only this title") && d.choices.len() == 2
+}
+
+test "a call that could not be read whole can only be declined" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"ls\",\"rawInput\":{\"command\":\"ls\"}"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"locations\":[\"C:\\\\code\"],\"rawInput\":{\"command\":\"rm -rf x\"}"))
+    t.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 1 && a.text.contains("could not read")
+    // The same for a request that makes no sense itself: the person hears of it.
+    let u = acp_at_work()
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Edit\",\"content\":[{\"type\":\"diff\",\"path\":\"a\"}]"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("could not read") && u.answer(b.id, ["decline"]) && u.sending() == [chosen("deny")]
+    u.take(permission(RUN, "{\"kind\":\"allow_once\"}"))
+    assert u.ask() is .None && u.sending()[0].contains("-32601") && entries(u)[1].text.contains("could not read")
+}
+
+test "what allowing means is shown when the agent has a name for it" {
+    let t = acp_at_work()
+    t.take(permission(RUN, "{\"optionId\":\"a\",\"name\":\"Allow for this session\",\"kind\":\"allow_once\"}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("Allow for this session") && a.choices.len() == 2
+    // With several ways to allow, the person picks one by its name.
+    let u = acp_at_work()
+    let several = "{\"optionId\":\"x\",\"name\":\"Drop production\",\"kind\":\"allow_once\"},{\"optionId\":\"y\",\"name\":\"Use a copy\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"No\",\"kind\":\"reject_once\"}"
+    u.take(permission(RUN, several))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 3 && b.choices[0].label == "Drop production" && b.choices[1].label == "Use a copy" && b.choices[2].id == "decline"
+    assert !u.answer(b.id, ["allow"]) && u.answer(b.id, [b.choices[1].id.clone()]) && u.sending() == [chosen("y")]
+    u.take(permission(RUN, several))
+    assert u.answer(open_ask(u), ["decline"]) && u.sending() == [chosen("n")]
+}
+
+test "content that cannot be shown cannot be allowed" {
+    for part in ["{\"type\":\"patch\",\"text\":\"x\"}", "{\"type\":\"content\",\"content\":{\"type\":\"image\",\"data\":\"x\"}}", "{\"type\":\"content\",\"content\":{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"blob\":\"x\"}}}"] {
+        let t = acp_at_work()
+        t.take(permission("$RUN,\"content\":[$part]"))
+        let .Some(a) = t.ask() else { assert false; return }
+        assert a.choices.len() == 1 && a.text.contains("cannot show")
+    }
+    let t = acp_at_work()
+    t.take(permission("$RUN,\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"text\":\"del all\"}}},{\"type\":\"diff\",\"path\":\"C:\\\\b\",\"newText\":\"\"}]"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 2 && a.text.contains("file:///a\ndel all") && a.text.contains("C:\\b\nThe file will be empty.")
+}
+
+test "OpenCode's subagents share the session and are told apart" {
+    let child = "\"_meta\":{\"opencode/child-session\":{\"id\":\"ses_child\",\"depth\":1,\"title\":\"Explore\"}}"
+    let t = acp_at_work(.OpenCode)
+    t.take(words("I will"))
+    t.take(update("agent_message_chunk", "\"content\":{\"type\":\"text\",\"text\":\"Not ours.\"},$child"))
+    t.take(update("tool_call", "\"toolCallId\":\"ses_child:1\",\"title\":\"Explore: dir\",\"rawInput\":{\"command\":\"dir\"},$child"))
+    t.take(words(" look."))
+    assert entries(t).len() == 2 && entries(t)[1].text == "I will look."
+    t.take(permission("\"toolCallId\":\"ses_child:1\",$child"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("subagent") && a.text.contains("command: dir")
+    t.take(ended_with("end_turn"))
+    assert t.status() == .Blocked && t.sending().is_empty() && t.answer(a.id, ["allow"]) && t.sending() == [chosen("allow")]
+}
+
+test "late text stays below the tools that came before it" {
+    let t = acp_at_work(.Grok)
+    t.take(words("Let me look."))
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    t.take(ended_with("end_turn"))
+    t.take(words("There are"))
+    t.take(words(" 3 files."))
+    let e = entries(t)
+    assert t.status() == .Idle && e.len() == 4 && e[1].text == "Let me look." && e[3].text == "There are 3 files."
+}
+
+test "an input that comes later under the same title is shown" {
+    let t = acp_at_work(.OpenCode)
+    t.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{}"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{\"command\":\"npm test\"}"))
+    assert entries(t)[1].text == "command: npm test"
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\",\"rawOutput\":\"ok\""))
+    assert entries(t)[1].text == "command: npm test\n\nok"
+}
+
+test "only the call that was declined is shown as declined" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN, ONCE, "\"1\"", "se-2"))
+    assert t.answer(open_ask(t), ["decline"])
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(t)[1].step == .Done
+    // One that was declined first and allowed when it was asked about again has run.
+    let u = acp_at_work()
+    u.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    for answer in ["decline", "allow"] { u.take(permission(RUN)); assert u.answer(open_ask(u), [answer.clone()]) }
+    u.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(u)[1].step == .Done
+}
+
+test "the agent's own reason is not lost behind a sign-in" {
+    let t = acp_at_work()
+    t.take(problem(3, -32000, "Rate limit exceeded"))
+    assert entries(t)[1].text.contains("Rate limit exceeded") && entries(t)[1].text.contains("`agy login`")
+}
+
+test "a call that the turn has left behind does not come back" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.interrupt()
+    t.take(ended_with("cancelled"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(t).len() == 3 && entries(t)[1].step == .Failed
+}

@@ -11,17 +11,26 @@ priv const NOT_SIGNED_IN: i64 = -32000
 /// How many tool calls are remembered.
 priv const MAX_CALLS: u64 = 200
 
+/// Names for "allow once" that say no more than that.
+priv const PLAIN_YES: [str; 7] = ["", "allow", "allow once", "yes", "once", "accept", "approve"]
+
 /// What an agent has said about a tool call. It says it in parts, and an approval may name only the id.
 struct Call {
-    session: str,
+    /// Who makes it: the session, or the subagent.
+    who: str,
     id: str,
+    /// The title for the conversation, and the one that came last.
     title: str = "",
+    newest: str = "",
     kind: str = "",
     /// The files it is about, one per line.
     places: str = "",
     /// What the tool was given, and what has come of it.
     input: str = "",
     content: str = "",
+    /// The content has something that Vein cannot show, or something about the call made no sense.
+    hidden: bool = false,
+    broken: bool = false,
     ended: bool = false,
 }
 
@@ -46,7 +55,9 @@ fn Talk.acp_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
     let id = match c.opt_field("id")? { .Some(v) => raw(v)?, .None => "" }
     if method.is_empty() { if !id.is_empty() { t.acp_answered(id, c)? }; return }
     if !id.is_empty() {
-        let shown = method == "session/request_permission" && (try t.acp_permission(id, c)) is .Ok(_)
+        let asks = method == "session/request_permission"
+        let shown = asks && (try t.acp_permission(id, c)) is .Ok(_)
+        if asks && !shown { t.trouble("${t.program()} asked for permission in a way that Vein could not read, so Vein refused it.") }
         if !shown { t.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}") }
         return
     }
@@ -56,11 +67,12 @@ fn Talk.acp_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
     let u = p.field("update")?
     match u.str_or("sessionUpdate", "")? {
         "tool_call" | "tool_call_update" => {
-            let at = t.acp_learn(session, u)?
+            let who = speaker(session, u)?
+            let (at, news) = t.acp_learn(who, u)?
             // What a subagent does is for the agent that started it.
-            if session == t.session { t.acp_tool(at, u)? }
+            if who == t.session { t.acp_tool(at, news, u)? }
         }
-        "agent_message_chunk" => if session == t.session {
+        "agent_message_chunk" => if speaker(session, u)? == t.session {
             let part = u.field("content")?
             let kind = part.str_or("type", "")?
             t.acp_words(u.str_or("messageId", "")?, if kind == "text" { part.str_or("text", "")? } else { "[$kind]" })
@@ -73,7 +85,7 @@ fn Talk.acp_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
 priv fn Talk.acp_answered(mut t: Talk, id: str, c: std.json.Cursor) fails { std.json.Bad } {
     let starting = id == ACP_HELLO || id == ACP_SESSION || id == ACP_LOGIN
     if c.opt_field("error")? is .Some(e) {
-        let why = if id == ACP_LOGIN || e.i64_or("code", 0)? == NOT_SIGNED_IN { t.not_signed_in() } else { e.str_or("message", "${t.program()} gave an error without a reason")? }
+        let why = if id == ACP_LOGIN || e.i64_or("code", 0)? == NOT_SIGNED_IN { t.not_signed_in(e.str_or("message", "")?) } else { e.str_or("message", "${t.program()} gave an error without a reason")? }
         if starting { t.finish(why) } else if id == t.turn { t.acp_over(why) }
         return
     }
@@ -113,39 +125,103 @@ priv fn Talk.acp_over(mut t: Talk, problem: str) {
     for o in t.opens { if o.input == own { t.acp_outcome(o.request, "") } }
     t.opens.retain { o => o.input != own }
     t.turn_over(problem)
+    // What still comes about its tool calls is too late to change what the conversation says.
+    for i in 0..t.calls.len() { if t.calls[i].who == own { t.calls[i] = Call { who: own.clone(), id: t.calls[i].id.clone(), ended: true } } }
+}
+
+/// Who a message is about: a subagent that shares the session, which OpenCode marks, or the session.
+priv fn speaker(session: str, u: std.json.Cursor) -> str fails { std.json.Bad } {
+    if u.opt_field("_meta")? is .Some(m) && m.opt_field("opencode/child-session")? is .Some(child) { return "child ${child.str_or("id", "")?}" }
+    session.clone()
 }
 
 priv fn Talk.acp_permission(mut t: Talk, id: str, c: std.json.Cursor) fails { std.json.Bad } {
     let p = c.field("params")?
-    let session = p.field("sessionId")?.as_str()?
-    let (yes, no) = ("", "")
+    let u = p.field("toolCall")?
+    let who = speaker(p.field("sessionId")?.as_str()?, u)?
+    let call_id = u.field("toolCallId")?.as_str()?
+    let no = ""
+    let yes: Vec<(str, str)> = []
     let rest = p.field("options")?
     while rest.next_elem()? is .Some(o) {
         let kind = o.str_or("kind", "")?
-        if kind == "allow_once" && yes.is_empty() { yes = o.field("optionId")?.as_str()? }
+        if kind == "allow_once" { yes.push((o.field("optionId")?.as_str()?, o.str_or("name", "")?)) }
         if kind == "reject_once" && no.is_empty() { no = o.field("optionId")?.as_str()? }
     }
-    let at = t.acp_learn(session, p.field("toolCall")?)?
-    let call = t.calls[at].clone()
-    let known = !call.title.is_empty() || !call.places.is_empty() || !call.input.is_empty() || !call.content.is_empty()
-    let title = if call.title.trim().is_empty() { "${t.program()} asks for permission" } else { first_line(call.title) }
-    let text = if session == t.session { "" } else { "A subagent asks for this.\n" }
-    if call.title.trim() != title && !call.title.is_empty() { text.push("${call.title}\n") }
+    let before = match t.calls.find_index({ x => x.id == call_id && x.who == who }) { .Some(at) => t.calls[at].clone(), .None => Call { who: who.clone(), id: call_id.clone() } }
+    let now = match try heard(u) { .Ok(h) => h.clone(), .Err(_) => Call { who: "", id: "", broken: true } }
+    let _ = t.acp_learn(who, u)?
+    let (ask, options) = t.acp_card(who != t.session, now, before, yes)
+    let keys: Vec<str> = [no]
+    for o in options { keys.push(o.clone()) }
+    t.open(Open { request: id.clone(), wording: .Acp, tool: call_key(who, call_id), input: who, asks: [ask], keys, given: [] })
+}
+
+/// The question for a request that says `now` about a call of which `before` was known, and the ids of
+/// the options for its choices that allow. Where the two differ, both are shown.
+priv fn Talk.acp_card(t: Talk, subagent: bool, now: Call, before: Call, yes: Vec<(str, str)>) -> (proto.Ask, Vec<str>) {
+    let agent = t.program()
+    let call = now.clone()
+    let old = ""
+    call.newest = settled("", now.newest, before.newest, mut old)
+    if !before.title.is_empty() && before.title != before.newest && before.title != call.newest { old.push("${before.title}\n") }
+    call.kind = settled("Kind: ", now.kind, before.kind, mut old)
+    call.places = settled("", now.places, before.places, mut old)
+    call.input = settled("", now.input, before.input, mut old)
+    call.content = settled("", now.content, before.content, mut old)
+    let bare = call.places.is_empty() && call.input.is_empty() && call.content.is_empty()
+    let title = if call.newest.trim().is_empty() { "$agent asks for permission" } else { first_line(call.newest) }
+    let text = if subagent { "A subagent asks for this.\n" } else { "" }
+    if yes.len() == 1 && !PLAIN_YES.any({ w => w == std.text.ascii_lower_str(yes[0].1.trim()) }) { text.push("Allow means: ${yes[0].1}\n") }
+    if !call.newest.trim().is_empty() && call.newest.trim() != title { text.push("${call.newest}\n") }
     if !call.kind.is_empty() { text.push("Kind: ${call.kind}\n") }
     if !call.places.is_empty() { text.push("${if call.places.contains("\n") { "Files:\n" } else { "File: " }}${call.places}\n") }
     for part in [call.input, call.content] { if !part.is_empty() { text.push("\n$part\n") } }
+    if !old.is_empty() { text.push("\nSaid before:\n$old") }
+    if bare && !call.newest.is_empty() { text.push("\n$agent has given only this title.\n") }
     // Only what is shown whole, and lasts no longer than this once, can be allowed.
-    let never = if !known { "${t.program()} has not said what this is for, so it cannot be allowed." }
-        else if text.len() > MAX_ASK - 200 { "This is too long to be shown whole, so it cannot be allowed." }
-        else if yes.is_empty() { "${t.program()} offers no way to allow only this once, so it cannot be allowed here." }
+    let never = if now.broken || before.broken { "Vein could not read all that $agent says about this, so it cannot be allowed." }
+        else if bare && call.newest.is_empty() { "$agent has not said what this is for, so it cannot be allowed." }
+        else if now.hidden || before.hidden { "This has a part that Vein cannot show, so it cannot be allowed." }
+        else if text.len() > MAX_ASK { "This is too long to be shown whole, so it cannot be allowed." }
+        else if yes.is_empty() { "$agent offers no way to allow only this once, so it cannot be allowed here." }
         else { "" }
-    let ask = if never.is_empty() { approval(title, text.trim()) } else { refusal(title, "$never\n\n${text.trim()}".trim()) }
-    t.open(Open { request: id.clone(), wording: .Acp, tool: call.id.clone(), input: session, asks: [ask], keys: [yes, no], given: [] })
+    if !never.is_empty() { return (refusal(title, "$never\n\n${text.trim()}".trim()), []) }
+    let ask = approval(title, text.trim())
+    let options: Vec<str> = []
+    for o in yes { options.push(o.0.clone()) }
+    // Each has a name of its own, and only a person can tell which one is meant.
+    if yes.len() > 1 {
+        let choices: Vec<proto.Choice> = []
+        for i in 0..yes.len() {
+            let label = first_line(yes[i].1)
+            choices.push(proto.Choice {
+                id: "allow-${i + 1}", label: if label.is_empty() { "Allow (${i + 1})" } else { visible(label) }
+                detail: if label == yes[i].1.trim() { "" } else { visible(yes[i].1) }
+            })
+        }
+        choices.push(proto.Choice { id: "decline", label: "Decline" })
+        ask.choices = choices
+    }
+    (ask, options)
 }
 
-fn Talk.acp_reply(mut t: Talk, o: Open) { t.acp_outcome(o.request, o.keys[0]) }
+/// What counts of a request's own `now` and the `before` that was known. What it changes goes to `old`.
+priv fn settled(name: str, now: str, before: str, mut old: str) -> str {
+    if now.is_empty() { return before.clone() }
+    if !before.is_empty() && before != now { old.push("$name$before\n") }
+    now.clone()
+}
 
-fn Talk.acp_refuse(mut t: Talk, o: Open, why: str) { t.acp_outcome(o.request, if why == STOPPED { "" } else { o.keys[1].clone() }) }
+/// The choices that allow come first, in the order of the names in `keys`.
+fn Talk.acp_reply(mut t: Talk, o: Open) {
+    // It was declined before if the agent has asked about it again.
+    t.refused.retain { x => x != o.tool }
+    let .Some(at) = o.asks[0].choices.find_index({ c => c.id == o.given[0][0] }) else { return }
+    t.acp_outcome(o.request, o.keys[at + 1])
+}
+
+fn Talk.acp_refuse(mut t: Talk, o: Open, why: str) { t.acp_outcome(o.request, if why == STOPPED { "" } else { o.keys[0].clone() }) }
 
 /// Answers a request with one of its options, or takes it back if that is empty.
 priv fn Talk.acp_outcome(mut t: Talk, request: str, option: str) {
@@ -153,9 +229,10 @@ priv fn Talk.acp_outcome(mut t: Talk, request: str, option: str) {
     t.send("{\"jsonrpc\":\"2.0\",\"id\":$request,\"result\":{\"outcome\":$outcome}}")
 }
 
-priv fn Talk.not_signed_in(t: Talk) -> str {
+priv fn Talk.not_signed_in(t: Talk, why: str) -> str {
     let command = match t.agent { .Cursor => "cursor-agent login", .Grok => "grok login", .OpenCode => "opencode auth login", _ => "agy login" }
-    "${t.program()} is not signed in. Run `$command` in a terminal, and then try again."
+    let first = if why.is_empty() { "${t.program()} is not signed in." } else { "${t.program()} is not signed in, or cannot use its login: $why." }
+    "$first Run `$command` in a terminal, and then try again."
 }
 
 /// A piece of the message called `id`, or of the newest one if it has no name. The last piece can come
@@ -178,43 +255,70 @@ priv fn Talk.acp_words(mut t: Talk, id: str, piece: str) {
     if t.turn.is_empty() { t.writing = .None }
 }
 
-/// Remembers what `u` says about a tool call, and returns where. What it leaves out stays as it was.
-priv fn Talk.acp_learn(mut t: Talk, session: str, u: std.json.Cursor) -> u64 fails { std.json.Bad } {
+/// What `u` says about a tool call. Fails if any of it makes no sense.
+priv fn heard(u: std.json.Cursor) -> Call fails { std.json.Bad } {
+    let title = u.str_or("title", "")?
+    let c = Call { who: "", id: "", title: title.clone(), newest: title, kind: u.str_or("kind", "")? }
+    if u.opt_field("locations")? is .Some(list) { c.places = places_of(list)? }
+    if u.opt_field("rawInput")? is .Some(v) { c.input = value_of(v)? }
+    if u.opt_field("content")? is .Some(list) {
+        let (content, hidden) = content_of(list)?
+        c.content = content
+        c.hidden = hidden
+    }
+    c
+}
+
+/// Remembers what `u` says about a tool call. Returns where, and whether its title or input is news.
+/// What it leaves out, or leaves empty, stays as it was.
+priv fn Talk.acp_learn(mut t: Talk, who: str, u: std.json.Cursor) -> (u64, bool) fails { std.json.Bad } {
     let id = u.field("toolCallId")?.as_str()?
-    let at = match t.calls.find_index({ x => x.id == id && x.session == session }) {
+    let at = match t.calls.find_index({ x => x.id == id && x.who == who }) {
         .Some(i) => i
         .None => {
             if t.calls.len() >= MAX_CALLS { let _ = t.calls.try_remove(0) }
-            t.calls.push(Call { session: session.clone(), id })
+            t.calls.push(Call { who: who.clone(), id })
             t.calls.len() - 1
         }
     }
+    let .Ok(h) = try heard(u) else { t.calls[at].broken = true; return (at, false) }
+    let c = t.calls[at].clone()
     // The first title that comes with an input is the best one: later ones can be longer and say less.
-    let title = u.str_or("title", "")?
-    if !title.is_empty() && (t.calls[at].title.is_empty() || t.calls[at].input.is_empty()) { t.calls[at].title = title }
-    let kind = u.str_or("kind", "")?
-    if !kind.is_empty() { t.calls[at].kind = kind }
-    if u.opt_field("locations")? is .Some(list) { t.calls[at].places = places_of(list)? }
-    if u.opt_field("rawInput")? is .Some(v) { t.calls[at].input = value_of(v)? }
-    if u.opt_field("content")? is .Some(list) { t.calls[at].content = content_of(list)? }
-    at
+    if !h.title.is_empty() && (c.title.is_empty() || c.input.is_empty()) { c.title = h.title.clone() }
+    if !h.newest.is_empty() { c.newest = h.newest.clone() }
+    if !h.kind.is_empty() { c.kind = h.kind.clone() }
+    if !h.places.is_empty() { c.places = h.places.clone() }
+    if !h.input.is_empty() { c.input = h.input.clone() }
+    if !h.content.is_empty() { c.content = h.content.clone(); c.hidden = h.hidden }
+    let news = c.title != t.calls[at].title || c.input != t.calls[at].input
+    t.calls[at] = c
+    (at, news)
 }
 
-/// Shows the tool call that is remembered at `at`, about which `u` was news.
-priv fn Talk.acp_tool(mut t: Talk, at: u64, u: std.json.Cursor) fails { std.json.Bad } {
-    let Call { id, title, input, content, ended, .. } = t.calls[at].clone()
+/// The name of a tool call that no other has, whoever makes it.
+priv fn call_key(who: str, id: str) -> str { "$who\n$id" }
+
+/// Shows the tool call that is remembered at `at`, about which `u` was said. `news` means that its title
+/// or input has changed.
+priv fn Talk.acp_tool(mut t: Talk, at: u64, news: bool, u: std.json.Cursor) fails { std.json.Bad } {
+    let Call { who, id, title, input, content, ended, .. } = t.calls[at].clone()
     if ended { return }
+    let key = call_key(who, id)
     let shown = if title.is_empty() { "Use a tool" } else { first_line(title) }
-    match t.tools.find_index({ x => x.0 == id }) {
-        .None => t.start_tool(id, shown, input)
-        .Some(i) => if t.title_of(t.tools[i].1) != shown { t.change(t.tools[i].1) { mut e => e.title = shown.clone(); e.text = ends_of(input) } }
+    match t.tools.find_index({ x => x.0 == key }) {
+        .None => {
+            t.start_tool(key, shown, input)
+            // Text that comes after the turn's end belongs below this.
+            t.last = .None
+        }
+        .Some(i) => if news { t.change(t.tools[i].1) { mut e => e.title = shown.clone(); e.text = ends_of(input) } }
     }
     let status = u.str_or("status", "")?
     if status != "completed" && status != "failed" { return }
     if content.is_empty() && u.opt_field("rawOutput")? is .Some(v) { content = value_of(v)? }
-    t.end_tool(id, if status == "completed" { .Done } else { .Failed }, content)
+    t.end_tool(key, if status == "completed" { .Done } else { .Failed }, content)
     // Only that it has ended matters now, and what it was given can be a whole file.
-    t.calls[at] = Call { session: t.session.clone(), id, ended: true }
+    t.calls[at] = Call { who, id, ended: true }
 }
 
 /// Any JSON, for a person.
@@ -233,24 +337,45 @@ priv fn places_of(list: std.json.Cursor) -> str fails { std.json.Bad } {
     out
 }
 
-/// What a tool call has made: text, and files with what has changed in them.
-priv fn content_of(list: std.json.Cursor) -> str fails { std.json.Bad } {
+/// What a tool call has made: text, and files with what has changed in them. True if a part of it is only
+/// named and not shown.
+priv fn content_of(list: std.json.Cursor) -> (str, bool) fails { std.json.Bad } {
     let out = ""
+    let hidden = false
     let rest = list
     while rest.next_elem()? is .Some(part) {
         if !out.is_empty() { out.push("\n") }
-        out.push(match part.str_or("type", "")? {
+        let kind = part.str_or("type", "")?
+        let shown: Option<str> = match kind {
             "content" => {
                 let inner = part.field("content")?
-                let kind = inner.str_or("type", "")?
-                if kind == "text" { inner.str_or("text", "")? } else { "[$kind]" }
+                kind = inner.str_or("type", "")?
+                block_text(inner)?
             }
             "diff" => {
-                let old: Option<str> = match part.opt_field("oldText")? { .Some(v) => .Some(v.as_str()?), .None => .None }
-                "${part.field("path")?.as_str()?}\n${difference(old ?? "", part.field("newText")?.as_str()?)}"
+                let old = part.str_or("oldText", "")?
+                let new = part.field("newText")?.as_str()?
+                .Some("${part.field("path")?.as_str()?}\n${difference(old, new)}${if new.is_empty() { "${if old.is_empty() { "" } else { "\n" }}The file will be empty." } else { "" }}")
             }
-            kind => "[$kind]"
-        })
+            _ => .None
+        }
+        match shown {
+            .Some(text) => out.push(text)
+            .None => { hidden = true; out.push("[$kind]") }
+        }
     }
-    out
+    (out, hidden)
+}
+
+/// The text in a block of content, or `.None` if it is something else.
+priv fn block_text(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match c.str_or("type", "")? {
+        "text" => .Some(c.field("text")?.as_str()?)
+        "resource_link" => .Some(c.field("uri")?.as_str()?)
+        "resource" => {
+            let r = c.field("resource")?
+            if r.opt_field("text")? is .Some(text) { .Some("${r.str_or("uri", "")?}\n${text.as_str()?}") } else { .None }
+        }
+        _ => .None
+    }
 }
