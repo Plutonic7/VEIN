@@ -14,7 +14,7 @@ priv const STOPPED: str = "The person stopped this."
 @derive(Copy, Eq, Show) priv enum Phase { Starting, Ready, Busy }
 
 /// How the answer to a question is worded.
-@derive(Copy, Eq, Show) enum Wording { ClaudeTool, ClaudeChoice }
+@derive(Copy, Eq, Show) enum Wording { ClaudeTool, ClaudeChoice, CodexDecision, CodexPermissions, CodexInput, CodexForm }
 
 /// A request that the agent waits for. It can hold several questions, which are asked in turn.
 struct Open {
@@ -54,6 +54,14 @@ pub struct Talk {
     spoke: bool = false,
     /// Whether a person has stopped this turn.
     stopping: bool = false,
+    /// Codex's names for the conversation and for the turn, and how many turns there have been.
+    thread: str = "",
+    turn: str = "",
+    turns: u64 = 0,
+    /// The files of each change that Codex has made or wants to make in this turn.
+    patches: Vec<(str, str)>,
+    /// Whether the agent cannot go on.
+    priv over: bool = false,
     /// How many lines made no sense.
     odd: u64 = 0,
 }
@@ -70,15 +78,15 @@ pub fn Agent.args(a: Agent) -> Vec<str> {
 
 /// Starts a conversation, with the first lines ready to be sent.
 pub fn Talk.new(agent: Agent, cwd: str) -> Talk {
-    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [] }
-    match agent { .Claude => t.claude_hello(), .Codex => {} }
+    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], patches: [] }
+    match agent { .Claude => t.claude_hello(), .Codex => t.codex_hello() }
     t
 }
 
 /// Takes one line from the agent. One that makes no sense is ignored: newer versions say more.
 pub fn Talk.take(mut t: Talk, line: str) {
     let c = std.json.Cursor.new(std.bytes.of_str(line))
-    let got: std.Result<(), std.json.Bad> = match t.agent { .Claude => try t.claude_take(c), .Codex => .Ok(()) }
+    let got: std.Result<(), std.json.Bad> = match t.agent { .Claude => try t.claude_take(c), .Codex => try t.codex_take(c) }
     match got { .Ok(_) => {}, .Err(_) => t.odd += 1 }
 }
 
@@ -94,7 +102,7 @@ pub fn Talk.interrupt(mut t: Talk) {
     if t.phase != .Busy || t.stopping { return }
     t.stopping = true
     while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
-    match t.agent { .Claude => t.claude_interrupt(), .Codex => {} }
+    match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt() }
 }
 
 /// Answers a question. Returns false, and does nothing, if it is not the one that is open or the
@@ -102,7 +110,8 @@ pub fn Talk.interrupt(mut t: Talk) {
 pub fn Talk.answer(mut t: Talk, ask: str, answer: [str]) -> bool {
     let .Some(a) = t.ask() else { return false }
     if a.id != ask || !fits(a, answer) { return false }
-    if a.free && answer[0] == "skip" && !a.choices[0..a.choices.len() - 1].any({ c => c.id == "skip" }) {
+    let choice = t.opens[0].wording == .ClaudeChoice || t.opens[0].wording == .CodexInput
+    if choice && answer[0] == "skip" && a.choices.count({ c => c.id == "skip" }) == 1 {
         if t.opens.try_remove(0) is .Some(o) { t.refuse(o, "The person did not answer.") }
         return true
     }
@@ -129,6 +138,15 @@ pub fn Talk.ended(mut t: Talk, why: str) {
     if !why.is_empty() { t.note(why) }
 }
 
+/// Whether the agent has said that it cannot go on. Its program can be ended.
+pub fn Talk.finished(t: Talk) -> bool { t.over }
+
+fn Talk.finish(mut t: Talk, why: str) {
+    t.over = true
+    t.trouble(why)
+    t.ended("")
+}
+
 /// Takes the lines that are ready to be sent.
 pub fn Talk.sending(mut t: Talk) -> Vec<str> { std.mem.replace(mut t.out, []) }
 
@@ -149,6 +167,14 @@ pub fn Talk.since(t: Talk, rev: u64) -> (u64, u64, Vec<proto.Entry>) {
 }
 
 fn Talk.send(mut t: Talk, line: str) { t.out.push(line.clone()) }
+
+/// A note about something that went wrong, which agents can say more than once.
+fn Talk.trouble(mut t: Talk, what: str) {
+    let last = if t.entries.is_empty() { "" } else { t.entries[t.entries.len() - 1].text.clone() }
+    if !what.is_empty() && what != last { t.note(what) }
+}
+
+fn Talk.title_of(t: Talk, n: u64) -> str { if t.entries.is_empty() || n < t.entries[0].n || n >= t.next_n { "" } else { t.entries[n - t.entries[0].n].title.clone() } }
 
 fn Talk.note(mut t: Talk, text: str) { let _ = t.add(.Note, "", text) }
 
@@ -230,15 +256,30 @@ fn approval(title: str, text: str) -> proto.Ask {
     proto.Ask { id: "", title: title.clone(), text: cut(text, MAX_ASK), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
 }
 
+/// A question with choices, which can also be left without an answer, and if `free` with one of your own.
+fn question(title: str, text: str, q: std.json.Cursor, many: bool, free: bool) -> proto.Ask fails { std.json.Bad } {
+    let choices: Vec<proto.Choice> = []
+    if q.opt_field("options")? is .Some(list) {
+        let rest = list
+        while rest.next_elem()? is .Some(c) {
+            let label = c.field("label")?.as_str()?
+            choices.push(proto.Choice { id: label.clone(), label, detail: c.str_or("description", "")? })
+        }
+    }
+    choices.push(proto.Choice { id: "skip", label: "Do not answer" })
+    proto.Ask { id: "", title: title.clone(), text: cut(text, MAX_ASK), choices, many, free }
+}
+
 priv fn Talk.reply(mut t: Talk, o: Open) {
-    if o.wording == .ClaudeTool && o.given[0][0] != "allow" { t.refuse(o, "The person said no."); return }
-    t.claude_reply(o)
+    let choice = o.wording == .ClaudeChoice || o.wording == .CodexInput
+    if !choice && o.given[0][0] != "allow" { t.refuse(o, "The person said no."); return }
+    match t.agent { .Claude => t.claude_reply(o), .Codex => t.codex_reply(o) }
 }
 
 /// Says no to a request.
 priv fn Talk.refuse(mut t: Talk, o: Open, why: str) {
     if !o.tool.is_empty() { t.refused.push(o.tool.clone()) }
-    t.claude_refuse(o, why)
+    match t.agent { .Claude => t.claude_refuse(o, why), .Codex => t.codex_refuse(o) }
 }
 
 /// The agent can take a message now.
@@ -261,7 +302,7 @@ fn Talk.turn_over(mut t: Talk, problem: str) {
     t.stop_tools()
     t.refused.clear()
     t.writing = .None
-    if t.stopping { t.note("Stopped.") } else if !problem.is_empty() { t.note(problem) }
+    if t.stopping { t.note("Stopped.") } else { t.trouble(problem) }
     t.stopping = false
     t.phase = .Ready
     t.next_turn()
@@ -273,7 +314,7 @@ priv fn Talk.next_turn(mut t: Talk) {
     let _ = t.add(.Person, "", text)
     t.phase = .Busy
     t.spoke = false
-    match t.agent { .Claude => t.claude_say(text), .Codex => {} }
+    match t.agent { .Claude => t.claude_say(text), .Codex => t.codex_say(text) }
 }
 
 priv fn Talk.drop_queue(mut t: Talk) {
