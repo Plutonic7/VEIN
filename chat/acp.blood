@@ -1,0 +1,213 @@
+/// The Agent Client Protocol, version 1, which several agents speak: JSON-RPC with one message per
+/// line. Vein offers them neither files nor terminals.
+namespace chat
+
+/// The ids of Vein's requests. Those of the turns count up from there.
+priv const ACP_HELLO: str = "1"
+priv const ACP_SESSION: str = "2"
+priv const ACP_LOGIN: str = "\"sign-in\""
+/// The error of an agent that nobody has signed in to.
+priv const NOT_SIGNED_IN: i64 = -32000
+/// How many tool calls are remembered.
+priv const MAX_CALLS: u64 = 200
+
+/// What an agent has said about a tool call. It says it in parts, and an approval may name only the id.
+struct Call {
+    session: str,
+    id: str,
+    title: str = "",
+    kind: str = "",
+    /// The files it is about, one per line.
+    places: str = "",
+    /// What the tool was given, and what has come of it.
+    input: str = "",
+    content: str = "",
+    ended: bool = false,
+}
+
+fn Talk.acp_hello(mut t: Talk) {
+    t.acp_request(ACP_HELLO, "initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"vein\",\"title\":\"Vein\",\"version\":\"1\"}}")
+}
+
+fn Talk.acp_say(mut t: Talk, text: str) {
+    t.turns += 1
+    t.turn = "${t.turns + 2}"
+    // Without names for its messages, what comes now is not told from what came before.
+    if t.message.is_empty() { t.last = .None }
+    t.acp_request(t.turn, "session/prompt", "{\"sessionId\":${std.json.encode(t.session)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}")
+}
+
+fn Talk.acp_interrupt(mut t: Talk) { t.send("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(t.session)}}}") }
+
+priv fn Talk.acp_request(mut t: Talk, id: str, method: str, params: str) { t.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}") }
+
+fn Talk.acp_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
+    let method = c.str_or("method", "")?
+    let id = match c.opt_field("id")? { .Some(v) => raw(v)?, .None => "" }
+    if method.is_empty() { t.acp_answered(id, c)?; return }
+    if !id.is_empty() {
+        t.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}")
+        return
+    }
+    if method != "session/update" { return }
+    let p = c.field("params")?
+    let session = p.str_or("sessionId", "")?
+    let u = p.field("update")?
+    match u.str_or("sessionUpdate", "")? {
+        "tool_call" | "tool_call_update" => {
+            let at = t.acp_learn(session, u)?
+            // What a subagent does is for the agent that started it.
+            if session == t.session { t.acp_tool(at, u)? }
+        }
+        "agent_message_chunk" => if session == t.session {
+            let part = u.field("content")?
+            let kind = part.str_or("type", "")?
+            t.acp_words(u.str_or("messageId", "")?, if kind == "text" { part.str_or("text", "")? } else { "[$kind]" })
+        }
+        _ => {}
+    }
+}
+
+/// An answer to one of Vein's own requests.
+priv fn Talk.acp_answered(mut t: Talk, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let starting = id == ACP_HELLO || id == ACP_SESSION || id == ACP_LOGIN
+    if c.opt_field("error")? is .Some(e) {
+        let why = if id == ACP_LOGIN || e.i64_or("code", 0)? == NOT_SIGNED_IN { t.not_signed_in() } else { e.str_or("message", "${t.program()} gave an error without a reason")? }
+        if starting { t.finish(why) } else if id == t.turn { t.acp_over(why) }
+        return
+    }
+    let r = c.field("result")?
+    if id == ACP_HELLO {
+        let version = match r.opt_field("protocolVersion")? { .Some(v) => raw(v)?, .None => "unknown" }
+        if version != "1" { t.finish("${t.program()} speaks version $version of the Agent Client Protocol, and Vein only knows version 1."); return }
+        // Grok Build wants to be told to use the login that it has saved. Anything else would start a new one.
+        if t.agent == .Grok && offers(r, "cached_token")? { t.acp_request(ACP_LOGIN, "authenticate", "{\"methodId\":\"cached_token\"}") } else { t.acp_session() }
+    } else if id == ACP_LOGIN { t.acp_session() } else if id == ACP_SESSION {
+        t.session = r.field("sessionId")?.as_str()?
+        t.ready()
+    } else if id == t.turn {
+        t.acp_over(match r.str_or("stopReason", "")? {
+            "end_turn" => ""
+            "max_tokens" => "The answer has reached the greatest length that the model allows."
+            "max_turn_requests" => "${t.program()} has made as many requests as it may in one turn."
+            "refusal" => "${t.program()} refused to go on."
+            "cancelled" => "The turn was cancelled."
+            other => "The turn ended: $other"
+        })
+    }
+}
+
+priv fn offers(r: std.json.Cursor, method: str) -> bool fails { std.json.Bad } {
+    let .Some(rest) = r.opt_field("authMethods")? else { return false }
+    while rest.next_elem()? is .Some(m) { if m.str_or("id", "")? == method { return true } }
+    false
+}
+
+priv fn Talk.acp_session(mut t: Talk) { t.acp_request(ACP_SESSION, "session/new", "{\"cwd\":${std.json.encode(t.cwd)},\"mcpServers\":[]}") }
+
+priv fn Talk.acp_over(mut t: Talk, problem: str) {
+    t.turn = ""
+    t.turn_over(problem)
+}
+
+priv fn Talk.not_signed_in(t: Talk) -> str {
+    let command = match t.agent { .Cursor => "cursor-agent login", .Grok => "grok login", .OpenCode => "opencode auth login", _ => "agy login" }
+    "${t.program()} is not signed in. Run `$command` in a terminal, and then try again."
+}
+
+/// A piece of the message called `id`, or of the newest one if it has no name. The last piece can come
+/// after the turn's end, even when the next turn has begun.
+priv fn Talk.acp_words(mut t: Talk, id: str, piece: str) {
+    let other = !id.is_empty() && !t.message.is_empty() && id != t.message
+    let late = if t.turn.is_empty() { !other } else { !t.spoke && !id.is_empty() && id == t.message }
+    if late && t.last is .Some(n) {
+        let (writing, spoke) = (t.writing, t.spoke)
+        t.writing = .Some(n)
+        t.write(piece)
+        t.writing = writing
+        t.spoke = spoke
+        return
+    }
+    if other { t.writing = .None }
+    t.write(piece)
+    t.message = id.clone()
+    t.last = t.writing
+    if t.turn.is_empty() { t.writing = .None }
+}
+
+/// Remembers what `u` says about a tool call, and returns where. What it leaves out stays as it was.
+priv fn Talk.acp_learn(mut t: Talk, session: str, u: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let id = u.field("toolCallId")?.as_str()?
+    let at = match t.calls.find_index({ x => x.id == id && x.session == session }) {
+        .Some(i) => i
+        .None => {
+            if t.calls.len() >= MAX_CALLS { let _ = t.calls.try_remove(0) }
+            t.calls.push(Call { session: session.clone(), id })
+            t.calls.len() - 1
+        }
+    }
+    // The first title that comes with an input is the best one: later ones can be longer and say less.
+    let title = u.str_or("title", "")?
+    if !title.is_empty() && (t.calls[at].title.is_empty() || t.calls[at].input.is_empty()) { t.calls[at].title = title }
+    let kind = u.str_or("kind", "")?
+    if !kind.is_empty() { t.calls[at].kind = kind }
+    if u.opt_field("locations")? is .Some(list) { t.calls[at].places = places_of(list)? }
+    if u.opt_field("rawInput")? is .Some(v) { t.calls[at].input = value_of(v)? }
+    if u.opt_field("content")? is .Some(list) { t.calls[at].content = content_of(list)? }
+    at
+}
+
+/// Shows the tool call that is remembered at `at`, about which `u` was news.
+priv fn Talk.acp_tool(mut t: Talk, at: u64, u: std.json.Cursor) fails { std.json.Bad } {
+    let Call { id, title, input, content, ended, .. } = t.calls[at].clone()
+    if ended { return }
+    let shown = if title.is_empty() { "Use a tool" } else { first_line(title) }
+    match t.tools.find_index({ x => x.0 == id }) {
+        .None => t.start_tool(id, shown, input)
+        .Some(i) => if t.title_of(t.tools[i].1) != shown { t.change(t.tools[i].1) { mut e => e.title = shown.clone(); e.text = ends_of(input) } }
+    }
+    let status = u.str_or("status", "")?
+    if status != "completed" && status != "failed" { return }
+    if content.is_empty() && u.opt_field("rawOutput")? is .Some(v) { content = value_of(v)? }
+    t.end_tool(id, if status == "completed" { .Done } else { .Failed }, content)
+    // Only that it has ended matters now, and what it was given can be a whole file.
+    t.calls[at] = Call { session: t.session.clone(), id, ended: true }
+}
+
+/// Any JSON, for a person.
+priv fn value_of(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    match v.kind()? { .Object => fields(v, [])?, .Str => v.as_str()?, .Null => "", _ => raw(v)? }
+}
+
+priv fn places_of(list: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let rest = list
+    while rest.next_elem()? is .Some(p) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(p.str_or("path", "")?)
+        if p.opt_field("line")? is .Some(n) { out.push(":${raw(n)?}") }
+    }
+    out
+}
+
+/// What a tool call has made: text, and files with what has changed in them.
+priv fn content_of(list: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = ""
+    let rest = list
+    while rest.next_elem()? is .Some(part) {
+        if !out.is_empty() { out.push("\n") }
+        out.push(match part.str_or("type", "")? {
+            "content" => {
+                let inner = part.field("content")?
+                let kind = inner.str_or("type", "")?
+                if kind == "text" { inner.str_or("text", "")? } else { "[$kind]" }
+            }
+            "diff" => {
+                let old: Option<str> = match part.opt_field("oldText")? { .Some(v) => .Some(v.as_str()?), .None => .None }
+                "${part.field("path")?.as_str()?}\n${difference(old ?? "", part.field("newText")?.as_str()?)}"
+            }
+            kind => "[$kind]"
+        })
+    }
+    out
+}
