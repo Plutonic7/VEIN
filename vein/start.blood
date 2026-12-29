@@ -1,0 +1,54 @@
+/// Starts the server when a command needs it.
+namespace vein
+
+priv const START_TIMEOUT_NS: u64 = 10_000_000_000
+/// PowerShell ends a single-quoted string at any of these, unless it is doubled.
+priv const QUOTES: [str; 5] = ["'", "‘", "’", "‚", "‛"]
+
+pub enum StartError { NoAnswer, Failed { detail: str } }
+
+/// Connects to the server for `home`, starting it first if it is not running.
+pub fn ensure_server(home: str) -> proto.Client
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { StartError, proto.ClientError } {
+    match move try proto.Client.connect(home) {
+        .Ok(c) => return move c
+        .Err(e) => { if e != .NotRunning { fail e } }
+    }
+    try {
+        let root = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            args: ["-NoProfile", "-NonInteractive", "-Command", launch_script(std.sys.Process.self_path()?, home)]
+            cwd: "", stdout: .Null, stderr: .Capture, timeout_ns: START_TIMEOUT_NS
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail .Failed { detail: "Windows did not run PowerShell" },
+        std.sys.Nonzero { .. } => fail .Failed { detail: "Windows refused to start it" },
+    }
+    let until = std.perf.now_ns() + START_TIMEOUT_NS
+    while std.perf.now_ns() < until {
+        match move try proto.Client.connect(home) {
+            .Ok(c) => return move c
+            .Err(e) => { if e != .NotRunning { fail e } }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail .NoAnswer
+}
+
+/// PowerShell that asks Windows to start the server on its own. A plain child process, even a
+/// detached one, dies when the terminal app it was started from closes the pane it runs in.
+pub fn launch_script(exe: str, home: str) -> str {
+    // A backslash before the closing quote would make the quote part of the path.
+    let ended = if home.ends_with("\\") { "$home\\" } else { home.clone() }
+    let line = quoted("\"$exe\" serve --home \"$ended\"")
+    "$$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+$$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line; ProcessStartupInformation = $$si }
+exit $$r.ReturnValue"
+}
+
+priv fn quoted(s: str) -> str {
+    let out = s.clone()
+    for q in QUOTES { out = out.replace(q, "$q$q") }
+    "'$out'"
+}

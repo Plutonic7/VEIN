@@ -1,0 +1,174 @@
+/// Reads the command line.
+namespace vein
+
+pub enum Cmd {
+    Run(proto.RunParams),
+    List { json: bool },
+    Read { id: str, lines: u64 },
+    Send { id: str, text: str },
+    Keys { id: str, keys: Vec<str> },
+    Wait { id: str, until: Vec<proto.Status>, timeout_ms: u64 },
+    Kill { id: str },
+    Remove { id: str },
+    /// Runs the server in this process. `run` starts it this way in the background.
+    Serve { home: Option<str> },
+    ServerStatus,
+    ServerStop { force: bool },
+    Help,
+    Version,
+}
+
+pub const HELP: str = "Run coding agents in terminals that outlive the window you started them from.
+
+  vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
+  vein ls [--json]
+  vein read <id> [--lines N]
+  vein send <id> <text>
+  vein keys <id> <key>...
+  vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+  vein kill <id>
+  vein rm <id>
+  vein server status | stop [--force]
+
+`run` prints the new thread's id, and starts the server if it is not running.
+`wait` waits for idle or blocked unless told otherwise, and for an exit in any case.
+Keys: enter esc tab space backspace delete up down left right home end pageup
+pagedown, ctrl+a to ctrl+z, or a single character.
+Exit codes: 0 done, 1 failed, 2 bad usage, 124 wait timed out.
+"
+
+/// About 30 years, the longest wait the server keeps apart from none at all.
+priv const MAX_TIMEOUT_S: u64 = 1_000_000_000
+
+/// The command in `args`, or one line saying what is wrong with it. `cwd` is the caller's folder,
+/// which relative folders start from, and `self_id` the thread the caller runs in.
+pub fn parse(args: [str], cwd: str, self_id: Option<str>) -> std.Result<Cmd, str> {
+    try { .Ok(command(args, cwd, self_id)?) } catch { Usage { message } => .Err(message.clone()) }
+}
+
+@derive(Eq, Show) priv struct Usage { message: str }
+
+priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usage } {
+    if args.len == 0 { return .Help }
+    let rest = args[1..args.len]
+    match args[0] {
+        "help" | "--help" | "-h" => .Help
+        "version" | "--version" => .Version
+        "run" => .Run(run_params(rest, cwd, self_id)?)
+        "ls" => .List { json: only_flag(rest, "--json")? }
+        "read" => {
+            let o = options(rest, ["--lines"])?
+            .Read { id: single_id(o)?, lines: match o.last("--lines") { .Some(v) => number("--lines", v, 1, 1000)?, .None => 200 } }
+        }
+        "send" => {
+            if rest.len > 2 { fail Usage { message: "send takes one text; put it in quotes" } }
+            if rest.len < 2 { fail Usage { message: "send needs a thread id and a text" } }
+            .Send { id: rest[0].clone(), text: rest[1].clone() }
+        }
+        "keys" => {
+            if rest.len < 2 { fail Usage { message: "keys needs a thread id and at least one key" } }
+            .Keys { id: rest[0].clone(), keys: rest[1..rest.len].to_vec() }
+        }
+        "wait" => {
+            let o = options(rest, ["--for", "--timeout"])?
+            let until: Vec<proto.Status> = []
+            for f in o.found { if f.0 == "--for" { until.push(status(f.1)?) } }
+            if until.is_empty() { until = [.Idle, .Blocked] }
+            let seconds = match o.last("--timeout") { .Some(v) => number("--timeout", v, 1, MAX_TIMEOUT_S)?, .None => 0 }
+            .Wait { id: single_id(o)?, until, timeout_ms: seconds * 1000 }
+        }
+        "kill" => .Kill { id: single_id(options(rest, [])?)? }
+        "rm" => .Remove { id: single_id(options(rest, [])?)? }
+        "serve" => {
+            let o = options(rest, ["--home"])?
+            no_words(o)?
+            .Serve { home: o.last("--home") }
+        }
+        "server" => {
+            if rest.len == 0 { fail Usage { message: "server needs status or stop" } }
+            let more = rest[1..rest.len]
+            match rest[0] {
+                "status" => { no_words(options(more, [])?)?; .ServerStatus }
+                "stop" => .ServerStop { force: only_flag(more, "--force")? }
+                other => fail Usage { message: "server has no command $other; use status or stop" }
+            }
+        }
+        other => fail Usage { message: "there is no command $other; see vein help" }
+    }
+}
+
+/// Vein's own options come before the program, and everything after it belongs to the program.
+priv fn run_params(args: [str], cwd: str, self_id: Option<str>) -> proto.RunParams fails { Usage } {
+    let i: u64 = 0
+    while i < args.len && args[i].starts_with("-") { i += 2 }
+    if i > args.len { fail Usage { message: "${args[args.len - 1]} needs a value" } }
+    let o = options(args[0..i], ["--name", "--cwd", "--cols", "--rows"])?
+    if i == args.len { fail Usage { message: "run needs a program" } }
+    let p = proto.RunParams { program: args[i].clone(), args: args[i + 1..args.len].to_vec(), cwd: cwd.clone(), parent: self_id.clone() }
+    if o.last("--name") is .Some(v) { p.name = v.clone() }
+    if o.last("--cwd") is .Some(v) { p.cwd = absolute(v, cwd) }
+    if o.last("--cols") is .Some(v) { p.cols = number("--cols", v, 1, 1000)?.to_u16() }
+    if o.last("--rows") is .Some(v) { p.rows = number("--rows", v, 1, 1000)?.to_u16() }
+    p
+}
+
+/// `path` as seen from the folder `cwd`.
+pub fn absolute(path: str, cwd: str) -> str {
+    let f = std.path.host_flavor()
+    std.path.normalize_in(f, if std.path.is_abs_in(f, path) { path.clone() } else { std.path.join_in(f, cwd, path) })
+}
+
+/// Options that take a value, in order, and the words between them.
+priv struct Options { found: Vec<(str, str)>, words: Vec<str> }
+
+priv fn options(args: [str], known: [str]) -> Options fails { Usage } {
+    let o = Options { found: [], words: [] }
+    let i: u64 = 0
+    while i < args.len {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("-") { o.words.push(word); continue }
+        if known.to_vec().find_index({ k => k == word }) is .None { fail Usage { message: "there is no option $word here" } }
+        if i == args.len { fail Usage { message: "$word needs a value" } }
+        o.found.push((word, args[i].clone()))
+        i += 1
+    }
+    o
+}
+
+priv fn Options.last(o: Options, name: str) -> Option<str> {
+    let got: Option<str> = .None
+    for f in o.found { if f.0 == name { got = .Some(f.1.clone()) } }
+    got
+}
+
+priv fn single_id(o: Options) -> str fails { Usage } {
+    if o.words.is_empty() { fail Usage { message: "a thread id is missing; vein ls shows them" } }
+    if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+    o.words[0].clone()
+}
+
+priv fn no_words(o: Options) fails { Usage } {
+    if !o.words.is_empty() { fail Usage { message: "unexpected ${o.words[0]}" } }
+}
+
+/// Whether `args` is just `flag`; anything else there is a mistake.
+priv fn only_flag(args: [str], flag: str) -> bool fails { Usage } {
+    for a in args { if a != flag { fail Usage { message: "unexpected $a" } } }
+    args.len > 0
+}
+
+priv fn number(option: str, value: str, least: u64, most: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(value) ?? most + 1
+    if n < least || n > most { fail Usage { message: "$option needs a number from $least to $most, not $value" } }
+    n
+}
+
+priv fn status(name: str) -> proto.Status fails { Usage } {
+    match name {
+        "idle" => .Idle
+        "blocked" => .Blocked
+        "exited" => .Exited
+        _ => fail Usage { message: "there is no state $name to wait for; use idle, blocked, exited" }
+    }
+}
