@@ -1,0 +1,128 @@
+/// Commits, pushes and pull requests. Only ever adds: nothing here rewrites or deletes history.
+namespace work
+
+/// The files are not as they were when the snapshot was taken.
+@derive(Copy, Eq, Show) pub struct Changed {}
+
+/// A pull request to open. An empty title or body is filled in from the newest commit, and an empty
+/// `into` is the repository's default branch.
+pub struct PrParams { pub title: str, pub body: str, pub into: str, pub draft: bool }
+
+/// Commits every change in the checkout that `cwd` is in and returns the commit's short id. Fails
+/// with `Changed`, unless `seen` is empty, if the files are no longer as in the snapshot `seen`.
+pub fn commit(cwd: str, message: str, seen: str) -> str needs { Tools } fails { Problem, Changed } {
+    let top = top_of(cwd)?
+    let index = beside(index_of(top)?)
+    let text = "$index.txt"
+    defer {
+        std.sys.Fs.remove(index) ?? ()
+        std.sys.Fs.remove(text) ?? ()
+    }
+    // From here on nothing that happens to the files or to what is staged gets into the commit.
+    if staged_in(top, index)? != seen && !seen.is_empty() { fail Changed {} }
+    let conflicts = with_conflicts(top)?
+    if !conflicts.is_empty() { fail Problem { message: "these files still have merge conflicts: $conflicts" } }
+    let merging = (try git(top, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])) is .Ok(_)
+    if unsaved_files(top)? == 0 && !merging { fail Problem { message: "there is nothing to commit" } }
+    // In a file, a message can be long and hold anything.
+    let _ = try { std.sys.write_text(text, message)? } catch { e => fail Problem { message: "could not write $text: $e" } }
+    let _ = git_raw(top, ["commit", "-q", "-F", text.clone()], index)?
+    // The repository's own index follows. If a program is using it, the next commit sees to that.
+    let _ = git(top, ["reset", "-q"]) ?? ""
+    git(top, ["rev-parse", "--short", "HEAD"])?
+}
+
+/// The files with a conflict in which git's marks still are.
+priv fn with_conflicts(top: str) -> str needs { Tools } fails { Problem } {
+    let args: Vec<str> = ["--literal-pathspecs", "grep", "-l", "-z", "-e", "^<<<<<<< ", "--"]
+    let any = false
+    for file in git_raw(top, ["diff", "--name-only", "--diff-filter=U", "-z"], "")?.split("\0") {
+        if !file.is_empty() { args.push(file.clone()); any = true }
+    }
+    if !any { return "" }
+    // It fails when it finds nothing.
+    let found = ""
+    for file in (git(top, args.view_of()) ?? "").split("\0") {
+        if !file.is_empty() { found.push(if found.is_empty() { file.clone() } else { ", $file" }) }
+    }
+    found
+}
+
+/// Pushes the branch that is checked out to the branch of the same name at its remote, and returns
+/// that name. A branch that has moved on over there is left alone.
+pub fn push(cwd: str) -> str needs { Tools } fails { Problem } {
+    let top = top_of(cwd)?
+    let branch = branch_of(top)?
+    let _ = git(top, ["push", "-q", "-u", remote_for(top, branch)?, "refs/heads/$branch"])?
+    branch
+}
+
+priv fn branch_of(top: str) -> str needs { Tools } fails { Problem } {
+    let branch = git(top, ["symbolic-ref", "--short", "-q", "HEAD"]) ?? ""
+    if branch.is_empty() { fail Problem { message: "no branch is checked out in $top" } }
+    branch
+}
+
+priv fn remote_for(top: str, branch: str) -> str needs { Tools } fails { Problem } {
+    // The same order as git's own.
+    for name in ["branch.$branch.pushRemote", "remote.pushDefault", "branch.$branch.remote"] {
+        let set = git(top, ["config", name.clone()]) ?? ""
+        // A branch can follow another one in the same repository, which git calls ".".
+        if !set.is_empty() && set != "." { return set }
+    }
+    let all = git(top, ["remote"])?.split("\n")
+    if all.any({ r => r == "origin" }) { return "origin" }
+    if all.len() > 1 { fail Problem { message: "this repository has several remotes; push once with git push -u to choose one" } }
+    if all.is_empty() || all[0].is_empty() { fail Problem { message: "this repository has no remote to push to" } }
+    all[0].clone()
+}
+
+/// Pushes, opens a pull request on GitHub and returns the link to it. If there is one already, the
+/// push has updated it, and this is the link to that one.
+pub fn open_pr(cwd: str, p: PrParams) -> str needs { Tools } fails { Problem } {
+    let top = top_of(cwd)?
+    let branch = branch_of(top)?
+    let into = p.into.clone()
+    if branch != into {
+        // Asked in any case, so that nothing is pushed if gh does not work here.
+        let usual = gh(top, ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"])?.trim().clone()
+        if into.is_empty() { into = usual }
+    }
+    if branch == into { fail Problem { message: "$into is the branch this would be merged into; start the thread in a worktree" } }
+    let _ = push(top)?
+    let got = try gh(top, pr_args(filled(top, p)?))
+    let said = match got { .Ok(out) => out.clone(), .Err(e) => e.message.clone() }
+    if got is .Err(_) && !said.contains("already exists") { fail Problem { message: "$branch is pushed, but there is no pull request: $said" } }
+    let .Some(link) = link_in(said) else { fail Problem { message: "gh gave no link: ${said.trim()}" } }
+    link
+}
+
+priv fn gh(top: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    run("gh", args, top, [("GH_PROMPT_DISABLED", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("NO_COLOR", "1")])?
+}
+
+/// `p` with a title and a body. Asking gh to find them fails in repositories with SHA-256 names.
+fn filled(top: str, p: PrParams) -> PrParams needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    PrParams {
+        title: if p.title.is_empty() { git(top, ["log", "-1", "--format=%s"])? } else { p.title.clone() }
+        body: if p.body.is_empty() { git(top, ["log", "-1", "--format=%b"])? } else { p.body.clone() }
+        into: p.into.clone(), draft: p.draft
+    }
+}
+
+fn pr_args(p: PrParams) -> Vec<str> {
+    let args: Vec<str> = ["pr", "create", "--title", p.title.clone(), "--body", p.body.clone()]
+    if !p.into.is_empty() { args.push("--base"); args.push(p.into.clone()) }
+    if p.draft { args.push("--draft") }
+    args
+}
+
+/// The link to a pull request in what `gh` said.
+fn link_in(output: str) -> Option<str> {
+    for line in output.split("\n") {
+        for word in line.split(" ") {
+            if word.starts_with("https://") && word.contains("/pull/") { return .Some(word.trim().clone()) }
+        }
+    }
+    .None
+}

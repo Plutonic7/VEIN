@@ -29,6 +29,21 @@ vein read $id --lines 80
 - `idle` says that the agent stopped, not that it succeeded. Read its answer.
 - Put the whole message in one `send`. It presses Enter for you.
 
+## Give it its own checkout
+
+Two agents that edit the same folder get in each other's way. In a git repository, start each one in
+a worktree, a second checkout on a branch of its own:
+
+```bash
+id=$(vein run --worktree fix-login claude)   # branch vein/fix-login, from what is checked out here
+vein diff $id --stat                         # what it changed, committed or not
+vein diff $id                                # the same as a patch
+```
+
+- It starts from the last commit. Changes that are not committed stay behind.
+- When its work is good: `vein commit $id -m "Fix login"`. Then `vein pr $id --title T --body B` pushes
+  it and prints a link to the pull request. Push only if the person you work for wants that.
+
 ## Run a program
 
 ```bash
@@ -45,5 +60,7 @@ as `.cmd` files refuse some characters.
 ## Clean up
 
 `vein kill $id` ends a thread and `vein rm $id` forgets it once it has exited. Do this only to
-threads you started. `vein ls --json` shows each thread's `parent`, the thread it was started from.
+threads you started. `rm` also deletes the thread's worktree, but not its branch. Exit code 3 means
+that this would lose work: look at `vein diff $id`, and do not use `--force` unless that work is
+yours to throw away. `vein ls --json` shows each thread's `parent`, the thread it was started from.
 Never run `vein server stop --force`: it ends everyone's threads.

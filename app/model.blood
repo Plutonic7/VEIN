@@ -4,6 +4,8 @@ namespace app
 const FONT_PT: f32 = 13.0
 /// Input goes to the server in pieces of at most this many bytes.
 priv const MAX_PIECE: u64 = 4096
+/// The exit code with which `vein` refuses to lose work.
+const PROTECTED: u8 = 3
 
 enum Msg {
     Open { id: str },
@@ -14,14 +16,19 @@ enum Msg {
     Stop,
     Remove { id: str },
     CloseDialog,
+    /// The answer to `Dialog.Discard`: delete the worktree with the work in it, or keep the folder.
+    Discard { keep: bool },
     NewThread,
     Program(str),
     Command(str),
     Folder(str),
     Name(str),
+    OwnTree,
     Browse,
     Create,
     StartServer,
+    Review(ReviewMsg),
+    Pr(PrMsg),
 }
 
 enum Effect {
@@ -38,10 +45,13 @@ enum Effect {
     Run(proto.RunParams),
     PickFolder,
     StartServer,
+    /// Run `vein` with these arguments in the background, and give `App.finished` the result.
+    Cli { job: Job, args: Vec<str> },
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
-@derive(Eq, Show) enum Dialog { None, New(Form), Stop { id: str } }
+/// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
+@derive(Eq, Show) enum Dialog { None, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given.
 struct Pane {
@@ -61,6 +71,14 @@ struct App {
     link: Link = .Starting,
     dialog: Dialog = .None,
     effects: Vec<Effect>,
+    /// Dialogs that open once the one that is open has closed.
+    later: Vec<Dialog>,
+    /// What `vein` is running for at the moment.
+    running: Vec<Job>,
+    /// What covers the panes, if anything does.
+    review: Option<Review> = .None,
+    /// The thread that was reviewed last, and the message that was typed there.
+    put_away: Option<(str, str)> = .None,
     /// Threads with an alert that the person has not looked at yet.
     unseen: Vec<str>,
     w: f32,
@@ -77,7 +95,7 @@ struct App {
 /// A line of the list. `depth` is 1 or more for a thread that another thread started.
 struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, depth: u64, open: bool, unseen: bool }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], unseen: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     match m {
@@ -94,7 +112,13 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             if a.dialog is .Stop { id } { a.effects.push(.Kill { id: id.clone() }) }
             a.dialog = .None
         }
-        .Remove { id } => a.effects.push(.Remove { id: id.clone() })
+        .Remove { id } => {
+            if a.has_tree(id) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
+        }
+        .Discard { keep } => {
+            if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
+            a.dialog = .None
+        }
         .CloseDialog => a.dialog = .None
         .NewThread => {
             if a.link != .Live || a.dialog != .None { return }
@@ -105,12 +129,15 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
         .Folder(t) => a.fill({ mut f => f.folder = t.clone() })
         .Name(t) => a.fill({ mut f => f.name = t.clone() })
+        .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
         .Browse => a.effects.push(.PickFolder)
         .Create => a.create()
         .StartServer => {
             a.link = .Starting
             a.effects.push(.StartServer)
         }
+        .Review(sub) => a.review_msg(sub, now_ns)
+        .Pr(sub) => a.pr_msg(sub)
     }
 }
 
@@ -132,7 +159,8 @@ priv fn App.create(mut a: App) {
         .Ok(p) => {
             let (_, r) = a.place(false)
             let grid = a.metrics.grid_for(r.w, r.h)
-            a.effects.push(.Run(proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }))
+            let sized = proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }
+            if f.own_tree { a.cli(.Start, tree_args(sized)) } else { a.effects.push(.Run(sized)) }
             f.busy = true
             f.problem = ""
         }
@@ -140,6 +168,47 @@ priv fn App.create(mut a: App) {
     }
     a.dialog = .New(f)
 }
+
+priv fn App.has_tree(a: App, id: str) -> bool { match a.thread(id) { .Some(at) => a.threads[at].tree is .Some(_), .None => false } }
+
+/// Runs `vein`, unless it is already running for the same thing.
+fn App.cli(mut a: App, job: Job, args: Vec<str>) {
+    if a.running.any({ r => r == job }) { return }
+    a.running.push(job.clone())
+    a.effects.push(.Cli { job: job.clone(), args: args.clone() })
+}
+
+/// What came of an `Effect.Cli`.
+fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
+    a.running.retain { r => r != job }
+    if a.reviewed(job, done) { return }
+    match job {
+        .Start => {
+            let .New(old) = a.dialog else { a.notice(done); return }
+            if done.code == 0 {
+                a.dialog = .None
+                a.open(done.out.trim().clone(), false, now_ns)
+                a.notice(done)
+            } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
+        }
+        .Remove { id } => {
+            // The advice after the last semicolon is for the command line.
+            if done.code == PROTECTED {
+                let last: Option<u64> = try done.problem.rfind("; ")
+                let why = match last { .Some(at) => done.problem[0..at].clone(), .None => done.problem.clone() }
+                a.later.push(.Discard { id: id.clone(), why })
+            } else { a.notice(done) }
+        }
+        // Nobody waits for this any more.
+        .Look { .. } => {}
+        .Commit { .. } | .Push { .. } | .Pr { .. } => a.notice(done)
+    }
+}
+
+/// Shows a problem, if there is one, when no other dialog is open.
+priv fn App.notice(mut a: App, done: Done) { if done.code != 0 || !done.problem.is_empty() { a.later.push(.Notice { why: failure(done) }) } }
+
+fn failure(done: Done) -> str { if done.problem.is_empty() { "vein failed and did not say why (${done.code})" } else { done.problem.clone() } }
 
 /// The server's answer to `Effect.Run`.
 fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
@@ -163,6 +232,10 @@ fn App.lost(mut a: App, why: str) {
     a.panes.clear()
     a.threads.clear()
     a.unseen.clear()
+    a.later.clear()
+    a.review = .None
+    a.put_away = .None
+    a.running.clear()
     a.focus = 0
     a.dialog = .None
     a.pressed = .None
@@ -225,6 +298,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             let id = n.decode_params<proto.IdParams>()?.id.clone()
             a.threads.retain { t => t.id != id }
             a.unseen.retain { u => u != id }
+            if a.review is .Some(r) && r.id == id { a.end_review() }
             if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
         }
         "thread.output" => {
@@ -276,10 +350,12 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
     a.w = w
     a.h = h
     a.fit(now_ns)
+    a.lay_out()
 }
 
-/// Runs whatever is due in the terminals.
+/// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
+    if a.dialog == .None && !a.later.is_empty() { a.dialog = a.later.try_remove(0) ?? .None }
     for i in 0..a.panes.len() {
         let acts: Vec<ui.terminal.PaneAction> = []
         a.panes[i].term.tick(now_ns, mut acts)
@@ -324,7 +400,7 @@ fn web_link(target: ui.terminal.LinkTarget) -> Option<str> {
 /// Says which part of the window gets a pointer event. Everything from a press to its release goes
 /// to the part it began in.
 fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
-    let here = if a.dialog != .None { Under.Controls } else { under(x, y, pane_rects(a.w, a.h, a.panes.len()).view_of()) }
+    let here = if a.dialog != .None || (a.review is .Some(_)) { Under.Controls } else { under(x, y, pane_rects(a.w, a.h, a.panes.len()).view_of()) }
     let target = a.pressed ?? here
     if kind == ui.engine.EV_DOWN {
         a.pressed = .Some(target)
@@ -334,14 +410,20 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     target
 }
 
-/// The pane that gets what is typed, unless a dialog does.
-fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.panes.is_empty() { .None } else { .Some(a.focus) } }
+/// The pane that gets what is typed, unless a dialog or a review does.
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.review is .Some(_)) || a.panes.is_empty() { .None } else { .Some(a.focus) } }
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
 fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     if a.dialog != .None { return }
+    if a.review is .Some(_) {
+        // Copying and pasting are for the message, which has them of its own.
+        if s == .Copy || s == .Paste { return }
+        if s == .Review || s == .ClosePane { a.end_review(); return }
+    }
     match s {
+        .Review => if a.focus < a.panes.len() { a.start_review(a.panes[a.focus].id.clone()) }
         .NewThread => a.update(.NewThread, now_ns)
         .NextThread => a.step_to(1, false, now_ns)
         .PrevThread => a.step_to(std.num.max(a.threads.len(), 1) - 1, false, now_ns)
@@ -387,6 +469,7 @@ fn App.measure(mut a: App, m: ui.terminal.CellMetrics, now_ns: u64) {
         a.panes[i].term.set_metrics(m, FONT_PT)
         a.input(i, .Resize { width_pt: a.panes[i].w, height_pt: a.panes[i].h }, now_ns)
     }
+    a.lay_out()
 }
 
 fn App.pane_of(a: App, id: str) -> Option<u64> { a.panes.find_index { p => p.id == id } }
@@ -396,6 +479,7 @@ fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id
 /// Shows thread `id`: where it is already open, else in a new column if `beside` and there is
 /// room, else in place of the focused one.
 priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
+    a.end_review()
     if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
     let count = a.panes.len()
     let (at, r) = a.place(beside)
@@ -409,7 +493,7 @@ priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
 }
 
 /// Which pane the next thread opens in, and where that is.
-priv fn App.place(a: App, beside: bool) -> (u64, ui.Rect) {
+fn App.place(a: App, beside: bool) -> (u64, ui.Rect) {
     let count = a.panes.len()
     let at = if count == 0 || (beside && count < panes_that_fit(a.w)) { count } else { a.focus }
     (at, pane_rects(a.w, a.h, std.num.max(count, at + 1))[at])
@@ -463,7 +547,7 @@ fn App.rows(a: App) -> Vec<Row> {
 priv fn App.add_rows(a: App, t: proto.ThreadInfo, depth: u64, mut out: Vec<Row>) {
     if out.any({ r => r.id == t.id }) { return }
     out.push(Row {
-        id: t.id.clone(), title: t.name.clone(), detail: "${last_part(t.cwd)} · ${t.agent}", word: word_of(t),
+        id: t.id.clone(), title: t.name.clone(), detail: "${match t.tree { .Some(tree) => tree.branch.clone(), .None => last_part(t.cwd) }} · ${t.agent}", word: word_of(t),
         status: t.status, depth, open: a.pane_of(t.id) is .Some(_), unseen: a.unseen.contains(t.id),
     })
     for child in a.threads { if child.parent == .Some(t.id.clone()) { a.add_rows(child, depth + 1, mut out) } }
@@ -479,7 +563,7 @@ fn word_of(t: proto.ThreadInfo) -> str {
 }
 
 /// The last part of a folder's path, or all of it when it has only one.
-priv fn last_part(path: str) -> str {
+fn last_part(path: str) -> str {
     let last = path.clone()
     for part in path.replace("/", "\\").split("\\") { if !part.is_empty() { last = part.clone() } }
     last

@@ -1,0 +1,207 @@
+namespace work
+
+priv fn failure<T>(r: std.Result<T, Problem>) -> str { match r { .Ok(_) => "it worked", .Err(p) => p.message.clone() } }
+
+/// Commits what `snap` names, or everything if that is empty, and tells what came of it.
+priv fn try_commit(cwd: str, snap: str) -> str needs { Real } {
+    try { commit(cwd, "try", snap)?; "committed" } catch { Changed {} => "changed", Problem { message } => message.clone() }
+}
+
+/// A bare repository beside `repo`, as its `origin`.
+priv fn with_origin(repo: str) -> str needs { Real } fails { Problem, std.sys.IoError } {
+    let bare = "$repo.git"
+    std.sys.Fs.make_dir_all(bare)?
+    let _ = git(bare, ["init", "-q", "--bare", "-b", "main"])?
+    let _ = git(repo, ["remote", "add", "origin", bare.clone()])?
+    bare
+}
+
+test "a commit takes everything that was shown" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\new.txt", "n\n")?
+        put("$repo\\sub\\b.txt", "changed\n")?
+        std.sys.Fs.remove("$repo\\a.txt")?
+        let message = "Fix \"it\"\n\n# not a comment\n%s ünd 日本"
+        let id = commit("$repo\\sub", message, changes(repo, .None)?.snapshot)?
+        assert git(repo, ["rev-parse", "--short", "HEAD"])? == id && git(repo, ["log", "-1", "--format=%B"])? == message
+        assert git(repo, ["ls-files"])? == "new.txt\nsub/b.txt" && unsaved_files(repo)? == 0
+        assert !"${std.sys.Fs.list("$repo\\.git")?}".contains("vein")
+    }
+}
+
+test "a commit is refused when the files have changed since" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\a.txt", "seen\n")?
+        let seen = snapshot(repo)?
+        put("$repo\\a.txt", "seen and more\n")?
+        let before = git(repo, ["status", "--porcelain=v2", "--branch"])?
+        assert try_commit(repo, seen) == "changed"
+        assert git(repo, ["status", "--porcelain=v2", "--branch"])? == before
+        assert try_commit(repo, "") == "committed" && git(repo, ["show", "HEAD:a.txt"])? == "seen and more"
+        assert try_commit(repo, "") == "there is nothing to commit"
+    }
+}
+
+test "a hook that says no is heard" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        std.sys.Fs.make_dir_all("$repo\\.git\\hooks")?
+        put("$repo\\.git\\hooks\\pre-commit", "#!/bin/sh\necho no tabs please >&2\nexit 1\n")?
+        put("$repo\\a.txt", "\tone\n")?
+        let before = git(repo, ["status", "--porcelain=v2", "--branch"])?
+        assert try_commit(repo, "").contains("no tabs please")
+        assert git(repo, ["status", "--porcelain=v2", "--branch"])? == before
+    }
+}
+
+test "conflicts that nobody solved are not committed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\a.txt", "theirs\n")?
+        save(t.path, "theirs")?
+        put("$repo\\a.txt", "ours\n")?
+        save(repo, "ours")?
+        assert (try git(repo, ["merge", "-q", "vein/x"])) is .Err(_)
+        assert try_commit(repo, "") == "these files still have merge conflicts: a.txt"
+        put("$repo\\a.txt", "both\n")?
+        assert try_commit(repo, "") == "committed" && git(repo, ["log", "-1", "--format=%P"])?.contains(" ")
+    }
+}
+
+test "a push sets the branch's upstream" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let bare = with_origin(repo)?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\c.txt", "1\n")?
+        save(t.path, "one")?
+        assert push(t.path)? == "vein/x" && git(bare, ["log", "-1", "--format=%s", "vein/x"])? == "one"
+        assert git(t.path, ["rev-parse", "--abbrev-ref", "vein/x@{upstream}"])? == "origin/vein/x"
+        put("${t.path}\\c.txt", "2\n")?
+        save(t.path, "two")?
+        assert changes(t.path, .Some(t.clone()))?.to_push == 1
+        let _ = push(t.path)?
+        assert git(bare, ["log", "-1", "--format=%s", "vein/x"])? == "two" && changes(t.path, .Some(t.clone()))?.to_push == 0
+    }
+}
+
+test "a push that cannot work says why" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        assert failure(try push(repo)) == "this repository has no remote to push to"
+        let _ = with_origin(repo)?
+        // Someone else has pushed to the same branch. That is never overwritten.
+        let _ = push(repo)?
+        put("$repo\\a.txt", "theirs\n")?
+        save(repo, "theirs")?
+        let _ = push(repo)?
+        let _ = git(repo, ["reset", "-q", "--hard", "HEAD~1"])?
+        put("$repo\\a.txt", "mine\n")?
+        save(repo, "mine")?
+        assert failure(try push(repo)).contains("rejected")
+        let _ = git(repo, ["checkout", "-q", "--detach"])?
+        assert failure(try push(repo)) == "no branch is checked out in $repo"
+    }
+}
+
+test "a pull request needs a branch of its own" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let got = failure(try open_pr(repo, PrParams { title: "", body: "", into: "main", draft: false }))
+        assert got == "main is the branch this would be merged into; start the thread in a worktree"
+    }
+}
+
+test "what gh is told and what it answers" {
+    let p = PrParams { title: "Fix it", body: "Now it works.", into: "main", draft: true }
+    assert pr_args(p) == ["pr", "create", "--title", "Fix it", "--body", "Now it works.", "--base", "main", "--draft"]
+    assert pr_args(PrParams { title: "Fix", body: "", into: "", draft: false }) == ["pr", "create", "--title", "Fix", "--body", ""]
+    assert link_in("Creating pull request\nhttps://github.com/o/r/pull/12\n") == .Some("https://github.com/o/r/pull/12")
+    assert link_in("a pull request for branch \"x\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7") == .Some("https://github.com/o/r/pull/7")
+    assert link_in("see https://docs.github.com/help") == .None
+}
+
+test "what is staged while a hook runs is not committed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        std.sys.Fs.make_dir_all("$repo\\.git\\hooks")?
+        // An agent has an index of its own in mind, which is the repository's.
+        put("$repo\\.git\\hooks\\pre-commit", "#!/bin/sh\necho unseen > unseen.txt\nenv -u GIT_INDEX_FILE git add unseen.txt\necho made > made.txt\ngit add made.txt\n")?
+        put("$repo\\a.txt", "seen\n")?
+        assert try_commit(repo, snapshot(repo)?) == "committed"
+        assert git(repo, ["show", "--format=", "--name-only", "HEAD"])? == "a.txt\nmade.txt"
+        assert git(repo, ["status", "--porcelain"])? == "?? unseen.txt"
+        assert !"${std.sys.Fs.list("$repo\\.git")?}".contains("vein")
+    }
+}
+
+test "a push goes where git is set to push" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let upstream = with_origin(repo)?
+        for name in ["fork", "other"] {
+            let bare = "$repo-$name.git"
+            std.sys.Fs.make_dir_all(bare)?
+            let _ = git(bare, ["init", "-q", "--bare", "-b", "main"])?
+            let _ = git(repo, ["remote", "add", name.clone(), bare])?
+        }
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let _ = git(repo, ["config", "remote.pushDefault", "fork"])?
+        let _ = push(t.path)?
+        assert git(upstream, ["branch"])? == "" && git("$repo-fork.git", ["branch"])?.contains("vein/x")
+        let u = new_tree(repo, "y", "", tmp.path())?
+        let _ = git(repo, ["config", "branch.vein/y.pushRemote", "other"])?
+        let _ = push(u.path)?
+        assert !git("$repo-fork.git", ["branch"])?.contains("vein/y") && git("$repo-other.git", ["branch"])?.contains("vein/y")
+    }
+}
+
+test "nothing is pushed for a pull request that gh cannot open" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let bare = with_origin(repo)?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\c.txt", "1\n")?
+        save(t.path, "one")?
+        // The remote is a folder, so gh fails whether or not it is installed and signed in.
+        assert (try open_pr(t.path, PrParams { title: "x", body: "", into: "main", draft: false })) is .Err(_)
+        assert git(bare, ["branch"])? == ""
+    }
+}
+
+test "an empty title and body come from the newest commit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\a.txt", "2\n")?
+        let _ = commit(repo, "Fix it\n\nIt was broken.\nNow it is not.", "")?
+        let p = filled(repo, PrParams { title: "", body: "", into: "main", draft: true })?
+        assert p.title == "Fix it" && p.body == "It was broken.\nNow it is not." && p.into == "main" && p.draft
+        let q = filled(repo, PrParams { title: "Mine", body: "Words", into: "", draft: false })?
+        assert q.title == "Mine" && q.body == "Words"
+    }
+}

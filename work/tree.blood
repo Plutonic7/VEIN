@@ -1,0 +1,162 @@
+/// Worktrees: a second checkout of a repository, in a folder and on a branch of its own.
+namespace work
+
+priv const MAX_SLUG: u64 = 40
+/// How many times a taken name gets another number.
+priv const TRIES: u64 = 1000
+
+/// Work that would be lost: files that are not committed, and commits that no branch has.
+@derive(Copy, Eq, Show) pub struct Unsaved { pub files: u64, pub commits: u64 }
+
+/// A worktree to make. It starts at `base`, or if that is empty at the commit that is checked out,
+/// without what is not committed. It is kept below `home`, the folder for Vein's own files.
+pub struct NewTree { pub name: str, pub base: str, pub home: str }
+
+/// Makes a worktree for the repository that `cwd` is in.
+pub fn make_tree(cwd: str, want: NewTree) -> proto.Tree needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if !(std.sys.Fs.exists(cwd) ?? false) { fail Problem { message: "there is no folder $cwd" } }
+    let base = want.base
+    let top = top_of(cwd)?
+    let repo = main_checkout(cwd, top)?
+    let head = git(cwd, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) ?? ""
+    if head.is_empty() && base.is_empty() { fail Problem { message: "$top has no commits yet; commit something first" } }
+    let start = if base.is_empty() { head } else {
+        git(cwd, ["rev-parse", "-q", "--verify", "--end-of-options", "$base^{commit}"]) ?? ""
+    }
+    if start.is_empty() { fail Problem { message: "there is no commit or branch called $base" } }
+    let into = branch_named(cwd, base)
+    let short = slug(want.name)
+    let folder = std.path.join_in(.Windows, std.path.join_in(.Windows, want.home, "worktrees"), last_part(repo))
+    for n in 1..TRIES {
+        let unique = if n == 1 { "$short" } else { "$short-$n" }
+        let branch = "vein/$unique"
+        let path = std.path.join_in(.Windows, folder, unique)
+        if (std.sys.Fs.exists(path) ?? true) || (try git(repo, ["show-ref", "--verify", "-q", "refs/heads/$branch"])) is .Ok(_) { continue }
+        let _ = git(cwd, ["worktree", "add", "-q", "--no-track", "-b", branch.clone(), path.clone(), start.clone()])?
+        return proto.Tree { repo, path, branch, base: start, into }
+    }
+    fail Problem { message: "there are too many worktrees called $short" }
+}
+
+/// The folder in the worktree `t` that `cwd` is in the checkout it was made from.
+pub fn start_folder(cwd: str, t: proto.Tree) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let inner = windows_path(git(cwd, ["rev-parse", "--show-prefix"])?)
+    if inner.is_empty() { return t.path.clone() }
+    let same = std.path.normalize_in(.Windows, std.path.join_in(.Windows, t.path, inner))
+    if std.sys.Fs.exists(same) ?? false { same } else { t.path.clone() }
+}
+
+/// Deletes the worktree's folder and keeps its branch. Fails with `Unsaved` if work would be lost
+/// and `force` is not set. Returns the folder if git is done with it but it is still there.
+pub fn remove_tree(t: proto.Tree, force: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem, Unsaved } {
+    if !(std.sys.Fs.exists(t.path) ?? true) {
+        // Someone deleted the folder. Git should forget it too, if the repository is still there.
+        let _ = git(t.repo, ["worktree", "prune"]) ?? ""
+        return .None
+    }
+    // Without its link to the repository there is nothing git could check or delete.
+    if !is_checkout(t.path) { return .Some(t.path.clone()) }
+    if !force {
+        let u = unsaved(t.path)?
+        // Git calls a folder with nothing but ignored files clean, but another worktree may be in there.
+        for inner in worktrees_below(t)? {
+            let more = unsaved(inner)?
+            u.files += more.files
+            u.commits += more.commits
+        }
+        if u.files > 0 || u.commits > 0 { fail u }
+    }
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push(t.path.clone())
+    match move try git(t.repo, args.view_of()) {
+        .Ok(_) => .None
+        // Windows does not delete what a program has open, but by then git has let go of the rest.
+        .Err(p) => { if is_checkout(t.path) { fail Problem { message: p.message.clone() } }; .Some(t.path.clone()) }
+    }
+}
+
+/// The other worktrees of the repository whose folders are inside that of `t`.
+priv fn worktrees_below(t: proto.Tree) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let out: Vec<str> = []
+    for line in git_raw(t.repo, ["worktree", "list", "--porcelain", "-z"], "")?.split("\0") {
+        if !line.starts_with("worktree ") { continue }
+        let path = windows_path(line[9..line.len()].clone())
+        if path.lower().starts_with("${t.path.lower()}\\") && (std.sys.Fs.exists(path) ?? true) { out.push(path) }
+    }
+    out
+}
+
+/// Whether `path` is the top folder of a checkout.
+priv fn is_checkout(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    (git(path, ["rev-parse", "--show-prefix"]) ?? "none").is_empty()
+}
+
+/// Takes back a worktree that `make_tree` has only just made, and its branch.
+pub fn undo_tree(t: proto.Tree) needs { std.sys.Env, std.sys.Process } {
+    let _ = git(t.repo, ["worktree", "remove", "--force", t.path.clone()]) ?? ""
+    let _ = git(t.repo, ["branch", "-q", "-D", t.branch.clone()]) ?? ""
+}
+
+fn unsaved(cwd: str) -> Unsaved needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let commits = git(cwd, ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"])?
+    Unsaved { files: unsaved_files(cwd)?, commits: std.num.parse_u64(commits) ?? 0 }
+}
+
+/// How many files have changes that are not committed.
+pub fn unsaved_files(cwd: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let n: u64 = 0
+    for part in git_raw(cwd, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"], "")?.split("\0") { if !part.is_empty() { n += 1 } }
+    n
+}
+
+/// The top folder of the checkout that `cwd` is in.
+fn top_of(cwd: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let got = try git(cwd, ["rev-parse", "--show-toplevel"])
+    match got {
+        .Ok(top) => windows_path(top)
+        .Err(p) => fail Problem { message: if p.message.starts_with("not a git repository") { "$cwd is not in a git repository" } else { p.message.clone() } }
+    }
+}
+
+/// The checkout that the repository's own data is in, which is not `top` when `top` is a worktree.
+priv fn main_checkout(cwd: str, top: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let own = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir"])?
+    let common = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    if own == common { return top.clone() }
+    std.path.parent_in(.Windows, windows_path(common)) ?? top.clone()
+}
+
+/// The branch that work based on `base` goes back into: `base` itself if it is a branch, here or
+/// at a remote, else the one checked out in `cwd`. Empty when there is none.
+priv fn branch_named(cwd: str, base: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if !base.is_empty() {
+        let full = git(cwd, ["rev-parse", "--symbolic-full-name", base.clone()]) ?? ""
+        if full.starts_with("refs/heads/") { return full[11..full.len()].clone() }
+        if full.starts_with("refs/remotes/") {
+            let rest = full[13..full.len()].clone()
+            let at: Option<u64> = try rest.find("/")
+            if at is .Some(n) { return rest[n + 1..rest.len()].clone() }
+        }
+    }
+    git(cwd, ["symbolic-ref", "--short", "-q", "HEAD"]) ?? ""
+}
+
+/// `name` as part of a branch's and a folder's name.
+fn slug(name: str) -> str {
+    let out = ""
+    for c in name.lower().chars() {
+        if out.len() >= MAX_SLUG { break }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { out.push(std.text.from_scalar(c)) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "work" } else { out }
+}
+
+fn windows_path(path: str) -> str { path.replace("/", "\\") }
+
+fn last_part(path: str) -> str {
+    let last = path.clone()
+    for part in path.split("\\") { if !part.is_empty() { last = part.clone() } }
+    last
+}

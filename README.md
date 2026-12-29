@@ -2,10 +2,11 @@
 
 Vein runs coding agents such as Claude Code, Codex and OpenCode in terminals that keep going when
 you close the window you started them from. It shows which ones are working, which are waiting for
-you and which are done, and lets agents start and message each other.
+you and which are done, and lets agents start and message each other. An agent can work in its own
+git worktree, and you can review, commit and publish what it did.
 
-Two of four parts are done: the server with its command line, and the desktop window. Git worktrees
-with diffs and pull requests, and chat threads come next. The design is in
+Three of four parts are done: the server with its command line, the desktop window, and git
+worktrees with diffs and pull requests. Chat threads come next. The design is in
 `docs/superpowers/specs/`.
 
 Vein runs on Windows 11 (x64) and is written in [Blood](https://github.com/anomalyco/blood), a
@@ -29,6 +30,9 @@ language that is still in pre-alpha.
    blood build app.main -o vein-app.exe
    ```
 
+For worktrees you also need [git](https://git-scm.com), and for pull requests the
+[GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+
 ## The window
 
 Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
@@ -40,6 +44,7 @@ open. Closing the window leaves the threads running; "Stop" ends one.
 | Ctrl+Shift+N | New thread |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread |
 | Ctrl+Shift+J | Next thread that needs you |
+| Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
@@ -57,17 +62,43 @@ Limits:
 - A thread shown in two windows takes the size of the last one resized.
 - A new agent whose first task takes less than ten seconds finishes without a notification.
 
+## Worktrees and reviews
+
+Tick "In its own git worktree" when you start a thread, or use `vein run --worktree NAME`, and the
+agent gets a second checkout of the repository on a new branch, `vein/NAME`. Several agents can then
+work on one repository without touching each other's files or yours.
+
+- A worktree starts from your last commit. What you have not committed is not in it, and neither are
+  files that git ignores, such as `.env` or `node_modules`.
+- Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
+- "Review" shows everything the thread has changed since it left its branch, committed or not. For a
+  thread without a worktree it shows what is not committed in the thread's folder.
+- "Commit all" commits what you see. If a file has changed since you looked, nothing is committed and
+  you see the new state first.
+- "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
+  came from. If there is one already, you get its link.
+- Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
+  that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
+- After the server has been stopped, its threads are gone but their worktrees are not.
+  `git worktree list` shows them, `vein run --cwd DIR` starts an agent in one, and
+  `git worktree remove DIR` deletes one.
+
 ## The command line
 
 ```text
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
+vein run --worktree NAME [--base REF] ... <program> [args...]
 vein ls [--json]
 vein read <id> [--lines N]
 vein send <id> <text>
 vein keys <id> <key>...
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+vein diff <id> [--json | --stat]
+vein commit <id> -m TEXT [--snapshot ID]
+vein push <id>
+vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
-vein rm <id>
+vein rm <id> [--force | --keep]
 vein server status | stop [--force]
 ```
 
@@ -84,7 +115,14 @@ for example `vein keys t1 down enter`. `vein send` refuses while an agent is ask
 would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
 and `vein wait` says `blocked`.
 
-Exit codes: 0 done, 1 failed, 2 bad usage, 124 wait timed out.
+```powershell
+$id = vein run --worktree fix-login claude
+vein diff $id --stat              # after it has worked for a while
+vein commit $id -m "Fix the login"
+vein pr $id                       # pushes and prints the link
+```
+
+Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait timed out.
 
 `skills/vein/SKILL.md` teaches an agent to use these commands.
 
@@ -111,6 +149,7 @@ blood lint
 blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 ```
 
 ## Credits

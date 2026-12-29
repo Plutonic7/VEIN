@@ -3,13 +3,22 @@ namespace vein
 
 pub enum Cmd {
     Run(proto.RunParams),
+    /// Makes a worktree called `name`, from `base` if that is not empty, and runs there.
+    RunInTree { run: proto.RunParams, name: str, base: str },
     List { json: bool },
     Read { id: str, lines: u64 },
     Send { id: str, text: str },
     Keys { id: str, keys: Vec<str> },
     Wait { id: str, until: Vec<proto.Status>, timeout_ms: u64 },
+    Diff { id: str, form: DiffForm },
     Kill { id: str },
-    Remove { id: str },
+    /// Commits what the thread changed, if it is still as in `snapshot` or that is empty.
+    Commit { id: str, message: str, snapshot: str },
+    Push { id: str },
+    Pr { id: str, title: str, body: str, draft: bool },
+    /// Forgets a thread and deletes its worktree: with `force` even if that loses work, and with
+    /// `keep` not at all.
+    Remove { id: str, force: bool, keep: bool },
     /// Runs the server in this process. `run` starts it this way in the background.
     Serve { home: Option<str> },
     ServerStatus,
@@ -21,20 +30,33 @@ pub enum Cmd {
 pub const HELP: str = "Run coding agents in terminals that outlive the window you started them from.
 
   vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
+  vein run --worktree NAME [--base REF] ... <program> [args...]
   vein ls [--json]
   vein read <id> [--lines N]
   vein send <id> <text>
   vein keys <id> <key>...
   vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+  vein diff <id> [--json | --stat]
+  vein commit <id> -m TEXT [--snapshot ID]
+  vein push <id>
+  vein pr <id> [--title T] [--body B] [--draft]
   vein kill <id>
-  vein rm <id>
+  vein rm <id> [--force | --keep]
   vein server status | stop [--force]
 
 `run` prints the new thread's id, and starts the server if it is not running.
+With --worktree the program gets its own checkout of the git repository in DIR, on
+a new branch vein/NAME that starts at REF or at what is checked out there.
+`diff` shows what a thread changed in its worktree, committed or not. `commit` takes
+all of it; with the snapshot from `diff --json`, only if nothing has changed since.
+`pr` pushes and opens a pull request with gh, or prints the link to the open one.
+`rm` also deletes the thread's worktree but not its branch. It refuses if that would
+lose work: --force deletes it all the same, --keep leaves the folder.
 `wait` waits for idle or blocked unless told otherwise, and for an exit in any case.
 Keys: enter esc tab space backspace delete up down left right home end pageup
 pagedown, ctrl+a to ctrl+z, or a single character.
-Exit codes: 0 done, 1 failed, 2 bad usage, 124 wait timed out.
+Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait
+timed out.
 "
 
 /// About 30 years, the longest wait the server keeps apart from none at all.
@@ -54,7 +76,7 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
     match args[0] {
         "help" | "--help" | "-h" => .Help
         "version" | "--version" => .Version
-        "run" => .Run(run_params(rest, cwd, self_id)?)
+        "run" => run_command(rest, cwd, self_id)?
         "ls" => .List { json: only_flag(rest, "--json")? }
         "read" => {
             let o = options(rest, ["--lines"])?
@@ -77,8 +99,29 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
             let seconds = match o.last("--timeout") { .Some(v) => number("--timeout", v, 1, MAX_TIMEOUT_S)?, .None => 0 }
             .Wait { id: single_id(o)?, until, timeout_ms: seconds * 1000 }
         }
+        "diff" => {
+            let o = options(rest, [], ["--json", "--stat"])?
+            if o.found.len() > 1 { fail Usage { message: "diff takes one of --json and --stat" } }
+            let form: DiffForm = if o.has("--json") { .Json } else if o.has("--stat") { .Stat } else { .Patch }
+            .Diff { id: single_id(o)?, form }
+        }
         "kill" => .Kill { id: single_id(options(rest, [])?)? }
-        "rm" => .Remove { id: single_id(options(rest, [])?)? }
+        "commit" => {
+            let o = options(rest, ["-m", "--snapshot"])?
+            let message = o.last("-m") ?? ""
+            if message.trim().is_empty() { fail Usage { message: "commit needs a message: -m TEXT" } }
+            .Commit { id: single_id(o)?, message, snapshot: o.last("--snapshot") ?? "" }
+        }
+        "push" => .Push { id: single_id(options(rest, [])?)? }
+        "pr" => {
+            let o = options(rest, ["--title", "--body"], ["--draft"])?
+            .Pr { id: single_id(o)?, title: o.last("--title") ?? "", body: o.last("--body") ?? "", draft: o.has("--draft") }
+        }
+        "rm" => {
+            let o = options(rest, [], ["--force", "--keep"])?
+            if o.has("--force") && o.has("--keep") { fail Usage { message: "rm takes one of --force and --keep" } }
+            .Remove { id: single_id(o)?, force: o.has("--force"), keep: o.has("--keep") }
+        }
         "serve" => {
             let o = options(rest, ["--home"])?
             no_words(o)?
@@ -98,30 +141,37 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
 }
 
 /// Vein's own options come before the program, and everything after it belongs to the program.
-priv fn run_params(args: [str], cwd: str, self_id: Option<str>) -> proto.RunParams fails { Usage } {
+priv fn run_command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usage } {
     let i: u64 = 0
     while i < args.len && args[i].starts_with("-") { i += 2 }
     if i > args.len { fail Usage { message: "${args[args.len - 1]} needs a value" } }
-    let o = options(args[0..i], ["--name", "--cwd", "--cols", "--rows"])?
+    let o = options(args[0..i], ["--name", "--cwd", "--cols", "--rows", "--worktree", "--base"])?
     if i == args.len { fail Usage { message: "run needs a program" } }
     let p = proto.RunParams { program: args[i].clone(), args: args[i + 1..args.len].to_vec(), cwd: cwd.clone(), parent: self_id.clone() }
     if o.last("--name") is .Some(v) { p.name = v.clone() }
     if o.last("--cwd") is .Some(v) { p.cwd = proto.absolute(v, cwd) }
     if o.last("--cols") is .Some(v) { p.cols = number("--cols", v, 1, 1000)?.to_u16() }
     if o.last("--rows") is .Some(v) { p.rows = number("--rows", v, 1, 1000)?.to_u16() }
-    p
+    let base = o.last("--base")
+    let .Some(name) = o.last("--worktree") else {
+        if base is .Some(_) { fail Usage { message: "--base needs --worktree" } }
+        return .Run(p)
+    }
+    if p.name.is_empty() { p.name = name.clone() }
+    .RunInTree { run: p, name: name.clone(), base: base ?? "" }
 }
 
-/// Options that take a value, in order, and the words between them.
+/// Options with their values, in order, and the words between them. A flag has an empty value.
 priv struct Options { found: Vec<(str, str)>, words: Vec<str> }
 
-priv fn options(args: [str], known: [str]) -> Options fails { Usage } {
+priv fn options(args: [str], known: [str], flags: [str] = []) -> Options fails { Usage } {
     let o = Options { found: [], words: [] }
     let i: u64 = 0
     while i < args.len {
         let word = args[i].clone()
         i += 1
         if !word.starts_with("-") { o.words.push(word); continue }
+        if flags.any({ f => f == word }) { o.found.push((word, "")); continue }
         if known.to_vec().find_index({ k => k == word }) is .None { fail Usage { message: "there is no option $word here" } }
         if i == args.len { fail Usage { message: "$word needs a value" } }
         o.found.push((word, args[i].clone()))
@@ -129,6 +179,8 @@ priv fn options(args: [str], known: [str]) -> Options fails { Usage } {
     }
     o
 }
+
+priv fn Options.has(o: Options, name: str) -> bool { o.found.any({ f => f.0 == name }) }
 
 priv fn Options.last(o: Options, name: str) -> Option<str> {
     let got: Option<str> = .None

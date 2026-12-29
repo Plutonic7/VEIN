@@ -29,6 +29,7 @@ fn done(mut a: App) -> Vec<str> {
             .Run(p) => "run ${p.program}${p.args} in ${p.cwd} as '${p.name}'"
             .PickFolder => "pick"
             .StartServer => "start"
+            .Cli { job, args } => "$job: $args"
         })
     }
     a.effects.clear()
@@ -486,4 +487,98 @@ test "a new screen is right even if the output before it stopped halfway" {
         a.receive(screen("t1", a.panes[0].term.term.size(), "hi"), 1)
         assert a.panes[0].term.term.row_text(0).trim_end() == "hi" && !shows(a, 0, "old")
     }
+}
+
+/// `three`, where `t2` has ended and has a worktree.
+fn with_tree() -> App {
+    let a = three()
+    a.threads[1].status = .Exited
+    a.threads[1].cwd = "C:\\v\\fix\\sub"
+    a.threads[1].tree = .Some(proto.Tree { repo: "C:\\code", path: "C:\\v\\fix", branch: "vein/fix", base: "abc", into: "main" })
+    a
+}
+
+fn rm(args: Vec<str>) -> str { "$args" }
+
+fn done_with(code: u8, out: str, problem: str) -> Done { Done { code, out: out.clone(), problem: problem.clone() } }
+
+test "a thread in a worktree of its own is started with vein run" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Folder("C:\\code\\app"), 0)
+    a.update(.OwnTree, 0)
+    a.update(.Create, 0)
+    let (_, r) = a.place(false)
+    let grid = a.metrics.grid_for(r.w, r.h)
+    let want: Vec<str> = ["run", "--worktree", "claude", "--cwd", "C:\\code\\app", "--rows", "${grid.rows}", "--cols", "${grid.cols}", "claude"]
+    assert done(mut a) == ["${Job.Start}: $want"]
+    assert form(a).busy
+    a.finished(.Start, done_with(1, "", "C:\\code\\app is not in a git repository"), 0)
+    assert !form(a).busy && form(a).problem == "C:\\code\\app is not in a git repository"
+    a.update(.Program(""), 0)
+    a.update(.Command("C:\\bin\\tool.exe --fast"), 0)
+    a.update(.Create, 0)
+    let .Cli { args, .. } = a.effects[0] else { assert false; return }
+    assert args[2] == "tool" && args[args.len() - 2] == "C:\\bin\\tool.exe" && args[args.len() - 1] == "--fast"
+    a.finished(.Start, done_with(1, "", "no"), 0)
+    a.update(.Name("Fix login"), 0)
+    a.effects.clear()
+    a.update(.Create, 0)
+    let .Cli { args, .. } = a.effects[0] else { assert false; return }
+    assert args[2] == "Fix login"
+    a.effects.clear()
+    a.finished(.Start, done_with(0, "t9\r\n", ""), 0)
+    assert a.dialog == .None && done(mut a) == ["attach t9"]
+}
+
+test "a worktree whose form was closed meanwhile is not opened" {
+    let a = three()
+    a.finished(.Start, done_with(0, "t9\n", ""), 0)
+    assert a.panes.is_empty() && done(mut a).is_empty()
+    // Nobody would see this in the form any more.
+    a.finished(.Start, done_with(1, "", "it broke"), 0)
+    a.tick(0)
+    assert a.dialog == .Notice { why: "it broke" }
+}
+
+test "a thread in a worktree shows its branch" {
+    let rows = with_tree().rows()
+    assert rows[1].detail == "vein/fix · claude" && rows[0].detail == "t1 · claude"
+}
+
+test "removing a thread asks before its work is lost" {
+    let a = with_tree()
+    a.update(.Remove { id: "t1" }, 0)
+    a.update(.Remove { id: "t2" }, 0)
+    // Pressed twice.
+    a.update(.Remove { id: "t2" }, 0)
+    let job = Job.Remove { id: "t2" }
+    assert done(mut a) == ["remove t1", "$job: ${rm(["rm", "t2"])}"]
+    let why = "C:\\v\\a; b has 1 file with changes not committed"
+    a.finished(job, done_with(3, "", "$why; use --force to delete it all the same, or --keep to leave the folder"), 0)
+    a.tick(0)
+    assert a.dialog == .Discard { id: "t2", why: why.clone() }
+    a.update(.CloseDialog, 0)
+    assert a.dialog == .None && done(mut a).is_empty()
+    for keep in [false, true] {
+        a.finished(job, done_with(3, "", "$why; use x"), 0)
+        a.tick(0)
+        a.update(.Discard { keep }, 0)
+        assert a.dialog == .None && done(mut a) == ["$job: ${rm(["rm", "t2", if keep { "--keep" } else { "--force" }])}"]
+        a.finished(job, done_with(0, "", ""), 0)
+        a.tick(0)
+        assert a.dialog == .None
+    }
+}
+
+test "what goes wrong with a removal is said, after an open dialog" {
+    let a = with_tree()
+    a.update(.NewThread, 0)
+    a.finished(.Remove { id: "t2" }, done_with(0, "", "the folder C:\\v\\fix could not be deleted"), 0)
+    a.tick(0)
+    assert a.dialog is .New(_)
+    a.update(.CloseDialog, 0)
+    a.tick(0)
+    assert a.dialog == .Notice { why: "the folder C:\\v\\fix could not be deleted" }
 }

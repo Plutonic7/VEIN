@@ -1,0 +1,167 @@
+namespace work
+
+bundle Real = { std.sys.Fs, std.sys.Env, std.sys.Process }
+
+/// A repository on `main` with one commit, in the folder `code` of `dir`.
+fn new_repo(dir: str) -> str needs { Real } fails { Problem, std.sys.IoError } {
+    let repo = "$dir\\code"
+    std.sys.Fs.make_dir_all("$repo\\sub")?
+    let setup: Vec<Vec<str>> = [
+        ["init", "-q", "-b", "main"], ["config", "user.name", "Test"], ["config", "user.email", "test@example.invalid"],
+        ["config", "commit.gpgsign", "false"], ["config", "core.autocrlf", "false"], ["config", "core.hooksPath", ".git/hooks"],
+    ]
+    for args in setup { let _ = git(repo, args.view_of())? }
+    put("$repo\\a.txt", "one\n")?
+    put("$repo\\sub\\b.txt", "two\n")?
+    save(repo, "first")?
+    repo
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, text)? }
+
+/// Commits everything in `cwd`.
+fn save(cwd: str, message: str) needs { Real } fails { Problem } {
+    let _ = git(cwd, ["add", "-A"])?
+    let _ = git(cwd, ["commit", "-q", "-m", message.clone()])?
+}
+
+/// What keeps the worktree from being removed. Nothing means that it has been.
+fn kept_by(t: proto.Tree) -> Unsaved needs { Real } fails { Problem } {
+    try { let _ = remove_tree(t, false)?; Unsaved { files: 0, commits: 0 } } catch { Unsaved { files, commits } => Unsaved { files, commits }, Problem { message } => fail Problem { message: message.clone() } }
+}
+
+fn new_tree(cwd: str, name: str, base: str, home: str) -> proto.Tree needs { Real } fails { Problem } {
+    make_tree(cwd, NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn why(r: std.Result<proto.Tree, Problem>) -> str { match r { .Ok(t) => "made ${t.path}", .Err(p) => p.message.clone() } }
+
+test "a worktree gets its own folder and branch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree("$repo\\sub", "Fix login!", "", "$dir\\home")?
+        assert t.branch == "vein/fix-login" && t.path == "$dir\\home\\worktrees\\code\\fix-login" && t.into == "main"
+        assert t.repo == repo && t.base == git(repo, ["rev-parse", "HEAD"])?
+        assert there("${t.path}\\a.txt") && start_folder("$repo\\sub", t)? == "${t.path}\\sub"
+    }
+}
+
+test "a name that is taken gets a number" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        assert new_tree(repo, "fix", "", dir)?.branch == "vein/fix"
+        assert new_tree(repo, "fix", "", dir)?.branch == "vein/fix-2"
+        let _ = git(repo, ["branch", "vein/fix-3"])?
+        std.sys.Fs.make_dir_all("$dir\\worktrees\\code\\fix-4")?
+        assert new_tree(repo, "fix", "", dir)?.branch == "vein/fix-5"
+    }
+}
+
+test "a worktree of a worktree belongs to the main checkout" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let one = new_tree(repo, "one", "", dir)?
+        let two = new_tree(one.path, "two", "", dir)?
+        assert two.repo == repo && two.into == "vein/one" && two.path == "$dir\\worktrees\\code\\two"
+        assert new_tree(one.path, "three", "main", dir)?.into == "main"
+    }
+}
+
+test "what cannot have a worktree says why" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert why(try new_tree(dir, "x", "", dir)) == "$dir is not in a git repository"
+        assert why(try new_tree("$dir\\none", "x", "", dir)) == "there is no folder $dir\\none"
+        let empty = "$dir\\empty"
+        std.sys.Fs.make_dir_all(empty)?
+        let _ = git(empty, ["init", "-q"])?
+        assert why(try new_tree(empty, "x", "", dir)) == "$empty has no commits yet; commit something first"
+        let repo = new_repo(dir)?
+        assert why(try new_tree(repo, "x", "nope", dir)) == "there is no commit or branch called nope"
+        assert why(try new_tree(repo, "x", "--force", dir)) == "there is no commit or branch called --force"
+    }
+}
+
+test "a detached HEAD has no branch to merge into" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let _ = git(repo, ["checkout", "-q", "--detach"])?
+        let t = new_tree(repo, "x", "", dir)?
+        assert t.into == "" && there(t.path)
+    }
+}
+
+test "removing keeps the branch and asks about unsaved work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree(repo, "clean", "", dir)?
+        assert remove_tree(t, false)? == .None
+        assert !there(t.path) && git(repo, ["branch", "--list", "vein/clean"])?.contains("vein/clean")
+        let u = new_tree(repo, "busy", "", dir)?
+        put("${u.path}\\a.txt", "changed\n")?
+        put("${u.path}\\new.txt", "new\n")?
+        assert kept_by(u)? == (Unsaved { files: 2, commits: 0 })
+        assert there("${u.path}\\new.txt")
+        assert remove_tree(u, true)? == .None
+        assert !there(u.path)
+        // It is gone already, which is what was asked for.
+        assert remove_tree(u, false)? == .None
+    }
+}
+
+test "commits that are on no branch count as unsaved work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree(repo, "x", "", dir)?
+        let _ = git(t.path, ["checkout", "-q", "--detach"])?
+        put("${t.path}\\new.txt", "new\n")?
+        save(t.path, "lost")?
+        assert kept_by(t)? == (Unsaved { files: 0, commits: 1 })
+    }
+}
+
+test "names become short branch names" {
+    assert slug("Fix login!") == "fix-login" && slug("  --a__b--  ") == "a-b" && slug("été") == "t" && slug("日本") == "work"
+    assert slug("x".repeat(60)).len() == 40 && slug("${"x".repeat(39)} y") == "x".repeat(39)
+}
+
+test "a worktree inside an ignored folder is asked about too" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        put("$repo\\.gitignore", ".claude/\n")?
+        save(repo, "ignore")?
+        let t = new_tree(repo, "outer", "", dir)?
+        let inner = "${t.path}\\.claude\\worktrees\\inner"
+        let _ = git(t.path, ["worktree", "add", "-q", "-b", "inner", inner.clone()])?
+        put("$inner\\unsaved.txt", "work\n")?
+        assert kept_by(t)? == (Unsaved { files: 1, commits: 0 }) && there("$inner\\unsaved.txt")
+        save(inner, "saved")?
+        assert kept_by(t)? == (Unsaved { files: 0, commits: 0 }) && !there(t.path)
+        assert git(repo, ["log", "-1", "--format=%s", "inner"])? == "saved"
+    }
+}
