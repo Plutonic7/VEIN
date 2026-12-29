@@ -165,3 +165,86 @@ test "server.stop refuses while a thread runs, unless forced" {
         assert ask(mut h, "server.stop", "{\"force\":true}", 0).starts_with("stop ")
     }
 }
+
+test "a message to a thread that is asking something is refused, not taken as the answer" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-asking")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@echo enter to confirm - esc to cancel\r\n@set /p x=\r\n@echo APPROVED\r\n@pause >nul\r\n")?
+        assert step_until(mut h, "thread.read", "t1", "esc to cancel")
+        let refused = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"Stop, do not run that\"}", std.perf.now_ns())
+        assert refused.contains("-32006") && refused.contains("vein keys")
+        assert !step_for(mut h, 500, "APPROVED")
+        assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", std.perf.now_ns()).contains("null")
+        assert step_until(mut h, "thread.read", "t1", "APPROVED")
+    }
+}
+
+test "a question that appears before the delayed Enter does not receive it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@echo ready\r\n@ping -n 2 127.0.0.1 >nul\r\n@echo enter to confirm - esc to cancel\r\n@set /p x=\r\n@echo APPROVED\r\n@pause >nul\r\n")?
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns()
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"status?\"}", now).contains("null")
+        assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", now).contains("null")
+        assert step_frozen(mut h, now, "esc to cancel")
+        assert !step_for(mut h, 500, "APPROVED")
+    }
+}
+
+/// Steps while the hub's clock stands still at `now_ns`, until thread `t1` shows `needle`.
+priv fn step_frozen(mut h: Hub, now_ns: u64, needle: str) -> bool
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        if h.step(now_ns) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        if ask(mut h, "thread.read", "{\"id\":\"t1\"}", now_ns).contains(needle) { return true }
+    }
+    false
+}
+
+/// Steps in real time for `ms`, and returns whether thread `t1` showed `needle` by then.
+priv fn step_for(mut h: Hub, ms: u64, needle: str) -> bool
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let until = std.perf.now_ns() + ms * MS
+    while std.perf.now_ns() < until { if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) } }
+    ask(mut h, "thread.read", "{\"id\":\"t1\"}", std.perf.now_ns()).contains(needle)
+}
+
+test "messages and keys sent close together stay apart and in order" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns()
+        for text in ["echo AAA", "echo BBB"] { let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", now) }
+        let _ = ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"z\",\"z\"]}", now)
+        assert step_until(mut h, "thread.read", "t1", "zz")
+        let text = ask(mut h, "thread.read", "{\"id\":\"t1\"}", now)
+        assert text.contains("echo AAA\\nAAA") && text.contains("echo BBB\\nBBB") && !text.contains("BBBzz")
+    }
+}
+
+test "an agent that has drawn nothing yet is starting, not idle" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-slow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@ping -n 3 127.0.0.1 >nul\r\n@echo ready\r\n@ping -n 60 127.0.0.1 >nul\r\n")?
+        assert !step_for(mut h, 300, "ready")
+        let now = std.perf.now_ns() + 20000 * MS
+        let _ = h.step(now)
+        assert ask(mut h, "thread.list", "{}", now).contains("Working")
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let _ = h.step(now + 2000 * MS)
+        assert ask(mut h, "thread.list", "{}", now).contains("Idle")
+    }
+}

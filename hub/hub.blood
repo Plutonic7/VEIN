@@ -7,6 +7,8 @@ priv const NS_PER_MS: u64 = 1_000_000
 priv const REFRESH_NS: u64 = 50_000_000
 /// How many rows of a screen are read to work out its status.
 priv const STATUS_LINES: u64 = 60
+/// How long a known agent may show nothing at all before it no longer counts as starting.
+priv const START_MS: u64 = 30000
 
 pub linear struct Hub {
     priv token: str,
@@ -38,17 +40,14 @@ pub fn Hub.close(move h: Hub) needs { pty.PtySys, std.os.Libc } {
     Vec.drain_with(move threads) { move t => Thread.close(move t) }
 }
 
-/// Moves output onto the screens, presses Enter where one is due and updates the statuses.
+/// Moves output onto the screens, types what is waiting to be typed and updates the statuses.
 /// Returns the bytes read, so a caller knows whether to pause before the next step.
 pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc } {
     let total: u64 = 0
     for i in 0..h.threads.len() {
         total += h.threads[i].pump(now_ns)
-        if h.threads[i].enter_due_ns is .Some(due) && now_ns >= due {
-            h.threads[i].enter_due_ns = .None
-            // Failing means the program has ended, which the next pump reports.
-            h.threads[i].write([13]) ?? ()
-        }
+        // Failing means the program has ended, which the next pump reports.
+        h.threads[i].advance(now_ns) ?? ()
     }
     if now_ns >= h.refreshed_ns + REFRESH_NS {
         h.refreshed_ns = now_ns
@@ -62,7 +61,10 @@ priv fn refresh(mut t: Thread, now_ns: u64) {
     let since_send = ms_between(t.sent_ns, now_ns)
     // Nothing has changed since the last input, so the screen may still show what it answered.
     if since_send < REACT_MS && t.last_output_ns <= t.sent_ns { return }
-    let screen = Screen { title: t.term.title().clone(), text: t.text(STATUS_LINES), quiet_ms: ms_between(t.last_output_ns, now_ns) }
+    let text = t.text(STATUS_LINES)
+    t.drawn = t.drawn || !text.is_empty()
+    if !t.drawn && is_known(t.info.agent) && ms_between(t.started_ns, now_ns) < START_MS { return }
+    let screen = Screen { title: t.term.title().clone(), text, quiet_ms: ms_between(t.last_output_ns, now_ns) }
     t.info.status = settle(t.info.status, detect(t.info.agent, screen), since_send)
 }
 

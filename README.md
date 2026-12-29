@@ -51,7 +51,9 @@ vein read $id
 ```
 
 `blocked` means the agent is asking something. Look with `vein read` and answer with `vein keys`,
-for example `vein keys t1 down enter`.
+for example `vein keys t1 down enter`. `vein send` refuses while an agent is asking, because its Enter
+would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
+and `vein wait` says `blocked`.
 
 Exit codes: 0 done, 1 failed, 2 bad usage, 124 wait timed out.
 
@@ -62,6 +64,11 @@ Exit codes: 0 done, 1 failed, 2 bad usage, 124 wait timed out.
 - One server process owns every agent. It listens on `127.0.0.1` only, contacts no other host, and
   wants a random token that it keeps in `%LOCALAPPDATA%\vein\server.json`. Set `VEIN_HOME` to use
   another folder.
+- Agents get the environment of the server, which Windows starts afresh, plus `VEIN_THREAD` and
+  `VEIN_HOME`. Variables that you set in the terminal you call `vein run` from do not reach them. Set
+  them for your Windows user, or run the agent through a script that sets them.
+- An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
+  line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
   ends them.
 - Claude Code and Codex are recognised by their window title and the last lines of their screen. An
