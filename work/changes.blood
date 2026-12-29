@@ -1,0 +1,184 @@
+/// What a thread has changed, without touching anything in its folder.
+namespace work
+
+/// A patch longer than either of these is cut.
+priv const MAX_LINES: u64 = 2000
+priv const MAX_BYTES: u64 = 262144
+/// Once the patches together are this long, the files after that get none.
+priv const MAX_ALL: u64 = 4194304
+/// What a person's own settings must not change about a diff, and what must not run.
+priv const PLAIN: [str; 7] = ["--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", "-M"]
+
+/// One changed file. `was` is its old name if it was renamed, else empty.
+@derive(Eq, Show, std.Json)
+pub struct FileChange {
+    pub path: str,
+    pub was: str,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+    /// Git's patch for this file, without the line break at the end.
+    pub patch: str,
+    /// The end of the patch is missing because it is too long.
+    pub cut: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Changes {
+    /// The branch that is checked out, or empty.
+    pub branch: str,
+    /// The branch that the work should be merged into, or empty.
+    pub into: str,
+    /// The state of all files that this shows, for `commit` to compare.
+    pub snapshot: str,
+    /// Files with changes that are not committed.
+    pub unsaved: u64,
+    /// Commits of this thread's own.
+    pub commits: u64,
+    /// Commits that no remote has yet.
+    pub to_push: u64,
+    /// The first line of the newest of `commits`.
+    pub subject: str,
+    pub files: Vec<FileChange>,
+}
+
+bundle Tools = { std.sys.Fs, std.sys.Env, std.sys.Process }
+
+/// Everything that is different since the worktree `tree` left its branch, committed or not. Without
+/// a worktree, everything that is not committed.
+pub fn changes(cwd: str, tree: Option<proto.Tree>) -> Changes needs { Tools } fails { Problem } {
+    let top = top_of(cwd)?
+    let snapshot = snapshot(top)?
+    let start = start_of(top, tree)?
+    let own = match tree { .Some(_) => count(top, ["$start..HEAD"]), .None => 0 }
+    Changes {
+        branch: git(top, ["symbolic-ref", "--short", "-q", "HEAD"]) ?? ""
+        into: match tree { .Some(t) => t.into.clone(), .None => "" }
+        unsaved: unsaved_files(top)?
+        commits: own
+        to_push: count(top, ["HEAD", "--not", "--remotes"])
+        subject: if own > 0 { git(top, ["log", "-1", "--format=%s"])? } else { "" }
+        files: files(diff(top, ["--numstat", "-z"], start, snapshot)?, diff(top, ["--patch"], start, snapshot)?)
+        snapshot
+    }
+}
+
+/// The same as `changes`, as one patch that `git apply` takes.
+pub fn patch_text(cwd: str, tree: Option<proto.Tree>) -> str needs { Tools } fails { Problem } {
+    let top = top_of(cwd)?
+    diff(top, ["--patch", "--binary"], start_of(top, tree)?, snapshot(top)?)?
+}
+
+/// Git's name for the state of all files that it does not ignore. Equal files have equal names. It is
+/// worked out on a copy of the index, so what is staged stays as it is.
+pub fn snapshot(cwd: str) -> str needs { Tools } fails { Problem } {
+    let top = top_of(cwd)?
+    let index = windows_path(git(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"])?)
+    let copy = "$index.vein-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+    defer { std.sys.Fs.remove(copy) ?? () }
+    if std.sys.Fs.exists(index) ?? false {
+        let _ = try { std.sys.Fs.copy_file(index, copy)? } catch { e => fail Problem { message: "could not read $index: $e" } }
+    }
+    let _ = git_raw(top, ["add", "-A"], copy)?
+    git_raw(top, ["write-tree"], copy)?.trim_end().clone()
+}
+
+/// The commit or tree to compare with.
+priv fn start_of(top: str, tree: Option<proto.Tree>) -> str needs { Tools } fails { Problem } {
+    let .Some(t) = tree else {
+        let head = git(top, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) ?? ""
+        // The name of the empty tree depends on the repository's format. There is no input, so this is it.
+        return if head.is_empty() { git(top, ["hash-object", "-t", "tree", "--stdin"])? } else { head }
+    }
+    // What has been merged in from the other branch since is not this thread's work.
+    for other in [t.into.clone(), t.base.clone()] {
+        if other.is_empty() { continue }
+        let common = git(top, ["merge-base", other.clone(), "HEAD"]) ?? ""
+        if !common.is_empty() { return common }
+    }
+    t.base.clone()
+}
+
+/// How many commits there are, or 0 if git cannot say, as before the first one.
+priv fn count(top: str, what: [str]) -> u64 needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["rev-list", "--count"]
+    for w in what { args.push(w.clone()) }
+    std.num.parse_u64(git(top, args.view_of()) ?? "") ?? 0
+}
+
+priv fn diff(top: str, form: [str], start: str, end: str) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["diff"]
+    for a in PLAIN { args.push(a.clone()) }
+    for a in form { args.push(a.clone()) }
+    args.push(start.clone())
+    args.push(end.clone())
+    git_raw(top, args.view_of(), "")?
+}
+
+/// Puts together `git diff --numstat -z` and `git diff --patch`, which have the files in one order.
+fn files(stat: str, patch: str) -> Vec<FileChange> {
+    let parts = patches(patch)
+    let out: Vec<FileChange> = []
+    let fields = stat.split("\0")
+    let i: u64 = 0
+    let all: u64 = 0
+    while i < fields.len() && !fields[i].is_empty() {
+        let cols = fields[i].split("\t")
+        i += 1
+        if cols.len() < 3 { continue }
+        let f = FileChange {
+            path: cols[2].clone(), was: "", added: std.num.parse_u64(cols[0]) ?? 0, removed: std.num.parse_u64(cols[1]) ?? 0
+            binary: cols[0] == "-", patch: "", cut: false
+        }
+        // A renamed file has its two names in fields of their own.
+        if f.path.is_empty() && i + 1 < fields.len() {
+            f.was = fields[i].clone()
+            f.path = fields[i + 1].clone()
+            i += 2
+        }
+        if out.len() < parts.len() {
+            let whole = parts[out.len()]
+            let end = if all > MAX_ALL { 0 } else { cut_at(whole) }
+            f.patch = whole[0..end].clone()
+            f.cut = end < whole.len()
+            all += end
+        }
+        out.push(f)
+    }
+    out
+}
+
+/// The patch of each file. No line of a file's content can look like the first line of a patch,
+/// because it has a sign or a space in front.
+priv fn patches(patch: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = ""
+    let body = if patch.ends_with("\n") { patch[0..patch.len() - 1].clone() } else { patch.clone() }
+    for part in "\n$body".split("\ndiff --git ") {
+        if part.trim().is_empty() { continue }
+        let head = part.split("\n")[0].clone()
+        let text = "diff --git $part"
+        // A file that became another kind of thing has two patches: one that deletes it and one that adds it.
+        if head == last { out[out.len() - 1].push("\n$text") } else { out.push(text) }
+        last = head
+    }
+    out
+}
+
+/// Where to cut a patch: after a whole line if there is one.
+priv fn cut_at(patch: str) -> u64 {
+    let lines: u64 = 0
+    let line_end: u64 = 0
+    for i in 0..std.num.min(patch.len(), MAX_BYTES) {
+        if patch.byte(i) != '\n' { continue }
+        lines += 1
+        line_end = i
+        if lines == MAX_LINES { return i }
+    }
+    if patch.len() <= MAX_BYTES { return patch.len() }
+    // One line that is longer than all that is allowed, as in packed scripts, is cut inside.
+    if line_end * 2 > MAX_BYTES { return line_end }
+    let end = MAX_BYTES
+    while end > 0 && patch.byte(end) >= 0x80 && patch.byte(end) < 0xC0 { end -= 1 }
+    end
+}

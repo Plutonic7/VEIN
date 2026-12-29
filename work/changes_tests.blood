@@ -1,0 +1,137 @@
+namespace work
+
+priv fn named(c: Changes, path: str) -> FileChange {
+    for f in c.files { if f.path == path { return f.clone() } }
+    assert "no $path" == "in ${c.files}"
+    c.files[0].clone()
+}
+
+test "committed, uncommitted and new files are all in it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\c.txt", "1\n2\n")?
+        save(t.path, "add c")?
+        put("${t.path}\\a.txt", "one\nmore\n")?
+        put("${t.path}\\sub\\new.txt", "n")?
+        // What happens on the other branch meanwhile is not this thread's work.
+        put("$repo\\other.txt", "o\n")?
+        save(repo, "other")?
+        let c = changes("${t.path}\\sub", .Some(t.clone()))?
+        assert c.files.len() == 3 && c.branch == "vein/x" && c.into == "main" && c.subject == "add c"
+        assert c.unsaved == 2 && c.commits == 1
+        assert named(c, "c.txt").added == 2 && named(c, "a.txt").added == 1 && named(c, "a.txt").removed == 0
+        assert named(c, "a.txt").patch.ends_with("\n+more") && named(c, "sub/new.txt").patch.contains("\n+n\n")
+        assert !named(c, "a.txt").patch.contains("c.txt") && patch_text(t.path, .Some(t.clone()))?.contains("+more")
+    }
+}
+
+test "merging the other branch in does not make its work this thread's" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        put("${t.path}\\c.txt", "1\n")?
+        save(t.path, "add c")?
+        put("$repo\\other.txt", "o\n")?
+        save(repo, "other")?
+        let _ = git(t.path, ["merge", "-q", "--no-edit", "main"])?
+        let c = changes(t.path, .Some(t.clone()))?
+        assert c.files.len() == 1 && c.files[0].path == "c.txt" && c.unsaved == 0
+    }
+}
+
+test "looking changes nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\a.txt", "staged\n")?
+        let _ = git(repo, ["add", "a.txt"])?
+        put("$repo\\a.txt", "staged and more\n")?
+        put("$repo\\new.txt", "new\n")?
+        let before = git(repo, ["status", "--porcelain=v2"])?
+        let index = std.sys.Fs.read("$repo\\.git\\index")?
+        let _ = changes(repo, .None)?
+        assert std.sys.Fs.read("$repo\\.git\\index")? == index
+        assert git(repo, ["status", "--porcelain=v2"])? == before
+        assert !"${std.sys.Fs.list("$repo\\.git")?}".contains("vein")
+    }
+}
+
+test "without a worktree it is what is not committed, and ignored files are left out" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\.gitignore", "*.log\n")?
+        put("$repo\\x.log", "noise\n")?
+        let c = changes(repo, .None)?
+        assert c.files.len() == 1 && c.files[0].path == ".gitignore" && c.commits == 0 && c.into == "" && c.unsaved == 1
+        assert c.to_push == 1
+        // Before the first commit, everything is new.
+        let empty = "${tmp.path()}\\empty"
+        std.sys.Fs.make_dir_all(empty)?
+        let _ = git(empty, ["init", "-q", "-b", "main"])?
+        put("$empty\\a.txt", "a\n")?
+        let e = changes(empty, .None)?
+        assert e.files.len() == 1 && e.branch == "main" && e.to_push == 0
+    }
+}
+
+test "awkward names and files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\old name.txt", "1\n2\n3\n4\n5\n6\n7\n8\n")?
+        put("$repo\\tricky.txt", "x\n")?
+        save(repo, "more")?
+        std.sys.Fs.remove("$repo\\old name.txt")?
+        std.sys.Fs.remove("$repo\\a.txt")?
+        put("$repo\\neu ünd 'x' 日本.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")?
+        put("$repo\\data.bin", "a\0b")?
+        put("$repo\\tricky.txt", "diff --git a/x b/x\n--- a/x\n")?
+        // Settings that change how git prints a diff.
+        let odd: Vec<Vec<str>> = [["config", "diff.noprefix", "true"], ["config", "color.ui", "always"], ["config", "diff.external", "no-such-program"]]
+        for args in odd { let _ = git(repo, args.view_of())? }
+        let c = changes(repo, .None)?
+        assert c.files.len() == 4
+        let moved = named(c, "neu ünd 'x' 日本.txt")
+        assert moved.was == "old name.txt" && moved.added == 1 && moved.removed == 0 && moved.patch.ends_with("\n+9")
+        assert named(c, "data.bin").binary && named(c, "a.txt").removed == 1 && named(c, "a.txt").patch.contains("\n-one")
+        assert named(c, "tricky.txt").added == 2 && named(c, "tricky.txt").patch.contains("+diff --git a/x b/x")
+    }
+}
+
+test "a very long patch is cut" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        put("$repo\\long.txt", "a line of text\n".repeat(100000))?
+        put("$repo\\wide.txt", "é".repeat(300000))?
+        let from = std.perf.now_ns()
+        let c = changes(repo, .None)?
+        assert std.perf.now_ns() - from < 5_000_000_000
+        let long = named(c, "long.txt")
+        assert long.added == 100000 && long.cut && long.patch.split("\n").len() <= 2001
+        assert named(c, "wide.txt").cut && named(c, "wide.txt").patch.len() <= 262144 && named(c, "wide.txt").patch.ends_with("é")
+        assert !named(c, "long.txt").patch.ends_with("\n+")
+    }
+}
+
+test "the snapshot follows the files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        let one = snapshot(repo)?
+        assert snapshot("$repo\\sub")? == one
+        put("$repo\\new.txt", "x")?
+        assert snapshot(repo)? != one
+    }
+}
