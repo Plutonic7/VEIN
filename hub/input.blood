@@ -4,6 +4,9 @@ namespace hub
 
 /// Some agents take an Enter that arrives together with a paste as part of the paste.
 priv const ENTER_DELAY_NS: u64 = 150_000_000
+/// At most this many bytes are typed at once, because a program that is slow to read them holds up
+/// every other thread.
+priv const WRITE_STEP: u64 = 16384
 
 /// Text or keys on their way to a program. A message is followed by Enter.
 struct Input { bytes: std.bytes.Bytes, message: bool }
@@ -17,6 +20,13 @@ fn Thread.type_in(mut t: Thread, move input: Input, now_ns: u64) needs { pty.Pty
     t.advance(now_ns)?
 }
 
+/// Types what a person types in a window. It waits its turn like everything else, but says nothing
+/// about the status, because the screen will.
+fn Thread.pass(mut t: Thread, move bytes: std.bytes.Bytes, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    t.queue.push(Input { bytes: move bytes, message: false })
+    t.advance(now_ns)?
+}
+
 /// Presses Enter if it is due, then types what is waiting. If the agent has started to ask
 /// something, Enter would pick an answer nobody chose, so it and everything waiting is dropped.
 fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
@@ -26,10 +36,18 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
         if t.is_asking() { t.queue.clear(); return }
         t.write([13])?
     }
-    while t.queue.try_remove(0) is .Some(next) {
-        t.write(next.bytes.view_of())?
+    let room = WRITE_STEP
+    while !t.queue.is_empty() {
+        let n = std.num.min(room, t.queue[0].bytes.len())
+        let piece = t.queue[0].bytes.view_of()[0..n].to_vec()
+        t.write(piece.view_of())?
         t.sent_ns = now_ns
-        if next.message { t.enter_due_ns = .Some(now_ns + ENTER_DELAY_NS); return }
+        room -= n
+        t.queue[0].bytes.consume(n)
+        if t.queue[0].bytes.len() > 0 { return }
+        let message = t.queue[0].message
+        let _ = t.queue.try_remove(0)
+        if message { t.enter_due_ns = .Some(now_ns + ENTER_DELAY_NS); return }
     }
 }
 

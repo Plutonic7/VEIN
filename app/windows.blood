@@ -1,0 +1,142 @@
+/// The calls to Windows itself.
+namespace app
+
+/// The address of something that Windows owns.
+@derive(Copy) @repr(transparent) struct Ptr { priv addr: u64 }
+
+extern service Win32 {
+    fn open(window: Option<Ptr>, @ptr verb: [u8], @ptr file: [u8], params: Option<Ptr>, folder: Option<Ptr>, show: i32) -> Option<Ptr> = "ShellExecuteW"
+    fn window(host: u64) -> Option<Ptr> = "blood_win_hwnd_for_host"
+    fn init_ole(reserved: Option<Ptr>) -> i32 = "OleInitialize"
+    fn browse(@ptr info: [u8]) -> Option<Ptr> = "SHBrowseForFolderW"
+    fn path_of(item: Option<Ptr>, @ptr mut path: [u8]) -> i32 = "SHGetPathFromIDListW"
+    fn free(item: Option<Ptr>) = "CoTaskMemFree"
+    fn foreground() -> Option<Ptr> = "GetForegroundWindow"
+    fn flash(@ptr info: [u8]) -> i32 = "FlashWindowEx"
+    fn notify(message: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"
+    fn icon(program: Option<Ptr>, name: Option<Ptr>) -> Option<Ptr> = "LoadIconW"
+}
+
+priv const SW_SHOWNORMAL: i32 = 1
+/// Only real folders, in a dialog that can be resized and can make new ones.
+priv const BROWSE_FLAGS: u64 = 0x1 | 0x40
+priv const MAX_PATH_BYTES: u64 = 520
+
+/// Opens an address in the browser. `web_link` decides which ones may come here.
+fn open_url(url: str) needs { Win32 } {
+    let _ = Win32.open(.None, wide("open").view_of(), wide(url).view_of(), .None, .None, SW_SHOWNORMAL)
+}
+
+/// The taskbar button flashes until the window comes to the front.
+priv const FLASH_UNTIL_SEEN: u64 = 0x2 | 0xC
+priv const ICON_OF_A_PROGRAM: u64 = 32512
+/// What `Shell_NotifyIconW` should do with the icon, which carries the notification.
+priv const ADD_ICON: u32 = 0
+priv const CHANGE_ICON: u32 = 1
+priv const DELETE_ICON: u32 = 2
+
+/// Whether the window is the one that the person is using.
+fn is_in_front(host: u64) -> bool needs { Win32 } { address(Win32.foreground()) == address(Win32.window(host)) }
+
+/// Flashes the taskbar button and shows a notification. `first` is for the first one of the window.
+fn show_alert(host: u64, a: Alert, first: bool) needs { Win32 } {
+    let window = address(Win32.window(host))
+    let icon = address(Win32.icon(.None, .Some(Ptr { addr: ICON_OF_A_PROGRAM })))
+    let _ = Win32.flash(flash_info(window).view_of())
+    let _ = Win32.notify(if first { ADD_ICON } else { CHANGE_ICON }, notify_data(window, icon, a).view_of())
+}
+
+/// Takes the window's icon away again.
+fn clear_alerts(host: u64) needs { Win32 } {
+    let _ = Win32.notify(DELETE_ICON, notify_data(address(Win32.window(host)), 0, Alert { id: "", title: "", body: "" }).view_of())
+}
+
+priv fn address(p: Option<Ptr>) -> u64 { match p { .Some(found) => found.addr, .None => 0 } }
+
+/// A FLASHWINFO.
+fn flash_info(window: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in [32u64, window, FLASH_UNTIL_SEEN, 0] { push_u64(mut out, part) }
+    out
+}
+
+/// A NOTIFYICONDATAW with a tip and a notification.
+fn notify_data(window: u64, icon: u64, a: Alert) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // The third part is the icon's number, 1, and above it which parts are filled in.
+    for part in [976u64, window, 1 | ((0x2 | 0x4 | 0x10) << 32), 0, icon] { push_u64(mut out, part) }
+    out.push_bytes(fixed("Vein", 128).view_of())
+    push_u64(mut out, 0)
+    out.push_bytes(fixed(a.body, 256).view_of())
+    push_u32(mut out, 0)
+    out.push_bytes(fixed(a.title, 64).view_of())
+    push_u32(mut out, 1)
+    for _ in 0..3 { push_u64(mut out, 0) }
+    out
+}
+
+/// `s` in exactly `units` UTF-16 units, cut if need be, and with at least one zero at the end.
+fn fixed(s: str, units: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let one = wide(std.text.from_scalar(c))
+        // `one` ends with a zero of its own.
+        if out.len() + one.len() > units * 2 { break }
+        out.push_bytes(one.view_of()[0..one.len() - 2])
+    }
+    while out.len() < units * 2 { out.push_byte(0) }
+    out
+}
+
+/// Asks for a folder in a dialog over the window, and waits for the answer.
+fn pick_folder(host: u64) -> Option<str> needs { Win32 } {
+    let _ = Win32.init_ole(.None)
+    let owner = address(Win32.window(host))
+    // A BROWSEINFOW. The parts that are 0 mean the desktop as the top, no title and no callback.
+    let info = std.bytes.Bytes.new()
+    for part in [owner, 0, 0, 0, BROWSE_FLAGS, 0, 0, 0] { push_u64(mut info, part) }
+    let item = Win32.browse(info.view_of())
+    if item is .None { return .None }
+    let path = std.buf.filled<u8>(MAX_PATH_BYTES, 0)
+    let ok = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut path, 0, MAX_PATH_BYTES)
+        Win32.path_of(item, mut into)
+    }
+    Win32.free(item)
+    if ok == 0 { return .None }
+    let text = ""
+    let i: u64 = 0
+    let high: u32 = 0
+    while i + 1 < MAX_PATH_BYTES {
+        let unit = path.get(i).to_u32() | (path.get(i + 1).to_u32() << 8)
+        if unit == 0 { break }
+        if unit >= 0xD800 && unit < 0xDC00 { high = unit } else {
+            text.push(std.text.from_scalar(if unit >= 0xDC00 && unit < 0xE000 { 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00) } else { unit }))
+        }
+        i += 2
+    }
+    .Some(text)
+}
+
+priv fn push_u32(mut out: std.bytes.Bytes, v: u32) { for i in 0..4u32 { out.push_byte(((v >> (8 * i)) & 255).to_u8()) } }
+
+priv fn push_u64(mut out: std.bytes.Bytes, v: u64) { for i in 0..8 { out.push_byte(((v >> (8 * i)) & 255).to_u8()) } }
+
+/// `s` as Windows wants it: UTF-16 with a zero at the end.
+fn wide(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let code: u32 = c
+        if code >= 0x10000 {
+            push_unit(mut out, 0xD800 + ((code - 0x10000) >> 10))
+            push_unit(mut out, 0xDC00 + ((code - 0x10000) & 0x3FF))
+        } else { push_unit(mut out, code) }
+    }
+    push_unit(mut out, 0)
+    out
+}
+
+priv fn push_unit(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_byte((unit & 255).to_u8())
+    out.push_byte((unit >> 8).to_u8())
+}

@@ -1,0 +1,154 @@
+namespace hub
+
+/// What a window would show after `notices` for connection `conn`.
+priv fn window(notices: Vec<Notice>, conn: u64) -> vt.Terminal {
+    let t = vt.Terminal.new(30, 100)
+    for n in notices {
+        if n.conn != conn || !n.output { continue }
+        try {
+            let .Single(.Notification(note)) = jsonrpc.parse_incoming(n.line)? else { continue }
+            if note.method == "thread.screen" {
+                let s = note.decode_params<proto.ScreenResult>()?
+                t.resize(s.rows.to_u64(), s.cols.to_u64())
+                t.feed(std.enc.base64_decode_vec(std.bytes.of_str(s.data), .Standard)?.view_of())
+            } else { t.feed(std.enc.base64_decode_vec(std.bytes.of_str(note.decode_params<proto.BytesParams>()?.data), .Standard)?.view_of()) }
+        } catch { jsonrpc.Error { .. } | jsonrpc.RpcError { .. } | std.Malformed { .. } => assert false }
+    }
+    t
+}
+
+priv fn screen_text(t: vt.Terminal) -> str {
+    let out = ""
+    for i in 0..t.rows() { out.push("${t.row_text(i).trim_end()}\n") }
+    out
+}
+
+priv fn size(rows: u64, cols: u64) -> str { "{\"id\":\"t1\",\"rows\":$rows,\"cols\":$cols}" }
+
+priv fn typed(text: str) -> str { "{\"id\":\"t1\",\"data\":\"${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\"}" }
+
+priv fn ask_as(mut h: Hub, key: u64, method: str, params: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let c = Conn { key, authed: true }
+    shown(h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}", std.perf.now_ns()))
+}
+
+/// Steps until the window of `conn` shows `needle`, or for 10 seconds.
+priv fn watch_until(mut h: Hub, conn: u64, needle: str) -> Vec<Notice> needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let all: Vec<Notice> = []
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until && !screen_text(window(all, conn)).contains(needle) {
+        let more = notices_until(mut h, "", 30)
+        for n in move more { all.push(move n) }
+    }
+    all
+}
+
+test "attach shows the screen, then output follows" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        assert ask(mut h, "thread.attach", size(30, 100), 0).contains("null")
+        let got = watch_until(mut h, 7, "ready")
+        assert got[0].line.contains("thread.screen") && got[0].line.contains("\"rows\":30")
+        assert ask(mut h, "thread.input", typed("echo live-%VEIN_THREAD%\r"), std.perf.now_ns()).contains("null")
+        let more = watch_until(mut h, 7, "live-t1")
+        assert more.all { n => n.line.contains("thread.output") } && !more.is_empty()
+        assert ask(mut h, "thread.detach", "{\"id\":\"t1\"}", 0).contains("null")
+        let _ = ask(mut h, "thread.input", typed("echo unseen\r"), std.perf.now_ns())
+        assert notices_until(mut h, "", 300).is_empty()
+    }
+}
+
+test "attaching inside an escape sequence waits for its end" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        // The prompt has to be out, or it would end the sequence.
+        let _ = notices_until(mut h, "", 300)
+        h.threads[0].term.feed_str("\x1b[3")
+        let _ = ask(mut h, "thread.attach", size(40, 120), std.perf.now_ns())
+        assert notices_until(mut h, "thread.screen", 150).is_empty()
+        h.threads[0].term.feed_str("1m")
+        assert notices_until(mut h, "thread.screen", 150).len() == 1
+    }
+}
+
+test "leaving a full-screen program resends the whole screen" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-alt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@echo before\r\n@echo \x1b[?1049hFULL\r\n@pause >nul\r\n@echo \x1b[?1049lafter\r\n@pause >nul\r\n")?
+        assert step_until(mut h, "thread.read", "t1", "FULL")
+        let _ = ask(mut h, "thread.attach", size(40, 120), 0)
+        assert !screen_text(window(watch_until(mut h, 7, "FULL"), 7)).contains("before")
+        let _ = ask(mut h, "thread.input", typed("x"), std.perf.now_ns())
+        let after = screen_text(window(watch_until(mut h, 7, "after"), 7))
+        assert after.contains("before") && !after.contains("FULL")
+    }
+}
+
+test "typing does not mark an agent as working" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.test.TempDir.with_prefix("vein-type")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@echo ready\r\n@set /p x=\r\n")?
+        assert step_until(mut h, "thread.list", "", "Idle")
+        let _ = ask(mut h, "thread.watch", "{}", 0)
+        let _ = ask(mut h, "thread.input", typed("x"), std.perf.now_ns())
+        assert notices_until(mut h, "Working", 400).is_empty()
+    }
+}
+
+test "typing during a send waits for its Enter" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns()
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"echo AAA\"}", now)
+        let _ = ask(mut h, "thread.input", typed("echo BBB\r"), now)
+        assert step_until(mut h, "thread.read", "t1", "\\nBBB")
+        assert ask(mut h, "thread.read", "{\"id\":\"t1\"}", 0).contains("echo AAA\\nAAA")
+    }
+}
+
+test "another window's resize resends the screen" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        for key in [7u64, 8] { let _ = ask_as(mut h, key, "thread.attach", size(40, 120)) }
+        let _ = notices_until(mut h, "", 200)
+        assert ask_as(mut h, 8, "thread.resize", size(20, 60)).contains("null")
+        let got = notices_until(mut h, "", 300)
+        let screens = got.filter { n => n.line.contains("thread.screen") }
+        assert screens.len() == 1 && screens[0].conn == 7 && screens[0].line.contains("\"cols\":60")
+        assert ask_as(mut h, 8, "thread.resize", size(0, 60)).contains("-32602")
+    }
+}
+
+test "a large input is written in pieces" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = Thread.spawn("t1", proto.RunParams { program: CMD, args: ["/d", "/c", "more >nul"], cwd: "C:\\" }, 0)?
+        defer Thread.close(move t)
+        let big = std.bytes.Bytes.new()
+        for _ in 0..40000 { big.push_byte(120) }
+        t.pass(move big, 1)?
+        assert t.queue.len() == 1
+        t.advance(2)?
+        assert t.queue.len() == 1
+        t.advance(3)?
+        assert t.queue.is_empty()
+    }
+}

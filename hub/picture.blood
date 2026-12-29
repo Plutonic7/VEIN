@@ -1,0 +1,61 @@
+/// A terminal's screen, history and modes as output that redraws them in another terminal.
+namespace hub
+
+/// How many rows of history a picture starts out with.
+priv const HISTORY: u64 = 2000
+/// The most bytes a picture may have, so that it still fits on one line of the protocol as base64.
+priv const MAX_PICTURE: u64 = 675000
+
+/// The message that shows `t` in a window.
+fn screen_of(id: str, t: vt.Terminal) -> proto.ScreenResult {
+    let size = t.size()
+    proto.ScreenResult { id: id.clone(), rows: size.rows.to_u16(), cols: size.cols.to_u16(), data: std.enc.base64_str(picture(t).view_of(), .Standard) }
+}
+
+/// Output that turns any terminal of the same size into a copy of `t`. The normal screen behind a
+/// full-screen program is not in it.
+fn picture(t: vt.Terminal) -> std.bytes.Bytes {
+    let start = if t.is_alt_screen() { "\x1bc\x1b[?1049h" } else { "\x1bc" }
+    let modes = mode_restore(t)
+    let history: u64 = HISTORY
+    loop {
+        let body = vt.format_terminal_vt(t, history)
+        let out = std.bytes.Bytes.new()
+        out.push_str(start)
+        // A screen this large does not fit even alone. The program draws it again when it next can.
+        if body.len() <= MAX_PICTURE { out.push_str(body) }
+        if body.len() <= MAX_PICTURE || history == 0 {
+            out.push_str(modes)
+            return out
+        }
+        history = history / 2
+    }
+}
+
+/// The modes and the title, which `vt.format_terminal_vt` leaves out. The list follows Blood's own
+/// `ui.terminal`.
+priv fn mode_restore(t: vt.Terminal) -> str {
+    let m = t.modes()
+    let out = "\x1b]2;${t.title()}\x07"
+    if m.app_cursor { out.push("\x1b[?1h") }
+    if m.app_keypad { out.push("\x1b=") }
+    if m.insert_mode { out.push("\x1b[4h") }
+    if m.newline_mode { out.push("\x1b[20h") }
+    if m.focus_events { out.push("\x1b[?1004h") }
+    if m.bracketed_paste { out.push("\x1b[?2004h") }
+    if !m.alt_scroll { out.push("\x1b[?1007l") }
+    if m.color_scheme_reports { out.push("\x1b[?2031h") }
+    if m.in_band_resize { out.push("\x1b[?2048h") }
+    if m.win32_input { out.push("\x1b[?9001h") }
+    if m.reverse_video { out.push("\x1b[?5h") }
+    for mode in [9u64, 1000, 1002, 1003] { if m.has_mouse_tracking_bit(mode) { out.push("\x1b[?${mode}h") } }
+    for mode in [1005u64, 1006, 1015, 1016] { if m.has_mouse_encoding_bit(mode) { out.push("\x1b[?${mode}h") } }
+    match m.modify_other_keys { .Off => {}, .Other => out.push("\x1b[>4;1m"), .All => out.push("\x1b[>4;2m") }
+    let keyboard = t.kitty_flags().bits()
+    if keyboard != 0 { out.push("\x1b[=$keyboard;1u") }
+    out
+}
+
+/// Whether `t` is between two pieces of output. In the middle of an escape sequence or character a
+/// copy of the screen would show the rest of it as text.
+fn is_whole(t: vt.Terminal) -> bool { t.parser.state is .Ground && t.parser.utf8_need == 0 }

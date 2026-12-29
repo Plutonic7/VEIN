@@ -1,0 +1,489 @@
+namespace app
+
+fn info(id: str, status: proto.Status) -> proto.ThreadInfo {
+    proto.ThreadInfo { id: id.clone(), name: "name-$id", agent: "claude", cwd: "C:\\code\\$id", status }
+}
+
+/// A window of 1240 by 700 points that knows threads `t1` to `t3`, all working, and shows none.
+fn three() -> App {
+    let a = App.new(1240.0, 700.0)
+    a.threads = [info("t1", .Working), info("t2", .Working), info("t3", .Working)]
+    a.link = .Live
+    a
+}
+
+/// The effects since the last call, one word each.
+fn done(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.effects {
+        out.push(match e {
+            .Attach { id, .. } => "attach $id"
+            .Detach { id } => "detach $id"
+            .Input { id, bytes } => "input $id ${bytes.to_str() ?? "?"}"
+            .Resize { id, .. } => "resize $id"
+            .Kill { id } => "kill $id"
+            .Remove { id } => "remove $id"
+            .Copy { text } => "copy $text"
+            .Paste => "paste"
+            .OpenUrl { url } => "url $url"
+            .Run(p) => "run ${p.program}${p.args} in ${p.cwd} as '${p.name}'"
+            .PickFolder => "pick"
+            .StartServer => "start"
+        })
+    }
+    a.effects.clear()
+    out
+}
+
+fn note(method: str, params: str) -> jsonrpc.Notification { jsonrpc.Notification { method: method.clone(), params: .Some(params.clone()) } }
+
+fn output(id: str, text: str) -> jsonrpc.Notification {
+    note("thread.output", "{\"id\":\"$id\",\"data\":\"${std.enc.base64_str(std.bytes.of_str(text), .Standard)}\"}")
+}
+
+fn shows(a: App, at: u64, text: str) -> bool {
+    for i in 0..a.panes[at].term.term.rows() { if a.panes[at].term.term.row_text(i).contains(text) { return true } }
+    false
+}
+
+test "opening a thread attaches it once, at the size of its pane" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let .Attach { rows, cols, .. } = a.effects[0] else { assert false; return }
+    let grid = a.metrics.grid_for(1000.0, 664.0)
+    assert rows.to_u64() == grid.rows && cols.to_u64() == grid.cols && a.effects.len() == 1
+    let _ = done(mut a)
+    a.update(.Open { id: "t2" }, 0)
+    assert done(mut a) == ["detach t1", "attach t2"]
+    a.update(.Open { id: "t2" }, 0)
+    assert done(mut a).is_empty()
+}
+
+test "beside adds a column, and an open thread is only focused" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    assert a.panes.len() == 2 && a.focus == 1
+    let _ = done(mut a)
+    a.update(.OpenBeside { id: "t1" }, 0)
+    assert a.panes.len() == 2 && a.focus == 0 && done(mut a).is_empty()
+}
+
+test "a thread that would make the panes too narrow replaces the focused one" {
+    let a = three()
+    a.resized(900.0, 700.0, 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.update(.OpenBeside { id: "t3" }, 0)
+    assert a.panes.len() == 2 && done(mut a) == ["detach t2", "attach t3"]
+}
+
+test "a pane that shares its width tells the program" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.tick(1_000_000_000)
+    assert done(mut a) == ["resize t1"]
+    a.update(.ClosePane { at: 1 }, 1_000_000_000)
+    a.tick(2_000_000_000)
+    assert done(mut a) == ["detach t2", "resize t1"]
+}
+
+test "output reaches only its own pane and is never answered" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a.receive(output("t2", "hi\x1b[c\x1b[6n"), 0)
+    assert shows(a, 1, "hi") && !shows(a, 0, "hi")
+    assert done(mut a).is_empty()
+}
+
+test "a new screen replaces everything shown before" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.receive(output("t1", "old text"), 0)
+    let data = std.enc.base64_str(b"\x1bcnew text", .Standard)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":30,\"cols\":100,\"data\":\"$data\"}"), 0)
+    assert shows(a, 0, "new text") && !shows(a, 0, "old")
+}
+
+test "thread changes and removals update the list, and a removed thread closes its pane" {
+    let a = three()
+    a.update(.Open { id: "t2" }, 0)
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Blocked))), 0)
+    a.receive(note("thread.changed", std.json.encode(info("t4", .Idle))), 0)
+    assert a.threads.len() == 4 && a.threads[1].status == .Blocked && a.threads[3].id == "t4"
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
+    assert a.threads.len() == 3 && a.panes.is_empty()
+}
+
+test "a child is listed under its parent" {
+    let a = three()
+    a.threads[2].parent = .Some("t1")
+    let r = a.rows()
+    assert r[0].id == "t1" && r[1].id == "t3" && r[1].depth == 1 && r[2].id == "t2" && r[2].depth == 0
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.rows().all { row => row.depth == 0 }
+}
+
+test "threads that name each other as parent are still listed" {
+    let a = three()
+    a.threads[0].parent = .Some("t2")
+    a.threads[1].parent = .Some("t1")
+    assert a.rows().len() == 3
+}
+
+test "each status has its own words" {
+    let a = three()
+    a.threads = [info("t1", .Working), info("t2", .Blocked), info("t3", .Idle), info("t4", .Exited), info("t5", .Exited)]
+    a.threads[3].exit_code = .Some(0)
+    a.threads[4].exit_code = .Some(1)
+    let words: Vec<str> = []
+    for r in a.rows() { words.push(r.word.clone()) }
+    assert words == ["Working", "Needs you", "Idle", "Ended", "Ended (1)"]
+    assert a.rows()[0].title == "name-t1" && a.rows()[0].detail == "t1 · claude"
+}
+
+test "stopping asks first" {
+    let a = three()
+    a.update(.AskStop { id: "t1" }, 0)
+    assert done(mut a).is_empty() && a.dialog == .Stop { id: "t1" }
+    a.update(.Stop, 0)
+    assert done(mut a) == ["kill t1"] && a.dialog == .None
+    a.update(.AskStop { id: "t1" }, 0)
+    a.update(.CloseDialog, 0)
+    a.update(.Stop, 0)
+    assert done(mut a).is_empty()
+}
+
+test "the first screen shows who needs you" {
+    let a = App.new(1240.0, 700.0)
+    a.set_threads([info("t1", .Idle), info("t2", .Blocked), info("t3", .Blocked)], 0)
+    assert done(mut a) == ["attach t2"] && a.link == .Live
+    let b = App.new(1240.0, 700.0)
+    b.set_threads([info("t1", .Idle), info("t2", .Working), info("t3", .Exited)], 0)
+    assert done(mut b) == ["attach t2"]
+    let c = App.new(1240.0, 700.0)
+    c.set_threads([], 0)
+    assert done(mut c).is_empty() && c.panes.is_empty()
+}
+
+test "closing the last column moves the focus to the one before it" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.update(.Focus { at: 0 }, 0)
+    assert a.focus == 0
+    a.update(.Focus { at: 1 }, 0)
+    a.update(.ClosePane { at: 1 }, 0)
+    assert a.focus == 0 && a.panes.len() == 1 && a.panes[0].id == "t1"
+}
+
+test "removing a thread asks the server, and messages that make no sense are ignored" {
+    let a = three()
+    a.update(.Remove { id: "t1" }, 0)
+    assert done(mut a) == ["remove t1"] && a.threads.len() == 3
+    a.receive(note("thread.changed", "{\"id\":4}"), 0)
+    a.receive(note("thread.output", "{\"id\":\"t1\",\"data\":\"***\"}"), 0)
+    a.receive(note("thread.unknown", "[]"), 0)
+    a.receive(jsonrpc.Notification { method: "thread.removed", params: .None }, 0)
+    assert a.threads.len() == 3
+}
+
+test "another window's size is shown and not fought over" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":10,\"cols\":50,\"data\":\"eA==\"}"), 0)
+    a.tick(1_000_000_000)
+    assert a.panes[0].term.term.rows() == 10 && a.panes[0].term.term.cols() == 50 && done(mut a).is_empty()
+    a.resized(1240.0, 600.0, 1_000_000_000)
+    a.tick(2_000_000_000)
+    assert done(mut a) == ["resize t1"]
+}
+
+/// Two panes: `t1` from x = 240, `t2` from x = 740.
+priv fn two() -> App {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a
+}
+
+test "a drag stays with the pane it began in" {
+    let a = two()
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Pane { at: 0 } && a.focus == 0
+    assert a.pointer(ui.engine.EV_MOVE, 100.0, 300.0, 0) == .Pane { at: 0 }
+    assert a.pointer(ui.engine.EV_UP, 100.0, 300.0, 0) == .Pane { at: 0 }
+    assert a.pointer(ui.engine.EV_DOWN, 100.0, 300.0, 0) == .Controls
+    assert a.pointer(ui.engine.EV_UP, 800.0, 300.0, 0) == .Controls && a.focus == 0
+    assert a.pointer(ui.engine.EV_MOVE, 800.0, 300.0, 0) == .Pane { at: 1 }
+}
+
+test "a dialog keeps the pointer and the keys from the terminals" {
+    let a = two()
+    a.update(.AskStop { id: "t1" }, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Controls && a.focus == 1
+    assert a.typing_in() == .None
+    a.shortcut(.ClosePane, 0)
+    a.shortcut(.NextThread, 0)
+    a.shortcut(.Paste, 0)
+    assert done(mut a).is_empty() && a.panes.len() == 2
+    a.update(.CloseDialog, 0)
+    assert a.typing_in() == .Some(1)
+}
+
+test "the thread keys go round the list" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let open: Vec<str> = []
+    for s in [Shortcut.NextThread, .NextThread, .NextThread, .PrevThread] {
+        a.shortcut(s, 0)
+        open.push(a.panes[0].id.clone())
+    }
+    assert open == ["t2", "t3", "t1", "t3"]
+}
+
+test "next blocked goes round the list" {
+    let a = three()
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes.is_empty()
+    a.threads[0].status = .Blocked
+    a.threads[2].status = .Blocked
+    a.update(.Open { id: "t1" }, 0)
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes[0].id == "t3"
+    a.shortcut(.NextBlocked, 0)
+    assert a.panes[0].id == "t1"
+}
+
+test "copying takes the selected text and ends the selection" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.receive(output("t1", "hello there"), 0)
+    let m = vt.KeyMods {}
+    a.input(0, .PointerDown { button: .Left, col: 0, row: 0, x_pt: 10.0, y_pt: 10.0, clicks: .Double, mods: m }, 1)
+    a.input(0, .PointerUp { button: .Left, col: 0, row: 0, x_pt: 10.0, y_pt: 10.0, mods: m }, 2)
+    assert a.has_selection()
+    a.shortcut(.Copy, 3)
+    assert done(mut a) == ["copy hello"] && !a.has_selection()
+    a.shortcut(.Copy, 4)
+    assert done(mut a).is_empty()
+}
+
+test "a long paste goes out in pieces" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.shortcut(.Paste, 0)
+    assert done(mut a) == ["paste"]
+    a.input(0, .Paste("x".repeat(10000)), 0)
+    assert a.effects.len() == 3
+    let total: u64 = 0
+    for e in a.effects { if e is .Input { bytes, .. } { assert bytes.len() <= 4096; total += bytes.len() } }
+    assert total == 10000
+}
+
+test "only the focused pane of a focused window has a live cursor" {
+    let a = two()
+    assert !a.panes[0].term.focused && a.panes[1].term.focused
+    a.activate(false, 0)
+    assert !a.panes[1].term.focused
+    a.update(.Focus { at: 0 }, 0)
+    a.receive(note("thread.screen", "{\"id\":\"t1\",\"rows\":30,\"cols\":60,\"data\":\"eA==\"}"), 0)
+    assert !a.panes[0].term.focused
+    a.activate(true, 0)
+    assert a.panes[0].term.focused && !a.panes[1].term.focused
+}
+
+test "only web links are opened" {
+    assert web_link(.Url("https://example.com/a")) == .Some("https://example.com/a")
+    assert web_link(.Url("HTTP://example.com")) is .Some(_)
+    assert web_link(.Url("file:///C:/x.exe")) == .None && web_link(.Url("ms-settings:")) == .None
+    assert web_link(.File { path: "C:\\x.exe", line: .None, col: .None }) == .None
+}
+
+test "a new scale fits every terminal again" {
+    let a = two()
+    a.measure(ui.terminal.CellMetrics { cell_w: a.metrics.cell_w * 2.0, ..a.metrics }, 0)
+    a.tick(1_000_000_000)
+    assert done(mut a) == ["resize t1", "resize t2"]
+}
+
+fn form(a: App) -> Form {
+    let .New(f) = a.dialog else { assert false; return Form {} }
+    f.clone()
+}
+
+test "a new thread starts in the folder of the open one" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    assert form(a).folder == "C:\\home" && form(a).program == "claude"
+    a.update(.CloseDialog, 0)
+    a.update(.Open { id: "t2" }, 0)
+    a.shortcut(.NewThread, 0)
+    assert form(a).folder == "C:\\code\\t2"
+}
+
+test "create sends the size of the pane it will open in" {
+    let a = two()
+    a.update(.NewThread, 0)
+    a.update(.Folder(" \"C:\\my code\" "), 0)
+    a.update(.Name(" fix login "), 0)
+    a.update(.Create, 0)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    let grid = a.metrics.grid_for(500.0, 664.0)
+    assert p.rows.to_u64() == grid.rows && p.cols.to_u64() == grid.cols
+    assert done(mut a) == ["run claude[] in C:\\my code as 'fix login'"]
+    // A second Enter while the server works must not start a second agent.
+    a.update(.Create, 0)
+    assert done(mut a).is_empty() && form(a).busy
+}
+
+test "another command is split at spaces, and quotes keep words together" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Program(""), 0)
+    a.update(.Create, 0)
+    assert form(a).problem == "Type the command to run." && done(mut a).is_empty()
+    a.update(.Command("  \"C:\\Program Files\\x.exe\"  --say \"two words\" \"\" a\"b c\"d "), 0)
+    a.update(.Create, 0)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    assert p.program == "C:\\Program Files\\x.exe" && p.args == ["--say", "two words", "", "ab cd"]
+}
+
+test "a folder that is not a whole path is refused" {
+    let a = three()
+    a.update(.NewThread, 0)
+    for folder in ["", "code", "C:", "\\code", "..\\x"] {
+        a.update(.Folder(folder.clone()), 0)
+        a.update(.Create, 0)
+        assert form(a).problem == "Give the whole path of the folder, such as C:\\code\\app." && done(mut a).is_empty()
+    }
+    a.update(.Folder("\\\\server\\share\\x"), 0)
+    assert form(a).problem.is_empty()
+    a.update(.Create, 0)
+    assert done(mut a).len() == 1
+}
+
+test "a failed start keeps the form and says why" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Create, 0)
+    let _ = done(mut a)
+    a.ran(.Err("there is no folder X"), 0)
+    assert form(a).problem == "there is no folder X" && !form(a).busy
+    a.update(.Create, 0)
+    let _ = done(mut a)
+    a.ran(.Ok(info("t4", .Working)), 0)
+    assert a.dialog == .None && done(mut a) == ["attach t4"] && a.threads.len() == 4
+    a.receive(note("thread.changed", std.json.encode(info("t4", .Idle))), 0)
+    assert a.threads.len() == 4
+}
+
+test "a thread whose form was closed meanwhile is listed but not opened" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Create, 0)
+    a.update(.CloseDialog, 0)
+    let _ = done(mut a)
+    a.ran(.Ok(info("t4", .Working)), 0)
+    assert a.threads.len() == 4 && a.panes.is_empty()
+}
+
+test "a cancelled folder picker changes nothing" {
+    let a = three()
+    a.home = "C:\\home"
+    a.update(.NewThread, 0)
+    a.update(.Browse, 0)
+    assert done(mut a) == ["pick"]
+    a.picked(.None)
+    assert form(a).folder == "C:\\home"
+    a.picked(.Some("D:\\work"))
+    assert form(a).folder == "D:\\work"
+}
+
+test "an old server is named, not shown as empty" {
+    let why = reason(proto.ClientError.Refused { code: -32601, message: "method not found" })
+    assert why == "Vein's server is from an older version. Run \"vein server stop --force\" to end it and its agents, then start it again."
+    assert reason(proto.ClientError.Refused { code: -32000, message: "no" }) == "no"
+}
+
+test "a lost server offers to start again" {
+    let a = two()
+    a.update(.AskStop { id: "t1" }, 0)
+    a.lost("the connection to the server was lost")
+    assert a.panes.is_empty() && a.threads.is_empty() && a.dialog == .None
+    assert a.link == .Lost { why: "the connection to the server was lost" }
+    let _ = done(mut a)
+    a.update(.NewThread, 0)
+    assert a.dialog == .None
+    a.update(.StartServer, 0)
+    assert done(mut a) == ["start"] && a.link == .Starting
+}
+
+test "a problem is shown as a sentence" {
+    assert sentence("there is no folder X") == "There is no folder X." && sentence("Type it.") == "Type it." && sentence("") == ""
+}
+
+fn screen(id: str, size: vt.GridSize, text: str) -> jsonrpc.Notification {
+    note("thread.screen", "{\"id\":\"$id\",\"rows\":${size.rows},\"cols\":${size.cols},\"data\":\"${std.enc.base64_str(std.bytes.of_str("\x1bc$text"), .Standard)}\"}")
+}
+
+test "a screen that comes before the terminal has its new size does not undo it" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let old = a.panes[0].term.term.size()
+    let _ = done(mut a)
+    a.resized(1000.0, 500.0, S)
+    a.receive(screen("t1", old, "hi"), S + 20_000_000)
+    a.tick(S + 100_000_000)
+    assert a.panes[0].term.term.size() == a.metrics.grid_for(760.0, 464.0)
+    assert shows(a, 0, "hi") && done(mut a) == ["resize t1"]
+}
+
+test "a screen from before the server took the new size does not undo it either" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let old = a.panes[0].term.term.size()
+    a.resized(1000.0, 500.0, S)
+    a.tick(S + 100_000_000)
+    a.receive(screen("t1", old, "hi"), S + 120_000_000)
+    a.tick(S + 125_000_000)
+    let new = a.metrics.grid_for(760.0, 464.0)
+    assert a.panes[0].term.term.size() == new && shows(a, 0, "hi")
+    // Once the server has answered, a screen of another size is one that another window asked for.
+    a.size_taken("t1")
+    a.size_taken("t1")
+    a.receive(screen("t1", old, "hi"), 2 * S)
+    a.tick(3 * S)
+    assert a.panes[0].term.term.size() == old
+}
+
+test "a new screen keeps the question about a paste" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.input(0, .Paste("one\ntwo\n"), 0)
+    assert a.panes[0].term.overlay is .SafePaste(_)
+    a.receive(screen("t1", a.panes[0].term.term.size(), "hi"), 1)
+    assert (a.panes[0].term.overlay is .SafePaste(_)) && shows(a, 0, "hi")
+}
+
+test "a new screen is right even if the output before it stopped halfway" {
+    for start in ["\x1b[3", "\x1b]0;tit", "\x1bP1$$r", "\x1b"] {
+        let a = three()
+        a.update(.Open { id: "t1" }, 0)
+        a.receive(output("t1", "old$start"), 0)
+        a.receive(screen("t1", a.panes[0].term.term.size(), "hi"), 1)
+        assert a.panes[0].term.term.row_text(0).trim_end() == "hi" && !shows(a, 0, "old")
+    }
+}

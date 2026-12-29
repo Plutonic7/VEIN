@@ -86,7 +86,7 @@ priv fn Client.round_trip<P: std.Json>(mut c: Client, method: str, params: P) ->
     loop {
         if c.lines.next() is .Some(line) { return (id, line.clone()) }
         let n = try { c.fill()? } catch {
-            std.sys.IoError { .. } => fail .Broken { detail: "the connection to the server was lost" },
+            std.sys.IoError { .. } => fail lost(),
             LineTooLong { .. } => fail .Broken { detail: "the server's answer was too long" },
         }
         if n == 0 { fail .Broken { detail: "the server closed the connection" } }
@@ -96,15 +96,17 @@ priv fn Client.round_trip<P: std.Json>(mut c: Client, method: str, params: P) ->
 priv fn Client.send_request<P: std.Json>(mut c: Client, method: str, params: P) -> i64 needs { std.sys.Net } fails { ClientError } {
     let id = c.next_id
     c.next_id += 1
+    let line = request_line(id, method, params)?
+    try { std.sys.Net.send(c.fd, std.bytes.of_str(line))? } catch { std.sys.IoError { .. } => fail lost() }
+    id
+}
+
+/// One request with its newline.
+fn request_line<P: std.Json>(id: i64, method: str, params: P) -> str fails { ClientError } {
     try {
         let r = jsonrpc.Request.with_params(jsonrpc.Id.int(id), method.clone(), params)?
-        let text = jsonrpc.encode_request(r)?
-        std.sys.Net.send(c.fd, std.bytes.of_str("$text\n"))?
-    } catch {
-        jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() },
-        std.sys.IoError { .. } => fail .Broken { detail: "the connection to the server was lost" },
-    }
-    id
+        "${jsonrpc.encode_request(r)?}\n"
+    } catch { jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() } }
 }
 
 /// Reads whatever has arrived. Returns 0 once the server has closed the connection.
@@ -125,6 +127,11 @@ priv fn response(id: i64, line: str) -> jsonrpc.Response fails { ClientError } {
 }
 
 priv fn decode<R: std.Json>(id: i64, line: str) -> R fails { ClientError } {
-    let r = response(id, line)?
+    result_of(response(id, line)?)?
+}
+
+/// What the server answered, or why it refused.
+pub fn result_of<R: std.Json>(r: jsonrpc.Response) -> R fails { ClientError } {
+    if r.error() is .Some(e) { fail .Refused { code: e.code, message: e.message.clone() } }
     try { r.decode_result<R>()? } catch { jsonrpc.Error { message, .. } => fail .Broken { detail: message.clone() } }
 }

@@ -1,0 +1,486 @@
+/// What the window knows and shows. It does no I/O: what it wants from the server is in `effects`.
+namespace app
+
+const FONT_PT: f32 = 13.0
+/// Input goes to the server in pieces of at most this many bytes.
+priv const MAX_PIECE: u64 = 4096
+
+enum Msg {
+    Open { id: str },
+    OpenBeside { id: str },
+    ClosePane { at: u64 },
+    Focus { at: u64 },
+    AskStop { id: str },
+    Stop,
+    Remove { id: str },
+    CloseDialog,
+    NewThread,
+    Program(str),
+    Command(str),
+    Folder(str),
+    Name(str),
+    Browse,
+    Create,
+    StartServer,
+}
+
+enum Effect {
+    Attach { id: str, rows: u16, cols: u16 },
+    Detach { id: str },
+    Input { id: str, bytes: std.bytes.Bytes },
+    Resize { id: str, rows: u16, cols: u16 },
+    Kill { id: str },
+    Remove { id: str },
+    Copy { text: str },
+    /// Give the focused terminal what is on the clipboard.
+    Paste,
+    OpenUrl { url: str },
+    Run(proto.RunParams),
+    PickFolder,
+    StartServer,
+}
+
+@derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
+@derive(Eq, Show) enum Dialog { None, New(Form), Stop { id: str } }
+
+/// One open thread. `w` and `h` are the size its terminal was last given.
+struct Pane {
+    id: str,
+    term: ui.terminal.PaneState,
+    w: f32,
+    h: f32,
+    /// The size that the server was last asked for, and how many such requests it has not answered.
+    asked: Option<vt.GridSize> = .None,
+    unanswered: u64 = 0,
+}
+
+struct App {
+    threads: Vec<proto.ThreadInfo>,
+    panes: Vec<Pane>,
+    focus: u64 = 0,
+    link: Link = .Starting,
+    dialog: Dialog = .None,
+    effects: Vec<Effect>,
+    /// Threads with an alert that the person has not looked at yet.
+    unseen: Vec<str>,
+    w: f32,
+    h: f32,
+    metrics: ui.terminal.CellMetrics,
+    /// Where new threads start when none is open.
+    home: str = "",
+    /// Whether the window has the keyboard.
+    active: bool = true,
+    /// Where the mouse button that is down was pressed.
+    pressed: Option<Under> = .None,
+}
+
+/// A line of the list. `depth` is 1 or more for a thread that another thread started.
+struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, depth: u64, open: bool, unseen: bool }
+
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], unseen: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
+
+fn App.update(mut a: App, move m: Msg, now_ns: u64) {
+    match m {
+        .Open { id } => a.open(id, false, now_ns)
+        .OpenBeside { id } => a.open(id, true, now_ns)
+        .ClosePane { at } => {
+            if at >= a.panes.len() { return }
+            a.effects.push(.Detach { id: a.panes[at].id.clone() })
+            a.drop_pane(at, now_ns)
+        }
+        .Focus { at } => a.set_focus(at, now_ns)
+        .AskStop { id } => a.dialog = .Stop { id: id.clone() }
+        .Stop => {
+            if a.dialog is .Stop { id } { a.effects.push(.Kill { id: id.clone() }) }
+            a.dialog = .None
+        }
+        .Remove { id } => a.effects.push(.Remove { id: id.clone() })
+        .CloseDialog => a.dialog = .None
+        .NewThread => {
+            if a.link != .Live || a.dialog != .None { return }
+            let at: Option<u64> = if a.focus < a.panes.len() { a.thread(a.panes[a.focus].id) } else { .None }
+            a.dialog = .New(Form { folder: match at { .Some(t) => a.threads[t].cwd.clone(), .None => a.home.clone() } })
+        }
+        .Program(p) => a.fill({ mut f => f.program = p.clone() })
+        .Command(t) => a.fill({ mut f => f.command = t.clone() })
+        .Folder(t) => a.fill({ mut f => f.folder = t.clone() })
+        .Name(t) => a.fill({ mut f => f.name = t.clone() })
+        .Browse => a.effects.push(.PickFolder)
+        .Create => a.create()
+        .StartServer => {
+            a.link = .Starting
+            a.effects.push(.StartServer)
+        }
+    }
+}
+
+/// Changes the form, if it is open.
+priv fn App.fill(mut a: App, change: |mut Form| -> ()) {
+    if a.dialog is .New(old) {
+        let f = old.clone()
+        change(mut f)
+        f.problem = ""
+        a.dialog = .New(f)
+    }
+}
+
+priv fn App.create(mut a: App) {
+    let .New(old) = a.dialog else { return }
+    if old.busy { return }
+    let f = old.clone()
+    match f.params() {
+        .Ok(p) => {
+            let (_, r) = a.place(false)
+            let grid = a.metrics.grid_for(r.w, r.h)
+            a.effects.push(.Run(proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }))
+            f.busy = true
+            f.problem = ""
+        }
+        .Err(problem) => f.problem = problem.clone()
+    }
+    a.dialog = .New(f)
+}
+
+/// The server's answer to `Effect.Run`.
+fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
+    match r {
+        .Ok(info) => {
+            a.know(info)
+            if a.dialog is .New(_) {
+                a.dialog = .None
+                a.open(info.id, false, now_ns)
+            }
+        }
+        .Err(problem) => if a.dialog is .New(old) { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
+    }
+}
+
+/// The answer to `Effect.PickFolder`, `.None` if the person changed their mind.
+fn App.picked(mut a: App, folder: Option<str>) { if folder is .Some(path) { a.fill({ mut f => f.folder = path.clone() }) } }
+
+/// The connection has ended, and with it everything the window knew.
+fn App.lost(mut a: App, why: str) {
+    a.panes.clear()
+    a.threads.clear()
+    a.unseen.clear()
+    a.focus = 0
+    a.dialog = .None
+    a.pressed = .None
+    a.link = .Lost { why: why.clone() }
+}
+
+/// Marks a thread until `saw` says that the person has looked at it.
+fn App.alerted(mut a: App, id: str) { if !a.unseen.contains(id) { a.unseen.push(id.clone()) } }
+
+/// The person is looking at these threads.
+fn App.saw(mut a: App, ids: [str]) { a.unseen.retain { u => !ids.any({ id => id == u }) } }
+
+/// The title of the window, with how many threads are waiting to be looked at.
+fn App.title(a: App) -> str { if a.unseen.is_empty() { "Vein" } else { "(${a.unseen.len()}) Vein" } }
+
+/// Why a request failed, for a person to read.
+fn reason(e: proto.ClientError) -> str {
+    match e {
+        .NotRunning => "The server is not running."
+        .Refused { code: -32601, .. } => "Vein's server is from an older version. Run \"vein server stop --force\" to end it and its agents, then start it again."
+        .Refused { message, .. } => message.clone()
+        .Broken { detail } => detail.clone()
+    }
+}
+
+/// The server words its problems for the command line, in the middle of a line.
+fn sentence(problem: str) -> str {
+    if problem.is_empty() { return "" }
+    let first = problem.byte(0)
+    let out = if first >= 'a' && first <= 'z' { "${problem[0..1].upper()}${problem[1..problem.len()]}" } else { problem.clone() }
+    if out.ends_with(".") { out } else { "$out." }
+}
+
+/// Puts a thread in the list, or replaces what was known about it.
+priv fn App.know(mut a: App, info: proto.ThreadInfo) {
+    if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
+}
+
+/// Shows the threads that a server has, and at first opens the one that most needs a person.
+fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
+    a.threads = move threads
+    a.link = .Live
+    if !a.panes.is_empty() { return }
+    let pick: Option<str> = .None
+    for t in a.threads { if t.status != .Exited { pick = .Some(t.id.clone()) } }
+    for t in a.threads { if t.status == .Blocked { pick = .Some(t.id.clone()); break } }
+    if pick is .Some(id) { a.open(id, false, now_ns) }
+}
+
+/// Takes a notification from the server. One that makes no sense, or that a newer server sends, is
+/// ignored.
+fn App.receive(mut a: App, n: jsonrpc.Notification, now_ns: u64) {
+    try { a.take(n, now_ns)? } catch { jsonrpc.RpcError { .. } => return }
+}
+
+priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonrpc.RpcError } {
+    match n.method {
+        "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?)
+        "thread.removed" => {
+            let id = n.decode_params<proto.IdParams>()?.id.clone()
+            a.threads.retain { t => t.id != id }
+            a.unseen.retain { u => u != id }
+            if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
+        }
+        "thread.output" => {
+            let p = n.decode_params<proto.BytesParams>()?
+            if a.pane_of(p.id) is .Some(at) { show(mut a.panes[at].term, p.data, now_ns) }
+        }
+        "thread.screen" => {
+            let s = n.decode_params<proto.ScreenResult>()?
+            if a.pane_of(s.id) is .Some(at) { redraw(mut a.panes[at], s, now_ns) }
+        }
+        _ => {}
+    }
+}
+
+/// Shows a whole screen. The size of the terminal follows it, because another window may have asked
+/// for that size. But a screen from before the server took the size of this window is old, and
+/// then the terminal goes back to that size next.
+priv fn redraw(mut p: Pane, s: proto.ScreenResult, now_ns: u64) {
+    if p.term.term.size() != (vt.GridSize { rows: s.rows.to_u64(), cols: s.cols.to_u64() }) { p.term.term.resize(s.rows.to_u64(), s.cols.to_u64()) }
+    // The output before it may have stopped inside an escape sequence, which this cancels.
+    p.term.term.feed([0x18])
+    show(mut p.term, s.data, now_ns)
+    if p.unanswered > 0 && p.term.pending_resize is .None && p.asked is .Some(size) && size != p.term.term.size() {
+        p.term.pending_resize = .Some(size)
+        p.term.pending_resize_at_ns = .Some(0)
+    }
+}
+
+/// The server has answered a request for a size, so screens from now on have it.
+fn App.size_taken(mut a: App, id: str) {
+    if a.pane_of(id) is .Some(at) && a.panes[at].unanswered > 0 { a.panes[at].unanswered -= 1 }
+}
+
+priv fn App.ask_size(mut a: App, at: u64, size: vt.GridSize) {
+    a.panes[at].asked = .Some(size)
+    a.panes[at].unanswered += 1
+    a.effects.push(.Resize { id: a.panes[at].id.clone(), rows: size.rows.to_u16(), cols: size.cols.to_u16() })
+}
+
+/// Draws output from the server. The program's questions to its terminal are answered there, so
+/// the answers given here are dropped.
+priv fn show(mut t: ui.terminal.PaneState, data: str, now_ns: u64) {
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)? } catch { std.Malformed { .. } => return }
+    let answers: Vec<ui.terminal.PaneAction> = []
+    t.feed(raw.view_of(), now_ns, mut answers)
+}
+
+fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
+    a.w = w
+    a.h = h
+    a.fit(now_ns)
+}
+
+/// Runs whatever is due in the terminals.
+fn App.tick(mut a: App, now_ns: u64) {
+    for i in 0..a.panes.len() {
+        let acts: Vec<ui.terminal.PaneAction> = []
+        a.panes[i].term.tick(now_ns, mut acts)
+        // A program that wants to hear about a new size hears it from the server's terminal.
+        for act in acts { if act is .ResizePty { size, .. } { a.ask_size(i, size) } }
+    }
+}
+
+/// Gives the pane at `at` something a person did in it.
+fn App.input(mut a: App, at: u64, inp: ui.terminal.PaneInput, now_ns: u64) {
+    if at >= a.panes.len() { return }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    a.panes[at].term.handle_input(inp, now_ns, mut acts)
+    for act in move acts {
+        match act {
+            .SendBytes(bytes) => {
+                let from: u64 = 0
+                while from < bytes.len() {
+                    let to = std.num.min(from + MAX_PIECE, bytes.len())
+                    let piece = std.bytes.Bytes.new()
+                    piece.push_bytes(bytes.view_of()[from..to])
+                    a.effects.push(.Input { id: a.panes[at].id.clone(), bytes: move piece })
+                    from = to
+                }
+            }
+            .CopyText(text) => a.effects.push(.Copy { text: text.clone() })
+            .RequestPaste => a.effects.push(.Paste)
+            .OpenLink(target) => if web_link(target) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
+            .ResizePty { size, .. } => a.ask_size(at, size)
+            _ => {}
+        }
+    }
+}
+
+/// The address, if it is one for a browser. Output could otherwise make a click start a program.
+fn web_link(target: ui.terminal.LinkTarget) -> Option<str> {
+    let .Url(url) = target else { return .None }
+    let low = url.lower()
+    if low.starts_with("https://") || low.starts_with("http://") { .Some(url.clone()) } else { .None }
+}
+
+/// Says which part of the window gets a pointer event. Everything from a press to its release goes
+/// to the part it began in.
+fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
+    let here = if a.dialog != .None { Under.Controls } else { under(x, y, pane_rects(a.w, a.h, a.panes.len()).view_of()) }
+    let target = a.pressed ?? here
+    if kind == ui.engine.EV_DOWN {
+        a.pressed = .Some(target)
+        if target is .Pane { at } { a.set_focus(at, now_ns) }
+    }
+    if kind == ui.engine.EV_UP { a.pressed = .None }
+    target
+}
+
+/// The pane that gets what is typed, unless a dialog does.
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.panes.is_empty() { .None } else { .Some(a.focus) } }
+
+fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
+
+fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
+    if a.dialog != .None { return }
+    match s {
+        .NewThread => a.update(.NewThread, now_ns)
+        .NextThread => a.step_to(1, false, now_ns)
+        .PrevThread => a.step_to(std.num.max(a.threads.len(), 1) - 1, false, now_ns)
+        .NextBlocked => a.step_to(1, true, now_ns)
+        .ClosePane => a.update(.ClosePane { at: a.focus }, now_ns)
+        .Copy => {
+            if !a.has_selection() { return }
+            a.input(a.focus, .Copy, now_ns)
+            // The next Ctrl+C has to reach the program.
+            a.panes[a.focus].term.selection = .None
+            a.panes[a.focus].term.dirty = true
+        }
+        .Paste => a.effects.push(.Paste)
+    }
+}
+
+/// Opens the thread that is `by` places after the focused one in the list, which has no end. With
+/// `blocked`, goes on to the first that needs a person.
+priv fn App.step_to(mut a: App, by: u64, blocked: bool, now_ns: u64) {
+    let rows = a.rows()
+    if rows.is_empty() { return }
+    let from: u64 = rows.len() - 1
+    if a.focus < a.panes.len() { for i in 0..rows.len() { if rows[i].id == a.panes[a.focus].id { from = i } } }
+    for n in 0..rows.len() {
+        let r = rows[(from + by + n) % rows.len()]
+        if blocked && r.status != .Blocked { continue }
+        a.open(r.id, false, now_ns)
+        return
+    }
+}
+
+/// The window has got or lost the keyboard.
+fn App.activate(mut a: App, on: bool, now_ns: u64) {
+    a.active = on
+    a.pressed = .None
+    a.input(a.focus, .Focus(on), now_ns)
+}
+
+/// Uses another size of character.
+fn App.measure(mut a: App, m: ui.terminal.CellMetrics, now_ns: u64) {
+    a.metrics = m
+    for i in 0..a.panes.len() {
+        a.panes[i].term.set_metrics(m, FONT_PT)
+        a.input(i, .Resize { width_pt: a.panes[i].w, height_pt: a.panes[i].h }, now_ns)
+    }
+}
+
+fn App.pane_of(a: App, id: str) -> Option<u64> { a.panes.find_index { p => p.id == id } }
+
+fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id == id } }
+
+/// Shows thread `id`: where it is already open, else in a new column if `beside` and there is
+/// room, else in place of the focused one.
+priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
+    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
+    let count = a.panes.len()
+    let (at, r) = a.place(beside)
+    if at < count { a.effects.push(.Detach { id: a.panes[at].id.clone() }) }
+    let grid = a.metrics.grid_for(r.w, r.h)
+    let pane = Pane { id: id.clone(), term: a.terminal(grid.rows, grid.cols, false, now_ns), w: r.w, h: r.h }
+    if at < count { a.panes[at] = move pane } else { a.panes.push(move pane) }
+    a.effects.push(.Attach { id: id.clone(), rows: grid.rows.to_u16(), cols: grid.cols.to_u16() })
+    a.set_focus(at, now_ns)
+    a.fit(now_ns)
+}
+
+/// Which pane the next thread opens in, and where that is.
+priv fn App.place(a: App, beside: bool) -> (u64, ui.Rect) {
+    let count = a.panes.len()
+    let at = if count == 0 || (beside && count < panes_that_fit(a.w)) { count } else { a.focus }
+    (at, pane_rects(a.w, a.h, std.num.max(count, at + 1))[at])
+}
+
+priv fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
+    let _ = a.panes.try_remove(at)
+    if a.focus > at || a.focus >= a.panes.len() { a.focus = std.num.max(a.focus, 1) - 1 }
+    a.set_focus(a.focus, now_ns)
+    a.fit(now_ns)
+}
+
+priv fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
+    if at >= a.panes.len() { return }
+    if a.focus != at { a.input(a.focus, .Focus(false), now_ns) }
+    a.focus = at
+    a.input(at, .Focus(a.active), now_ns)
+}
+
+/// Tells each terminal whose place has another size now.
+priv fn App.fit(mut a: App, now_ns: u64) {
+    let rects = pane_rects(a.w, a.h, a.panes.len())
+    for i in 0..rects.len() {
+        if a.panes[i].w == rects[i].w && a.panes[i].h == rects[i].h { continue }
+        a.panes[i].w = rects[i].w
+        a.panes[i].h = rects[i].h
+        a.input(i, .Resize { width_pt: rects[i].w, height_pt: rects[i].h }, now_ns)
+    }
+}
+
+priv fn App.terminal(a: App, rows: u64, cols: u64, focused: bool, now_ns: u64) -> ui.terminal.PaneState {
+    let t = ui.terminal.PaneState.new(rows, cols, .Dark)
+    t.set_metrics(a.metrics, FONT_PT)
+    let none: Vec<ui.terminal.PaneAction> = []
+    t.handle_input(.Focus(focused && a.active), now_ns, mut none)
+    t
+}
+
+/// The list, with every thread below the one that started it.
+fn App.rows(a: App) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for t in a.threads {
+        let known = match t.parent { .Some(p) => a.thread(p) is .Some(_), .None => false }
+        if !known { a.add_rows(t, 0, mut out) }
+    }
+    // Threads that name each other as parent have no top.
+    for t in a.threads { a.add_rows(t, 0, mut out) }
+    out
+}
+
+priv fn App.add_rows(a: App, t: proto.ThreadInfo, depth: u64, mut out: Vec<Row>) {
+    if out.any({ r => r.id == t.id }) { return }
+    out.push(Row {
+        id: t.id.clone(), title: t.name.clone(), detail: "${last_part(t.cwd)} · ${t.agent}", word: word_of(t),
+        status: t.status, depth, open: a.pane_of(t.id) is .Some(_), unseen: a.unseen.contains(t.id),
+    })
+    for child in a.threads { if child.parent == .Some(t.id.clone()) { a.add_rows(child, depth + 1, mut out) } }
+}
+
+fn word_of(t: proto.ThreadInfo) -> str {
+    match t.status {
+        .Working => "Working"
+        .Blocked => "Needs you"
+        .Idle => "Idle"
+        .Exited => match t.exit_code { .Some(0) | .None => "Ended", .Some(code) => "Ended ($code)" }
+    }
+}
+
+/// The last part of a folder's path, or all of it when it has only one.
+priv fn last_part(path: str) -> str {
+    let last = path.clone()
+    for part in path.replace("/", "\\").split("\\") { if !part.is_empty() { last = part.clone() } }
+    last
+}

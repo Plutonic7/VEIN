@@ -1,0 +1,280 @@
+/// `vein-app.exe`: the window, its connection to the server, and what goes between them.
+namespace app
+
+priv const START_W: f32 = 1240.0
+priv const START_H: f32 = 760.0
+/// How long to wait for the person when there is nothing to draw. The server's messages wait too.
+priv const IDLE_MS: u64 = 5
+priv const EVENTS: u64 = 64
+
+/// The window and what is needed to run it.
+struct Win {
+    sh: ui.Window,
+    scene: ui.Scene<Msg>,
+    app: App,
+    tracker: ui.terminal.InputTracker,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    cursor: ui.PointerCursor = .Default,
+    title: str = "Vein",
+    alerts: Alerts,
+    /// Whether there is an icon to take away when the window closes.
+    alerted: bool = false,
+    /// Something other than a terminal has changed since the last frame.
+    dirty: bool = true,
+    quit: bool = false,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
+}
+
+fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: SIDE_W + MIN_PANE_W, min_h_pt: 300.0 })
+    if !sh.is_open() { return 1 }
+    let w = Win {
+        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(),
+    }
+    w.app.measure(metrics(w.sh), std.perf.now_ns())
+    w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
+    while !w.quit {
+        // Starting a server takes a second or two, and the window should not look dead meanwhile.
+        w.draw_frame()
+        let why = try { w.live()? } catch {
+            proto.StartError.NoAnswer => "It did not start in time."
+            proto.StartError.Failed { detail } => detail.clone()
+            proto.ClientError.NotRunning => reason(.NotRunning)
+            proto.ClientError.Refused { code, message } => reason(.Refused { code, message: message.clone() })
+            proto.ClientError.Broken { detail } => reason(.Broken { detail: detail.clone() })
+        }
+        w.app.lost(why)
+        w.dirty = true
+        // It is not started again unasked: its agents have ended, and the person should know.
+        let again = false
+        while !w.quit && !again {
+            w.turn(IDLE_MS)
+            for e in w.take_effects() { if e is .StartServer { again = true } }
+        }
+    }
+    if w.alerted { clear_alerts(w.sh.host_handle()) }
+    w.scene.close()
+    w.sh.close()
+    0
+}
+
+/// Runs the window with a connection, until the window closes. Fails when the connection does.
+fn Win.live(mut w: Win) -> str
+needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
+    let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
+    let s = proto.Session.start(proto.ensure_server(home, server_exe())?)?
+    defer proto.Session.close(move s)
+    let list = s.post("thread.watch", proto.NoParams {})?
+    let started: i64 = 0
+    // Requests for a size that the server has not answered, and their threads.
+    let sizes: Vec<(i64, str)> = []
+    w.alerts = Alerts.new()
+    while !w.quit {
+        let events = s.poll()?
+        for e in events {
+            match e {
+                .Note(n) => w.app.receive(n, std.perf.now_ns())
+                .Answer { id, result } => {
+                    if id == list { w.app.set_threads(proto.result_of<Vec<proto.ThreadInfo>>(result)?.clone(), std.perf.now_ns()) }
+                    if sizes.find_index({ r => r.0 == id }) is .Some(at) { w.app.size_taken(sizes[at].1); let _ = sizes.try_remove(at) }
+                    if id == started {
+                        let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
+                        w.app.ran(r, std.perf.now_ns())
+                    }
+                }
+            }
+        }
+        if !events.is_empty() { w.dirty = true }
+        if w.app.link == .Live { w.alert() }
+        w.turn(if events.is_empty() { IDLE_MS } else { 0 })
+        for e in w.take_effects() {
+            if e is .Run(p) {
+                started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+            } else if e is .Resize { id, rows, cols } {
+                sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
+            } else { send(mut s, e)? }
+        }
+    }
+    ""
+}
+
+/// The server's program, next to this one.
+priv fn server_exe() -> str needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? "vein-app.exe"
+    std.path.join_in(.Windows, std.path.parent_in(.Windows, me) ?? ".", "vein.exe")
+}
+
+/// Asks the server for what the window wants from it.
+priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
+    match e {
+        .Attach { id, rows, cols } => { let _ = s.post("thread.attach", proto.SizeParams { id: id.clone(), rows, cols })? }
+        .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
+        .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
+        .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
+        .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
+        .Run(_) | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer => {}
+    }
+}
+
+/// Tells a person who is looking elsewhere what they should know.
+fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
+    let host = w.sh.host_handle()
+    let in_view: Vec<str> = []
+    if is_in_front(host) { for p in w.app.panes { in_view.push(p.id.clone()) } }
+    w.app.saw(in_view.view_of())
+    for a in w.alerts.step(w.app.threads.view_of(), in_view.view_of(), std.perf.now_ns()) {
+        w.app.alerted(a.id)
+        show_alert(host, a, !w.alerted)
+        w.alerted = true
+    }
+    let title = w.app.title()
+    if title != w.title {
+        let _ = w.sh.set_title(title)
+        w.title = title.clone()
+        w.dirty = true
+    }
+}
+
+/// Does what the window can do alone, and returns the effects that need the server.
+fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
+    let out: Vec<Effect> = []
+    while !w.app.effects.is_empty() {
+        let now = std.mem.replace(mut w.app.effects, [])
+        for e in move now {
+            match move e {
+                .Copy { text } => { let _ = w.sh.clipboard_write(text) }
+                .Paste => if w.sh.clipboard_read() is .Some(text) { w.app.input(w.app.focus, .Paste(text), std.perf.now_ns()) }
+                .OpenUrl { url } => open_url(url)
+                .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle())); w.dirty = true }
+                other => out.push(move other)
+            }
+        }
+    }
+    out
+}
+
+/// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
+fn Win.turn(mut w: Win, ms: u64) needs { ui.WindowHost } {
+    let wait = if w.wants_frame() { 0 } else { ms }
+    let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let n: u64 = {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENTS)
+        w.sh.poll(wait, mut into)
+    }
+    for i in 0..n { w.route(events.get(i)) }
+    w.app.tick(std.perf.now_ns())
+    if w.wants_frame() && !w.quit { w.draw_frame() }
+}
+
+priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
+
+/// Gives one event to the part of the window it is for.
+priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost } {
+    let now = std.perf.now_ns()
+    let ev = ui.engine.HostEvent { t_ns: now, ..raw }
+    match ev.kind {
+        ui.engine.EV_QUIT => w.quit = true
+        ui.engine.EV_FOCUS => { w.app.activate(true, now); w.dirty = true }
+        ui.engine.EV_BLUR => { w.app.activate(false, now); w.to_pane(ev, w.app.focus, now); w.dirty = true }
+        ui.engine.EV_RESIZE => {
+            w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)
+            // The window may have come to a screen with another scale.
+            let m = metrics(w.sh)
+            if m != w.app.metrics { w.app.measure(m, now) }
+            w.to_controls(ev)
+        }
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_SCROLL => w.route_pointer(ev, now)
+        ui.engine.EV_KEY | ui.engine.EV_KEY_UP | ui.engine.EV_TEXT | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT | ui.engine.EV_MODS => w.route_key(ev, now)
+        _ => w.to_controls(ev)
+    }
+}
+
+priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    if ev.kind != ui.engine.EV_SCROLL { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
+    let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
+    if target is .Pane { at } { w.to_pane(ev, at, now_ns) }
+    // The controls also need to know that the pointer has left them.
+    if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
+    let cursor: ui.PointerCursor = match target {
+        .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
+        .Controls => .Default
+    }
+    if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
+}
+
+priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    let .Some(at) = w.app.typing_in() else {
+        w.to_controls(ev)
+        if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.shortcut(s, now_ns); w.dirty = true }
+        return
+    }
+    let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
+    if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text }) is .Some(s) {
+        // The scene has the same key, and also puts the caret in the form.
+        if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
+        w.dirty = true
+    } else { w.to_pane(ev, at, now_ns) }
+}
+
+priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if w.sh.event_input(ev, w.x, w.y) is .Some(inp) { w.scene.input_with(mut w.app, inp, draw, on_msg) }
+    w.dirty = true
+}
+
+priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let opens_form = m is .NewThread
+    a.update(move m, std.perf.now_ns())
+    if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
+    move cmds
+}
+
+/// Gives an event to the terminal of pane `at`, in that terminal's own coordinates.
+priv fn Win.to_pane(mut w: Win, ev: ui.engine.HostEvent, at: u64, now_ns: u64) needs { ui.WindowHost } {
+    if at >= w.app.panes.len() { return }
+    let r = pane_rects(w.app.w, w.app.h, w.app.panes.len())[at]
+    let placed = ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP
+    let local = if placed { ui.engine.HostEvent { a: ev.a - (r.x * 16.0).to_i32(), b: ev.b - (r.y * 16.0).to_i32(), ..ev } } else { ev }
+    let composed = if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT { ui.field_ime_text(w.sh.host_handle(), ev) } else { "" }
+    let context = ui.terminal.InputContext { overlay_open: !(w.app.panes[at].term.overlay is .None), has_selection: w.app.has_selection() }
+    let size = w.app.panes[at].term.term.size()
+    if ui.terminal.translate_host_event(local, w.app.metrics, size, w.x - r.x, w.y - r.y, context, composed, mut w.tracker) is .Some(inp) {
+        w.app.input(at, inp, now_ns)
+    }
+}
+
+fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
+    w.dirty = false
+    for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
+    w.scene.invalidate()
+    let kind = w.scene.step_host_with(w.app, mut w.sh, draw)
+    let more = w.scene.wants_frame()
+    let _ = w.sh.present(mut w.scene, kind, more)
+    for i in 0..w.app.panes.len() { w.app.panes[i].term.mark_presented() }
+    if w.app.typing_in() is .Some(at) { w.place_caret(at) }
+}
+
+/// Tells Windows where text appears, so the list of an input method opens beside it.
+priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
+    let r = pane_rects(w.app.w, w.app.h, w.app.panes.len())[at]
+    let m = w.app.metrics
+    if w.app.panes[at].term.snap.cursor is .Visible { row, col, .. } {
+        let place = ui.Rect { x: r.x + m.pad_x + col.to_f32() * m.cell_w, y: r.y + m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h }
+        let _ = w.sh.set_ime_cursor(ui.ImeCursor.at(place, 0, 0))
+    }
+}
+
+/// The size of a character on the screen that the window is on.
+priv fn metrics(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let usual = ui.terminal.CellMetrics.default_mono()
+    let ten = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "")
+    let backing = match sh.window_display() { .Some(d) => if d.scale > 0.0 { d.scale } else { 1.0 }, .None => 1.0 }
+    let m = ui.terminal.CellMetrics { cell_w: if ten >= 20.0 { ten / 10.0 } else { usual.cell_w }, scale_factor: backing * sh.ui_scale(), ..usual }
+    if sh.font_metrics(FONT_PT, ui.FACE_MONO) is .Some(f) && f.valid() && f.line_h() >= 8.0 {
+        m = ui.terminal.CellMetrics { cell_h: f.line_h() * 1.12, ascent: f.ascent, descent: f.descent, ..m }
+    }
+    m
+}

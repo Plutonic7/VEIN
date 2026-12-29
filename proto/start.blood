@@ -1,24 +1,26 @@
-/// Starts the server when a command needs it.
-namespace vein
+/// Starts the server when a client needs it, and finds what the client asks it to run.
+namespace proto
 
 priv const START_TIMEOUT_NS: u64 = 10_000_000_000
 /// PowerShell ends a single-quoted string at any of these, unless it is doubled.
 priv const QUOTES: [str; 5] = ["'", "‘", "’", "‚", "‛"]
 
-pub enum StartError { NoAnswer, Failed { detail: str } }
+@derive(Eq, Show) pub enum StartError { NoAnswer, Failed { detail: str } }
 
-/// Connects to the server for `home`, starting it first if it is not running.
-pub fn ensure_server(home: str) -> proto.Client
-needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { StartError, proto.ClientError } {
-    match move try proto.Client.connect(home) {
+/// Connects to the server for `home`, starting it with `exe`, the full path of `vein.exe`, if it is
+/// not running.
+pub fn ensure_server(home: str, exe: str) -> Client
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { StartError, ClientError } {
+    match move try Client.connect(home) {
         .Ok(c) => return move c
         .Err(e) => { if e != .NotRunning { fail e } }
     }
+    if !(std.sys.Fs.exists(exe) ?? false) { fail .Failed { detail: "there is no $exe" } }
     try {
         let root = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
         let _ = std.sys.Process.run(std.sys.Command {
             program: "$root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-            args: ["-NoProfile", "-NonInteractive", "-Command", launch_script(std.sys.Process.self_path()?, home)]
+            args: ["-NoProfile", "-NonInteractive", "-Command", launch_script(exe, home)]
             cwd: "", stdout: .Null, stderr: .Capture, timeout_ns: START_TIMEOUT_NS
         })?
     } catch {
@@ -27,7 +29,7 @@ needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } f
     }
     let until = std.perf.now_ns() + START_TIMEOUT_NS
     while std.perf.now_ns() < until {
-        match move try proto.Client.connect(home) {
+        match move try Client.connect(home) {
             .Ok(c) => return move c
             .Err(e) => { if e != .NotRunning { fail e } }
         }
@@ -45,6 +47,20 @@ pub fn launch_script(exe: str, home: str) -> str {
     "$$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
 $$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $line; ProcessStartupInformation = $$si }
 exit $$r.ReturnValue"
+}
+
+/// The full path of `program` on the caller's `PATH`, which may be newer than the server's. A
+/// program that is not found keeps its name, and the server explains the problem.
+pub fn find_program(program: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which(program, .BinaryOnly) is .Some(path) { return absolute(path, cwd) }
+    if std.sys.which(program, .AllowScripts) is .Some(path) { return absolute(path, cwd) }
+    program.clone()
+}
+
+/// `path` as seen from the folder `cwd`.
+pub fn absolute(path: str, cwd: str) -> str {
+    let f = std.path.host_flavor()
+    std.path.normalize_in(f, if std.path.is_abs_in(f, path) { path.clone() } else { std.path.join_in(f, cwd, path) })
 }
 
 priv fn quoted(s: str) -> str {

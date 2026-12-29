@@ -1,0 +1,74 @@
+/// Decides when a person who is looking elsewhere should hear about a thread.
+namespace app
+
+/// The agents whose rest means that they are done. Any other program is quiet most of the time.
+priv const KNOWN: [str; 2] = ["claude", "codex"]
+/// An agent rests this long before it counts as done, because it often pauses between steps.
+priv const DONE_NS: u64 = 2_000_000_000
+/// A new agent that rests sooner than this has only shown its prompt.
+priv const START_NS: u64 = 10_000_000_000
+
+@derive(Eq, Show) struct Alert { id: str, title: str, body: str }
+
+struct Alerts {
+    priv seen: Vec<Seen>,
+    /// Whether the threads that were there first are in `seen`.
+    priv started: bool = false,
+}
+
+/// What was last known about a thread.
+priv struct Seen {
+    id: str,
+    status: proto.Status,
+    since_ns: u64,
+    /// It has rested or asked before, so its next rest ends a task.
+    rested: bool,
+    /// Since when it has rested after work, until that has been told.
+    done_ns: Option<u64> = .None,
+}
+
+fn Alerts.new() -> Alerts { Alerts { seen: [] } }
+
+/// Compares the threads with what they were, and returns what is news. `in_view` has the ids of
+/// the threads that the person is looking at.
+fn Alerts.step(mut a: Alerts, threads: [proto.ThreadInfo], in_view: [str], now_ns: u64) -> Vec<Alert> {
+    let out: Vec<Alert> = []
+    a.seen.retain { s => threads.any({ t => t.id == s.id }) }
+    for t in threads {
+        let at = match a.seen.find_index({ s => s.id == t.id }) {
+            .Some(i) => i
+            .None => {
+                // One that has come since then was working before anyone could look.
+                let status: proto.Status = if a.started { .Working } else { t.status }
+                a.seen.push(Seen { id: t.id.clone(), status, since_ns: now_ns, rested: !a.started })
+                a.seen.len() - 1
+            }
+        }
+        if a.seen[at].news(t, now_ns) is .Some(what) && !in_view.any({ id => id == t.id }) {
+            out.push(Alert { id: t.id.clone(), title: "${t.name} $what", body: t.cwd.clone() })
+        }
+    }
+    a.started = true
+    out
+}
+
+/// What to say about the thread, if anything.
+priv fn Seen.news(mut s: Seen, t: proto.ThreadInfo, now_ns: u64) -> Option<str> {
+    if t.status != s.status {
+        let worked = s.status == .Working && (s.rested || now_ns >= s.since_ns + START_NS)
+        s.status = t.status
+        s.since_ns = now_ns
+        s.done_ns = if t.status == .Idle && worked && KNOWN.any({ k => k == t.agent }) { .Some(now_ns) } else { .None }
+        if t.status != .Working { s.rested = true }
+        match t.status {
+            .Blocked => return .Some("needs you")
+            .Exited => return .Some(match t.exit_code { .Some(0) | .None => "ended", .Some(code) => "ended with code $code" })
+            .Working | .Idle => {}
+        }
+    }
+    if s.done_ns is .Some(at) && now_ns >= at + DONE_NS {
+        s.done_ns = .None
+        return .Some("is done")
+    }
+    .None
+}
