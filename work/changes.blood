@@ -21,7 +21,18 @@ pub struct FileChange {
     pub patch: str,
     /// The end of the patch is missing because it is too long.
     pub cut: bool,
+    /// Why git cannot add the file as it is now, so that a commit leaves that out. Empty if it can.
+    pub left_out: str = "",
 }
+
+/// A file that git cannot add, such as one that a program has locked, and git's reason.
+@derive(Eq, Show) pub struct Left { pub path: str, pub why: str }
+
+/// Git's name for the state of all files, apart from what is `left` out of it.
+struct State { tree: str, left: Vec<Left> }
+
+/// Everything that is different as one patch, apart from what is `left` out of it.
+pub struct Patch { pub text: str, pub left: Vec<Left> }
 
 @derive(Eq, Show, std.Json)
 pub struct Changes {
@@ -42,14 +53,23 @@ pub struct Changes {
     pub files: Vec<FileChange>,
 }
 
+/// How many files have something that git cannot add.
+pub fn Changes.left_out(c: Changes) -> u64 {
+    let n: u64 = 0
+    for f in c.files { if !f.left_out.is_empty() { n += 1 } }
+    n
+}
+
 bundle Tools = { std.sys.Fs, std.sys.Env, std.sys.Process }
 
 /// Everything that is different since the worktree `tree` left its branch, committed or not. Without
 /// a worktree, everything that is not committed.
 pub fn changes(cwd: str, tree: Option<proto.Tree>) -> Changes needs { Tools } fails { Problem } {
     let top = top_of(cwd)?
-    let snapshot = snapshot(top)?
+    let State { tree: snapshot, left } = state_of(top)?
     let start = start_of(top, tree)?
+    let all = files(diff(top, ["--numstat", "-z"], start, snapshot)?, diff(top, ["--patch"], start, snapshot)?)
+    leave_out(mut all, left)
     let own = match tree { .Some(_) => count(top, ["$start..HEAD"]), .None => 0 }
     Changes {
         branch: git(top, ["symbolic-ref", "--short", "-q", "HEAD"]) ?? ""
@@ -58,33 +78,73 @@ pub fn changes(cwd: str, tree: Option<proto.Tree>) -> Changes needs { Tools } fa
         commits: own
         to_push: count(top, ["HEAD", "--not", "--remotes"])
         subject: if own > 0 { git(top, ["log", "-1", "--format=%s"])? } else { "" }
-        files: files(diff(top, ["--numstat", "-z"], start, snapshot)?, diff(top, ["--patch"], start, snapshot)?)
+        files: all
         snapshot
     }
 }
 
 /// The same as `changes`, as one patch that `git apply` takes.
-pub fn patch_text(cwd: str, tree: Option<proto.Tree>) -> str needs { Tools } fails { Problem } {
+pub fn patch_text(cwd: str, tree: Option<proto.Tree>) -> Patch needs { Tools } fails { Problem } {
     let top = top_of(cwd)?
-    diff(top, ["--patch", "--binary"], start_of(top, tree)?, snapshot(top)?)?
+    let now = state_of(top)?
+    Patch { text: diff(top, ["--patch", "--binary"], start_of(top, tree)?, now.tree)?, left: now.left.clone() }
 }
 
-/// Git's name for the state of all files that it does not ignore. Equal files have equal names. It is
-/// worked out on a copy of the index, so what is staged stays as it is.
-pub fn snapshot(cwd: str) -> str needs { Tools } fails { Problem } {
+/// The state of all files that git does not ignore. Equal files have equal names. It is worked out on
+/// a copy of the index, so what is staged stays as it is.
+fn state_of(cwd: str) -> State needs { Tools } fails { Problem } {
     let top = top_of(cwd)?
     let index = beside(index_of(top)?)
     defer { std.sys.Fs.remove(index) ?? () }
     staged_in(top, index)?
 }
 
-/// Makes `index` a copy of the repository's index with every change in it, and returns git's name for
-/// that state.
-fn staged_in(top: str, index: str) -> str needs { Tools } fails { Problem } {
+/// Makes `index` a copy of the repository's index with every change in it that git can add.
+fn staged_in(top: str, index: str) -> State needs { Tools } fails { Problem } {
     let own = index_of(top)?
     if std.sys.Fs.exists(own) ?? false { copy(own, index)? }
-    let _ = git_raw(top, ["add", "-A"], index)?
-    git_raw(top, ["write-tree"], index)?.trim_end().clone()
+    let added = git_outcome(top, ["add", "-A", "--ignore-errors"], index)?
+    // Git says 1 when it has added all but some files, and something else when it has given up.
+    let left: Vec<Left> = match added.status {
+        .Code { code: 0 } => []
+        .Code { code: 1 } => not_in(top, index, complaint("git", added))?
+        _ => fail Problem { message: complaint("git", added) }
+    }
+    State { tree: git_raw(top, ["write-tree"], index)?.trim_end().clone(), left }
+}
+
+/// The files that are not in `index` as they are now, with what git `said` about each.
+priv fn not_in(top: str, index: str, said: str) -> Vec<Left> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let out: Vec<Left> = []
+    // Changes inside a submodule are never added, which is not an error.
+    let args: [str; 6] = ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty"]
+    for part in git_raw(top, args, index)?.split("\0") {
+        // The second letter is about what is not in the index.
+        if part.len() < 4 || part.byte(1) == ' ' { continue }
+        let path = part[3..part.len()].clone()
+        out.push(Left { why: reason_for(path, said), path })
+    }
+    out
+}
+
+/// The lines about `path` in what git said, or all of it if none names the file.
+fn reason_for(path: str, said: str) -> str {
+    let out = ""
+    for line in said.split("\n") {
+        let text = if line.starts_with("error: ") { line[7..line.len()].clone() } else { line.clone() }
+        if text.starts_with("unable to index file ") { continue }
+        if !text.contains("'$path'") && !text.contains("\"$path\"") && !text.starts_with("$path: ") && !text.ends_with(" $path") { continue }
+        out.push(if out.is_empty() { text } else { "\n$text" })
+    }
+    if out.is_empty() { said.clone() } else { out }
+}
+
+/// Marks the files that git cannot add, which have no other changes if they are not in `files` yet.
+priv fn leave_out(mut files: Vec<FileChange>, left: Vec<Left>) {
+    for l in left {
+        if files.find_index({ f => f.path == l.path }) is .Some(at) { files[at].left_out = l.why.clone(); continue }
+        files.push(FileChange { path: l.path.clone(), was: "", added: 0, removed: 0, binary: false, patch: "", cut: false, left_out: l.why.clone() })
+    }
 }
 
 /// The file in which git keeps what is staged.

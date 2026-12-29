@@ -24,7 +24,7 @@ test "committed, uncommitted and new files are all in it" {
         assert c.unsaved == 2 && c.commits == 1
         assert named(c, "c.txt").added == 2 && named(c, "a.txt").added == 1 && named(c, "a.txt").removed == 0
         assert named(c, "a.txt").patch.ends_with("\n+more") && named(c, "sub/new.txt").patch.contains("\n+n\n")
-        assert !named(c, "a.txt").patch.contains("c.txt") && patch_text(t.path, .Some(t.clone()))?.contains("+more")
+        assert !named(c, "a.txt").patch.contains("c.txt") && patch_text(t.path, .Some(t.clone()))?.text.contains("+more")
     }
 }
 
@@ -129,10 +129,10 @@ test "the snapshot follows the files" {
         let tmp = std.test.TempDir.with_prefix("vein-work")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = new_repo(tmp.path())?
-        let one = snapshot(repo)?
-        assert snapshot("$repo\\sub")? == one
+        let one = state_of(repo)?.tree
+        assert state_of("$repo\\sub")?.tree == one
         put("$repo\\new.txt", "x")?
-        assert snapshot(repo)? != one
+        assert state_of(repo)?.tree != one
     }
 }
 
@@ -162,4 +162,35 @@ test "commits that the thread started from are not its work, however old the bra
         let c = changes(t.path, .Some(t.clone()))?
         assert c.files.len() == 1 && c.files[0].path == "mine.txt"
     }
+}
+
+test "a file that git cannot add does not hide the others" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-work")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        // Git takes no repository that has no commits.
+        std.sys.Fs.make_dir_all("$repo\\inner")?
+        let _ = git("$repo\\inner", ["init", "-q"])?
+        put("$repo\\z.txt", "z\n")?
+        let c = changes(repo, .None)?
+        assert c.files.len() == 2 && c.left_out() == 1 && c.unsaved == 2
+        assert named(c, "z.txt").added == 1 && named(c, "z.txt").left_out.is_empty()
+        assert named(c, "inner/").left_out.contains("does not have a commit") && !named(c, "inner/").left_out.contains("unable to index")
+        let p = patch_text(repo, .None)?
+        assert p.text.contains("+z") && p.left.len() == 1 && p.left[0].path == "inner/"
+        // The commit has what was shown, and says what it does not have.
+        let made = commit(repo, "z", c.snapshot)?
+        assert made.left.len() == 1 && git(repo, ["show", "--format=", "--name-only", "HEAD"])? == "z.txt"
+        assert changes(repo, .None)?.unsaved == 1
+        let again = try { let _ = commit(repo, "more", "")?; "committed" } catch { Changed {} => "changed", Problem { message } => message.clone() }
+        assert again.starts_with("there is nothing to commit that git can add: inner/: ")
+    }
+}
+
+test "each file gets git's reason for leaving it out" {
+    let said = "error: open(\"a b.txt\"): Permission denied\nerror: unable to index file 'a b.txt'\nerror: short read while indexing nul\nerror: nul: failed to insert into database\nerror: unable to index file 'nul'"
+    assert reason_for("a b.txt", said) == "open(\"a b.txt\"): Permission denied"
+    assert reason_for("nul", said) == "short read while indexing nul\nnul: failed to insert into database"
+    assert reason_for("b", said) == said
 }
