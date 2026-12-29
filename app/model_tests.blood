@@ -74,9 +74,19 @@ test "beside adds a column, and an open thread is only focused" {
     assert a.panes.len() == 2 && a.focus == 0 && done(mut a).is_empty()
 }
 
-test "a thread that would make the panes too narrow replaces the focused one" {
+test "beside goes below when there is no room to the right" {
     let a = three()
     a.resized(900.0, 700.0, 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.update(.OpenBeside { id: "t3" }, 0)
+    let r = a.areas()
+    assert r.len() == 3 && r[2].x == r[1].x && r[2].y > r[1].y && r[0].h == 700.0
+}
+
+test "a thread that would make the panes too small replaces the focused one" {
+    let a = three()
+    a.resized(900.0, 300.0, 0)
     a.update(.Open { id: "t1" }, 0)
     a.update(.OpenBeside { id: "t2" }, 0)
     let _ = done(mut a)
@@ -210,7 +220,7 @@ test "another window's size is shown and not fought over" {
     assert done(mut a) == ["resize t1"]
 }
 
-/// Two panes: `t1` from x = 240, `t2` from x = 740.
+/// Two panes: `t1` from x = 240, `t2` from x = 742.
 priv fn two() -> App {
     let a = three()
     a.update(.Open { id: "t1" }, 0)
@@ -343,7 +353,7 @@ test "create sends the size of the pane it will open in" {
     a.update(.Name(" fix login "), 0)
     a.update(.Create, 0)
     let .Run(p) = a.effects[0] else { assert false; return }
-    let grid = a.metrics.grid_for(500.0, 664.0)
+    let grid = a.metrics.grid_for(498.0, 664.0)
     assert p.rows.to_u64() == grid.rows && p.cols.to_u64() == grid.cols
     assert done(mut a) == ["run claude[] in C:\\my code as 'fix login'"]
     // A second Enter while the server works must not start a second agent.
@@ -513,7 +523,7 @@ test "a thread in a worktree of its own is started with vein run" {
     a.update(.Folder("C:\\code\\app"), 0)
     a.update(.OwnTree, 0)
     a.update(.Create, 0)
-    let (_, r) = a.place(false)
+    let r = a.next_screen()
     let grid = a.metrics.grid_for(r.w, r.h)
     let want: Vec<str> = ["run", "--worktree", "claude", "--cwd", "C:\\code\\app", "--rows", "${grid.rows}", "--cols", "${grid.cols}", "claude"]
     assert done(mut a) == ["${Job.Start { n: 1 }}: $want"]
@@ -637,7 +647,7 @@ test "keys and clicks go to the right pane" {
     let a = with_chat()
     a.update(.Open { id: "t1" }, 0)
     a.update(.OpenBeside { id: "t2" }, 0)
-    let r = pane_rects(a.w, a.h, 2)
+    let r = a.screens()
     assert a.typing_in() is .None
     assert a.pointer(ui.engine.EV_DOWN, r[0].x + 10.0, 200.0, 0) == .Pane { at: 0 } && a.typing_in() == .Some(0)
     let _ = a.pointer(ui.engine.EV_UP, r[0].x + 10.0, 200.0, 0)
@@ -746,4 +756,138 @@ test "a cancelled start without a worktree does not close another form" {
     let _ = start_tree(mut a, "two")
     a.ran(.Ok(info("t5", .Working)), 0)
     assert form(a).busy && form(a).name == "two"
+}
+
+test "a split makes an empty pane, which asks the server for nothing" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    let _ = done(mut a)
+    a.update(.Split { at: 0, down: true }, 0)
+    a.tick(S)
+    assert a.panes.len() == 2 && a.focus == 1 && (a.panes[1].empty is .Some(_)) && done(mut a) == ["resize t1"]
+    assert (a.typing_in() is .None) && (a.message_field() is .None) && (a.key_target() is .Some(_))
+    a.input(1, .Paste("one\ntwo"), S)
+    a.shortcut(.Copy, S)
+    a.shortcut(.Review, S)
+    assert done(mut a).is_empty() && a.review is .None && a.panes[1].term.overlay is .None
+    a.update(.ClosePane { at: 1 }, S)
+    a.tick(2 * S)
+    assert a.panes.len() == 1 && a.focus == 0 && done(mut a) == ["resize t1"]
+}
+
+test "what is opened next fills the empty pane" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.Split { at: 0, down: false }, 0)
+    let _ = done(mut a)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    assert a.panes.len() == 2 && a.focus == 1 && a.panes[1].id == "t2" && a.panes[1].empty is .None && done(mut a) == ["attach t2"]
+    a.update(.Split { at: 0, down: true }, 0)
+    a.update(.Split { at: 2, down: false }, 0)
+    assert a.panes.len() == 3 && a.panes[a.focus].empty is .Some(_)
+    a.update(.Open { id: "t3" }, 0)
+    assert a.panes[2].id == "t3" && a.areas()[2].x == a.areas()[0].x
+}
+
+test "without room there is no split" {
+    let a = three()
+    a.resized(900.0, 300.0, 0)
+    a.update(.Split { at: 0, down: true }, 0)
+    assert a.panes.is_empty()
+    a.update(.Open { id: "t1" }, 0)
+    assert a.can_split(0, false) && !a.can_split(0, true) && !a.can_split(1, false)
+    a.update(.Split { at: 0, down: true }, 0)
+    assert a.panes.len() == 1
+}
+
+test "a new agent starts in the folder of the pane that was split" {
+    let a = three()
+    a.threads[0].cwd = "C:\\work"
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.Split { at: 0, down: false }, 0)
+    a.update(.Split { at: 1, down: true }, 0)
+    a.update(.NewThread, 0)
+    let .New(f) = a.dialog else { assert false; return }
+    assert f.folder == "C:\\work"
+}
+
+test "closing gives the focus to the pane that gets the place" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.update(.Focus { at: 0 }, 0)
+    a.update(.Split { at: 0, down: true }, 0)
+    a.update(.Open { id: "t3" }, 0)
+    // t1 over t3, beside t2.
+    a.update(.ClosePane { at: 2 }, 0)
+    assert a.panes[a.focus].id == "t1" && a.areas()[0].h == 700.0
+    a.update(.ClosePane { at: 1 }, 0)
+    assert a.panes[a.focus].id == "t1" && a.areas()[0].w == 1000.0
+}
+
+test "dragging a border resizes both sides and types nothing" {
+    let a = two()
+    a.tick(S)
+    let _ = done(mut a)
+    assert a.pointer(ui.engine.EV_MOVE, 740.0, 300.0, S) == .Border { at: 0 }
+    assert a.pointer(ui.engine.EV_DOWN, 741.0, 300.0, S) == .Border { at: 0 } && a.focus == 1
+    assert a.pointer(ui.engine.EV_MOVE, 641.0, 100.0, S) == .Border { at: 0 }
+    assert a.areas()[0].w == 398.0 && a.areas()[1].x == 642.0 && a.panes[0].w == 398.0
+    assert a.pointer(ui.engine.EV_UP, 641.0, 100.0, S) == .Border { at: 0 }
+    assert a.pointer(ui.engine.EV_MOVE, 500.0, 100.0, S) == .Pane { at: 0 } && a.areas()[0].w == 398.0
+    a.tick(2 * S)
+    assert done(mut a) == ["resize t1", "resize t2"]
+}
+
+test "a thread that goes away ends a drag" {
+    let a = two()
+    a.update(.Split { at: 1, down: true }, 0)
+    let _ = a.pointer(ui.engine.EV_DOWN, 740.0, 300.0, 0)
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    let before = a.areas()
+    assert a.panes.len() == 2 && a.panes[a.focus].empty is .Some(_)
+    let _ = a.pointer(ui.engine.EV_MOVE, 500.0, 500.0, 0)
+    assert a.areas() == before
+}
+
+test "a dialog and a review keep the borders from the pointer" {
+    let a = two()
+    a.update(.AskStop { id: "t1" }, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 740.0, 300.0, 0) == .Controls
+}
+
+test "the focus moves by keys to the pane on that side" {
+    let a = two()
+    a.shortcut(.Go(.Left), 0)
+    assert a.focus == 0
+    a.shortcut(.Go(.Left), 0)
+    assert a.focus == 0
+    a.shortcut(.SplitDown, 0)
+    assert a.focus == 2
+    a.shortcut(.Go(.Right), 0)
+    assert a.focus == 1
+    // Three columns fit when all of them share the width.
+    a.shortcut(.SplitRight, 0)
+    assert a.panes.len() == 4 && a.focus == 3
+}
+
+test "keys do not change the panes under a review" {
+    let a = two()
+    a.start_review("t1")
+    a.shortcut(.SplitDown, 0)
+    a.shortcut(.Go(.Left), 0)
+    assert a.panes.len() == 2 && a.focus == 1 && a.review is .Some(_)
+}
+
+test "the wheel reaches a conversation in a lower pane" {
+    let a = with_chat()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.Split { at: 0, down: true }, 0)
+    a.update(.Open { id: "t2" }, 0)
+    let many: Vec<proto.Entry> = [proto.Entry { n, kind: .Agent, text: "m" } for n in 1..60]
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: many, queued: [], whole: true })), 0)
+    a.talk_with("t2") { mut t => t.sized(200.0) }
+    a.wheel(400.0, a.screens()[1].y + 100.0, -200.0)
+    let .Some(moved) = a.panes[1].talk else { assert false; return }
+    assert !moved.at_end
 }

@@ -21,7 +21,7 @@ struct Win {
     y: f32 = 0.0,
     cursor: ui.PointerCursor = .Default,
     title: str = "Vein",
-    /// The field that was last given the keyboard for a message.
+    /// What was last given the keyboard because its pane has the focus.
     field: Option<ui.Id> = .None,
     alerts: Alerts,
     /// Whether there is an icon to take away when the window closes.
@@ -200,10 +200,10 @@ fn Win.turn(mut w: Win, ms: u64) needs { ui.WindowHost } {
     w.keep_field()
 }
 
-/// Gives the keyboard to the message field of a conversation that has just come to the front, or
-/// that was clicked beside its controls.
+/// Gives the keyboard to the message field of a conversation, or the button of an empty pane, that
+/// has just come to the front or was clicked beside its controls.
 priv fn Win.keep_field(mut w: Win) {
-    let want = w.app.message_field()
+    let want = w.app.key_target()
     if want is .Some(id) && (w.field != want || w.scene.focused().is_none()) {
         // It has to have been drawn before.
         if w.scene.rect_of(id) is .None { return }
@@ -247,13 +247,17 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
     let cursor: ui.PointerCursor = match target {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
-        .Border { .. } | .Controls => .Default
+        .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
+        .Controls => .Default
     }
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
 }
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    let panes = w.app.panes.len() > 1
     let .Some(at) = w.app.typing_in() else {
+        // The arrows would also move the caret in a field.
+        if shortcut(ev, AtHand { panes }) is .Some(.Go(way)) { w.app.shortcut(.Go(way), now_ns); w.dirty = true; return }
         // A field takes one line, so text with more of them does not go through it.
         if w.app.message_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
             let text = w.sh.clipboard_read() ?? ""
@@ -268,7 +272,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         return
     }
     let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
-    if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text }) is .Some(s) {
+    if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes }) is .Some(s) {
         // The scene has the same key, and also puts the caret in the form.
         if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
         w.dirty = true
@@ -293,7 +297,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
 /// Gives an event to the terminal of pane `at`, in that terminal's own coordinates.
 priv fn Win.to_pane(mut w: Win, ev: ui.engine.HostEvent, at: u64, now_ns: u64) needs { ui.WindowHost } {
     if at >= w.app.panes.len() { return }
-    let r = pane_rects(w.app.w, w.app.h, w.app.panes.len())[at]
+    let r = w.app.screens()[at]
     let placed = ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP
     let local = if placed { ui.engine.HostEvent { a: ev.a - (r.x * 16.0).to_i32(), b: ev.b - (r.y * 16.0).to_i32(), ..ev } } else { ev }
     let composed = if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT { ui.field_ime_text(w.sh.host_handle(), ev) } else { "" }
@@ -323,7 +327,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
 
 /// Tells Windows where text appears, so the list of an input method opens beside it.
 priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
-    let r = pane_rects(w.app.w, w.app.h, w.app.panes.len())[at]
+    let r = w.app.screens()[at]
     let m = w.app.metrics
     if w.app.panes[at].term.snap.cursor is .Visible { row, col, .. } {
         let place = ui.Rect { x: r.x + m.pad_x + col.to_f32() * m.cell_w, y: r.y + m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h }
