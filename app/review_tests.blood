@@ -1,0 +1,238 @@
+namespace app
+
+fn change(path: str, patch: str) -> work.FileChange {
+    work.FileChange { path: path.clone(), was: "", added: 1, removed: 0, binary: false, patch: "diff --git a/$path b/$path\nindex 1..2 100644\n--- a/$path\n+++ b/$path\n$patch", cut: false }
+}
+
+fn two_files() -> work.Changes {
+    work.Changes {
+        branch: "vein/fix", into: "main", snapshot: "s1", unsaved: 1, commits: 1, to_push: 1, subject: "Fix the login"
+        files: [change("a.txt", "@@ -1 +1,2 @@\n one\n+two"), change("sub/b.txt", "@@ -1 +1 @@\n-old\n+new")]
+    }
+}
+
+fn answer(c: work.Changes) -> Done { done_with(0, "${std.json.encode(c)}\n", "") }
+
+fn review_of(a: App) -> Review {
+    let .Some(r) = a.review else { assert "a review" == "none"; return Review { id: "" } }
+    r.clone()
+}
+
+/// `with_tree`, where the changes of `t2` are on screen.
+fn reviewing() -> App {
+    let a = with_tree()
+    a.update(.Review(.Open { id: "t2" }), 0)
+    a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+    let _ = done(mut a)
+    a
+}
+
+priv fn texts(f: work.FileChange) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines_of(f) { out.push("${l.kind} ${l.text}".replace("LineKind.", "")) }
+    out
+}
+
+test "the lines of a patch" {
+    let f = change("a.txt", "@@ -1,3 +1,3 @@ fn x\n same\n--- a\n+++ b\n\\ No newline at end of file")
+    assert texts(f) == ["Hunk @@ -1,3 +1,3 @@ fn x", "Same  same", "Removed --- a", "Added +++ b", "Note No newline at end of file"]
+}
+
+test "files that have no lines to show say why" {
+    let f = change("a.txt", "")
+    f.binary = true
+    assert texts(f) == ["Note This is not a text file, so there is nothing to show."]
+    f.binary = false
+    assert texts(f) == ["Note No line of this file has changed."]
+    f.was = "old.txt"
+    assert texts(f) == ["Note Moved from old.txt.", "Note No line of this file has changed."]
+    let g = change("a.txt", "@@ -1 +1 @@\n-a")
+    g.cut = true
+    assert texts(g) == ["Hunk @@ -1 +1 @@", "Removed -a", "Note The rest is too long to show here. vein diff prints all of it."]
+}
+
+test "a file that became a link shows both halves" {
+    let f = change("a.txt", "@@ -1 +0,0 @@\n-one\ndiff --git a/a.txt b/a.txt\nnew file mode 120000\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+target")
+    assert texts(f) == ["Hunk @@ -1 +0,0 @@", "Removed -one", "Hunk @@ -0,0 +1 @@", "Added +target"]
+}
+
+test "long lines are wrapped and tabs widened" {
+    let rows = wrapped([Line { kind: .Added, text: "+abcdefgh" }, Line { kind: .Same, text: " \tx" }, Line { kind: .Same, text: " " }], 5)
+    let out: Vec<str> = []
+    for r in rows { out.push("${r.kind}|${r.text}".replace("LineKind.", "")) }
+    assert out == ["Added|+abcd", "Added|efgh", "Same|     ", "Same|x", "Same| "]
+}
+
+test "opening a review asks for the changes, once" {
+    let a = with_tree()
+    a.update(.Review(.Open { id: "t2" }), 0)
+    a.update(.Review(.Look), 0)
+    assert done(mut a) == ["${Job.Look { id: "t2" }}: ${rm(["diff", "t2", "--json"])}"]
+    assert review_of(a).busy != "" && a.typing_in() == .None
+    a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+    let r = review_of(a)
+    assert r.busy == "" && r.changes == .Some(two_files()) && r.rows.len() == 3
+}
+
+test "an answer for a review that is over is dropped" {
+    let a = with_tree()
+    a.update(.Review(.Open { id: "t2" }), 0)
+    a.update(.Review(.Close), 0)
+    a.finished(.Look { id: "t2" }, done_with(1, "", "it broke"), 0)
+    a.tick(0)
+    assert a.review is .None && a.dialog == .None
+    a.update(.Review(.Open { id: "t1" }), 0)
+    a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+    assert review_of(a).changes is .None
+    a.finished(.Look { id: "t1" }, done_with(1, "", "C:\\ is not in a git repository"), 0)
+    assert review_of(a).problem == "C:\\ is not in a git repository" && review_of(a).busy == ""
+}
+
+test "looking again keeps the message and the file" {
+    let a = reviewing()
+    a.update(.Review(.Message("Fix")), 0)
+    a.update(.Review(.Pick { at: 1 }), 0)
+    assert review_of(a).rows.len() == 3 && review_of(a).rows[1].text == "-old"
+    a.update(.Review(.Look), 0)
+    let c = two_files()
+    c.files = [change("0.txt", "@@ -1 +1 @@\n+z"), c.files[0].clone(), c.files[1].clone()]
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    assert review_of(a).message == "Fix" && review_of(a).file == 2 && review_of(a).rows[1].text == "-old"
+    c.files = [c.files[0].clone()]
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    assert review_of(a).file == 0 && review_of(a).rows[1].text == "+z"
+    // The message outlives the view, but only for the same thread.
+    a.update(.Review(.Close), 0)
+    a.update(.Review(.Open { id: "t2" }), 0)
+    assert review_of(a).message == "Fix"
+    a.update(.Review(.Open { id: "t1" }), 0)
+    assert review_of(a).message == ""
+}
+
+test "a commit is of what is on screen" {
+    let a = reviewing()
+    let job = Job.Commit { id: "t2" }
+    a.update(.Review(.Commit), 0)
+    a.update(.Review(.Message("  ")), 0)
+    a.update(.Review(.Commit), 0)
+    assert done(mut a).is_empty()
+    a.update(.Review(.Message("-Fix it")), 0)
+    a.update(.Review(.Commit), 0)
+    a.update(.Review(.Commit), 0)
+    a.update(.Review(.Push), 0)
+    assert done(mut a) == ["$job: ${rm(["commit", "t2", "-m", "-Fix it", "--snapshot", "s1"])}"]
+    a.finished(job, done_with(3, "", "the files have changed since you looked; nothing was committed"), 0)
+    let r = review_of(a)
+    assert r.problem == "The files have changed since you looked. This is how they are now." && r.message == "-Fix it"
+    assert done(mut a).len() == 1
+    let c = two_files()
+    c.snapshot = "s2"
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    assert review_of(a).problem.starts_with("The files have changed")
+    a.update(.Review(.Commit), 0)
+    assert done(mut a)[0].contains("s2")
+    a.finished(job, done_with(0, "abc1234\n", ""), 0)
+    assert review_of(a).note == "Committed as abc1234." && review_of(a).message == "" && review_of(a).problem == "" && done(mut a).len() == 1
+}
+
+test "a commit that a hook refuses keeps the message" {
+    let a = reviewing()
+    a.update(.Review(.Message("Fix")), 0)
+    a.update(.Review(.Commit), 0)
+    let _ = done(mut a)
+    a.finished(.Commit { id: "t2" }, done_with(1, "", "no tabs please"), 0)
+    assert review_of(a).problem == "no tabs please" && review_of(a).message == "Fix" && review_of(a).busy == "" && done(mut a).is_empty()
+}
+
+test "buttons are off when there is nothing for them to do" {
+    let a = reviewing()
+    a.update(.Review(.Message("Fix")), 0)
+    assert review_of(a).can_commit() && review_of(a).can_push() && review_of(a).can_open_pr()
+    let c = two_files()
+    c.unsaved = 0
+    c.commits = 0
+    c.to_push = 0
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    assert !review_of(a).can_commit() && !review_of(a).can_push() && !review_of(a).can_open_pr()
+    a.update(.Review(.Commit), 0)
+    a.update(.Review(.Push), 0)
+    a.update(.Review(.AskPr), 0)
+    assert done(mut a).is_empty() && a.dialog == .None
+}
+
+test "a pull request is asked about, and its link shown" {
+    let a = reviewing()
+    a.update(.Review(.AskPr), 0)
+    let .Pr(p) = a.dialog else { assert false; return }
+    assert p.title == "Fix the login" && p.what == "Pushes vein/fix to GitHub and opens a pull request into main."
+    assert p.left == "1 file with changes not committed will not be in it."
+    a.update(.Pr(.Body("Now it works.")), 0)
+    a.update(.Pr(.Draft), 0)
+    a.update(.Pr(.Create), 0)
+    let job = Job.Pr { id: "t2" }
+    assert a.dialog == .None && done(mut a) == ["$job: ${rm(["pr", "t2", "--title", "Fix the login", "--body", "Now it works.", "--draft"])}"]
+    a.finished(job, done_with(0, "https://github.com/o/r/pull/5\n", "1 file with changes not committed, so not in the pull request"), 0)
+    let _ = done(mut a)
+    assert review_of(a).link == "https://github.com/o/r/pull/5" && review_of(a).problem.starts_with("1 file")
+    a.update(.Review(.Link), 0)
+    assert done(mut a) == ["url https://github.com/o/r/pull/5"]
+    // A thread that has not committed anything of its own has no subject.
+    let c = two_files()
+    c.subject = ""
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    a.update(.Review(.AskPr), 0)
+    assert a.dialog is .Pr(q) && q.title == "name-t2"
+}
+
+test "what ends after its review has closed is only heard of if it failed" {
+    let a = reviewing()
+    a.update(.Review(.Push), 0)
+    a.update(.Review(.Close), 0)
+    let _ = done(mut a)
+    a.finished(.Push { id: "t2" }, done_with(0, "vein/fix\n", ""), 0)
+    a.tick(0)
+    assert a.dialog == .None && done(mut a).is_empty()
+    a.finished(.Push { id: "t2" }, done_with(1, "", "rejected"), 0)
+    a.tick(0)
+    assert a.dialog == .Notice { why: "rejected" }
+}
+
+test "a review gets out of the way" {
+    let a = reviewing()
+    a.update(.Open { id: "t1" }, 0)
+    assert a.review is .None && a.panes[0].id == "t1"
+    a.update(.Review(.Open { id: "t1" }), 0)
+    a.shortcut(.Copy, 0)
+    let _ = done(mut a)
+    a.shortcut(.Paste, 0)
+    assert done(mut a).is_empty() && (a.review is .Some(_))
+    a.shortcut(.Review, 0)
+    assert a.review is .None
+    a.shortcut(.Review, 0)
+    assert review_of(a).id == "t1"
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.review is .None
+}
+
+test "scrolling stays within the file" {
+    let a = reviewing()
+    let c = two_files()
+    c.files[0] = change("a.txt", "@@ -1 +1,500 @@${"\n+x".repeat(500)}")
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    let area = diff_rect(a.w, a.h)
+    let fit = (area.h / a.metrics.cell_h).to_u64()
+    a.wheel(area.x + 5.0, area.y + 5.0, -500.0)
+    assert review_of(a).top == 0
+    a.wheel(area.x + 5.0, area.y + 5.0, a.metrics.cell_h * 10.0)
+    assert review_of(a).top == 10
+    a.wheel(5.0, area.y + 5.0, a.metrics.cell_h * 10.0)
+    assert review_of(a).top == 10
+    a.update(.Review(.Page { down: true }), 0)
+    assert review_of(a).top == 10 + fit - 1
+    a.wheel(area.x + 5.0, area.y + 5.0, 1000000.0)
+    assert review_of(a).top == 501 - fit
+    a.resized(700.0, 500.0, 0)
+    assert review_of(a).top <= 501
+    a.update(.Review(.Pick { at: 1 }), 0)
+    assert review_of(a).top == 0
+}
