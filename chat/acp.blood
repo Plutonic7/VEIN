@@ -44,9 +44,10 @@ priv fn Talk.acp_request(mut t: Talk, id: str, method: str, params: str) { t.sen
 fn Talk.acp_take(mut t: Talk, c: std.json.Cursor) fails { std.json.Bad } {
     let method = c.str_or("method", "")?
     let id = match c.opt_field("id")? { .Some(v) => raw(v)?, .None => "" }
-    if method.is_empty() { t.acp_answered(id, c)?; return }
+    if method.is_empty() { if !id.is_empty() { t.acp_answered(id, c)? }; return }
     if !id.is_empty() {
-        t.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}")
+        let shown = method == "session/request_permission" && (try t.acp_permission(id, c)) is .Ok(_)
+        if !shown { t.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}") }
         return
     }
     if method != "session/update" { return }
@@ -107,7 +108,49 @@ priv fn Talk.acp_session(mut t: Talk) { t.acp_request(ACP_SESSION, "session/new"
 
 priv fn Talk.acp_over(mut t: Talk, problem: str) {
     t.turn = ""
+    // The agent answers last of all, so it waits for none of these any more. A subagent still may.
+    let own = t.session.clone()
+    for o in t.opens { if o.input == own { t.acp_outcome(o.request, "") } }
+    t.opens.retain { o => o.input != own }
     t.turn_over(problem)
+}
+
+priv fn Talk.acp_permission(mut t: Talk, id: str, c: std.json.Cursor) fails { std.json.Bad } {
+    let p = c.field("params")?
+    let session = p.field("sessionId")?.as_str()?
+    let (yes, no) = ("", "")
+    let rest = p.field("options")?
+    while rest.next_elem()? is .Some(o) {
+        let kind = o.str_or("kind", "")?
+        if kind == "allow_once" && yes.is_empty() { yes = o.field("optionId")?.as_str()? }
+        if kind == "reject_once" && no.is_empty() { no = o.field("optionId")?.as_str()? }
+    }
+    let at = t.acp_learn(session, p.field("toolCall")?)?
+    let call = t.calls[at].clone()
+    let known = !call.title.is_empty() || !call.places.is_empty() || !call.input.is_empty() || !call.content.is_empty()
+    let title = if call.title.trim().is_empty() { "${t.program()} asks for permission" } else { first_line(call.title) }
+    let text = if session == t.session { "" } else { "A subagent asks for this.\n" }
+    if call.title.trim() != title && !call.title.is_empty() { text.push("${call.title}\n") }
+    if !call.kind.is_empty() { text.push("Kind: ${call.kind}\n") }
+    if !call.places.is_empty() { text.push("${if call.places.contains("\n") { "Files:\n" } else { "File: " }}${call.places}\n") }
+    for part in [call.input, call.content] { if !part.is_empty() { text.push("\n$part\n") } }
+    // Only what is shown whole, and lasts no longer than this once, can be allowed.
+    let never = if !known { "${t.program()} has not said what this is for, so it cannot be allowed." }
+        else if text.len() > MAX_ASK - 200 { "This is too long to be shown whole, so it cannot be allowed." }
+        else if yes.is_empty() { "${t.program()} offers no way to allow only this once, so it cannot be allowed here." }
+        else { "" }
+    let ask = if never.is_empty() { approval(title, text.trim()) } else { refusal(title, "$never\n\n${text.trim()}".trim()) }
+    t.open(Open { request: id.clone(), wording: .Acp, tool: call.id.clone(), input: session, asks: [ask], keys: [yes, no], given: [] })
+}
+
+fn Talk.acp_reply(mut t: Talk, o: Open) { t.acp_outcome(o.request, o.keys[0]) }
+
+fn Talk.acp_refuse(mut t: Talk, o: Open, why: str) { t.acp_outcome(o.request, if why == STOPPED { "" } else { o.keys[1].clone() }) }
+
+/// Answers a request with one of its options, or takes it back if that is empty.
+priv fn Talk.acp_outcome(mut t: Talk, request: str, option: str) {
+    let outcome = if option.is_empty() { "{\"outcome\":\"cancelled\"}" } else { "{\"outcome\":\"selected\",\"optionId\":${std.json.encode(option)}}" }
+    t.send("{\"jsonrpc\":\"2.0\",\"id\":$request,\"result\":{\"outcome\":$outcome}}")
 }
 
 priv fn Talk.not_signed_in(t: Talk) -> str {

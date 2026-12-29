@@ -178,3 +178,108 @@ test "what Vein does not offer is refused" {
     t.take("{\"jsonrpc\":\"2.0\",\"method\":\"something/new\"}")
     assert t.sending().is_empty()
 }
+
+test "an error for nothing in particular ends nothing" {
+    let t = Talk.new(.Antigravity, "C:\\code")
+    t.take("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    assert t.status() == .Working && !t.finished()
+}
+
+priv const ONCE: str = "{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}"
+
+priv fn permission(call: str, options: str = ONCE, id: str = "\"1\"", session: str = "se-1") -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$session\",\"toolCall\":{$call},\"options\":[$options]},\"id\":$id}"
+}
+
+priv fn chosen(option: str, id: str = "\"1\"") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"$option\"}}}" }
+
+priv fn taken_back(id: str = "\"1\"") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}" }
+
+test "allowing picks the option for once" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN, "{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"never\",\"name\":\"Never\",\"kind\":\"reject_always\"},$ONCE"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert t.status() == .Blocked && a.title == "echo two > two.txt" && a.choices.len() == 2 && !a.text.contains("lways")
+    assert t.sending().is_empty() && t.answer(a.id, ["allow"])
+    assert t.sending() == [chosen("allow")] && t.status() == .Working
+    // An id that is a number comes back as a number.
+    t.take(permission(RUN, ONCE, "7"))
+    assert t.answer(open_ask(t), ["allow"]) && t.sending() == [chosen("allow", "7")]
+}
+
+test "declining picks the refusal for once" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN))
+    assert t.answer(open_ask(t), ["decline"]) && t.sending() == [chosen("deny")]
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"failed\""))
+    assert entries(t)[1].step == .Declined
+    // One that would last is not chosen for a person who has not asked for that.
+    t.take(permission(RUN, "{\"optionId\":\"a\",\"kind\":\"allow_once\"},{\"optionId\":\"never\",\"kind\":\"reject_always\"}"))
+    assert t.answer(open_ask(t), ["decline"]) && t.sending() == [taken_back()]
+}
+
+test "without a way to allow once it can only be declined" {
+    let t = acp_at_work()
+    t.take(permission(RUN, "{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 1 && a.choices[0].id == "decline" && a.text.contains("only this once")
+    assert !t.answer(a.id, ["allow"]) && t.answer(a.id, ["decline"]) && t.sending() == [chosen("deny")]
+}
+
+test "the question shows all that is known" {
+    let t = acp_at_work(.OpenCode)
+    t.take(permission("\"toolCallId\":\"c-1\",\"kind\":\"edit\",\"title\":\"Edit a.txt\\nand more\",\"locations\":[{\"path\":\"C:\\\\code\\\\a.txt\",\"line\":4}],\"rawInput\":{\"path\":\"C:\\\\code\\\\a.txt\",\"mode\":{\"force\":true},\"note\":\"x\\u202ey\"},\"content\":[{\"type\":\"diff\",\"path\":\"C:\\\\code\\\\a.txt\",\"oldText\":\"one\",\"newText\":\"two\"}]"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Edit a.txt"
+    for part in ["and more", "Kind: edit", "C:\\code\\a.txt:4", "mode: {\"force\":true}", "note: x\\u{202e}y", "C:\\code\\a.txt\n-one\n+two"] { assert a.text.contains(part) }
+    // What is too long to be shown whole cannot be allowed.
+    let u = acp_at_work()
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Run\",\"rawInput\":{\"command\":\"${"x".repeat(70000)}\"}"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("too long")
+}
+
+test "a request with only an id shows what was said before" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"pending\""))
+    t.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "echo two > two.txt" && a.text.contains("CommandLine: echo two > two.txt") && a.choices.len() == 2
+    assert t.answer(a.id, ["allow"])
+    let _ = t.sending()
+    t.take(permission("\"toolCallId\":\"c-9\""))
+    let .Some(b) = t.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("has not said what")
+}
+
+test "a subagent's request is asked too" {
+    let t = acp_at_work(.OpenCode)
+    t.take(update("tool_call", "$RUN,\"status\":\"pending\"", "se-2"))
+    assert entries(t).len() == 1
+    t.take(permission("\"toolCallId\":\"c-1\"", ONCE, "\"1\"", "se-2"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("subagent") && a.text.contains("echo two > two.txt") && a.choices.len() == 2
+    // It can still wait after the turn, which one of the agent's own cannot.
+    t.take(ended_with("end_turn"))
+    assert t.status() == .Blocked && t.answer(a.id, ["allow"]) && t.sending() == [chosen("allow")] && t.status() == .Idle
+}
+
+test "an interruption answers open requests with cancelled" {
+    let t = acp_at_work()
+    t.take(permission(RUN))
+    t.take(permission(RUN, ONCE, "\"2\""))
+    t.interrupt()
+    assert t.sending() == [taken_back(), taken_back("\"2\""), "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"se-1\"}}"]
+    // One that crosses the interruption gets the same answer.
+    t.take(permission(RUN, ONCE, "\"3\""))
+    assert t.sending() == [taken_back("\"3\"")] && t.ask() is .None && t.status() == .Working
+}
+
+test "a request that the turn has left behind is taken back" {
+    let t = acp_at_work()
+    t.take(permission(RUN))
+    t.take(ended_with("end_turn"))
+    assert t.ask() is .None && t.status() == .Idle && t.sending() == [taken_back()]
+}
