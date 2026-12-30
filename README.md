@@ -39,8 +39,13 @@ happened in it since you last looked. Click a thread to open it, or the button t
 right to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
 the "…" menu of a pane ends one.
 
+The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row
+is free you can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of
+Windows for it.
+
 The header of a pane shows its buttons while the pane has the focus or the pointer is over it. Two of
-them split the pane to the right or downwards, as long as there is room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
+them split the pane to the right or downwards, as long as there is room. In a narrow pane at the top right,
+"Review" and "Split downwards" are in the "…" menu. The new pane offers a new agent and the threads that are not open. Drag the borders to change
 the sizes. The panes come back when you open the window again, unless the server was restarted; the
 size of the window itself does not.
 

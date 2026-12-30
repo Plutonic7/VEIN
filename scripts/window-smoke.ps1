@@ -1,4 +1,4 @@
-# Checks the real window: typing, resizing, closing and coming back, also with two panes.
+# Checks the real window: typing, resizing, its own top row, closing and coming back, also with two panes.
 #
 # Keys are posted to Vein's own window only, so it does not need the keyboard. Uses a temporary
 # VEIN_HOME, and stops only the window and the server that it started.
@@ -18,6 +18,9 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace VeinSmoke -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
+[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
 [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
@@ -41,6 +44,8 @@ function Wait-Until([scriptblock]$Check, [string]$What) {
 function Open-Window {
     $script:window = Start-Process -FilePath $App -PassThru
     Wait-Until { $window.Refresh(); if ($window.HasExited) { throw 'the window ended at once' }; $window.MainWindowHandle -ne 0 } 'the window' | Out-Null
+    # Below every screen, so that a real mouse has no part in this and nobody is disturbed.
+    [void][VeinSmoke.Win]::SetWindowPos($window.MainWindowHandle, [IntPtr]0, 0, 20000, 0, 0, 0x15)
 }
 
 function Send-Line([string]$Text) {
@@ -96,6 +101,24 @@ function Move-Mouse([int]$FromX, [int]$ToX, [int]$Y) {
     [void][VeinSmoke.Win]::PostMessage($h, 0x202, [IntPtr]0, $to); Start-Sleep -Milliseconds 600
 }
 
+# Presses twice on a place in the window, given in points.
+function Press-Twice([int]$X, [int]$Y) {
+    $h = $window.MainWindowHandle
+    $k = 1.1 * [VeinSmoke.Win]::GetDpiForWindow($h) / 96
+    $at = [IntPtr](([int]($Y * $k) -shl 16) -bor [int]($X * $k))
+    [void][VeinSmoke.Win]::PostMessage($h, 0x200, [IntPtr]0, $at)
+    foreach ($press in 1, 2) {
+        [void][VeinSmoke.Win]::PostMessage($h, 0x201, [IntPtr]1, $at)
+        [void][VeinSmoke.Win]::PostMessage($h, 0x202, [IntPtr]0, $at)
+        Start-Sleep -Milliseconds 60
+    }
+}
+
+# Presses one of the buttons that Windows has in the window: 8 minimize, 9 maximize or restore, 20 close.
+function Press-Button([int]$Which) {
+    foreach ($message in 0xA1, 0xA2) { [void][VeinSmoke.Win]::PostMessage($window.MainWindowHandle, $message, [IntPtr]$Which, [IntPtr]0) }
+}
+
 $code = 1
 try {
     New-Item -ItemType Directory $root | Out-Null
@@ -125,7 +148,18 @@ try {
     $dc = $g.GetHdc(); [void][VeinSmoke.Win]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
     $picture.Save($Shot); $picture.Dispose()
 
-    Close-Window
+    # The top row: Vein begins at the upper edge, and the row moves the window and has its buttons.
+    $inside = New-Object VeinSmoke.Win+Rect
+    [void][VeinSmoke.Win]::GetClientRect($h, [ref]$inside)
+    if ($inside.Bottom -ne $r.Bottom - $r.Top) { throw "the window has a title bar of $($r.Bottom - $r.Top - $inside.Bottom) pixels" }
+    Press-Twice 100 12; Wait-Until { [VeinSmoke.Win]::IsZoomed($h) } 'the window to fill the screen' | Out-Null
+    Press-Button 9; Wait-Until { -not [VeinSmoke.Win]::IsZoomed($h) } 'the window to be restored' | Out-Null
+    Press-Button 8; Wait-Until { [VeinSmoke.Win]::IsIconic($h) } 'the window to be minimized' | Out-Null
+    [void][VeinSmoke.Win]::ShowWindow($h, 4); Wait-Until { -not [VeinSmoke.Win]::IsIconic($h) } 'the window to come back' | Out-Null
+    if ((Get-Width) -ne $narrow) { throw 'the terminal did not get its old width back' }
+
+    Press-Button 20
+    if (-not $window.WaitForExit(5000)) { throw 'the close button did not close the window' }
     $left = @(& $Vein ls --json | ConvertFrom-Json)
     if ($left.Count -ne 1 -or $left[0].status -eq 'Exited') { throw 'the thread ended with the window' }
 
@@ -151,15 +185,10 @@ try {
     if ([Math]::Abs($left - $right) -gt 1 -or $left -ge $wide) { throw "two equal panes have $left and $right columns, and one alone had $wide" }
 
     $h = $window.MainWindowHandle
-    # Below every screen, so that a real mouse that crosses the window has no part in this.
-    [void][VeinSmoke.Win]::GetWindowRect($h, [ref]$r); $x = $r.Left; $y = $r.Top
-    [void][VeinSmoke.Win]::SetWindowPos($h, [IntPtr]0, $x, 20000, 0, 0, 0x15)
-    Start-Sleep -Milliseconds 300
     [void][VeinSmoke.Win]::GetClientRect($h, [ref]$r)
     $scale = [VeinSmoke.Win]::GetDpiForWindow($h) / 96
     $border = [int]((240 * 1.1 * $scale + $r.Right) / 2)
     Move-Mouse $border ($border + [int](100 * $scale)) ([int](300 * $scale))
-    [void][VeinSmoke.Win]::SetWindowPos($h, [IntPtr]0, $x, $y, 0, 0, 0x15)
     $wider = Get-ThreadWidth $id; $less = Get-ThreadWidth $second
     if ($wider -le $left -or $less -ge $right) { throw "dragging the border changed $left and $right columns to $wider and $less" }
     Close-Window
@@ -175,7 +204,7 @@ try {
     $dc = $g.GetHdc(); [void][VeinSmoke.Win]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
     $picture.Save($Shot); $picture.Dispose()
     Close-Window
-    Write-Output "ok: the window typed, resized, closed and came back, also with two panes"
+    Write-Output "ok: the window typed, resized, filled the screen, closed and came back, also with two panes"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
