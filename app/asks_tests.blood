@@ -1,0 +1,125 @@
+namespace app
+
+/// The list is open, `t2` has asked `q1` for a while, and `t3` waits since a moment ago with a question of its own.
+priv fn two_ask() -> App {
+    let a = three()
+    needs_you(mut a, "t3", approve("s3", "echo three"), 10 * SECOND)
+    needs_you(mut a, "t2", approve("q1", "rm a"), 10 * SECOND)
+    a.know_about(proto.About { id: "t3", since_ms: 1000 }, 10 * SECOND)
+    a.know_about(proto.About { id: "t2", since_ms: 9000 }, 10 * SECOND)
+    a.update(.Tree(.Asks), 10 * SECOND)
+    a.tick(10 * SECOND)
+    a
+}
+
+fn needs_you(mut a: App, id: str, q: proto.Ask, now_ns: u64) {
+    if a.thread(id) is .Some(at) { a.threads[at].status = .Blocked }
+    a.receive(note("agents.ask", std.json.encode(proto.Asking { id: id.clone(), ask: .Some(q.clone()) })), now_ns)
+}
+
+priv fn no_question(mut a: App, id: str) {
+    if a.thread(id) is .Some(at) { a.threads[at].status = .Working }
+    a.receive(note("agents.ask", "{\"id\":\"$id\"}"), 0)
+}
+
+priv fn picks(mut a: App, id: str, ask: str, choice: str) -> Vec<str> {
+    a.update(.Tree(.Reply { id: id.clone(), ask: ask.clone(), answer: [choice.clone()] }), 0)
+    done(mut a)
+}
+
+test "whoever has waited longest comes first, and guests and those without a known question are there too" {
+    let a = two_ask()
+    assert [n.id.clone() for n in a.needs()] == ["t2", "t3"]
+    a.threads[0].status = .Blocked
+    a.know_guest(proto.Guest { id: "x:one", name: "one", status: .Blocked }, 10 * SECOND)
+    a.know_guest(proto.Guest { id: "x:two", name: "two", status: .Working }, 10 * SECOND)
+    a.know_about(proto.About { id: "x:one", since_ms: 5000 }, 10 * SECOND)
+    // Nobody knows for how long t1 has waited.
+    assert [n.id.clone() for n in a.needs()] == ["t2", "x:one", "t3", "t1"]
+    assert a.needs()[3].ask is .None && a.needs()[1].guest && !a.needs()[0].guest
+}
+
+test "an answer from the tree counts once the list has been there for a moment" {
+    let a = two_ask()
+    assert picks(mut a, "t2", "q1", "allow").is_empty() && !a.asking.ready
+    a.tick(10 * SECOND + 400_000_000)
+    assert picks(mut a, "t2", "q1", "allow").is_empty()
+    a.stale = false
+    a.tick(10 * SECOND + 500_000_000)
+    assert a.asking.ready && a.stale
+    // Neither another question nor what it does not offer.
+    assert picks(mut a, "t2", "q0", "allow").is_empty() && picks(mut a, "t2", "q1", "all").is_empty() && picks(mut a, "t1", "q1", "allow").is_empty()
+    assert picks(mut a, "t2", "q1", "allow") == ["answer t2 q1 [allow]"]
+    // Once is enough.
+    assert picks(mut a, "t2", "q1", "decline").is_empty() && a.is_answering("t2") && !a.is_answering("t3")
+    // The next one takes its place, where the pointer still is.
+    a.said("t2", .Answer, .Ok(()))
+    no_question(mut a, "t2")
+    a.tick(20 * SECOND)
+    assert !a.asking.ready && picks(mut a, "t3", "s3", "allow").is_empty()
+    a.tick(20 * SECOND + 500_000_000)
+    assert picks(mut a, "t3", "s3", "decline") == ["answer t3 s3 [decline]"]
+}
+
+test "a question that changes, and a list that opens again, begin anew" {
+    let a = two_ask()
+    a.tick(11 * SECOND)
+    needs_you(mut a, "t2", approve("q2", "rm b"), 11 * SECOND)
+    a.tick(11 * SECOND)
+    assert !a.asking.ready
+    a.tick(12 * SECOND)
+    assert a.asking.ready
+    a.update(.Tree(.Hide), 12 * SECOND)
+    a.tick(12 * SECOND)
+    assert !a.asking.ready && picks(mut a, "t2", "q2", "allow").is_empty()
+    a.update(.Tree(.Asks), 20 * SECOND)
+    a.tick(20 * SECOND)
+    assert !a.asking.ready
+}
+
+test "why an answer was refused stands with its question until that is gone" {
+    let a = two_ask()
+    a.tick(11 * SECOND)
+    let _ = picks(mut a, "t2", "q1", "allow")
+    a.said("t2", .Answer, .Err("question q1 is not open"))
+    assert a.refusal("t2") == "question q1 is not open" && a.refusal("t3") == "" && !a.is_answering("t2")
+    // The words move what is below them.
+    a.tick(11 * SECOND)
+    assert !a.asking.ready
+    a.tick(12 * SECOND)
+    // The server tells the new question after its refusal.
+    needs_you(mut a, "t2", approve("q2", "rm b"), 12 * SECOND)
+    a.tick(12 * SECOND)
+    a.tick(13 * SECOND)
+    assert !a.refusal("t2").is_empty() && picks(mut a, "t2", "q2", "allow").len() == 1 && a.refusal("t2").is_empty()
+    a.said("t2", .Answer, .Err("no"))
+    no_question(mut a, "t2")
+    a.tick(14 * SECOND)
+    assert a.refusal("t2").is_empty()
+    // What was answered in a pane is none of this.
+    a.said("t3", .Answer, .Err("no"))
+    assert a.refusal("t3").is_empty()
+}
+
+test "what is not simple, or not shown whole, is answered elsewhere" {
+    let yes = approve("q1", "rm a")
+    assert is_simple(yes) && !is_simple(proto.Ask { many: true, ..yes.clone() }) && !is_simple(proto.Ask { free: true, ..yes.clone() })
+    assert !is_simple(proto.Ask { choices: [], ..yes.clone() }) && !is_simple(proto.Ask { text: "x".repeat(20000), ..yes.clone() })
+    let a = two_ask()
+    needs_you(mut a, "t2", proto.Ask { id: "q2", text: "x".repeat(20000), ..yes.clone() }, 0)
+    a.tick(11 * SECOND)
+    a.tick(12 * SECOND)
+    assert a.asking.ready && picks(mut a, "t2", "q2", "allow").is_empty()
+}
+
+test "a guest that nobody has heard of for long needs nobody" {
+    let a = three()
+    a.know_guest(proto.Guest { id: "x:one", name: "one", status: .Blocked }, 0)
+    a.update(.Tree(.Toggle), 0)
+    a.tick(0)
+    assert a.needs().len() == 1
+    a.tick(299 * SECOND)
+    assert a.needs().len() == 1
+    a.tick(300 * SECOND)
+    assert a.needs().is_empty() && a.is_unheard(a.guests[0])
+}

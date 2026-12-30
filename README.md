@@ -91,18 +91,50 @@ Limits:
 
 ## The agent tree
 
-The tree button above the threads shows every agent, with the ones that it started hanging below it. Click one to
-open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
+The tree button above the threads opens a sidebar at the right of the panes with every agent. It has a column for
+each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click a box to
+open its agent; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
+write to.
 
-A curved line joins two agents that have sent each other something, with an arrow at each end that has
-received something and the number of messages in the middle. It lights up when a message is sent. Click
-the number to read the messages. They come from `vein send` inside a thread, and from Claude Code's own
-`SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
+A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
+boxes there is also what it was asked, what came of it once it rests or has finished, or what it wants to know from
+you. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
+only changes what it does.
+
+- The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
+  needs you. An idle thread is not counted as done, because it can go on.
+- More than two helpers of one lead that have finished are one box, "3 done". Click it to see them.
+- Agents that another tool started have nothing to open. When Vein has not heard of one for five minutes while it
+  worked or waited, its box says how long ago it did, and it no longer counts as working.
+- Tasks of a plan that nobody does yet have a dashed edge and say what they wait for. An agent that does one shows it
+  as its task.
+
+Drag the left edge of the sidebar to make it wider, or give it all the room of the panes with the sign in its head. It
+gets narrower when the panes need the room, and in a small window it lies over them until you open an agent.
+`Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
+what is open in the lower part, and then makes the sidebar small.
+
+A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has
+a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
+Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
-To hear of subagents, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own
-folder. They run `vein hook` in the background, so that Claude Code does not wait for them, and add
-nothing to what the model reads. Your own settings and hooks keep working, and starting a thread changes
+"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with
+its whole question and buttons for the answer. An answer counts once the list has been the same for half a
+second, so that a click never lands on a question that has just come up. For Claude Code and Codex in a
+terminal, Vein reads the question from the screen. It offers buttons only when it is certain that all of the
+question is there, and presses the key only while that very question is still on the screen. It offers none
+while the program has not reacted to a key that was typed before, by you or by Vein, or has not drawn the
+question again after the terminal got another size; the list says so then. A request for
+permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
+files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
+
+To hear of subagents, of what an agent was asked and of what it said at the end, Vein starts Claude Code with
+`--settings` and a file of hooks in Vein's own folder. They run `vein hook` in the background when you send
+a prompt, when a turn ends, when a subagent starts or ends, and after Claude Code has used its tools for
+starting and writing to agents. Claude Code does not wait for them, and they add nothing to what the model
+reads. The server keeps the start of a prompt, at most 200 characters, and of an answer in memory only. Your
+own settings and hooks keep working, and starting a thread changes
 none of them. Only `vein sync` does, for what you say yes to.
 
 - If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
@@ -112,6 +144,77 @@ none of them. Only `vein sync` does, for what you say yes to.
   web pages, because it does not announce itself.
 - Agents that talk through files or other programs have no line.
 - If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
+- In a terminal, only Claude Code tells what it was asked and what it said. Of other agents Vein knows what
+  `vein send` and `vein ask` sent them. A chat has both for every agent.
+
+### Agents from other tools
+
+`vein report` puts agents that Vein did not start into the tree, so that a script or another tool can show
+what its own agents do. The first word is a key that you choose for the agent. Report again with the same
+key whenever something changes; what you leave out stays as it was.
+
+```powershell
+vein report build --name "Build" --agent codex --status working --task "Make the tests pass"
+vein report build --to t3 "The tests pass"       # shown as a message, but not delivered to t3
+vein report build --status idle --result "42 tests pass"
+vein report build --gone                         # takes it out of the tree
+```
+
+- The status is `working`, `blocked`, `idle` or `exited`. A new agent without one counts as idle, because
+  nobody has said that it works. A new task, or going back to work, clears the old result.
+- `--parent` takes the id of a thread or the key of another agent, also one that is reported later. Without
+  it, a new agent hangs below the thread that the command runs in, if there is one.
+- `vein report --lines` reads one report as JSON from each line of stdin until it ends, over one connection.
+  The fields are `key`, `name`, `agent`, `parent`, `status`, `task`, `result`, `to`, `text` and `gone`, and a
+  status has a capital letter there: `{"key":"build","status":"Working"}`. A line that makes no sense is
+  named by its number on stderr. The others are still taken, and the exit code is 1.
+- Vein only shows these agents. It cannot open, stop or write to them, and it takes the word of whoever
+  reports.
+- There is room for 500. After that, the one that ended and was silent longest makes room for a new one,
+  and if none has ended, new ones are refused.
+- `vein report` starts no server. The agents are gone when the server stops.
+
+## Plans
+
+An agent that leads others can give Vein its tasks and say what each one waits for. Vein starts nothing and
+hands out nothing. It keeps the list, works out what can be begun, and wakes the lead once when a group of
+tasks is over, so that the lead does not have to ask each helper again and again.
+
+```text
+> vein plan set plan.txt          # or from stdin
+login: Fix the login
+tests: Write tests for it
+> vein plan start login --by t2
+> vein plan done login "The token is refreshed now"
+tests: Write tests for it
+> vein plan wait login tests
+login: done. The token is refreshed now
+tests: done. 12 tests
+```
+
+`plan.txt` has one task on each line, and `#` starts a line that is skipped:
+
+```text
+login: Fix the login
+tests: Write tests for it
+review after login tests: Review both
+```
+
+- A plan belongs to the thread that set it. A helper that was started from there needs no id: it says
+  `vein plan done login`, and Vein takes the plan of the nearest agent above it that has one. `--lead ID`
+  names another.
+- `vein plan set` again changes the plan. Tasks that are still in it stay as far as they are.
+- `set` and `done` print only what can be begun now, and `wait` only what is over. `wait` ends with 0 if
+  all of it is done, 1 if something failed or can never begin, and 124 when the time of `--timeout` ran out.
+  With `--any` it ends at the first task that is over.
+- A task whose agent ends before it is done has failed. The end of a turn means nothing. What waits for a
+  failed task cannot begin until that is begun again or taken out.
+- A result is what the agent says about its work. Vein does not check it.
+- Plans are only in memory: they end with the server, or when the thread that leads is removed.
+
+The window shows the plan of a lead beside the agents: its tasks in an order in which they can be done, who
+does each, what it waits for and what came of it. Click an agent there to open it. You cannot change the plan there.
+`vein guide` tells an agent in a few lines how to lead others this way.
 
 ## Chats
 
@@ -273,6 +376,19 @@ vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
 vein rm <id> [--force | --keep]
+vein plan set [FILE]
+vein plan [show] [--json]
+vein plan start TASK [--by ID]
+vein plan done TASK [RESULT]
+vein plan fail TASK [REASON]
+vein plan wait [TASK...] [--any] [--timeout SECONDS]
+vein plan drop
+vein guide
+vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
+            [--task T] [--result R]
+vein report <key> --to <id> <text>
+vein report <key> --gone
+vein report --lines
 vein server status | stop [--force]
 ```
 
@@ -286,8 +402,11 @@ an agent that asks another one two commands and most of the text it would have t
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
 after the message, which can include parts of their screen such as the line where you type.
 
-If the agent asks something, `vein ask` prints the question and ends with code 4. Answer with `vein keys`,
-for example `vein keys t1 down enter`, and wait on with `vein ask t1`. `vein send`, `vein wait` and
+If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
+as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
+`vein answer`, for example `vein answer t1 s3f09c2a7b815 allow`. That is refused if the question has changed
+or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
+`vein ask t1`. `vein send`, `vein wait` and
 `vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
 would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
 and `vein wait` says `blocked`.
@@ -340,6 +459,7 @@ powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs bot
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\plan-smoke.ps1      # needs vein.exe
 ```
 
 ## Credits

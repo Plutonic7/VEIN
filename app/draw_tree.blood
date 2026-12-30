@@ -1,156 +1,329 @@
-/// Draws the diagram of all agents, and the messages of two of them.
+/// Draws the tree of all agents in the sidebar, and what is open in its lower part.
 namespace app
 
-priv const PANEL_W: f32 = 320.0
-priv const BADGE_W: f32 = 26.0
-priv const BADGE_H: f32 = 20.0
-priv const ARROW: f32 = 7.0
 /// A canvas has room for so many lines.
 priv const LINES_PER_CANVAS: u64 = 120
+/// Where the words in a box begin, what is free at its right, and how high each line is.
+priv const WORDS_LEFT: f32 = 7.0
+priv const WORDS_RIGHT: f32 = 6.0
+priv const BOX_SIGN: f32 = 12.0
+priv const BOX_LINE: f32 = 17.0
+priv const TREE_PAD: f32 = 12.0
+/// A dash and the gap after it.
+priv const DASH: f32 = 8.0
+/// How much of a task, a result or a question can be read in the lower part.
+priv const MOST_TOLD: u64 = 2000
 /// How many messages are shown, the newest first, and how much of each.
 priv const MOST_SHOWN: u64 = 60
 priv const MOST_TEXT: u64 = 1500
 
-fn draw_tree(a: App, t: TreeView, mut v: ui.View<Msg>) {
-    let all = std.num.max<f32>(a.w - SIDE_W, 0.0)
-    let area_w = if t.pair is .Some(_) { std.num.max<f32>(all - PANEL_W, 0.0) } else { all }
-    let area_h = std.num.max<f32>(a.h - HEAD_H, 0.0)
-    let d = a.diagram(area_w)
-    v.col("tree", ui.Box { style: surface(mut v), w: .Fill, h: .Fill }) { mut v =>
-        v.key(.Escape, ui.Mods {}, Msg.Tree(if t.pair is .Some(_) { .HideMessages } else { .Toggle }))
-        draw_tree_head(a, d, mut v)
-        v.row("middle", ui.Box { w: .Fill, h: .Fixed { pt: area_h } }) { mut v =>
-            v.scroll("area", ui.Box { w: .Fixed { pt: area_w }, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                if d.boxes.is_empty() { v.text("none", "No agents yet.", v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(color(a.grey())), pad: ui.Insets.all(24.0) })); return }
-                v.stack("board", ui.Box { w: .Fill, h: .Fixed { pt: std.num.max<f32>(d.h, area_h) } }) { mut v => draw_board(a, t, d, area_w, mut v) }
+/// The tree at `r`, in the coordinates of the window.
+fn draw_tree(a: App, t: TreeView, r: ui.Rect, mut v: ui.View<Msg>) {
+    let d = a.diagram(r.w)
+    let over = a.tree_lies_over() && !t.large
+    v.col("tree", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - SIDE_W } }) { mut v =>
+        // What it lies over must not get what is pressed on it.
+        let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), radius: CORNER, clip_children: true, overlay: over, border_w: if over { 1.0 } else { 0.0 }, border: .Some(color(EDGE)) })
+        v.col("side", ui.Box { style: look, w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+            if a.tree_takes_escape() { v.key(.Escape, ui.Mods {}, Msg.Tree(.Back)) }
+            draw_tree_head(t, mut v)
+            draw_tree_news(a, d, r.w, mut v)
+            let board = a.board_rect()
+            let (x, y) = a.board_from(d.board)
+            draw_levels(a, d.board, x.round(), mut v)
+            let clip = v.style(ui.Style { clip_children: true })
+            v.stack("view", ui.Box { style: clip, w: .Fixed { pt: board.w }, h: .Fixed { pt: board.h } }) { mut v =>
+                if d.boxes.is_empty() { v.text("none", "No agents yet.", v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(color(a.grey())), pad: ui.Insets.all(TREE_PAD) })); return }
+                v.stack("board", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_board(a, d, ui.Rect { x: x.round(), y: y.round() - BOARD_TOP, w: board.w, h: board.h }, mut v) }
             }
-            if t.pair is .Some(p) { draw_messages(a, p.0, p.1, mut v) }
+            let low = a.lower_h()
+            if low <= 0.0 { return }
+            v.col("lower", ui.Box { w: .Fill, h: .Fixed { pt: low } }) { mut v =>
+                draw_rule(mut v, "line")
+                match t.side {
+                    .Nothing => draw_told(a, d, r.w, mut v)
+                    .Between { a: one, b: two } => draw_messages(a, one, two, mut v)
+                    .Asks => draw_asks(a, mut v, r.w)
+                    .Plan { id } => draw_plan(a, id, r.w, mut v)
+                }
+            }
         }
     }
 }
 
-priv fn draw_tree_head(a: App, d: Diagram, mut v: ui.View<Msg>) {
-    v.row("head", ui.Box { style: head_look(mut v, FOCUS_HEAD), h: .Fixed { pt: HEAD_H }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: BUTTONS_W + 14.0 } }) { mut v =>
-        draw_letter(mut v, "sign", SIGN_TREE, 16.0, TEXT)
-        v.row("about", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-            v.text("name", "All agents", written(mut v, 13.0, SANS_BOLD, TEXT))
-            // What the padding, the sign, the name and the button leave of the row.
-            let left = a.w - SIDE_W - BUTTONS_W - 100.0 - v.measure_text("All agents", ui.Font.sized(13.0, SANS_BOLD))
-            let subs = a.subs.count({ s => !s.done })
-            let working = a.threads.count({ t => t.status == .Working })
-            if a.waiting() > 0 {
-                left = fitting(mut v, left, "waiting", "${a.waiting()} ${if a.waiting() == 1 { "needs" } else { "need" }} you", AMBER, false)
-            }
-            left = fitting(mut v, left, "counts", "$working working${if subs > 0 { ", ${counted(subs, "subagent")}" } else { "" }}", a.grey(), false)
-            if d.left_out > 0 { left = fitting(mut v, left, "left", "${d.left_out} more are not shown", a.grey(), false) }
-            if !a.tree_problem.is_empty() { let _ = fitting(mut v, left, "problem", "No subagents or messages. ${sentence(a.tree_problem)}", RED, true) }
-        }
+/// Its name, how large it is, and closing it. The buttons of the window are at the right.
+priv fn draw_tree_head(t: TreeView, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { style: head_look(mut v, HEAD_BG), w: .Fill, h: .Fixed { pt: HEAD_H }, gap: 2.0, align: .Center, pad: ui.Insets { left: TREE_PAD, right: BUTTONS_W + 6.0 } }) { mut v =>
+        v.text_box("name", "Agents", .Fill, .Hug, written(mut v, 13.0, SANS_BOLD, TEXT))
+        head_button(mut v, "zoom", Sign { label: if t.large { "Make the tree small" } else { "Make the tree large" }, sign: if t.large { SIGN_UNZOOM } else { SIGN_ZOOM } }, Msg.Tree(.Zoom))
         head_button(mut v, "close", Sign { label: "Close the tree", sign: SIGN_CLOSE }, Msg.Tree(.Toggle))
     }
 }
 
-priv fn draw_board(a: App, t: TreeView, d: Diagram, w: f32, mut v: ui.View<Msg>) {
-    let size = ui.Size { w, h: d.h }
-    for part in 0..d.boxes.len() / LINES_PER_CANVAS + 1 {
-        v.canvas_static("family $part", size) { mut c =>
-            let ink = ui.canvas.StrokeStyle { width: 1.5, ink: color(FAINT) }
-            for i in part * LINES_PER_CANVAS..std.num.min((part + 1) * LINES_PER_CANVAS, d.boxes.len()) {
-                if d.boxes[i].parent is .Some(p) {
-                    let from = d.boxes[p].rect
-                    let to = d.boxes[i].rect
-                    let x = from.x + HANG / 2.0
-                    let y = to.y + to.h / 2.0
-                    c.line(ui.canvas.Pt { x, y: from.y + from.h }, ui.canvas.Pt { x, y }, ink)
-                    c.line(ui.canvas.Pt { x, y }, ui.canvas.Pt { x: to.x, y }, ink)
-                }
+/// Who needs the person, how many work, and what is missing.
+priv fn draw_tree_news(a: App, d: Diagram, w: f32, mut v: ui.View<Msg>) {
+    v.row("news", ui.Box { w: .Fill, h: .Fixed { pt: NEWS_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(TREE_PAD, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let left = draw_asks_button(a, mut v, w - 2.0 * TREE_PAD + 10.0)
+        left = fitting(mut v, left, "counts", "${a.at_work() + a.subs.count({ s => !s.done })} working", a.grey(), false)
+        if d.board.left_out > 0 { left = fitting(mut v, left, "left", "${d.board.left_out} more not shown", a.grey(), true) }
+        if !a.tree_problem.is_empty() { let _ = fitting(mut v, left, "problem", "No subagents or messages. ${sentence(a.tree_problem)}", RED, true) }
+    }
+}
+
+/// The names of the columns, which go sideways with the board but not up.
+priv fn draw_levels(a: App, b: Board, x: f32, mut v: ui.View<Msg>) {
+    v.stack("levels", ui.Box { w: .Fill, h: .Fixed { pt: LEVELS_H }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0..b.heads.len() {
+            let to = b.heads[i] + b.box_w - x
+            if to <= 0.0 { continue }
+            v.col("level $i", ui.Box { justify: .Start, pad: ui.Insets { top: 2.0 }, ..ending_at(to, LEVELS_H) }) { mut v => v.text_box("name", level_name(i, b.heads.len()), .Fixed { pt: b.box_w }, .Hug, words(mut v, 11.0, a.dim())) }
+        }
+    }
+}
+
+/// The part `seen` of the board.
+priv fn draw_board(a: App, d: Diagram, seen: ui.Rect, mut v: ui.View<Msg>) {
+    let size = ui.Size { w: seen.w, h: seen.h }
+    let rules: Vec<Stretch> = [Stretch { x0: TREE_PAD, y0: y, x1: std.num.max<f32>(d.board.w, seen.w) - TREE_PAD, y1: y } for y in d.board.rules]
+    draw_stretches(mut v, "rules", size, seen, rules, 1.0, color(LINE))
+    draw_stretches(mut v, "family", size, seen, d.board.lines, 1.0, color(FAINT))
+    for i in 0..d.talks.len() { draw_stretches(mut v, "talk $i", size, seen, d.talks[i], 2.0, color(ACCENT)) }
+    let marked = a.box_of_agent(d.all.view_of(), d.board, a.focused_agent())
+    for i in 0..d.boxes.len() { draw_box(a, d, i, marked == .Some(i), seen, mut v) }
+}
+
+priv fn in_sight(r: ui.Rect, seen: ui.Rect) -> bool { r.x < seen.x + seen.w && r.x + r.w + FOLD_OUT > seen.x && r.y < seen.y + seen.h && r.y + r.h > seen.y }
+
+/// Those of `all` that are in sight, in as many canvases as they need.
+priv fn draw_stretches(mut v: ui.View<Msg>, key: str, size: ui.Size, seen: ui.Rect, all: Vec<Stretch>, width: f32, ink: ui.Color) {
+    let some: Vec<Stretch> = [s for s in all if s.x1 >= seen.x && s.x0 <= seen.x + seen.w && std.num.max<f32>(s.y0, s.y1) >= seen.y && std.num.min<f32>(s.y0, s.y1) <= seen.y + seen.h]
+    let look = ui.canvas.StrokeStyle { width, ink }
+    let from: u64 = 0
+    while from < some.len() {
+        let part = some.slice(from, std.num.min(from + LINES_PER_CANVAS, some.len()))
+        // Half a point further, a thin line lies on one row of dots and not on two.
+        v.canvas_static("$key $from", size) { mut c => for s in part { c.line(dot(s.x0 - seen.x, s.y0 - seen.y), dot(s.x1 - seen.x, s.y1 - seen.y), look) } }
+        from += LINES_PER_CANVAS
+    }
+}
+
+priv fn dot(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: x + 0.5, y: y + 0.5 } }
+
+/// The edge of a box, `w` by `h` points, for something that nobody does yet. The dashes of the library are not seen in
+/// lines this thin, so each one is a line.
+priv fn dashed(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let ink = ui.canvas.StrokeStyle { width: 1.0, ink: color(FAINT) }
+    let x: f32 = 3.0
+    while x < w - 3.0 {
+        let to = std.num.min<f32>(x + DASH / 2.0, w - 3.0)
+        c.line(dot(x, 0.0), dot(to, 0.0), ink)
+        c.line(dot(x, h - 1.0), dot(to, h - 1.0), ink)
+        x += DASH
+    }
+    let y: f32 = 3.0
+    while y < h - 3.0 {
+        let to = std.num.min<f32>(y + DASH / 2.0, h - 3.0)
+        c.line(dot(0.0, y), dot(0.0, to), ink)
+        c.line(dot(w - 1.0, y), dot(w - 1.0, to), ink)
+        y += DASH
+    }
+}
+
+/// A place for something that ends at `x`, `y`. What does not fit sticks out at the left and the top. A pad cannot do
+/// that, because one below 0 counts as 0.
+priv fn ending_at(x: f32, y: f32) -> ui.Box { ui.Box { w: .Fixed { pt: x }, h: .Fixed { pt: y }, align: .End, justify: .End } }
+
+priv fn draw_box(a: App, d: Diagram, i: u64, marked: bool, seen: ui.Rect, mut v: ui.View<Msg>) {
+    let b = d.boxes[i]
+    let shown = in_sight(b.rect, seen)
+    // The keyboard only goes to what is in sight. So of a box beyond it there is a dot at the edge, which the pointer
+    // cannot press, and with the keyboard on it the board moves there.
+    let (x, y): (f32, f32) = if shown { (b.rect.x - seen.x, b.rect.y - seen.y) } else { (std.num.clamp<f32>(b.rect.x - seen.x, 0.0, std.num.max<f32>(seen.w - 1.0, 0.0)), std.num.clamp<f32>(b.rect.y - seen.y, 0.0, std.num.max<f32>(seen.h - 1.0, 0.0))) }
+    let (w, h): (f32, f32) = if shown { (b.rect.w, b.rect.h) } else { (1.0, 1.0) }
+    let wide = if shown { w + FOLD_OUT } else { w }
+    v.col("at ${b.id}", ending_at(x + wide, y + h)) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: h } }) { mut v =>
+            draw_back(a, d, b, marked, ui.Size { w, h }, mut v)
+            if !shown { return }
+            if b.kind is .Task { .. } { v.canvas_static("edge", ui.Size { w, h }) { mut c => dashed(mut c, w, h) } }
+            draw_face(a, d.all[d.board.boxes[i].who], b, mut v)
+            if b.leads { draw_fold(a, b, mut v) }
+        }
+    }
+}
+
+/// What is behind a box, and pressed.
+priv fn draw_back(a: App, d: Diagram, b: TreeBox, marked: bool, size: ui.Size, mut v: ui.View<Msg>) {
+    let s = b.said
+    let is_task = b.kind is .Task { .. }
+    let needs = b.needs_person()
+    let id = v.scope_id().child("open")
+    let edge = if needs { AMBER } else if marked { ACCENT } else if s.quiet { LINE } else { FAINT }
+    let bg = if is_task { ui.Color.clear() } else { color(if marked { ACTIVE_BG } else if needs { WAIT_BG } else if s.quiet { MAIN_BG } else { SIDE_BG }) }
+    let look = if size.w <= 1.0 { ui.Style { bg: .Some(ui.Color.clear()), focus_for: id } } else { ui.Style { bg: .Some(bg), hover_bg: .Some(color(if marked { ACTIVE_BG } else { FOCUS_BG })), border_w: if is_task { 0.0 } else { 1.0 }, border: .Some(color(edge)), radius: 4.0, focus_for: id } }
+    let (m, does): (Msg, str) = match b.kind {
+        .Task { plan, .. } => (Msg.Tree(.Plan { id: a.plans[plan].id.clone() }), "show the plan")
+        .Done { .. } => (Msg.Tree(.Done { id: d.boxes[b.parent ?? 0].id.clone() }), if b.folded { "show them" } else { "hide them" })
+        // There is nothing to open of a guest, but there can be more to read.
+        .Guest { .. } => (Msg.Tree(.About { id: b.id.clone() }), "from another tool")
+        _ => (Msg.Open { id: b.id.clone() }, "open")
+    }
+    v.button_box("open", "", .Fixed { pt: size.w }, .Fixed { pt: size.h }, v.style(look), move m)
+    v.describe_label("${b.title}${if s.word.is_empty() { "" } else { ", ${s.word}" }}${if s.line.is_empty() { "" } else { ", ${s.line}" }}, $does")
+}
+
+/// Whether the person is needed by the agent of a box, or by one that is hidden below it.
+fn TreeBox.needs_person(b: TreeBox) -> bool { b.is_waiting() || (b.folded && b.progress.needs > 0) }
+
+priv fn TreeBox.is_waiting(b: TreeBox) -> bool { b.said.status == .Blocked && !b.said.quiet }
+
+/// What the second line of a box says, the longest first, and its colour.
+fn TreeBox.states(b: TreeBox) -> (Vec<str>, u32) {
+    let s = b.said
+    if b.kind is .Done { .. } { return ([if b.folded { "Show them" } else { "Hide them" }, if b.folded { "Show" } else { "Hide" }], GREY) }
+    if b.is_waiting() { return ([s.word.clone(), s.short.clone()], AMBER) }
+    if b.needs_person() { return ([needing(b.progress.needs), "Needs you"], AMBER) }
+    if s.failed { return (["Failed"], RED) }
+    if b.leads && b.progress.all > 0 { return (["${b.progress.done} of ${b.progress.all} done", "${b.progress.done} of ${b.progress.all}"], GREY) }
+    ([s.word.clone(), s.short.clone()], if s.word == "Ready" { TEXT } else { GREY })
+}
+
+/// The sign for how it is going, and its colour.
+priv fn App.sign_of(a: App, m: Member, b: TreeBox) -> (str, u32) {
+    if b.kind is .Task { plan, at } { return task_sign(a.plans[plan], at) }
+    if b.said.failed { return (SIGN_BAD, RED) }
+    if (b.kind is .Done { .. }) || a.is_finished(m) { return (SIGN_CHECK, GREEN) }
+    if b.said.status == .Exited { return (SIGN_ENDED, DIM) }
+    if b.said.quiet { return (SIGN_IDLE, DIM) }
+    match b.said.status { .Working => (SIGN_WORKING, TEXT), .Blocked => (SIGN_NEEDS_YOU, AMBER), _ => (SIGN_IDLE, DIM) }
+}
+
+priv fn draw_face(a: App, m: Member, b: TreeBox, mut v: ui.View<Msg>) {
+    let s = b.said
+    let tall = b.rect.h > 3.0 * BOX_LINE
+    let pad = ((b.rect.h - (if tall { 3.0 } else { 2.0 }) * BOX_LINE) / 2.0).floor()
+    v.col("face", ui.Box { w: .Fixed { pt: b.rect.w }, h: .Fill, pad: ui.Insets { left: WORDS_LEFT, top: pad, right: WORDS_RIGHT } }) { mut v =>
+        let room = b.rect.w - WORDS_LEFT - WORDS_RIGHT - if b.leads { FOLD_PT - FOLD_OUT - WORDS_RIGHT + 1.0 } else { 0.0 }
+        let new = a.unseen.contains(b.id)
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: BOX_LINE }, gap: 4.0, align: .Center }) { mut v =>
+            v.text("title", shortened(mut v, b.title, ui.Font.sized(13.0, SANS_MEDIUM), room - if new { 14.0 } else { 0.0 }, false), written(mut v, 13.0, SANS_MEDIUM, if s.quiet { a.grey() } else { TEXT }))
+            if new { draw_news(mut v) }
+        }
+        let small = ui.Font.sized(12.0, SANS)
+        v.row("state", ui.Box { w: .Fill, h: .Fixed { pt: BOX_LINE }, gap: 3.0, align: .Center }) { mut v =>
+            let (sign, rgb) = a.sign_of(m, b)
+            draw_letter(mut v, "mark", sign, BOX_SIGN, rgb)
+            let (says, ink) = b.states()
+            v.text("word", first_that_fits(mut v, says, small, room - BOX_SIGN - 3.0), words(mut v, 12.0, if ink == GREY { a.grey() } else { ink }))
+        }
+        if !tall { return }
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: BOX_LINE }, align: .Center }) { mut v =>
+            if !s.line.is_empty() { v.text("text", shortened(mut v, s.line, small, room, false), words(mut v, 12.0, if s.failed { RED } else if s.quiet { a.dim() } else { a.grey() })) }
+        }
+    }
+}
+
+/// The first of `says` that is no wider than `room`, or the start of the last one.
+fn first_that_fits(mut v: ui.View<Msg>, says: Vec<str>, font: ui.Font, room: f32) -> str {
+    for s in says { if v.measure_text(s, font) <= room { return s.clone() } }
+    shortened(mut v, says[says.len() - 1], font, room, false)
+}
+
+/// The sign that hides what is below a box or shows it again, where the line to that begins.
+priv fn draw_fold(a: App, b: TreeBox, mut v: ui.View<Msg>) {
+    v.col("knob", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: b.rect.w - FOLD_OUT, top: (b.rect.h / 2.0).floor() - FOLD_OUT } }) { mut v =>
+        v.stack("round", ui.Box { w: .Fixed { pt: FOLD_PT }, h: .Fixed { pt: FOLD_PT } }) { mut v =>
+            let id = v.scope_id().child("fold")
+            let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), hover_bg: .Some(color(LINE)), border_w: 1.0, border: .Some(color(if b.folded && b.progress.needs > 0 { AMBER } else { FAINT })), radius: FOLD_PT / 2.0, focus_for: id })
+            v.button_box("fold", "", .Fill, .Fill, look, Msg.Tree(.Fold { id: b.id.clone() }))
+            v.describe_label("${if b.folded { "Show" } else { "Hide" }} what is below ${b.title}: ${std.text.join([p.0.clone() for p in b.progress.parts()], ", ")}")
+            v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                draw_letter(mut v, "sign", if b.folded { SIGN_CLOSED } else { SIGN_OPEN }, 10.0, a.grey())
             }
         }
     }
-    for part in 0..d.links.len() / LINES_PER_CANVAS + 1 {
-        v.canvas_static("talk $part", size) { mut c =>
-            for i in part * LINES_PER_CANVAS..std.num.min((part + 1) * LINES_PER_CANVAS, d.links.len()) {
-                let l = d.links[i]
-                let ink = color(line_rgb(l, is_open(t, l)))
-                c.cubic_bezier(l.curve.p0, l.curve.c0, l.curve.c1, l.curve.p1, ui.canvas.StrokeStyle { width: 1.5 + l.glow * 1.5, ink })
-                if l.to_a { arrow(mut c, l.curve.p0, l.curve.c0, ink) }
-                if l.to_b { arrow(mut c, l.curve.p1, l.curve.c1, ink) }
+}
+
+/// More about one agent or task: all of what it does or asks, and what can be opened here.
+priv fn draw_told(a: App, d: Diagram, w: f32, mut v: ui.View<Msg>) {
+    v.col("details", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: TREE_PAD, top: 8.0, right: TREE_PAD, bottom: 8.0 } }) { mut v =>
+        let .Some(i) = a.told_about(d) else {
+            v.text("none", if d.boxes.is_empty() { "" } else { "Point at an agent to read more about it." }, words(mut v, 12.0, a.dim()))
+            return
+        }
+        let b = d.boxes[i]
+        let m = d.all[d.board.boxes[i].who]
+        let s = a.said_by(m, MOST_TOLD)
+        let room = w - 2.0 * TREE_PAD
+        v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 8.0, align: .Center }) { mut v =>
+            match b.kind {
+                .Thread { at } => draw_agent(a, mut v, a.threads[at].agent, a.dim())
+                .Guest { at } => draw_agent(a, mut v, a.guests[at].guest.agent, a.dim())
+                .Sub { .. } => { draw_letter(mut v, "agent", SIGN_SUBAGENT, LOGO_PT, a.dim()); v.decorative() }
+                _ => {}
             }
+            v.text("name", shortened(mut v, b.title, ui.Font.sized(13.0, SANS_BOLD), room - LOGO_PT - 8.0, false), written(mut v, 13.0, SANS_BOLD, TEXT))
         }
+        let small = ui.Font.sized(12.0, SANS)
+        let state = s.word.clone()
+        if b.leads && b.progress.all > 0 { for p in b.progress.parts() { state.push(", ${p.0}") } }
+        if !s.detail.is_empty() { state.push(", ${s.detail}") }
+        if !state.is_empty() { v.text("state", shortened(mut v, state, small, room, false), words(mut v, 12.0, if b.needs_person() { AMBER } else { a.grey() })) }
+        v.scroll("said", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let line = if b.kind is .Done { .. } { std.text.join(a.finished_beside(d, i), ", ") } else { s.line.clone() }
+            if !line.is_empty() { v.text_box("line", line, .Fill, .Hug, words(mut v, 12.0, if s.failed { RED } else { TEXT })) }
+            if !s.more.is_empty() { v.text_box("more", s.more, .Fill, .Hug, words(mut v, 12.0, a.grey())) }
+        }
+        draw_acts(a, d, b, room, mut v)
     }
-    for b in d.boxes { draw_box(a, b, mut v) }
-    for l in d.links { draw_badge(a, l, is_open(t, l), mut v) }
 }
 
-priv fn is_open(t: TreeView, l: TalkLine) -> bool { t.pair is .Some(p) && p.0 == l.a && p.1 == l.b }
-
-priv fn line_rgb(l: TalkLine, open: bool) -> u32 { if open { TEXT } else { mixed(DIM, ACCENT, l.glow) } }
-
-/// The head of an arrow that ends at `tip` and comes from the side where `from` is.
-priv fn arrow(mut c: ui.canvas.Ctx, tip: ui.canvas.Pt, from: ui.canvas.Pt, ink: ui.Color) {
-    let x = tip.x + if from.x > tip.x { ARROW } else { 0.0 - ARROW }
-    c.tri_solid(tip, ui.canvas.Pt { x, y: tip.y - ARROW * 0.6 }, ui.canvas.Pt { x, y: tip.y + ARROW * 0.6 }, ink, 0)
+/// The names of those that the box `i` for finished helpers stands for.
+fn App.finished_beside(a: App, d: Diagram, i: u64) -> Vec<str> {
+    let me = d.all[d.board.boxes[i].who]
+    [a.name_of(d.all[n].id) for n in 0..d.all.len() if d.all[n].parent == me.parent && a.is_finished(d.all[n]) && !d.all.any({ o => o.parent == .Some(n) })]
 }
 
-/// The colour that is `share` of the way from `a` to `b`.
-fn mixed(a: u32, b: u32, share: f32) -> u32 {
-    let out: u32 = 0
-    for shift in [16u32, 8, 0] {
-        let from = ((a >> shift) & 255).to_f32()
-        let to = ((b >> shift) & 255).to_f32()
-        out = out | ((from + (to - from) * share + 0.5).to_u32() << shift)
+/// What can be opened about box `b`, as many buttons as fit.
+priv fn draw_acts(a: App, d: Diagram, b: TreeBox, room: f32, mut v: ui.View<Msg>) {
+    let acts: Vec<(str, str, TreeMsg)> = []
+    if b.said.asks { acts.push(("answer", "Answer", .Asks)) }
+    if b.plan { acts.push(("plan", "Plan", .Plan { id: b.id.clone() })) }
+    for p in a.partners(b.id) {
+        let .Some(o) = d.boxes.find_index({ x => x.id == p.0 }) else { continue }
+        acts.push(("with ${p.0}", "${counted(p.1, "message")} with ${d.boxes[o].title}", .Between { a: b.id.clone(), b: p.0.clone() }))
     }
-    out
-}
-
-priv fn draw_box(a: App, b: TreeBox, mut v: ui.View<Msg>) {
-    v.col("at ${b.id}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: b.rect.x, top: b.rect.y } }) { mut v =>
-        v.stack("box", ui.Box { w: .Fixed { pt: b.rect.w }, h: .Fixed { pt: b.rect.h } }) { mut v =>
-            let over = b.status == .Exited
-            let id = v.scope_id().child("open")
-            let edge = color(if b.status == .Blocked { AMBER } else if over { LINE } else { FAINT })
-            let back = v.style(ui.Style { bg: .Some(color(if over { MAIN_BG } else { SIDE_BG })), hover_bg: .Some(color(FOCUS_BG)), border_w: 1.0, border: .Some(edge), radius: 4.0, focus_for: id })
-            v.button_box("open", "", .Fill, .Fill, back, Msg.Open { id: b.id.clone() })
-            v.describe_label("${b.title}, ${b.word}")
-            v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                draw_mark(mut v, b.status)
-                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    // What the padding and the signs leave.
-                    let room = b.rect.w - 24.0 - 26.0 - 26.0 - if a.unseen.contains(b.id) { 20.0 } else { 0.0 }
-                    v.text("title", shortened(mut v, b.title, ui.Font.sized(13.0, SANS_MEDIUM), room, false), written(mut v, 13.0, SANS_MEDIUM, if over { a.grey() } else { TEXT }))
-                    v.row("detail", ui.Box { h: .Hug }) { mut v =>
-                        let rgb = if over { a.dim() } else { a.grey() }
-                        let small = ui.Font.sized(12.0, SANS)
-                        v.text("word", b.word, words(mut v, 12.0, if b.status == .Blocked { AMBER } else { rgb }))
-                        v.text("where", shortened(mut v, ", ${b.detail}", small, room - v.measure_text(b.word, small), false), words(mut v, 12.0, rgb))
-                    }
-                }
-                if a.unseen.contains(b.id) { draw_news(mut v) }
-                if a.thread(b.id) is .Some(t) { draw_agent(a, mut v, a.threads[t].agent, a.dim()) } else { draw_letter(mut v, "agent", SIGN_SUBAGENT, LOGO_PT, a.dim()); v.decorative() }
-            }
+    if acts.is_empty() { return }
+    v.row("acts", ui.Box { w: .Fill, h: .Fixed { pt: ACT_H }, gap: 6.0, align: .Center }) { mut v =>
+        let font = ui.Font.sized(12.0, SANS)
+        let left = room
+        for (key, label, m) in acts {
+            // The last one can be cut, but not to less than it takes to see what it is.
+            let w = v.measure_text(label, font).ceil() + 18.0
+            if w > left && left < 110.0 { break }
+            let shown = if w > left { shortened(mut v, label, font, left - 20.0, false) } else { label.clone() }
+            act_button(mut v, key, shown, label, std.num.min<f32>(w, left), Msg.Tree(m.clone()))
+            left -= w + 6.0
         }
     }
 }
 
-/// How many messages there were, in the middle of the line.
-priv fn draw_badge(a: App, l: TalkLine, open: bool, mut v: ui.View<Msg>) {
-    let mid = l.curve.at(0.5)
-    v.col("line ${l.a} ${l.b}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: mid.x - BADGE_W / 2.0, top: mid.y - BADGE_H / 2.0 } }) { mut v =>
-        v.stack("badge", ui.Box { w: .Fixed { pt: BADGE_W }, h: .Fixed { pt: BADGE_H } }) { mut v =>
-            let ink = line_rgb(l, open)
-            let back = v.style(ui.Style { bg: .Some(color(MAIN_BG)), hover_bg: .Some(color(FOCUS_BG)), border_w: 1.0, border: .Some(color(ink)), radius: BADGE_H / 2.0 })
-            v.button_box("open", "", .Fill, .Fill, back, Msg.Tree(if open { TreeMsg.HideMessages } else { TreeMsg.Between { a: l.a.clone(), b: l.b.clone() } }))
-            v.describe_label("${counted(l.count, "message")} between ${a.name_of(l.a)} and ${a.name_of(l.b)}")
-            v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("count", "${l.count}", words(mut v, 11.0, if l.glow > 0.0 || open { TEXT } else { a.grey() })) }
-        }
-    }
+priv const ACT_H: f32 = 24.0
+
+priv fn act_button(mut v: ui.View<Msg>, key: str, label: str, say: str, w: f32, move m: Msg) {
+    let id = v.scope_id().child(key)
+    let look = v.style(ui.Style { font: ui.Font.aligned(12.0, SANS, .Center), bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LINE)), color: .Some(color(TEXT)), border_w: 1.0, border: .Some(color(FAINT)), radius: 3.0, pad: ui.Insets.xy(8.0, 3.0), focus_for: id })
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: ACT_H }, look, move m)
+    v.describe_label(say)
 }
 
 priv fn draw_messages(a: App, one: str, two: str, mut v: ui.View<Msg>) {
     let side = v.style(ui.Style { bg: .Some(color(SIDE_BG)), clip_children: true })
-    v.col("messages", ui.Box { style: side, w: .Fixed { pt: PANEL_W }, h: .Fill }) { mut v =>
+    v.col("messages", ui.Box { style: side, w: .Fill, h: .Fill }) { mut v =>
         v.row("title", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) }), w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.text_box("who", "${a.name_of(one)} and ${a.name_of(two)}", .Fill, .Hug, words(mut v, 13.0, TEXT))
-            button(mut v, "hide", "Hide", .Quiet, true, Msg.Tree(.HideMessages))
+            button(mut v, "hide", "Hide", .Quiet, true, Msg.Tree(.Hide))
         }
         v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let all = a.between()

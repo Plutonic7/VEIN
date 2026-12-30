@@ -1,0 +1,193 @@
+namespace hub
+
+/// What a window that opens now is told about agent `id`, as `task|result|since_ms`, or empty.
+priv fn known_of(h: Hub, id: str, now_ns: u64) -> str {
+    for a in h.about_now(now_ns) { if a.id == id { return "${a.task}|${a.result}|${a.since_ms}" } }
+    ""
+}
+
+/// Refreshes the statuses at `ms`, and returns the `agents.about` lines that this gave.
+priv fn told_at(mut h: Hub, ms: u64) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, HubSys } {
+    let _ = h.step(ms * MS)
+    [n.line.clone() for n in h.notices() if n.line.contains("agents.about")]
+}
+
+/// Puts thread `at` at rest or to work. Its screen says nothing about that here.
+priv fn set_status(mut h: Hub, at: u64, status: proto.Status) { h.threads[at].info.status = status }
+
+priv fn told_by_hook(mut h: Hub, what: str, text: str, ms: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"$what\",\"running\":[],\"text\":${std.json.encode(text)}}", ms * MS)
+}
+
+test "the start of a text is its first lines that say something" {
+    assert gist("\r\n---\n  # Fix\tthe  login \n\n```\nand the tests", 200) == "# Fix the login and the tests"
+    assert gist("", 10) == "" && gist(" \n\t ", 10) == ""
+    // Nothing in it is a word, but it is all there is.
+    assert gist("?!", 10) == "?!"
+}
+
+test "a long text ends with an ellipsis, between two characters" {
+    assert gist("é".repeat(200), 200) == "é".repeat(200)
+    assert gist("é".repeat(201), 200) == "${"é".repeat(199)}…"
+    let long = gist("word ".repeat(100000), 300)
+    assert std.text.char_count(long) <= 300 && long.ends_with("…") && !long.ends_with(" …")
+}
+
+test "a text cannot hide or turn around what is beside it" {
+    assert gist("a\u{202e}b\u{1b}[31mc\u{a0}d", 200) == "a\\u{202e}b␛[31mc d"
+}
+
+test "a task comes with the prompt and a result with the end of the turn" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let _ = seen(mut h, 0)
+        let base = std.perf.now_ns() / MS + 100000
+        for status in [proto.Status.Blocked, .Working] { set_status(mut h, 0, status); h.step_abouts(base * MS) }
+        let _ = h.notices()
+        assert told_by_hook(mut h, "Asked", "Fix the login\n\nIt fails.", base).contains("null")
+        h.step_abouts((base + 1000) * MS)
+        assert known_of(h, "t1", (base + 1000) * MS) == "Fix the login It fails.||1000"
+        let told = h.notices()
+        assert told.len() == 1 && told[0].line.contains("agents.about") && told[0].line.contains("\"since_ms\":1000")
+        // The screen still says that it works, so what it said has to wait.
+        let _ = told_by_hook(mut h, "Answered", "Done. All tests pass.", base + 2000)
+        h.step_abouts((base + 2000) * MS)
+        assert h.notices().is_empty()
+        set_status(mut h, 0, .Idle)
+        h.step_abouts((base + 3000) * MS)
+        assert known_of(h, "t1", (base + 4000) * MS) == "Fix the login It fails.|Done. All tests pass.|1000"
+        assert h.notices().len() == 1
+        // Time alone is nothing new.
+        h.step_abouts((base + 60000) * MS)
+        assert h.notices().is_empty()
+        // It goes on by itself, then with a new prompt that it has not answered.
+        set_status(mut h, 0, .Working)
+        h.step_abouts((base + 61000) * MS)
+        assert known_of(h, "t1", (base + 61000) * MS) == "Fix the login It fails.||0"
+        let _ = told_by_hook(mut h, "Asked", "Now the logout", base + 62000)
+        set_status(mut h, 0, .Idle)
+        h.step_abouts((base + 63000) * MS)
+        assert known_of(h, "t1", (base + 63000) * MS) == "Now the logout||0"
+        // Something in the background has ended, which begins a turn without a task.
+        let _ = told_by_hook(mut h, "Answered", "Waiting for the tests.", base + 64000)
+        h.step_abouts((base + 64000) * MS)
+        assert known_of(h, "t1", (base + 64000) * MS) == "Now the logout|Waiting for the tests.|1000"
+        let _ = told_by_hook(mut h, "Asked", "", base + 65000)
+        h.step_abouts((base + 65000) * MS)
+        assert known_of(h, "t1", (base + 65000) * MS) == "Now the logout||2000"
+    }
+}
+
+test "what a person types while a turn ends does not cost the result" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let base = std.perf.now_ns() / MS + 100000
+        let _ = told_by_hook(mut h, "Asked", "Fix the login", base)
+        assert ask(mut h, "thread.input", "{\"id\":\"t1\",\"data\":\"cmVt\"}", (base + 4900) * MS).contains("null")
+        let _ = told_by_hook(mut h, "Answered", "Done.", base + 5000)
+        set_status(mut h, 0, .Idle)
+        h.step_abouts((base + 5000) * MS)
+        assert known_of(h, "t1", (base + 5000) * MS) == "Fix the login|Done.|0"
+        // For vein ask, the keys may have been a message.
+        assert h.threads[0].reply is .None
+        // The end of a turn that is told after the next one has begun is not the end of that one.
+        for next in [("Asked", "Now the logout"), ("Asked", "")] {
+            let _ = told_by_hook(mut h, next.0, next.1, base + 10000)
+            let _ = told_by_hook(mut h, "Answered", "Late.", base + 10100)
+            h.step_abouts((base + 10100) * MS)
+            assert known_of(h, "t1", (base + 10100) * MS).starts_with("Now the logout||")
+        }
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"rem and this\"}", (base + 20000) * MS)
+        let _ = told_by_hook(mut h, "Answered", "Late.", base + 20100)
+        set_status(mut h, 0, .Idle)
+        h.step_abouts((base + 20100) * MS)
+        assert known_of(h, "t1", (base + 20100) * MS).starts_with("rem and this||")
+    }
+}
+
+test "what vein send says is a task for every agent, once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let _ = seen(mut h, 0)
+        let now = std.perf.now_ns()
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"rem look around\"}", now).contains("null")
+        h.step_abouts(now)
+        assert known_of(h, "t1", now) .starts_with("rem look around||")
+        let _ = h.notices()
+        // Claude Code tells the same again.
+        let _ = told_by_hook(mut h, "Asked", "rem look around", now / MS)
+        h.step_abouts(now + 1000 * MS)
+        assert h.notices().is_empty()
+        assert ask(mut h, "thread.kill", "{\"id\":\"t1\"}", now).contains("null") && step_until(mut h, "thread.list", "t1", "Exited")
+        assert known_of(h, "t1", now).starts_with("rem look around|")
+        let _ = ask(mut h, "thread.remove", "{\"id\":\"t1\"}", now)
+        assert h.about_now(now).is_empty()
+    }
+}
+
+test "a subagent has a task and a result" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\",\"task\":\"Look  around\"")
+        h.step_abouts(1000 * MS)
+        assert known_of(h, "t1/a1", 3000 * MS) == "Look around||2000"
+        let _ = tell(mut h, "Stopped", "\"agent\":\"a1\",\"text\":\"Found\\nit\"")
+        h.step_abouts(4000 * MS)
+        assert known_of(h, "t1/a1", 4000 * MS) == "Look around|Found it|0"
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\"")
+        h.step_abouts(5000 * MS)
+        assert known_of(h, "t1/a1", 5000 * MS) == "Look around||0"
+    }
+}
+
+test "a chat has its task and result from the conversation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-about")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let program = stand_in(tmp.path())?
+        let h = Hub.new("s", "0.3.0")
+        defer Hub.close(move h)
+        let _ = ask(mut h, "thread.run", chat_params(program), std.perf.now_ns())
+        let _ = seen(mut h, 0)
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"please ask\"}", std.perf.now_ns())
+        assert step_until(mut h, "thread.read", "t1", "Question q1")
+        // The hooks of Claude Code run in a chat too, where the prompt can hold all that was said before.
+        let _ = told_by_hook(mut h, "Asked", "[before] please ask", 0)
+        h.step_abouts(std.perf.now_ns())
+        assert known_of(h, "t1", 0) == "please ask||0"
+        // One that waits has not been begun.
+        let _ = ask(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}", std.perf.now_ns())
+        assert step_until(mut h, "thread.read", "t1", "All done.")
+        h.step_abouts(std.perf.now_ns())
+        assert known_of(h, "t1", 0).starts_with("please ask|All done.|")
+        let _ = h.notices()
+        h.step_abouts(std.perf.now_ns())
+        assert h.notices().is_empty()
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"please ask again\"}", std.perf.now_ns())
+        h.step_abouts(std.perf.now_ns())
+        assert known_of(h, "t1", 0).starts_with("please ask again||")
+    }
+}
+
+test "every step tells what has changed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = seen(mut h, 0)
+        assert told_at(mut h, 1000).len() == 1
+        assert told_at(mut h, 1100).is_empty()
+    }
+}
