@@ -8,13 +8,18 @@ pub bundle Needs = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 
 /// Why nothing of Claude Code is changed from inside one of its sessions.
 pub const SESSION: str = "Claude Code only takes servers outside its own sessions; run vein sync in a terminal of its own"
-priv const CHANGED: str = "it changed meanwhile"
+const CHANGED: str = "it changed meanwhile"
 priv const KEPT_RUNS: u64 = 20
 priv const RUN_VERSION: u64 = 1
 priv const NEVER: u64 = 1_000_000_000
 
 /// A change, and what went wrong with it, or nothing.
-pub struct Done { pub op: Op, pub problem: str }
+pub struct Done {
+    pub op: Op,
+    pub problem: str,
+    /// Files of a plugin that the agent does not use.
+    pub unused: Vec<str> = [],
+}
 
 @derive(Copy, Eq, Show, std.Json) enum State { Started, Done, Undoing, Undone }
 
@@ -29,6 +34,7 @@ struct Job {
     /// Links that are removed, all to `target`.
     links: Vec<str> = [],
     target: str = "",
+    unused: Vec<str> = [],
     problem: str = "",
     /// It was never tried, because of `problem`.
     skipped: bool = false,
@@ -140,6 +146,12 @@ priv fn prepare(h: Homes, seen: Seen, at: str, mut job: Job) needs { Needs } fai
     }
     if kind == .Mcp && side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
     job.before = state_of(h, job)?
+    if kind == .Plugin {
+        let there = match seen.at(kind, name, side) { .Some(f) => f.state.clone(), .None => "" }
+        if job.before != there { fail Problem { message: CHANGED } }
+        job.after = prepare_plugin(h, at, job.op, if job.op is .Write { from, .. } { seen.at(kind, name, from) } else { .None })?
+        return
+    }
     let planned = match seen.at(kind, name, side) { .Some(f) => if f.link.is_empty() { f.sum.clone() } else { "$LINK${f.link}" }, .None => "" }
     // A link that leads nowhere is not seen as a skill, and may be replaced.
     if job.before != planned && !(planned.is_empty() && job.before.starts_with(LINK)) { fail Problem { message: CHANGED } }
@@ -181,6 +193,7 @@ priv fn state_of(h: Homes, job: Job) -> str needs { std.sys.Fs } fails { Problem
         .Remove { kind, name, side } => (kind, name.clone(), side)
     }
     if kind == .Skill { return skill_state(skill_dir(h, side, name)) }
+    if kind == .Plugin { return plugin_state(h, side, name)? }
     match named_server(servers(h, side)?, name) { .Some(s) => s.sum(), .None => "" }
 }
 
@@ -195,15 +208,22 @@ priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> n
             let now = state_of(h, job)?
             if now != job.after {
                 // One that was stopped in the middle can have left nothing at all.
-                if now != job.before && !(now.is_empty() && job.begun && !job.finished) {
+                if now != job.before && !(job.begun && !job.finished && (now.is_empty() || job.is_loose())) {
                     run.jobs[i].problem = CHANGED
                     run.jobs[i].skipped = true
                     continue
                 }
                 run.jobs[i].begun = true
                 write_run(dir, run)?
-                change(h, "$dir\\$i", job, now)?
-                if state_of(h, job)? != job.after { fail Problem { message: "it is not there as it should be" } }
+                run.jobs[i].unused = change(h, "$dir\\$i", job, now)?
+                let made = state_of(h, job)?
+                if job.is_copy() && !made.is_empty() {
+                    // Only now it is known what Antigravity made of the files.
+                    run.jobs[i].after = made.clone()
+                    run.jobs[i].finished = true
+                    made = if made.starts_with("${job.after} ") { job.after.clone() } else { "" }
+                }
+                if made != job.after { fail Problem { message: "it is not there as it should be" } }
             }
             run.jobs[i].begun = true
             run.jobs[i].finished = true
@@ -214,19 +234,26 @@ priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> n
     remember_all(h, run)?
     run.state = .Done
     write_run(dir, run)?
-    [Done { op: j.op.clone(), problem: j.problem.clone() } for j in run.jobs]
+    [Done { op: j.op.clone(), problem: j.problem.clone(), unused: j.unused.clone() } for j in run.jobs]
 }
+
+/// Whether it puts a plugin into Antigravity.
+priv fn Job.is_copy(j: Job) -> bool { j.op is .Write { kind: .Plugin, to: .Agy, .. } }
+
+/// Whether something can be there when it was stopped in the middle, or when a part of it failed.
+priv fn Job.is_loose(j: Job) -> bool { j.is_copy() || j.op is .Remove { kind: .Plugin, .. } }
 
 /// Puts what was asked for into the record, as it is there now.
 priv fn remember_all(h: Homes, run: Run) needs { std.sys.Fs } fails { Problem } {
     let seen = look(h)
     let known: Vec<Entry> = []
-    for kind in [Kind.Skill, Kind.Mcp] {
+    for kind in KINDS {
         for e in still_known([e.clone() for e in load(h)? if e.kind == kind], seen.found, readable(h, seen, kind)) { known.push(e.clone()) }
     }
     for i in 0..run.asked.len() {
         // What went wrong is still to do, so it must look the same the next time.
-        if run.jobs.any({ j => j.step == i && !j.problem.is_empty() }) { continue }
+        // But a plugin that did get into Antigravity is Vein's own from now on, and what is missing still is.
+        if run.jobs.any({ j => j.step == i && !j.problem.is_empty() }) && !run.jobs.any({ j => j.step == i && j.is_copy() && j.problem.is_empty() }) { continue }
         let a = run.asked[i].clone()
         let now: Vec<Found> = [f.clone() for f in seen.found if f.kind == a.step.kind && f.name == a.step.name]
         let before = known.find({ e => a.is_for(e) })
@@ -248,8 +275,9 @@ priv fn right_skill(h: Homes, job: Job) needs { std.sys.Fs } fails { Problem } {
     try { put_right(dir)? } catch { std.sys.IoError { .. } => fail Problem { message: "$dir is in use by another program" } }
 }
 
-/// Makes one change. `at` has the old and the new form, and `now` tells what is there.
-priv fn change(h: Homes, at: str, job: Job, now: str) needs { Needs } fails { Problem } {
+/// Makes one change. `at` has the old and the new form, and `now` tells what is there. Returns the files of a
+/// plugin that the agent does not use.
+priv fn change(h: Homes, at: str, job: Job, now: str) -> Vec<str> needs { Needs } fails { Problem } {
     match job.op {
         .Write { kind: .Skill, name, to, .. } => copy_skill("$at\\new\\skill", skill_dir(h, to, name))?
         .Write { kind: .Mcp, name, to, .. } => {
@@ -260,6 +288,8 @@ priv fn change(h: Homes, at: str, job: Job, now: str) needs { Needs } fails { Pr
         }
         .Remove { kind: .Skill, name, side } => remove_skill(skill_dir(h, side, name))?
         .Remove { kind: .Mcp, name, side } => drop_server(h, side, name)?
+        .Write { kind: .Plugin, name, to, .. } => return put_plugin(h, at, to, name, job.begun)?
+        .Remove { kind: .Plugin, name, side } => drop_plugin(h, .None, side, name)?
         .NameFolder => name_shared_folder(h)?
         .Unlink { name } => {
             // Without the shared one, Antigravity would lose the skill.
@@ -268,6 +298,7 @@ priv fn change(h: Homes, at: str, job: Job, now: str) needs { Needs } fails { Pr
             for l in job.links { if link_target(l) == job.target { remove_skill(l)? } }
         }
     }
+    []
 }
 
 /// Whether a sync, or taking one back, was stopped halfway.
@@ -345,7 +376,7 @@ priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } f
             right_skill(h, run.jobs[i])?
             let job = run.jobs[i].clone()
             let now = state_of(h, job)?
-            let halves = now.is_empty() && ((job.begun && !job.finished) || job.returning)
+            let halves = (job.begun && !job.finished && (now.is_empty() || job.is_loose())) || (now.is_empty() && job.returning)
             if now == job.before { "" } else if now != job.after && !halves { "it changed since the sync" } else {
                 run.jobs[i].returning = true
                 write_run(at, run)?
@@ -389,6 +420,10 @@ priv fn take_back(h: Homes, at: str, job: Job, now: str) needs { Needs } fails {
         if !job.before.is_empty() && !job.before.starts_with(LINK) { copy_skill("$at\\old\\skill", dir)?; return }
         remove_skill(dir)?
         if !job.target.is_empty() { make_link(dir, job.target)? }
+        return
+    }
+    if kind == .Plugin {
+        if job.before.is_empty() { drop_plugin(h, .Some(at.clone()), side, name)? } else { return_plugin(h, at, side, name)? }
         return
     }
     if job.before.is_empty() { drop_server(h, side, name)?; return }

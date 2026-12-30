@@ -49,11 +49,18 @@ try {
     Put "$user\.codex\config.toml" "# mine`r`n[mcp_servers.box]`r`ncommand = `"box`"`r`nenv = { BOX_KEY = `"$key`" }`r`n"
     Put "$user\.gemini\config\mcp_config.json" "{`"mcpServers`": {`"box`": {`"command`": `"box`", `"env`": {`"BOX_KEY`": `"$key`"}}}}"
     Put "$user\.claude\.claude.json" '{"mcpServers": {}}'
+    # A plugin that only Claude Code has, with stand-ins for the other two.
+    Put "$root\bin\codex.cmd" "@echo called>>`"%~dp0called.txt`"`r`n@exit /b 1`r`n"
+    Put "$root\bin\agy.cmd" "@echo called>>`"%~dp0called.txt`"`r`n@exit /b 1`r`n"
+    Put "$root\plugin\hooks\hooks.json" '{}'
+    Put "$user\.claude\plugins\known_marketplaces.json" '{"shop": {"source": {"source": "github", "repo": "a/shop"}}}'
+    Put "$user\.claude\plugins\installed_plugins.json" (@{ version = 2; plugins = @{ 'plug@shop' = @(@{ scope = 'user'; version = '1.0.0'; installPath = "$root\plugin" }) } } | ConvertTo-Json -Depth 5)
 
     $before = Get-State
     $shown = Vein 0 'sync --show'
     Check ($shown -match 'new\s+fresh \(skill\)' -and $shown -match 'BOX_KEY' -and $shown -match '1 more are the same') "sync --show does not say what differs: $shown"
     Check ($shown -match 'skills\.json') "sync --show does not say that Antigravity has to hear of the shared folder: $shown"
+    Check ($shown -match 'new\s+plug \(plugin\)\s+Claude Code -> Codex, Antigravity' -and $shown -match 'hooks that run by themselves') "sync --show does not say what the plugin is: $shown"
     $json = (Vein 0 'sync --show --json') | ConvertFrom-Json
     Check ($json.folder -eq $true) 'sync --show --json does not say that Antigravity has to hear of the shared folder'
     Check (@($json.steps | Where-Object { $_.name -eq 'box' }).Count -eq 1) 'sync --show --json does not have the server'
@@ -63,7 +70,7 @@ try {
 
     # Remembers the skill that is the same everywhere. What needs an answer is left.
     $left = Vein 0 'sync --yes'
-    Check ($left -match 'Left for later:.*fresh') "sync --yes does not say what it left: $left"
+    Check ($left -match 'Left for later:.*fresh.*plug') "sync --yes does not say what it left: $left"
     Check ((Get-State) -eq $before) 'sync --yes wrote something that needs an answer'
     Put "$user\.agents\skills\tidy\SKILL.md" 'second'
     $before = Get-State
@@ -79,7 +86,7 @@ try {
     Check ((Vein 1 'sync --yes') -match 'config\.toml: it is not valid TOML') 'a broken file was not named'
     Check ([IO.File]::ReadAllText("$user\.codex\config.toml") -match '^\[mcp_servers\.box\r\n') 'a broken file was changed'
 
-    Check (-not (Test-Path "$root\bin\called.txt")) 'Claude Code was called from inside a session'
+    Check (-not (Test-Path "$root\bin\called.txt")) 'an agent was called without a yes'
     Check (-not $said.ToString().Contains($key)) 'the value of a variable was printed'
     Write-Output 'sync: ok'
     $code = 0

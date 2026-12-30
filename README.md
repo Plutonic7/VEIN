@@ -129,12 +129,14 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 
 ## One setup for all agents
 
-`vein sync` gives Claude Code, Codex and Antigravity the same skills and MCP servers. Set something up
-in one of them, run it, and it offers the rest:
+`vein sync` gives Claude Code, Codex and Antigravity the same skills, plugins and MCP servers. Set
+something up in one of them, run it, and it offers the rest:
 
 ```
 > vein sync
   new       tidy (skill)             Claude Code -> Codex and Antigravity
+  new       superpowers (plugin)     Claude Code -> Antigravity
+            brings skills, hooks that run by themselves
   changed   blender (MCP)            Codex -> Claude Code, Antigravity
   conflict  notes (MCP)              differs in Claude Code, Codex
 ```
@@ -150,6 +152,14 @@ at your own setup, not at that of a project.
   skill that is a link to another folder can become a real copy. What the link points to stays as it is.
 - A skill that is a git clone is shared without its history, and Vein never replaces or removes the clone
   itself. Bring that up to date with git.
+- Each agent installs plugins itself, from the same marketplace. Vein never agrees to a command that a
+  marketplace wants to run. Claude Code and Codex then update a plugin on their own. Antigravity gets a
+  copy, which Vein brings up to date. It asks first if that copy was changed or is not from Vein, and
+  `--undo` leaves a changed one alone. Vein names the parts of a plugin that Antigravity does not use.
+- Plugins that come with an agent or an account are left out, and so are those of one project. A plugin
+  from a marketplace on your own computer, or from one branch of a repository, only goes to Antigravity.
+  `--undo` removes a plugin again, but not its marketplace. What you entered in the settings of a plugin,
+  such as a key, is not carried over.
 - Servers of Claude Code are changed with its own command, which does not work inside one of its
   sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
   to sign in to a remote server again.

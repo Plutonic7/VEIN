@@ -1,0 +1,176 @@
+/// Installs and removes plugins, with the agents' own commands.
+///
+/// Nothing here says yes for a person: a marketplace that wants to run a command of its own is refused.
+namespace sync
+
+/// What a change of a plugin needs: its names with their marketplaces, and where the first of these is.
+@derive(Eq, Show, std.Json) struct Wanted { ids: Vec<str>, market: str = "", source: str = "" }
+
+/// How a program ended, and what it wrote.
+priv struct Said { ok: bool, out: str, err: str }
+
+fn plugin_at(h: Homes, side: Side, name: str) -> Option<Plugin> needs { std.sys.Fs } fails { Problem } {
+    match plugins(h, side)?.find({ p => p.name == name }) { .Some(p) => .Some(p.clone()), .None => .None }
+}
+
+/// What a plugin is like now, as far as a sync changes it. Nothing is the empty text.
+fn plugin_state(h: Homes, side: Side, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    match plugin_at(h, side, name)? { .Some(p) => p.state(side)?, .None => "" }
+}
+
+/// Saves in `at` what is needed to make the change and to take it back. Returns the state after it, for
+/// Antigravity only the version, because it changes the files that it is given. `source` is what the plan
+/// had to pass on.
+fn prepare_plugin(h: Homes, at: str, op: Op, source: Option<Found>) -> str needs { std.sys.Fs } fails { Problem } {
+    let (name, side) = match op { .Write { name, to, .. } => (name.clone(), to), .Remove { name, side, .. } => (name.clone(), side), _ => return "" }
+    if plugin_at(h, side, name)? is .Some(old) {
+        if op is .Remove { .. } && (!old.on || old.markets.any({ m => !m.on })) { fail Problem { message: "it is switched off there; remove it yourself" } }
+        save("$at\\old.json", std.json.encode(Wanted { ids: ["$name@${m.name}" for m in old.markets] }))?
+        if side == .Agy {
+            if has_history(old.dir)? { fail Problem { message: HISTORY } }
+            copy_skill(old.dir, "$at\\old\\$name")?
+        }
+    } else if side == .Agy && exists_itself(agy_plugin_dir(h, name)) { fail Problem { message: other_there(name) } }
+    let .Write { from, .. } = op else { return "" }
+    let (.Some(p), .Some(planned)) = (plugin_at(h, from, name)?, source.clone()) else { fail Problem { message: CHANGED } }
+    if p.state(from)? != planned.state || p.version != planned.version || brings(p.dir) != planned.brings { fail Problem { message: CHANGED } }
+    if side == .Agy {
+        // It may be updated or removed before this is finished.
+        copy_skill(p.dir, "$at\\new\\$name")?
+        let said = manifest_of("$at\\new\\$name")?
+        let inner = word(said, ["name"])?
+        if !inner.is_empty() && inner != name { fail Problem { message: "it calls itself $inner, and Antigravity would keep it under that name" } }
+        return "v${word(said, ["version"])?}"
+    }
+    let .Some(m) = p.market() else { fail Problem { message: NO_MARKET } }
+    save("$at\\new.json", std.json.encode(Wanted { ids: ["$name@${m.name}"], market: m.name.clone(), source: m.source.clone() }))?
+    "$name@${m.name}"
+}
+
+/// What a plugin says of itself, from the file that Antigravity reads. An empty object if there is none.
+priv fn manifest_of(dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    for m in ["plugin.json", ".antigravity-plugin\\plugin.json", ".gemini-plugin\\plugin.json", ".claude-plugin\\plugin.json"] {
+        let text = text_in_file("$dir\\$m")?
+        if text.trim().is_empty() { continue }
+        let _ = in_file("$dir\\$m", try json_at(text, ["name"]))?
+        return text
+    }
+    "{}"
+}
+
+/// Installs what `prepare_plugin` saved. Returns the files that the agent does not use. If it was `begun`
+/// before, there can be a part of it.
+fn put_plugin(h: Homes, at: str, side: Side, name: str, begun: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Agy {
+        if !begun && plugin_at(h, .Agy, name)? is .None && exists_itself(agy_plugin_dir(h, name)) { fail Problem { message: other_there(name) } }
+        keep_history(h, name)?
+        told(h, .Agy, ["plugin", "install", "$at\\new\\$name"])?
+        return unused(h, name)
+    }
+    let w = wanted("$at\\new.json")?
+    if !knows(h, side, w)? {
+        told(h, side, ["plugin", "marketplace", "add", w.source.clone(), "--json"])?
+        if !knows(h, side, w)? { fail Problem { message: "the marketplace at ${w.source} is not called ${w.market}" } }
+    }
+    install(h, side, w.ids[0])?
+    []
+}
+
+/// Removes it. If `at` is given, only what was installed from there.
+fn drop_plugin(h: Homes, at: Option<str>, side: Side, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Agy { keep_history(h, name)?; told(h, .Agy, ["plugin", "uninstall", name.clone()])?; return }
+    let ids: Vec<str> = match at {
+        .Some(dir) => wanted("$dir\\new.json")?.ids
+        .None => match plugin_at(h, side, name)? { .Some(p) => ["$name@${m.name}" for m in p.markets], .None => [] }
+    }
+    for id in ids {
+        if side == .Claude { told(h, side, ["plugin", "uninstall", id.clone(), "--scope", "user", "--keep-data", "--json"])? } else { told(h, side, ["plugin", "remove", id.clone(), "--json"])? }
+    }
+}
+
+/// Installs what was there before.
+fn return_plugin(h: Homes, at: str, side: Side, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Agy { keep_history(h, name)?; told(h, .Agy, ["plugin", "install", "$at\\old\\$name"])?; return }
+    for id in wanted("$at\\old.json")?.ids { install(h, side, id)? }
+}
+
+/// Refuses if Antigravity would remove a git history together with its copy.
+priv fn keep_history(h: Homes, name: str) needs { std.sys.Fs } fails { Problem } { if has_history(agy_plugin_dir(h, name))? { fail Problem { message: HISTORY } } }
+
+priv fn install(h: Homes, side: Side, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Claude { told(h, side, ["plugin", "install", id.clone(), "--scope", "user", "--json"])? } else { told(h, side, ["plugin", "add", id.clone(), "--json"])? }
+}
+
+/// Whether the agent has the marketplace that is wanted. One of that name from elsewhere is a problem.
+priv fn knows(h: Homes, side: Side, w: Wanted) -> bool needs { std.sys.Fs } fails { Problem } {
+    let .Some(m) = markets(h, side)?.find({ m => m.name == w.market }) else { return false }
+    if m.source.is_empty() || !same_place(m.source, w.source) { fail Problem { message: "${side.title()} knows another marketplace called ${w.market}" } }
+    true
+}
+
+priv fn wanted(file: str) -> Wanted needs { std.sys.Fs } fails { Problem } {
+    try { std.json.decode<Wanted>(text_in_file(file)?)? } catch { _ => fail Problem { message: "cannot read $file" } }
+}
+
+/// The files of `name` that do something, but not in Antigravity.
+priv fn unused(h: Homes, name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    // Not knowing it does not undo that it is installed.
+    let text = try { run_tool(h, .Agy, ["plugin", "validate", agy_plugin_dir(h, name), "--json"])?.out } catch { Problem { .. } => return out }
+    let all = try { json_at(text, ["findings"])? ?? "" } catch { Problem { .. } => return out }
+    for f in items(all) {
+        let (how, file) = try { (word(f, ["severity"])?, word(f, ["file"])?.replace("\\", "/")) } catch { Problem { .. } => continue }
+        // Texts at the top are for people, or for other agents.
+        if how == "note" || file.is_empty() || !(file.contains("/") || file.ends_with(".json")) || out.contains(file) { continue }
+        out.push(file)
+    }
+    out
+}
+
+/// Has an agent do something, or fails with what it says.
+priv fn told(h: Homes, side: Side, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let said = run_tool(h, side, args)?
+    if said.ok { return }
+    if said.out.contains("shownCommand") { fail Problem { message: "its marketplace wants to run a command; look at it and install it in ${side.title()} yourself" } }
+    let why = without_logins(complaint(said.err))
+    fail Problem { message: "${side.title()} did not do it${if why.is_empty() { "" } else { ": $why" }}" }
+}
+
+/// `text` without what stands before the host in an address, which can be a password.
+fn without_logins(text: str) -> str {
+    let parts = text.split("://")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let (end, from) = (0u64, 0u64)
+        while end < parts[i].len() && !" \t'\"<>".contains(parts[i][end..end + 1]) { end += 1; if parts[i].byte(end - 1) == '@' { from = end } }
+        out.push("://${parts[i][from..parts[i].len()]}")
+    }
+    out
+}
+
+/// The line that says what went wrong. Before it there can be warnings about other things.
+priv fn complaint(text: str) -> str {
+    let last = ""
+    for l in text.replace("\r", "").split("\n") {
+        let t = l.trim().clone()
+        if t.starts_with("Error: ") { return t.replace("Error: ", "") }
+        if !t.is_empty() { last = t.replace("✘ ", "") }
+    }
+    last
+}
+
+priv fn run_tool(h: Homes, side: Side, args: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let program = match side { .Claude => h.claude_program.clone(), .Agy => h.agy_program.clone(), .Codex | .Shared => h.codex_program.clone() }
+    try {
+        let start = hub.resolve(program, args)?
+        let cmd = std.sys.command(start.program)
+        cmd.args = start.args.clone()
+        cmd.raw_win_args = start.raw.clone()
+        // A marketplace can be a large repository.
+        cmd.timeout_ns = 300_000_000_000
+        let child = std.sys.spawn_stdin(cmd)?
+        child.close_stdin()
+        let out = std.sys.PipeChild.close(move child)?
+        Said { ok: out.status is .Code { code: 0 }, out: out.stdout.clone(), err: out.stderr.clone() }
+    } catch { std.sys.IoError { .. } => fail Problem { message: "${side.title()} cannot be started, or did not end" } }
+}

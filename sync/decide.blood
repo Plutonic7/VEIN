@@ -18,7 +18,13 @@ namespace sync
     Cannot,
 }
 
-@derive(Eq, Show, std.Json) pub struct Held { pub side: Side, pub sum: str }
+@derive(Eq, Show, std.Json) pub struct Held {
+    pub side: Side,
+    /// Empty for a plugin in Antigravity that Vein did not put there.
+    pub sum: str,
+    /// The version of the plugin that Antigravity's copy was made from.
+    pub of: str = "",
+}
 
 /// What is known of an item since the last sync.
 @derive(Eq, Show, std.Json)
@@ -46,6 +52,10 @@ pub struct Step {
     pub secrets: Vec<str> = [],
     /// Settings that stay behind, because only the agent that has them knows them.
     pub left: Vec<str> = [],
+    /// What is in a plugin.
+    pub brings: Vec<str> = [],
+    /// Antigravity's copy of a plugin is not as Vein left it, or not from Vein.
+    pub edited: bool = false,
 }
 
 @derive(Copy, Eq, Show, std.Json) pub enum Choice { Share, OnlyHere, Use(Side), RemoveAll, Leave, PutBack, Skip }
@@ -63,7 +73,7 @@ pub struct Step {
 pub fn decide(all_known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Step> {
     let out: Vec<Step> = []
     let known = still_known(all_known, found, there)
-    for kind in [Kind.Skill, Kind.Mcp] {
+    for kind in KINDS {
         let names: Vec<str> = []
         for f in found { if f.kind == kind && !names.contains(f.name) { names.push(f.name.clone()) } }
         names.sort()
@@ -75,8 +85,21 @@ pub fn decide(all_known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec
             let have: Vec<Found> = []
             for s in sides { if found.find({ f => f.kind == kind && f.name == name && f.side == s }) is .Some(f) { have.push(f.clone()) } }
             if have.is_empty() { continue }
+            // A plugin is the same wherever it is from, so the one that can go to most others comes first.
+            if kind == .Plugin { have = aged(entry, have); have.sort_by({ a, b => a.cannot.len().cmp(b.cannot.len()) }) }
             let .Some(step) = step_for(entry, have, sides) else { continue }
             for f in have { if f.side == step.from[0] || step.what == .Conflict { for n in f.left { if !step.left.contains(n) { step.left.push(n.clone()) } } } }
+            if kind == .Plugin {
+                step.brings = have[0].brings.clone()
+                // Only the copy in Antigravity can be behind, and it cannot go anywhere.
+                if step.what == .Conflict {
+                    step.from = [f.side for f in have if f.side != .Agy && !step.refused(f.side, .Agy)]
+                    step.to = [.Agy]
+                    step.notes = []
+                    step.edited = is_edited(entry, have)
+                    if step.from.is_empty() { continue }
+                }
+            }
             out.push(step)
         }
     }
@@ -92,13 +115,15 @@ priv fn step_for(entry: Option<Entry>, have: Vec<Found>, sides: Vec<Side>) -> Op
         for n in f.secrets { if !step.secrets.contains(n) { step.secrets.push(n.clone()) } }
     }
     let held = match entry { .Some(e) => e.held.clone(), .None => [] }
-    let changed: Vec<Found> = [f.clone() for f in have if is_held(held, f.side) && !held.any({ h => h.side == f.side && h.sum == f.sum })]
+    let changed: Vec<Found> = [f.clone() for f in have if !is_copy(f) && is_held(held, f.side) && !held.any({ h => h.side == f.side && h.sum == f.sum })]
     let missing: Vec<Side> = [s for s in sides if !have.any({ f => f.side == s })]
     // One that turned up by itself counts as much as those that are known.
     let stranger = have.any({ f => !is_held(held, f.side) && have.any({ g => g.same != f.same }) })
     let differ = have.any({ f => f.same != first.same })
+    // What a person made of a copy is not replaced without a question.
+    let touched = differ && have.any({ f => is_copy(f) }) && is_edited(entry, have)
     // They can differ without a change when one of them was away for a while. Nobody knows which one counts.
-    if stranger || changed.any({ f => f.same != changed[0].same }) || (differ && changed.is_empty()) {
+    if stranger || touched || changed.any({ f => f.same != changed[0].same }) || (differ && changed.is_empty()) {
         step.what = .Conflict
         step.to = sides.clone()
         return .Some(step)
@@ -162,14 +187,19 @@ pub fn remember(known: Option<Entry>, step: Step, choice: Choice, now: Vec<Found
     // An answer counts for those that it was given for, and takes the place of the one before.
     e.without = [s for s in e.without if !step.to.contains(s) && !step.from.contains(s)]
     if choice == .OnlyHere || choice == .Leave { for s in step.to { e.without.push(s) } }
-    let have: Vec<Found> = [f.clone() for f in now if !e.without.contains(f.side)]
+    let have: Vec<Found> = [f.clone() for f in aged(known, now) if !e.without.contains(f.side)]
     // As long as they differ, the side that has changed must still look changed.
-    let agree = have.all({ f => f.same == have[0].same })
     let written: Vec<Side> = targets(ops(step, choice))
+    let agree = have.all({ f => f.same == have[0].same }) || (step.kind == .Plugin && written.contains(.Agy))
     let held: Vec<Held> = []
     for s in step.kind.sides() {
         if e.without.contains(s) { continue }
         let old = e.held.find({ h => h.side == s })
+        if step.kind == .Plugin && s == .Agy && have.any({ f => is_copy(f) }) {
+            // Only what Vein wrote is its own, and what a person made of that must still look changed.
+            held.push(if written.contains(s) { copy_held(step, choice, now) } else { match old { .Some(h) => h.clone(), .None => Held { side: s, sum: "" } } })
+            continue
+        }
         match have.find({ f => f.side == s }) {
             .Some(f) => if agree || written.contains(s) { held.push(Held { side: s, sum: f.sum.clone() }) } else if old is .Some(h) { held.push(h.clone()) }
             .None => if old is .Some(h) { held.push(h.clone()) }
@@ -179,6 +209,40 @@ pub fn remember(known: Option<Entry>, step: Step, choice: Choice, now: Vec<Found
     let moved = held.any({ n => e.held.any({ o => o.side == n.side && o.sum != n.sum }) })
     e.held = [h.clone() for h in held if !moved || now.any({ f => f.side == h.side })]
     .Some(e)
+}
+
+/// What is known of the plugin that `choice` has put into Antigravity.
+priv fn copy_held(step: Step, choice: Choice, now: Vec<Found>) -> Held {
+    let out = Held { side: .Agy, sum: "" }
+    for o in ops(step, choice) { if o is .Write { from, to: .Agy, .. } { if now.find({ f => f.side == from }) is .Some(f) { out.of = f.version.clone() } } }
+    if now.find({ f => is_copy(f) }) is .Some(f) { out.sum = f.sum.clone() }
+    out
+}
+
+/// Whether it is a plugin in Antigravity, which never brings it up to date by itself.
+priv fn is_copy(f: Found) -> bool { f.kind == .Plugin && f.side == .Agy }
+
+priv fn held_copy(entry: Option<Entry>) -> Held {
+    if entry is .Some(e) { if e.held.find({ h => h.side == .Agy }) is .Some(h) { return h.clone() } }
+    Held { side: .Agy, sum: "" }
+}
+
+/// Whether Antigravity's copy is not as Vein left it, or not from Vein.
+priv fn is_edited(entry: Option<Entry>, have: Vec<Found>) -> bool { let h = held_copy(entry); have.any({ f => is_copy(f) && f.sum != h.sum }) }
+
+/// `have` with Antigravity's copy of a plugin marked as old, if it is behind all that it could come from.
+priv fn aged(entry: Option<Entry>, have: Vec<Found>) -> Vec<Found> {
+    let out = have.clone()
+    let h = held_copy(entry)
+    let others: Vec<str> = [f.version.clone() for f in have if f.kind == .Plugin && !is_copy(f) && !f.cannot.any({ r => r.side == .Agy })]
+    for i in 0..out.len() {
+        if !is_copy(out[i]) { continue }
+        let (version, edited) = (out[i].version.clone(), out[i].sum != h.sum)
+        // What the copy says of its version can be wrong, so what it was made from counts more.
+        let old = !others.is_empty() && others.all({ v => (!h.of.is_empty() && is_behind(h.of, v)) || ((edited || h.of.is_empty()) && is_older(version, v)) })
+        out[i].same = if old { "old" } else { "" }
+    }
+    out
 }
 
 priv fn targets(all: Vec<Op>) -> Vec<Side> {
