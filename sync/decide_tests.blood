@@ -1,0 +1,150 @@
+namespace sync
+
+const EVERY: [Side; 4] = [.Claude, .Shared, .Codex, .Agy]
+
+/// The server `x` on `side`, meaning `text`. Each side writes it in its own way.
+fn srv(side: Side, text: str, no: Vec<Side> = []) -> Found {
+    Found { kind: .Mcp, name: "x", side, sum: "$side-$text", same: text.clone(), cannot: [Refusal { side: s, why: "no" } for s in no] }
+}
+
+/// The skill `x`, a link if `link` is not empty.
+fn skl(side: Side, text: str, link: str = "") -> Found {
+    Found { kind: .Skill, name: "x", side, sum: text.clone(), same: text.clone(), link: link.clone() }
+}
+
+/// What is known of the server `x`, with the same text on `sides`.
+fn knew(text: str, sides: Vec<Side>, without: Vec<Side> = []) -> Entry {
+    Entry { kind: .Mcp, name: "x", held: [Held { side: s, sum: "$s-$text" } for s in sides], without: without.clone() }
+}
+
+fn plan_for(known: Vec<Entry>, found: Vec<Found>) -> Vec<Step> { decide(known, found, EVERY.to_vec()) }
+
+/// The only step, as `what from>to`.
+fn brief(known: Vec<Entry>, found: Vec<Found>) -> str {
+    let all = plan_for(known, found)
+    if all.is_empty() { return "nothing" }
+    if all.len() > 1 { return "${all.len()} steps" }
+    "${all[0].what} ${all[0].from} > ${all[0].to}".replace("What.", "").replace("Side.", "")
+}
+
+test "what nobody knows yet" {
+    assert brief([], []) == "nothing"
+    assert brief([], [srv(.Claude, "a")]) == "New [Claude] > [Codex, Agy]"
+    assert brief([], [srv(.Claude, "a"), srv(.Codex, "a"), srv(.Agy, "a")]) == "Known [Claude, Codex, Agy] > []"
+    assert brief([], [srv(.Claude, "a"), srv(.Codex, "b")]) == "Conflict [Claude, Codex] > [Claude, Codex, Agy]"
+    assert brief([], [srv(.Codex, "a"), srv(.Claude, "a")]) == "New [Claude, Codex] > [Agy]"
+}
+
+test "what has changed since the last sync" {
+    let all: Vec<Side> = [.Claude, .Codex, .Agy]
+    assert brief([knew("a", all)], [srv(.Claude, "a"), srv(.Codex, "a"), srv(.Agy, "a")]) == "nothing"
+    assert brief([knew("a", all)], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "a")]) == "Changed [Codex] > [Claude, Agy]"
+    assert brief([knew("a", all)], [srv(.Claude, "b"), srv(.Codex, "b"), srv(.Agy, "a")]) == "Changed [Claude, Codex] > [Agy]"
+    assert brief([knew("a", all)], [srv(.Claude, "b"), srv(.Codex, "b"), srv(.Agy, "b")]) == "Known [Claude, Codex, Agy] > []"
+    assert brief([knew("a", all)], [srv(.Claude, "b"), srv(.Codex, "c"), srv(.Agy, "a")]) == "Conflict [Claude, Codex, Agy] > [Claude, Codex, Agy]"
+}
+
+test "one that turns up by itself does not win by itself" {
+    assert brief([knew("a", [.Claude])], [srv(.Claude, "a"), srv(.Codex, "z")]) == "Conflict [Claude, Codex] > [Claude, Codex, Agy]"
+    assert brief([knew("a", [.Claude, .Agy])], [srv(.Claude, "a"), srv(.Codex, "a"), srv(.Agy, "a")]) == "Known [Claude, Codex, Agy] > []"
+}
+
+test "what is gone" {
+    let all: Vec<Side> = [.Claude, .Codex, .Agy]
+    assert brief([knew("a", all)], [srv(.Claude, "a"), srv(.Agy, "a")]) == "Gone [Claude, Agy] > [Codex]"
+    // The side that has changed is the one to put back.
+    assert brief([knew("a", all)], [srv(.Claude, "a"), srv(.Agy, "b")]) == "Gone [Agy, Claude] > [Codex]"
+    assert brief([knew("a", all)], [srv(.Claude, "b"), srv(.Agy, "c")]) == "Conflict [Claude, Agy] > [Claude, Codex, Agy]"
+    assert brief([knew("a", all)], []) == "nothing"
+    // An agent that is not installed any more has not lost anything.
+    assert decide([knew("a", all)], [srv(.Claude, "a"), srv(.Agy, "a")], [.Claude, .Agy]).is_empty()
+    // One that is new gets what the others have.
+    assert brief([knew("a", [.Claude, .Codex])], [srv(.Claude, "a"), srv(.Codex, "a")]) == "New [Claude, Codex] > [Agy]"
+}
+
+test "where a person does not want it" {
+    let here = knew("a", [.Claude], [.Codex, .Agy])
+    assert brief([here.clone()], [srv(.Claude, "a")]) == "nothing" && brief([here.clone()], [srv(.Claude, "b")]) == "nothing"
+    assert brief([here], [srv(.Claude, "a"), srv(.Codex, "z")]) == "nothing"
+    let two = knew("a", [.Claude, .Codex], [.Agy])
+    assert brief([two], [srv(.Claude, "b"), srv(.Codex, "a")]) == "Changed [Claude] > [Codex]"
+}
+
+test "what a side cannot take" {
+    let s = plan_for([], [srv(.Claude, "a", [.Agy])])
+    assert s.len() == 1 && s[0].what == .New && s[0].to == [Side.Codex] && s[0].notes == [Note { from: .Claude, to: .Agy, why: "no" }]
+    assert brief([], [srv(.Claude, "a", [.Codex, .Agy])]) == "Cannot [Claude] > []"
+    assert brief([knew("a", [.Claude])], [srv(.Claude, "a", [.Codex, .Agy])]) == "nothing"
+    // The old one stays where the new one cannot go, and that is said.
+    let both: Vec<Side> = [.Claude, .Codex]
+    assert decide([knew("a", both)], [srv(.Claude, "b", [.Codex]), srv(.Codex, "a")], both)[0].what == .Cannot
+    // In a conflict it depends on which one is taken.
+    let c = plan_for([], [srv(.Claude, "a", [.Codex]), srv(.Codex, "b")])[0].clone()
+    assert ops(c, .Use(.Claude)) == [Op.Write { kind: .Mcp, name: "x", from: .Claude, to: .Agy }]
+    assert ops(c, .Use(.Codex)).len() == 2
+}
+
+test "skills that are links" {
+    let far = "C:\\far\\x"
+    assert brief([], [skl(.Claude, "a", far), skl(.Shared, "a", far)]) == "Linked [Claude, Shared] > [Claude, Shared]"
+    assert brief([], [skl(.Claude, "a", far)]) == "Linked [Claude] > [Claude, Shared]"
+    assert brief([], [skl(.Claude, "a"), skl(.Shared, "a", far)]) == "Linked [Claude, Shared] > [Shared]"
+    assert brief([], [skl(.Claude, "a", far), skl(.Shared, "b", far)]) == "Conflict [Claude, Shared] > [Claude, Shared]"
+    let s = plan_for([], [skl(.Claude, "a", far), skl(.Shared, "a", far)])[0].clone()
+    assert ops(s, .Share) == [
+        Op.Write { kind: .Skill, name: "x", from: .Claude, to: .Claude }, Op.Write { kind: .Skill, name: "x", from: .Claude, to: .Shared }, Op.Unlink { name: "x" },
+    ]
+}
+
+test "steps come by kind and name" {
+    let b = srv(.Claude, "a")
+    b.name = "b"
+    let s = plan_for([], [srv(.Claude, "a"), b, skl(.Claude, "a")])
+    assert ["${t.kind} ${t.name}" for t in s] == ["Kind.Skill x", "Kind.Mcp b", "Kind.Mcp x"]
+}
+
+test "what a choice does" {
+    let s = plan_for([], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "a")])[0].clone()
+    assert ops(s, .Use(.Codex)) == [Op.Write { kind: .Mcp, name: "x", from: .Codex, to: .Claude }, Op.Write { kind: .Mcp, name: "x", from: .Codex, to: .Agy }]
+    assert ops(s, .Skip).is_empty() && ops(s, .OnlyHere).is_empty() && ops(s, .Leave).is_empty()
+    // A conflict is never settled by a plain yes.
+    assert ops(s, .Share).is_empty()
+    let gone = plan_for([knew("a", [.Claude, .Codex, .Agy])], [srv(.Claude, "a"), srv(.Agy, "a")])[0].clone()
+    assert ops(gone, .RemoveAll) == [Op.Remove { kind: .Mcp, name: "x", side: .Claude }, Op.Remove { kind: .Mcp, name: "x", side: .Agy }]
+    assert ops(gone, .PutBack) == [Op.Write { kind: .Mcp, name: "x", from: .Claude, to: .Codex }]
+    assert ops(gone, .Share).is_empty() && ops(gone, .Leave).is_empty()
+}
+
+/// What comes next, when `choice` was made for the only step and it is `now` like this.
+fn next_after(known: Vec<Entry>, found: Vec<Found>, choice: Choice, now: Vec<Found>) -> str {
+    let s = plan_for(known, found)[0].clone()
+    let e = remember(if known.is_empty() { .None } else { .Some(known[0].clone()) }, s, choice, now)
+    brief(match e { .Some(x) => [x], .None => [] }, now)
+}
+
+test "after a step nothing is left to do" {
+    let all: Vec<Side> = [.Claude, .Codex, .Agy]
+    let same = [srv(.Claude, "a"), srv(.Codex, "a"), srv(.Agy, "a")].to_vec()
+    let moved = [srv(.Claude, "b"), srv(.Codex, "b"), srv(.Agy, "b")].to_vec()
+    assert next_after([], [srv(.Claude, "a")], .Share, same) == "nothing" && next_after([], same, .Share, same) == "nothing"
+    assert next_after([knew("a", all)], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "a")], .Share, moved) == "nothing"
+    assert next_after([], [srv(.Claude, "a")], .OnlyHere, [srv(.Claude, "a")]) == "nothing"
+    assert next_after([], [srv(.Claude, "a", [.Codex, .Agy])], .Share, [srv(.Claude, "a", [.Codex, .Agy])]) == "nothing"
+    let less = [srv(.Claude, "a"), srv(.Agy, "a")].to_vec()
+    assert next_after([knew("a", all)], less, .Leave, less) == "nothing" && next_after([knew("a", all)], less, .RemoveAll, []) == "nothing"
+    let cut = remember(.Some(knew("a", all)), plan_for([knew("a", all)], less)[0], .RemoveAll, [])
+    assert cut is .None
+}
+
+test "what did not work comes again" {
+    let all: Vec<Side> = [.Claude, .Codex, .Agy]
+    let before = [srv(.Claude, "b"), srv(.Codex, "a"), srv(.Agy, "a")].to_vec()
+    // Codex got it and Antigravity did not.
+    let half = [srv(.Claude, "b"), srv(.Codex, "b"), srv(.Agy, "a")].to_vec()
+    assert next_after([knew("a", all)], before, .Share, half) == "Changed [Claude] > [Agy]"
+    assert next_after([], [srv(.Claude, "a")], .Share, [srv(.Claude, "a"), srv(.Codex, "a")]) == "New [Claude, Codex] > [Agy]"
+    assert next_after([knew("a", all)], before, .Skip, before) == "Changed [Claude] > [Codex, Agy]"
+    // Putting back what one side has changed does not hide the change from the third.
+    let gone = [srv(.Claude, "b"), srv(.Agy, "a")].to_vec()
+    assert next_after([knew("a", all)], gone, .PutBack, half) == "Changed [Claude] > [Agy]"
+}

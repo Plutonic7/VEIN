@@ -1,0 +1,178 @@
+/// What a sync has to do. No files here: what was there and what is there go in, a plan comes out.
+namespace sync
+
+@derive(Copy, Eq, Show, std.Json) pub enum What {
+    /// Not known yet, and missing somewhere.
+    New,
+    /// The same everywhere. It only has to be remembered.
+    Known,
+    /// Changed on one side.
+    Changed,
+    /// Different on several sides, and none of them counts more.
+    Conflict,
+    /// Was there after the last sync and is not any more.
+    Gone,
+    /// Only a link to a folder that belongs to something else.
+    Linked,
+    /// No other side can take it.
+    Cannot,
+}
+
+@derive(Eq, Show, std.Json) pub struct Held { pub side: Side, pub sum: str }
+
+/// What is known of an item since the last sync.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub kind: Kind,
+    pub name: str,
+    pub held: Vec<Held>,
+    /// Where a person does not want it.
+    pub without: Vec<Side> = [],
+}
+
+/// Why the item as it is in `from` cannot go to `to`.
+@derive(Eq, Show, std.Json) pub struct Note { pub from: Side, pub to: Side, pub why: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub kind: Kind,
+    pub name: str,
+    pub what: What,
+    /// Where it is, the side that counts first.
+    pub from: Vec<Side>,
+    /// Where something would change.
+    pub to: Vec<Side>,
+    pub notes: Vec<Note> = [],
+    pub secrets: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show) pub enum Choice { Share, OnlyHere, Use(Side), RemoveAll, Leave, PutBack, Skip }
+
+@derive(Eq, Show, std.Json) pub enum Op {
+    Write { kind: Kind, name: str, from: Side, to: Side },
+    Remove { kind: Kind, name: str, side: Side },
+    /// Removes Antigravity's own links to a skill, which it now has from the shared folder.
+    Unlink { name: str },
+}
+
+/// The steps for everything that is `found` or `known`, on the sides that are `there`.
+pub fn decide(known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for kind in [Kind.Skill, Kind.Mcp] {
+        let names: Vec<str> = []
+        for f in found { if f.kind == kind && !names.contains(f.name) { names.push(f.name.clone()) } }
+        names.sort()
+        for name in names {
+            let entry = known.find({ e => e.kind == kind && e.name == name })
+            let without = match entry { .Some(e) => e.without.clone(), .None => [] }
+            let sides: Vec<Side> = [s for s in kind.sides() if there.contains(s) && !without.contains(s)]
+            if sides.len() < 2 { continue }
+            let have: Vec<Found> = []
+            for s in sides { if found.find({ f => f.kind == kind && f.name == name && f.side == s }) is .Some(f) { have.push(f.clone()) } }
+            if have.is_empty() { continue }
+            if step_for(entry, have, sides) is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+/// The step for one item, which is on the sides that `have` it and could be on all `sides`.
+priv fn step_for(entry: Option<Entry>, have: Vec<Found>, sides: Vec<Side>) -> Option<Step> {
+    let first = have[0]
+    let step = Step { kind: first.kind, name: first.name.clone(), what: .Known, from: [f.side for f in have], to: [], notes: [], secrets: [] }
+    for f in have {
+        for r in f.cannot { if sides.contains(r.side) { step.notes.push(Note { from: f.side, to: r.side, why: r.why.clone() }) } }
+        for n in f.secrets { if !step.secrets.contains(n) { step.secrets.push(n.clone()) } }
+    }
+    let held = match entry { .Some(e) => e.held.clone(), .None => [] }
+    let changed: Vec<Found> = [f.clone() for f in have if is_held(held, f.side) && !held.any({ h => h.side == f.side && h.sum == f.sum })]
+    let missing: Vec<Side> = [s for s in sides if !have.any({ f => f.side == s })]
+    // One that turned up by itself counts as much as those that are known.
+    let stranger = have.any({ f => !is_held(held, f.side) && have.any({ g => g.same != f.same }) })
+    if stranger || changed.any({ f => f.same != changed[0].same }) {
+        step.what = .Conflict
+        step.to = sides.clone()
+        return .Some(step)
+    }
+    let source = if changed.is_empty() { first.clone() } else { changed[0].clone() }
+    let gone: Vec<Side> = [s for s in missing if is_held(held, s)]
+    if !gone.is_empty() {
+        step.what = .Gone
+        step.from = [source.side]
+        for f in have { if f.side != source.side { step.from.push(f.side) } }
+        step.to = gone
+        return .Some(step)
+    }
+    if have.any({ f => !f.link.is_empty() }) && have.all({ f => f.same == first.same }) {
+        step.what = .Linked
+        step.to = [s for s in sides if missing.contains(s) || have.any({ f => f.side == s && !f.link.is_empty() })]
+        return .Some(step)
+    }
+    let behind: Vec<Side> = []
+    if !changed.is_empty() { for f in have { if f.same != source.same { behind.push(f.side) } } }
+    for s in missing { behind.push(s) }
+    let blocked = behind.any({ s => step.refused(source.side, s) })
+    step.to = [s for s in sides if behind.contains(s) && !step.refused(source.side, s)]
+    let differ = have.any({ f => f.same != source.same })
+    if !changed.is_empty() && differ {
+        step.what = if step.to.is_empty() { .Cannot } else { .Changed }
+        step.from = [f.side for f in changed]
+        return .Some(step)
+    }
+    if !step.to.is_empty() { step.what = .New; return .Some(step) }
+    if held.is_empty() && blocked { step.what = .Cannot; return .Some(step) }
+    if changed.is_empty() && have.all({ f => is_held(held, f.side) }) { .None } else { .Some(step) }
+}
+
+priv fn is_held(held: Vec<Held>, s: Side) -> bool { held.any({ h => h.side == s }) }
+
+/// Whether the item as it is in `from` cannot go to `to`.
+fn Step.refused(s: Step, from: Side, to: Side) -> bool { s.notes.any({ n => n.from == from && n.to == to }) }
+
+/// What `choice` does. Nothing, if it is no answer to this step.
+pub fn ops(step: Step, choice: Choice) -> Vec<Op> {
+    let source = match (step.what, choice) {
+        (.Conflict, .Use(s)) => s
+        (.New, .Share) | (.Changed, .Share) | (.Linked, .Share) | (.Gone, .PutBack) => step.from[0]
+        (.Gone, .RemoveAll) => return [Op.Remove { kind: step.kind, name: step.name.clone(), side: s } for s in step.from]
+        _ => return []
+    }
+    let out: Vec<Op> = []
+    for to in step.to {
+        // A link is made real by writing it to its own place.
+        if (to == source && step.what != .Linked) || step.refused(source, to) { continue }
+        out.push(.Write { kind: step.kind, name: step.name.clone(), from: source, to })
+    }
+    if step.what == .Linked && !out.is_empty() { out.push(.Unlink { name: step.name.clone() }) }
+    out
+}
+
+/// What is known after `step`, when it is `now` like this. Nothing means that there is nothing left to know.
+pub fn remember(known: Option<Entry>, step: Step, choice: Choice, now: Vec<Found>) -> Option<Entry> {
+    if choice == .Skip { return known.clone() }
+    if now.is_empty() { return .None }
+    let e = match known { .Some(k) => k.clone(), .None => Entry { kind: step.kind, name: step.name.clone(), held: [] } }
+    if choice == .OnlyHere { for s in step.kind.sides() { if !now.any({ f => f.side == s }) && !e.without.contains(s) { e.without.push(s) } } }
+    if choice == .Leave { for s in step.to { if !e.without.contains(s) { e.without.push(s) } } }
+    let have: Vec<Found> = [f.clone() for f in now if !e.without.contains(f.side)]
+    // As long as they differ, the side that has changed must still look changed.
+    let agree = have.all({ f => f.same == have[0].same })
+    let written: Vec<Side> = targets(ops(step, choice))
+    let held: Vec<Held> = []
+    for s in step.kind.sides() {
+        if e.without.contains(s) { continue }
+        let old = e.held.find({ h => h.side == s })
+        match have.find({ f => f.side == s }) {
+            .Some(f) => if agree || written.contains(s) { held.push(Held { side: s, sum: f.sum.clone() }) } else if old is .Some(h) { held.push(h.clone()) }
+            .None => if old is .Some(h) { held.push(h.clone()) }
+        }
+    }
+    e.held = held
+    .Some(e)
+}
+
+priv fn targets(all: Vec<Op>) -> Vec<Side> {
+    let out: Vec<Side> = []
+    for o in all { if o is .Write { to, .. } { out.push(to) } }
+    out
+}
