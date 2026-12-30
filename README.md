@@ -164,7 +164,7 @@ vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
-vein diff <id> [--json | --stat]
+vein diff <id> [--json | --stat | FILE...]
 vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
@@ -191,7 +191,8 @@ and `vein wait` says `blocked`.
 
 ```powershell
 $id = vein run --worktree fix-login claude
-vein diff $id --stat              # after it has worked for a while
+vein diff $id --stat              # names the files it has changed
+vein diff $id src/login.ts        # the patch of one file or folder; without a name, of all
 vein commit $id -m "Fix the login"
 vein pr $id                       # pushes and prints the link
 ```
