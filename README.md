@@ -33,20 +33,24 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 
 ## The window
 
-Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
-window or with `vein run`. Amber means that a thread needs you, and a red star that something has
-happened in it since you last looked. Click a thread to open it, or the button that appears at its
-right to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
+Start `vein-app.exe`. The sidebar lists every thread, whether it was started in the
+window or with `vein run`. The sign before its name says how it is going: a pulse is working, a full amber
+drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
+happened in it since you last looked. Below the name are its folder and, for a chat, a small bubble, and at
+the right the logo of its agent. Click a thread to open it, or the button that appears in place of the
+logo to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
 the "…" menu of a pane ends one.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row
 is free you can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of
 Windows for it.
 
-The header of a pane shows its buttons while the pane has the focus or the pointer is over it. Two of
-them split the pane to the right or downwards, as long as there is room. In a narrow pane at the top right,
-"Review" and "Split downwards" are in the "…" menu. The new pane offers a new agent and the threads that are not open. Drag the borders to change
-the sizes. The panes come back when you open the window again, unless the server was restarted; the
+The "…" menu of a pane has all that you can do with it, and the keys for that. The pane with the focus shows
+it, and the others when the pointer is over them, together with buttons to review the thread, to show only that pane and
+to close it. In a narrow pane at the top right, these are only in the menu. "Split to the right" and "Split downwards"
+make an empty pane, as long as there is room, which offers a new agent and the threads that are not open.
+"Show only this pane" lets one fill the window for a while. The others keep their places and sizes, and
+come back when you choose "Show all panes" or go to another one. Drag the gaps between panes to change the sizes. The panes come back when you open the window again, unless the server was restarted; the
 size of the window itself does not.
 
 | Keys | What they do |
@@ -57,6 +61,7 @@ size of the window itself does not.
 | Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
+| Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+arrow | Go to the pane on that side |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
 | Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
@@ -85,7 +90,7 @@ Limits:
 
 ## The agent tree
 
-The list button above the threads shows every agent, with the ones that it started hanging below it. Click one to
+The tree button above the threads shows every agent, with the ones that it started hanging below it. Click one to
 open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
 
 A curved line joins two agents that have sent each other something, with an arrow at each end that has
@@ -333,8 +338,12 @@ powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vei
 ## Credits
 
 The rules that recognise an agent's status were adapted from herdr; see `NOTICE`. Vein is not
-affiliated with or endorsed by herdr, T3 Code, Anthropic or OpenAI.
+affiliated with or endorsed by herdr, T3 Code or the makers of the agents.
 
 The window uses IBM Plex Sans, Mono and Serif, copyright IBM Corp., under the SIL Open Font License 1.1.
 Their files in `fonts` are unchanged and come with their licences. `Vein.ttf` and `vein.ico` there are
-Vein's own logo, made by `docs/design/logos/chosen/make.py`.
+Vein's own logo, made by `docs/design/logos/chosen/make.py`. `VeinSigns.ttf` has Vein's own signs, made from
+the drawings in `docs/design/icons-and-panes` by the script there.
+
+The logos in `fonts/agents.png` are marks of their owners and only say which agent runs. They come from
+Lobe Icons, under the MIT License; see `NOTICE`.
