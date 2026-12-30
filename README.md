@@ -429,7 +429,15 @@ vein ask $id                      # waits for the answer
 Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 4 the agent that was asked has a
 question itself, 124 the time ran out.
 
-`skills/vein/SKILL.md` teaches an agent to use these commands.
+`vein help COMMAND` says more about one command. Inside a thread, `vein ls` marks which thread you are in, which
+ones you started, and who started the others.
+
+A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
+from, that this is not the user, and how to reply. Programs that are no agents, and texts that start with `/`,
+get only the text. The line helps honest agents. It is no protection, because a program can type anything.
+
+`skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
+`~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
 
 ## How it works
 

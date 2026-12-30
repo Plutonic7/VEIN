@@ -1,7 +1,7 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.13.0"
+priv const VERSION: str = "0.13.1"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
 priv const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
@@ -42,7 +42,7 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
     }
     let .Some(home) = proto.home_dir(cwd) else { return complain("neither VEIN_HOME nor LOCALAPPDATA is set") }
     match cmd {
-        .Help => { say(HELP)?; 0 }
+        .Help { about } => match help_on(about) { .Some(text) => { say(text)?; 0 }, .None => { std.sys.Stdio.eprintln("vein: there is no command $about; see vein help"); BAD_USAGE } }
         .Version => { say("vein $VERSION\n")?; 0 }
         .Hook => { pass_on(std.sys.Env.var_non_empty("VEIN_THREAD") ?? "", home); 0 }
         .Guide => { say(GUIDE)?; 0 }
@@ -84,9 +84,9 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
 /// Commands that only make sense while a server is running.
 priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
     match cmd {
-        .List { json } => {
+        .List { json, self_id } => {
             let threads = c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})?
-            if json { say("${std.json.encode(threads)}\n")? } else { for t in threads { say("${row(t)}\n")? } }
+            if json { say("${std.json.encode(threads)}\n")? } else { for t in threads { say("${row(t, self_id)}\n")? } }
         }
         .Read { id, lines } => {
             let text = c.call<proto.ReadParams, proto.TextResult>("thread.read", proto.ReadParams { id: id.clone(), lines })?.text
@@ -118,7 +118,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help | .Version => {}
+        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }
@@ -131,7 +131,7 @@ priv fn ask_agent(mut c: proto.Client, id: str, text: str, from: str, timeout_ms
         if ready.text is .None && !ready.timed_out { return complain(OLD_SERVER) }
         if ready.timed_out { return stopped(TIMED_OUT, "$id is still busy; the message was not sent") }
         if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.")? }
-        c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone() })?
+        c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true })?
     }
     let r = wait_answer(mut c, id, until)?
     if r.timed_out { return stopped(TIMED_OUT, "$id is still working; vein ask $id waits for its answer") }
@@ -166,9 +166,11 @@ priv fn status_name(s: proto.Status) -> str {
     match s { .Working => "working", .Blocked => "blocked", .Idle => "idle", .Exited => "exited" }
 }
 
-/// One line of `vein ls`.
-priv fn row(t: proto.ThreadInfo) -> str {
-    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${t.cwd}"
+/// One line of `vein ls`, as thread `self_id` sees it, which is empty for a person.
+fn row(t: proto.ThreadInfo, self_id: str) -> str {
+    let parent = t.parent ?? ""
+    let whose = if t.id == self_id { "  (you)" } else if parent.is_empty() { "" } else if parent == self_id { "  (yours)" } else { "  (from $parent)" }
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose"
 }
 
 fn padded(s: str, width: u64) -> str {

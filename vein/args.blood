@@ -5,7 +5,8 @@ pub enum Cmd {
     Run(proto.RunParams),
     /// Makes a worktree called `name`, from `base` if that is not empty, and runs there.
     RunInTree { run: proto.RunParams, name: str, base: str },
-    List { json: bool },
+    /// `self_id` is the thread that asks, or empty.
+    List { json: bool, self_id: str },
     Read { id: str, lines: u64 },
     /// `from` is the thread that sends it, or empty.
     Send { id: str, text: str, from: str },
@@ -42,91 +43,13 @@ pub enum Cmd {
     Guide,
     ServerStatus,
     ServerStop { force: bool },
-    Help,
+    /// `about` is a command, or empty for all of them.
+    Help { about: str },
     Version,
 }
 
 /// `Ask` asks a person about everything, `Yes` only passes on changes to what is shared already.
 @derive(Copy, Eq, Show) pub enum SyncForm { Ask, Again, Show, ShowJson, Yes, Undo, Answers }
-
-pub const HELP: str = "Run coding agents in terminals that outlive the window you started them from.
-
-  vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
-  vein run --worktree NAME [--base REF] ... <program> [args...]
-  vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
-  vein ls [--json]
-  vein read <id> [--lines N]
-  vein ask <id> [<text>] [--timeout SECONDS]
-  vein send <id> <text>
-  vein keys <id> <key>...
-  vein answer <id> <question> <answer>...
-  vein interrupt <id>
-  vein switch <id> <agent> [--force]
-  vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
-  vein diff <id> [--json | --stat | FILE...]
-  vein commit <id> -m TEXT [--snapshot ID]
-  vein push <id>
-  vein pr <id> [--title T] [--body B] [--draft]
-  vein kill <id>
-  vein rm <id> [--force | --keep]
-  vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
-              [--task T] [--result R]
-  vein report <key> --to <id> <text>
-  vein report <key> --gone
-  vein report --lines
-  vein sync [--show [--json] | --again | --yes | --undo]
-  vein plan set [FILE]
-  vein plan [show] [--json]
-  vein plan start TASK [--by ID]
-  vein plan done TASK [RESULT]
-  vein plan fail TASK [REASON]
-  vein plan wait [TASK...] [--any] [--timeout SECONDS]
-  vein plan drop
-  vein guide
-  vein server status | stop [--force]
-
-`run` prints the new thread's id, and starts the server if it is not running.
-With --worktree the program gets its own checkout of the git repository in DIR, on
-a new branch vein/NAME that starts at REF or at what is checked out there.
-With --chat the agent has no terminal. `read` shows the conversation and ends with the
-question that is open, if there is one, its id and what can be answered. `interrupt`
-stops the agent. Claude Code and Antigravity do not ask there whether you trust the
-folder: the settings and hooks of Claude Code run at once, and Antigravity may change
-files without asking, depending on its settings.
-`answer` also answers Claude Code and Codex in a terminal, if `read` shows an id for the question.
-`allow` there allows this one thing once. Every other question is answered with `keys`.
-`switch` lets an idle chat go on with another of these agents, once that one is ready. It gets
-the conversation with the next message, which sends that to its provider.
-`ask` waits until the agent is ready, sends the text, waits for the answer and prints only
-that, or the question if the agent asks something. Without a text it waits for the answer
-to the last message. It gives up after 100 seconds unless told otherwise.
-`diff` shows what a thread changed in its worktree, committed or not. --stat names the
-files, and with files or folders you get only their part of the patch. `commit` takes
-all of it; with the snapshot from `diff --json`, only if nothing has changed since.
-`pr` pushes and opens a pull request with gh, or prints the link to the open one.
-`rm` also deletes the thread's worktree but not its branch. It refuses if that would
-lose work: --force deletes it all the same, --keep leaves the folder.
-`sync` gives Claude Code, Codex and Antigravity the same skills, plugins and MCP servers. It shows
-what differs, asks, and writes only what you say yes to. --show only shows it, --yes only
-passes on changes to what they share already, and --undo takes back the last sync. --again
-also asks about what you kept out of some of them before. The window hands over what you
-answered there with --answers, as JSON on stdin.
-`plan` keeps the tasks of an agent that leads others, and what each waits for. `set` reads one per
-line from FILE or stdin, such as `login: Fix the login` or `review after login tests: Review both`,
-and keeps how far those are that it had before. The plan is that of the thread you are in, or of the
-nearest one above it that has one; --lead ID names another. `set` and `done` print what can be begun
-now. `plan wait` ends once, when the tasks or with --any one of them are over, and prints their
-results: 1 means that one has failed or can never begin. `guide` tells an agent how to lead others.
-`report` shows an agent that another tool runs in the agent tree. You choose the key, and what you
-leave out stays as it was. A parent is an id from `ls` or another key. --to shows a message to
-another agent and does not deliver it. --lines reads one report as JSON from each line of
-stdin, such as {\"key\":\"w1\",\"status\":\"Working\",\"task\":\"Fix it\"}, until it ends.
-`wait` waits for idle or blocked unless told otherwise, and for an exit in any case.
-Keys: enter esc tab space backspace delete up down left right home end pageup
-pagedown, ctrl+a to ctrl+z, or a single character.
-Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 4 the agent that
-was asked has a question itself, 124 the time ran out.
-"
 
 /// About 30 years, the longest wait the server keeps apart from none at all.
 priv const MAX_TIMEOUT_S: u64 = 1_000_000_000
@@ -142,13 +65,15 @@ pub fn parse(args: [str], cwd: str, self_id: Option<str>) -> std.Result<Cmd, str
 @derive(Eq, Show) struct Usage { message: str }
 
 priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usage } {
-    if args.len == 0 { return .Help }
+    if args.len == 0 { return .Help { about: "" } }
     let rest = args[1..args.len]
+    if rest.len > 0 && (rest[0] == "--help" || rest[0] == "-h") { return .Help { about: args[0].clone() } }
     match args[0] {
-        "help" | "--help" | "-h" => .Help
+        "help" | "--help" | "-h" => .Help { about: if rest.len > 0 { rest[0].clone() } else { "" } }
         "version" | "--version" => .Version
         "run" => run_command(rest, cwd, self_id)?
-        "ls" => .List { json: only_flag(rest, "--json")? }
+        // Agents often try the longer word first.
+        "ls" | "list" => .List { json: only_flag(rest, "--json")?, self_id: (self_id ?? "").clone() }
         "read" => {
             let o = options(rest, ["--lines"])?
             .Read { id: single_id(o)?, lines: match o.last("--lines") { .Some(v) => number("--lines", v, 1, 1000)?, .None => 60 } }
