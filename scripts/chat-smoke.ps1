@@ -87,6 +87,17 @@ try {
     Vein 1 "answer $t q1 allow" | Out-Null
     Check ((Vein 0 "read $t") -match 'Answer: deny') 'the answer did not arrive'
 
+    # The same with one command for each step, which prints nothing but what is new.
+    $seen = Vein 4 "ask $t `"delete the old file`" --timeout 30"
+    Check ($seen -match '^Question q2' -and $seen -match 'del old\.txt' -and $seen -match "vein answer $t") "ask did not show the question: $seen"
+    Check ((Vein 4 "ask $t more") -match 'was not sent') 'ask did not say that the message was not sent'
+    Vein 0 "answer $t q2 allow" | Out-Null
+    Check ((Vein 0 "ask $t --timeout 30") -eq 'Answer: allow') 'ask did not print just the answer'
+    Vein 0 "send $t `"work for ever`"" | Out-Null
+    Check ((Vein 124 "ask $t --timeout 1") -match 'still working') 'ask did not give up'
+    Check ((Vein 124 "ask $t more --timeout 1") -match 'was not sent') 'ask sent a message to a busy agent'
+    Vein 0 "interrupt $t" | Out-Null
+
     Vein 0 "send $t `"work for ever`"" | Out-Null
     Vein 0 "send $t `"then this`"" | Out-Null
     Vein 0 "interrupt $t" | Out-Null
@@ -122,7 +133,7 @@ try {
     Check ($seen -match 'Outcome 1: selected reject' -and $seen -match 'Outcome 2: selected once' -and $seen -match 'Outcome 3: cancelled' -and $seen -match 'Stopped') "the answers did not arrive: $seen"
     Vein 0 "kill $t" | Out-Null
     Vein 0 "wait $t --for exited --timeout 15" | Out-Null
-    Write-Output 'ok: run --chat, send, answer, interrupt, kill and rm, with both kinds of agent'
+    Write-Output 'ok: run --chat, send, ask, answer, interrupt, kill and rm, with both kinds of agent'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

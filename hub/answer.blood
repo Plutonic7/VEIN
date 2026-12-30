@@ -1,0 +1,136 @@
+/// What an agent has said since it was last sent a message, without the rest of its screen.
+namespace hub
+
+/// How long Claude Code may take to tell what it said, once its screen says that it is done.
+priv const TELL_MS: u64 = 2000
+/// No turn is this short. What is told sooner after a message belongs to the turn before.
+priv const LEAST_TURN_MS: u64 = 500
+/// How much of an answer is kept.
+priv const MAX_REPLY: u64 = 100_000
+/// How many rows of a screen are looked at for an answer, how many of them are passed on, and how many
+/// if the message is nowhere to be seen.
+priv const MAX_LOOKED: u64 = 1000
+priv const MAX_ANSWER: u64 = 200
+priv const NO_MESSAGE: u64 = 60
+/// So much of a message is looked for on the screen. Shorter ones have to be alone in their row.
+priv const NEEDLE: u64 = 40
+priv const SHORT: u64 = 8
+/// A row that holds at least this much of the start of a message is taken for it.
+priv const PART: u64 = 20
+
+/// Takes what the agent in thread `id` said at the end of its turn.
+fn Hub.replied(mut h: Hub, id: str, text: str, now_ns: u64) {
+    let .Some(at) = h.find(id) else { return }
+    if text.trim().is_empty() || ms_between(h.threads[at].sent_ns, now_ns) < LEAST_TURN_MS { return }
+    h.threads[at].reply = .Some(chat.visible(start_of(text.trim(), MAX_REPLY)))
+    h.threads[at].replying = false
+}
+
+/// Whether thread `id` looks done, but should first tell what it said.
+fn Hub.is_telling(h: Hub, id: str, now_ns: u64) -> bool {
+    let .Some(at) = h.find(id) else { return false }
+    h.threads[at].info.status == .Idle && h.threads[at].replying && ms_between(h.threads[at].idle_ns, now_ns) < TELL_MS
+}
+
+/// What thread `id` has said since it was last sent a message, or what it asks now.
+fn Hub.answer_of(h: Hub, id: str) -> str {
+    if h.find_chat(id) is .Some(at) { return h.chats[at].talk.latest() }
+    let .Some(at) = h.find(id) else { return "" }
+    // What someone answers they should have seen whole.
+    if h.threads[at].info.status == .Blocked { return joined(h.threads[at].tidied(1).view_of()) }
+    if !h.threads[at].replying && h.threads[at].reply is .Some(said) { return said.clone() }
+    let rows = rows_of(h.threads[at].text(MAX_LOOKED))
+    let new = after_message(rows.view_of(), h.threads[at].asked)
+    let most = if new.len() == rows.len() { NO_MESSAGE } else { MAX_ANSWER }
+    let out = tidy(new.view_of())
+    if out.len() <= most { return joined(out.view_of()) }
+    joined(out.view_of()[out.len() - most..out.len()])
+}
+
+/// The last `lines` rows without frames, and at least the whole screen if there is a question on it.
+fn Thread.tidied(t: Thread, lines: u64) -> Vec<str> {
+    let all = tidy(rows_of(t.text(MAX_LOOKED)).view_of())
+    let most = lines
+    if t.is_asking() { most = std.num.max(lines, tidy(rows_of(t.text(t.term.rows())).view_of()).len()) }
+    all.view_of()[all.len() - std.num.min(all.len(), most)..all.len()].to_vec()
+}
+
+priv fn rows_of(text: str) -> Vec<str> { [r.clone() for r in text.split("\n")] }
+
+fn joined(rows: [str]) -> str {
+    let out = ""
+    for i in 0..rows.len { out.push(if i == 0 { rows[i].clone() } else { "\n${rows[i]}" }) }
+    out
+}
+
+/// `rows` without those that are only a frame, and with at most one empty row in a row.
+fn tidy(rows: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let gap = false
+    for r in rows {
+        if is_frame(r) { continue }
+        if r.trim().is_empty() { gap = !out.is_empty(); continue }
+        if gap { out.push("") }
+        gap = false
+        out.push(r.clone())
+    }
+    out
+}
+
+/// Whether there is nothing in `row` but lines (U+2500 to U+257F, and the bars U+2581 and U+2594).
+priv fn is_frame(row: str) -> bool {
+    let some = false
+    for c in row.chars() {
+        let n: u32 = c
+        if n == 32 { continue }
+        if !((n >= 0x2500 && n <= 0x257F) || n == 0x2581 || n == 0x2594) { return false }
+        some = true
+    }
+    some
+}
+
+/// The rows that come after the last one that shows `message` being sent, or all of them if none does.
+fn after_message(rows: [str], message: str) -> Vec<str> {
+    let whole = message.trim()
+    if whole.is_empty() { return rows.to_vec() }
+    let line = whole.split("\n")[0].trim()
+    let needle = line[0..std.text.floor_char_boundary(line, std.num.min(line.len(), NEEDLE))].clone()
+    let found: Option<u64> = .None
+    for i in 0..rows.len { if starts_message(without_prompt(rows[i]), needle) { found = .Some(i) } }
+    // A shell shows more than a sign in front of it.
+    if found is .None && needle.len() >= SHORT { for i in 0..rows.len { if rows[i].contains(needle) { found = .Some(i) } } }
+    let .Some(at) = found else { return rows.to_vec() }
+    // The message can go on in the next rows.
+    let rest = after(whole, without_prompt(rows[at]))
+    let next = at + 1
+    let i = next
+    while i < rows.len && !rest.is_empty() {
+        let row = rows[i].trim()
+        i += 1
+        if row.is_empty() { continue }
+        if !rest.starts_with(row) { break }
+        rest = after(rest, row)
+        next = i
+    }
+    rows[next..rows.len].to_vec()
+}
+
+priv fn starts_message(row: str, needle: str) -> bool {
+    if needle.len() < SHORT { return row == needle }
+    row.starts_with(needle) || (row.len() >= PART && needle.starts_with(row))
+}
+
+/// What of `text` comes after `start`, which is nothing if it starts with something else.
+priv fn after(text: str, start: str) -> str { if text.starts_with(start) { text[start.len()..text.len()].trim().clone() } else { "" } }
+
+/// `row` without the sign that a program shows in front of what is typed.
+priv fn without_prompt(row: str) -> str {
+    let out = row.trim().clone()
+    while true {
+        let sign = [">", "$$", "#", "%", "›", "❯", "▌", "┃", "│"].to_vec().find_index({ s => out.starts_with(s) })
+        let .Some(at) = sign else { break }
+        let len: u64 = if at < 4 { 1 } else { 3 }
+        out = out[len..out.len()].trim().clone()
+    }
+    out
+}
