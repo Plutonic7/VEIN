@@ -93,22 +93,154 @@ enum SettingsMsg {
     /// Uses what was typed.
     Take,
     Bright,
-    Program(str),
     Chat { on: bool },
-    Font(str),
     /// Opens a list, or closes it.
     Open(Choices),
     /// The pointer or the arrows are at one of the entries.
     Point { at: u64 },
     Move { down: bool },
-    Choose,
+    /// Takes one of them.
+    Pick { at: u64 },
     /// Sets everything as it comes, or takes that back.
     Restore,
     Escape,
 }
 
+fn Settings.of(s: Settings, m: Measure) -> u64 { match m { .Window => s.size, .Terminal => s.text } }
+
+priv fn Settings.set(mut s: Settings, m: Measure, n: u64) { match m { .Window => s.size = n, .Terminal => s.text = n } }
+
 fn App.settings_msg(mut a: App, m: SettingsMsg) {
-    if m == .Toggle {
-        if a.dialog is .Settings(_) { a.dialog = .None } else if a.dialog == .None { a.dialog = .Settings(SettingsBox {}) }
+    let .Settings(open) = a.dialog else {
+        if m == .Toggle && a.dialog == .None { a.dialog = .Settings(SettingsBox {}) }
+        return
     }
+    let b = open.clone()
+    match m {
+        .Toggle => { a.close_settings(); return }
+        .Escape => {
+            if b.list is .Some(_) { b.list = .None } else if b.typed is .Some((of, text)) && text != "${a.settings.of(of)}" { a.show_number(mut b, of) } else { a.dialog = .None; return }
+        }
+        .Type { of, text } => {
+            if b.typed is .Some((other, _)) && other != of { a.take_typed(mut b) }
+            b.typed = .Some((of, text.clone()))
+            b.select = false
+        }
+        .Take => a.take_typed(mut b)
+        .Step { of, up } => {
+            let typing = b.typed is .Some((which, _)) && which == of
+            if typing { a.take_typed(mut b) }
+            a.settings.set(of, stepped(a.settings.of(of), up, of))
+            if typing { a.show_number(mut b, of) }
+        }
+        .Bright => a.settings.bright = !a.settings.bright
+        .Chat { on } => a.settings.chat = on && a.starts_chats()
+        .Open(which) => {
+            b.list = if b.list is .Some((now, _)) && now == which { .None } else { .Some((which, a.entries(which).find_index({ e => e == a.entry_now(which) }) ?? 0)) }
+        }
+        .Point { at } => if b.list is .Some((which, _)) && at < a.entries(which).len() { b.list = .Some((which, at)) }
+        .Move { down } => if b.list is .Some((which, at)) {
+            let last = std.num.max(a.entries(which).len(), 1) - 1
+            b.list = .Some((which, if down { std.num.min(at + 1, last) } else { std.num.max(at, 1) - 1 }))
+        }
+        .Pick { at } => if b.list is .Some((which, _)) {
+            let all = a.entries(which)
+            if at < all.len() {
+                match which {
+                    .Fonts => a.settings.font = all[at].clone()
+                    .Agents => {
+                        for c in CHOICES { if c.0 == all[at] { a.settings.program = c.1.clone() } }
+                        a.settings.chat = a.settings.chat && a.starts_chats()
+                    }
+                }
+            }
+            b.list = .None
+        }
+        .Restore => {
+            a.take_typed(mut b)
+            if a.settings != (Settings {}) { b.before = .Some(std.mem.replace(mut a.settings, Settings {})) } else if b.before is .Some(old) { a.settings = old.clone() }
+            if b.typed is .Some((of, _)) { a.show_number(mut b, of) }
+        }
+    }
+    if a.settings != (Settings {}) { b.before = .None }
+    a.dialog = .Settings(b)
+}
+
+/// Closes the box. A number that was typed counts.
+fn App.close_settings(mut a: App) {
+    if a.dialog is .Settings(open) { let b = open.clone(); a.take_typed(mut b) }
+    a.dialog = .None
+}
+
+/// The keys for the size of the window, which also work while the box is open.
+fn App.resize_contents(mut a: App, n: u64) {
+    a.settings.size = n
+    let .Settings(open) = a.dialog else { return }
+    let b = open.clone()
+    if b.typed is .Some((.Window, _)) { a.show_number(mut b, .Window) }
+    if a.settings != (Settings {}) { b.before = .None }
+    a.dialog = .Settings(b)
+}
+
+/// Uses the number that was typed if it is one, and shows what holds now.
+priv fn App.take_typed(mut a: App, mut b: SettingsBox) {
+    let .Some((of, text)) = b.typed else { return }
+    if typed_size(text, of) is .Some(n) { a.settings.set(of, n) }
+    a.show_number(mut b, of)
+}
+
+priv fn App.show_number(a: App, mut b: SettingsBox, of: Measure) {
+    b.typed = .Some((of, "${a.settings.of(of)}"))
+    b.select = true
+}
+
+/// Whether what a new thread starts with has conversations.
+fn App.starts_chats(a: App) -> bool { (Form { program: a.settings.program.clone() }).can_chat() }
+
+fn App.number_selected(mut a: App) { if a.dialog is .Settings(b) { a.dialog = .Settings(SettingsBox { select: false, ..b.clone() }) } }
+
+/// The list that is open in the box.
+fn App.open_list(a: App) -> Option<Choices> { if a.dialog is .Settings(b) && b.list is .Some((which, _)) { .Some(which) } else { .None } }
+
+/// What stands in a list, from the top.
+fn App.entries(a: App, of: Choices) -> Vec<str> {
+    if of == .Fonts { return if a.fonts.is_empty() { [PLEX] } else { a.fonts.clone() } }
+    let out: Vec<str> = []
+    for c in CHOICES { if !c.1.is_empty() { out.push(c.0.clone()) } }
+    out
+}
+
+/// The one of them that is set.
+fn App.entry_now(a: App, of: Choices) -> str {
+    if of == .Fonts { return a.settings.font.clone() }
+    for c in CHOICES { if c.1 == a.settings.program { return c.0.clone() } }
+    ""
+}
+
+/// The font that is pointed at in the list, unless the terminals have it already.
+fn App.sample_font(a: App) -> Option<str> {
+    if a.dialog is .Settings(b) && b.list is .Some((.Fonts, at)) {
+        let all = a.entries(.Fonts)
+        if at < all.len() && all[at] != a.settings.font { return .Some(all[at].clone()) }
+    }
+    .None
+}
+
+/// Whether "Restore defaults" has something to do, and whether it takes back the last time.
+fn App.can_restore(a: App) -> bool { a.settings != (Settings {}) || a.can_undo_restore() }
+fn App.can_undo_restore(a: App) -> bool { a.settings == (Settings {}) && (a.dialog is .Settings(b) && b.before is .Some(_)) }
+
+/// Keeps up with the keyboard: `at` is the size that has it now. Returns whether anything changed.
+fn App.watch_sizes(mut a: App, at: Option<Measure>) -> bool {
+    let .Settings(open) = a.dialog else { return false }
+    let b = open.clone()
+    let had: Option<Measure> = match b.typed { .Some((of, _)) => .Some(of), .None => .None }
+    if had == at { return false }
+    a.take_typed(mut b)
+    b.typed = .None
+    b.select = false
+    if at is .Some(of) { a.show_number(mut b, of) }
+    if a.settings != (Settings {}) { b.before = .None }
+    a.dialog = .Settings(b)
+    true
 }

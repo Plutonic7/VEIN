@@ -24,6 +24,8 @@ Add-Type -Namespace VeinSettings -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetKeyboardState(byte[] keys);
 [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 public struct Rect { public int Left, Top, Right, Bottom; }
 public static string Place(IntPtr window) { Rect r; GetWindowRect(window, out r); return r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom; }
 // All in one go, so that the script cannot be on another thread in the middle.
@@ -141,6 +143,34 @@ try {
     Close-Window
     Open-Window '{"font":"Courier New"}'
     if ((Get-Columns) -le 20) { throw 'Courier New does not work' }
+    Close-Window
+
+    # The box: its sign, and four presses on + at the same point, which stays under the pointer. Pixels at 96 dpi, as
+    # places() in app/draw_settings.blood has them.
+    Remove-Item $file
+    Open-Window
+    $h = $window.MainWindowHandle
+    $place = Get-Place
+    [void][VeinSettings.Win]::GetClientRect($h, [ref]$r)
+    $dpi = [VeinSettings.Win]::GetDpiForWindow($h) / 96.0
+    $left = [Math]::Floor(($r.Right / $dpi - 584) / 2); $top = [Math]::Floor(($r.Bottom / $dpi - 545) / 2)
+    function Press([int]$X, [int]$Y) {
+        $at = [IntPtr](([int]($Y * $dpi) -shl 16) -bor [int]($X * $dpi))
+        [void][VeinSettings.Win]::PostMessage($h, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 60
+        [void][VeinSettings.Win]::PostMessage($h, 0x202, [IntPtr]0, $at); Start-Sleep -Milliseconds 250
+    }
+    Press 203 19
+    foreach ($i in 1..4) { Press ($left + 539) ($top + 204) }
+    Wait-Until { (Test-Path $file) -and (Get-Size) -eq 140 } 'four presses on + in the box' | Out-Null
+    if ((Get-Place) -ne $place) { throw "the box moved the window from $place to $(Get-Place)" }
+    if ((Get-Columns) -ge $wide) { throw 'the terminal has as many columns as before' }
+    # A file that cannot be written, because this script holds it. The size changes all the same.
+    $held = [IO.File]::Open($file, 'Open', 'Read', 'Read')
+    $few = Get-Columns
+    Press ($left + 327) ($top + 204)
+    Wait-Until { (Get-Columns) -gt $few } 'a smaller size that cannot be saved' | Out-Null
+    $held.Close()
+    if ((Get-Size) -ne 140) { throw 'a file that cannot be written was written' }
     Close-Window
     Write-Output "ok: $wide columns, $many at 70, and the window stayed $usual"
     $code = 0
