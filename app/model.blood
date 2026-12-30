@@ -19,6 +19,13 @@ enum Msg {
     ClosePane { at: u64 },
     /// Shows a tab of this space.
     ShowTab { at: u64 },
+    /// What a person does where they make the tabs. The threads of a tab that is closed are in none then.
+    NewTab,
+    CloseTab { at: u64 },
+    Rename { at: u64 },
+    TabName(str),
+    TakeName,
+    LeaveName,
     /// Makes an empty pane beside pane `at`, or below it.
     Split { at: u64, down: bool },
     Focus { at: u64 },
@@ -126,6 +133,16 @@ struct App {
     alone: Option<str> = .None,
     /// A subagent whose conversation is shown for a while instead of the tab, because that has no room for it.
     guest: Option<str> = .None,
+    /// The tab that is being named, and what has been typed. All of it is selected at first, if `select_name`.
+    renaming: Option<(u64, str)> = .None,
+    select_name: bool = false,
+    /// The heading that was pressed last and when, and how soon the second press of a double press has to come.
+    pressed_tab: Option<(u64, u64)> = .None,
+    double_ns: u64 = 500_000_000,
+    /// The list has to scroll to who has the focus.
+    reveal: bool = false,
+    /// The control that has the keyboard.
+    keys_at: ui.Id = ui.NO_KEY,
     /// How many empty panes there have been.
     empties: u64 = 0,
     link: Link = .Starting,
@@ -224,11 +241,20 @@ fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // Whatever is chosen, the menu has done its work.
     if a.has_menu() { a.dialog = .None }
+    // And so has the name of a tab, unless this is about it.
+    let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
+    if !naming { a.take_name() }
     match m {
         .Open { id } => a.open(id, false, now_ns)
         .OpenBeside { id } => a.open(id, true, now_ns)
         .ClosePane { at } => a.close_pane(at, now_ns)
-        .ShowTab { at } => a.show_tab(at, now_ns)
+        .ShowTab { at } => a.press_tab(at, now_ns)
+        .NewTab => a.new_tab(now_ns)
+        .CloseTab { at } => a.close_tab(at, now_ns)
+        .Rename { at } => a.rename_tab(at)
+        .TabName(name) => if a.renaming is .Some((at, _)) { a.renaming = .Some((at, name.clone())) }
+        .TakeName => a.take_name()
+        .LeaveName => a.renaming = .None
         .Space { at } => a.show_space(at, now_ns)
         .Fold { id } => a.toggle_fold(id)
         .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
@@ -397,6 +423,7 @@ fn App.lost(mut a: App, why: str) {
     a.layout = .None
     a.alone = .None
     a.guest = .None
+    a.renaming = .None
     a.moved = false
     a.threads.clear()
     a.empty_spaces()
@@ -640,7 +667,7 @@ priv fn App.point_at(mut a: App, x: f32, y: f32) {
 }
 
 /// The pane that gets what is typed, unless something covers it.
-fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.is_covered() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.renaming is .Some(_)) || a.is_covered() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
 
 /// Whether pane `at` shows a terminal, or will once more is known about its thread.
 priv fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
@@ -658,6 +685,11 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         _ => {}
     }
     if a.dialog != .None { return }
+    if a.renaming is .Some(_) {
+        // The field has them of its own.
+        if s == .Copy || s == .Paste { return }
+        a.take_name()
+    }
     if a.is_covered() {
         // Copying and pasting are for the message, which has them of its own.
         if s == .Copy || s == .Paste { return }
@@ -696,11 +728,11 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
 
 /// Opens the thread after the focused one in the list of this space, or the one before it. The list has no end.
 priv fn App.step_to(mut a: App, back: bool, now_ns: u64) {
-    let .Some(space) = a.chosen else { return }
-    let ids = a.agents_in(space)
+    let ids = a.order()
     if ids.is_empty() { return }
     let from = a.place_in(ids.view_of())
     a.open(ids[(from + if back { ids.len() - 1 } else { 1 }) % ids.len()], false, now_ns)
+    a.reveal = true
 }
 
 /// Opens the next thread that needs a person: first in this space, then in those after it. From one that needs
@@ -708,7 +740,7 @@ priv fn App.step_to(mut a: App, back: bool, now_ns: u64) {
 priv fn App.step_blocked(mut a: App, now_ns: u64) {
     let waits = [t.id.clone() for t in a.threads if t.status == .Blocked]
     let here = a.chosen ?? 0
-    let own = if here < a.spaces.len() { a.agents_in(here) } else { [] }
+    let own = a.order()
     let from = a.place_in(own.view_of())
     let before = [own[i].clone() for i in 0..own.len() if i <= from]
     let order = [own[i].clone() for i in 0..own.len() if i > from]
@@ -716,7 +748,7 @@ priv fn App.step_blocked(mut a: App, now_ns: u64) {
     if !on { for id in before { order.push(id.clone()) } }
     for n in 1..a.spaces.len() { for id in a.agents_in((here + n) % a.spaces.len()) { order.push(id.clone()) } }
     if on { for id in before { order.push(id.clone()) } }
-    for id in order { if waits.contains(id) { a.open(id, false, now_ns); return } }
+    for id in order { if waits.contains(id) { a.open(id, false, now_ns); a.reveal = true; return } }
 }
 
 /// Where the thread with the focus is among `ids`, else the last place.
