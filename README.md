@@ -91,13 +91,32 @@ Limits:
 
 ## The agent tree
 
-The tree button above the threads shows every agent, with the ones that it started hanging below it. Click one to
-open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
+The tree button above the threads opens a sidebar at the right of the panes with every agent. It has a column for
+each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click a box to
+open its agent; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
+write to.
 
-A curved line joins two agents that have sent each other something, with an arrow at each end that has
-received something and the number of messages in the middle. It lights up when a message is sent. Click
-the number to read the messages. They come from `vein send` inside a thread, and from Claude Code's own
-`SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
+A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
+boxes there is also what it was asked, what came of it once it rests or has finished, or what it wants to know from
+you. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
+only changes what it does.
+
+- The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
+  needs you. An idle thread is not counted as done, because it can go on.
+- More than two helpers of one lead that have finished are one box, "3 done". Click it to see them.
+- Agents that another tool started have nothing to open. When Vein has not heard of one for five minutes while it
+  worked or waited, its box says how long ago it did, and it no longer counts as working.
+- Tasks of a plan that nobody does yet have a dashed edge and say what they wait for. An agent that does one shows it
+  as its task.
+
+Drag the left edge of the sidebar to make it wider, or give it all the room of the panes with the sign in its head. It
+gets narrower when the panes need the room, and in a small window it lies over them until you open an agent.
+`Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
+what is open in the lower part, and then makes the sidebar small.
+
+A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has
+a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
+Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
 "2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with

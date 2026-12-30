@@ -1,0 +1,228 @@
+namespace app
+
+/// `family` in a window that is `w` wide, with the first `n` threads beside each other and the tree open.
+priv fn beside(w: f32, n: u64) -> App {
+    let a = family()
+    a.resized(w, 760.0, 0)
+    for i in 0..n { a.update(.OpenBeside { id: "t${i + 1}" }, 0) }
+    a.update(.Tree(.Toggle), 0)
+    a.tick(0)
+    a
+}
+
+priv fn side(a: App) -> ui.Rect { a.tree_rect() ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+priv fn view_of_tree(a: App) -> TreeView { match a.tree { .Some(t) => t.clone(), .None => a.tree_kept.clone() } }
+
+priv fn move_to(mut a: App, x: f32, y: f32, now_ns: u64) { let _ = a.pointer(ui.engine.EV_MOVE, x, y, now_ns) }
+
+test "the tree stands beside the panes, and they come back as they were" {
+    for n in [1u64, 2, 3] {
+        let a = beside(2000.0, n)
+        a.update(.Tree(.Toggle), 0)
+        let (areas, layout) = (a.areas(), a.layout.clone())
+        a.update(.Tree(.Toggle), 0)
+        let r = side(a)
+        assert r == ui.Rect { x: 1600.0, y: 0.0, w: TREE_W, h: 760.0 }
+        for p in a.areas() { assert p.x + p.w <= r.x - GAP && p.w >= MIN_PANE_W }
+        a.update(.Tree(.Toggle), 0)
+        assert a.areas() == areas && a.layout == layout && a.main_area().w == 2000.0 - SIDE_W
+    }
+}
+
+test "it gets narrower when the panes need the room, and then lies over them" {
+    let a = beside(1240.0, 1)
+    assert side(a).w == TREE_W && !a.tree_lies_over()
+    // The panes keep their least width, and the tree has the rest.
+    a.resized(SIDE_W + MIN_PANE_W + GAP + 330.0, 760.0, 0)
+    assert side(a).w == 330.0 && a.areas()[0].w == MIN_PANE_W
+    a.resized(SIDE_W + MIN_PANE_W + GAP + 279.0, 760.0, 0)
+    assert a.tree_lies_over() && side(a).w == TREE_W && a.areas()[0].w == MIN_PANE_W + GAP + 279.0
+    a.resized(1240.0, 760.0, 0)
+    assert side(a).w == TREE_W && !a.tree_lies_over()
+    // Opening an agent keeps it, except when it lies over the panes.
+    a.update(.Open { id: "t2" }, 0)
+    assert a.tree is .Some(_)
+    a.resized(560.0, 300.0, 0)
+    assert a.tree_lies_over() && side(a).x + side(a).w == 560.0
+    a.update(.Open { id: "t3" }, 0)
+    assert a.tree is .None && a.panes[0].id == "t3"
+}
+
+test "a pane is split when only the tree is in its way" {
+    let a = beside(1240.0, 1)
+    a.update(.Split { at: 0, down: false }, 0)
+    assert a.panes.len() == 2 && a.areas().all({ r => r.w >= MIN_PANE_W }) && a.tree is .Some(_)
+}
+
+test "its left edge is dragged, not further than the panes can spare" {
+    let a = beside(1240.0, 1)
+    let x = side(a).x
+    assert a.pointer(ui.engine.EV_DOWN, x - 3.0, 300.0, 0) == .Edge
+    a.moved = false
+    move_to(mut a, x - 103.0, 300.0, 0)
+    assert side(a).w == 500.0 && a.moved
+    move_to(mut a, 0.0, 300.0, 0)
+    assert a.areas()[0].w == MIN_PANE_W
+    move_to(mut a, 1239.0, 300.0, 0)
+    assert side(a).w == LEAST_TREE_W
+    assert a.to_save() is .None
+    let _ = a.pointer(ui.engine.EV_UP, 1239.0, 300.0, 0)
+    assert a.pointer(ui.engine.EV_MOVE, 1239.0, 300.0, 0) == .Controls
+}
+
+test "the large one has all the room, and the panes keep their size behind it" {
+    let a = beside(1240.0, 1)
+    let was = a.areas()
+    a.update(.Tree(.Zoom), 0)
+    assert side(a) == ui.Rect { x: SIDE_W, y: 0.0, w: 1000.0, h: 760.0 } && a.areas() == was && a.typing_in() is .None
+    a.update(.Tree(.Zoom), 0)
+    assert side(a).w == TREE_W && a.typing_in() == .Some(0)
+    a.update(.Tree(.Zoom), 0)
+    a.update(.Open { id: "t2" }, 0)
+    assert side(a).w == TREE_W
+    a.update(.Tree(.Zoom), 0)
+    a.shortcut(.NextThread, 0)
+    assert side(a).w == TREE_W
+}
+
+test "Escape closes the lower part, then makes it small, and then leaves it open" {
+    let a = beside(1240.0, 1)
+    a.update(.Tree(.Zoom), 0)
+    a.update(.Tree(.Asks), 0)
+    a.update(.Tree(.Back), 0)
+    assert view_of_tree(a).side == .Nothing && a.is_large() && a.tree_takes_escape()
+    a.update(.Tree(.Back), 0)
+    assert !a.is_large() && !a.tree_takes_escape()
+    a.update(.Tree(.Back), 0)
+    assert a.tree is .Some(_)
+}
+
+test "opening an agent keeps what is folded and how far the tree is scrolled" {
+    let a = beside(1240.0, 1)
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1") for i in 0..40], messages: [] }, 0)
+    a.update(.Tree(.Fold { id: "t2" }), 0)
+    a.tick(0)
+    a.wheel(1000.0, 300.0, 200.0)
+    let was = view_of_tree(a)
+    assert was.y == 200.0
+    move_to(mut a, 1000.0, 300.0, 0)
+    a.update(.Open { id: "t1/a9" }, 0)
+    a.tick(0)
+    let now = view_of_tree(a)
+    assert now.y == was.y && now.folded == was.folded && now.follows == "t1/a9"
+}
+
+test "the board moves with the wheel and by hand, and ends where it ends" {
+    let a = beside(1240.0, 1)
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", if i == 0 { "t1" } else if i < 5 { "t1/a${i - 1}" } else { "t1" }) for i in 0..30], messages: [] }, 0)
+    let b = a.board()
+    assert b.w > TREE_W && b.h > 800.0
+    a.wheel(1000.0, 300.0, 99999.0, 99999.0)
+    let r = a.board_rect()
+    assert a.board_from(b) == (b.w - r.w, b.h + BOARD_TOP - r.h)
+    // One step back is seen at once.
+    a.wheel(1000.0, 300.0, -10.0)
+    assert view_of_tree(a).y == b.h + BOARD_TOP - r.h - 10.0
+    // The wheel over a pane or the lower part leaves it alone.
+    a.wheel(400.0, 300.0, -10.0)
+    a.wheel(1000.0, 750.0, -10.0)
+    assert view_of_tree(a).y == b.h + BOARD_TOP - r.h - 10.0
+    a.scroll_tree_to(0.0, 0.0)
+    // Between the first box and those of the next column.
+    let free = (r.x + 60.0, r.y + 200.0)
+    assert a.pointer(ui.engine.EV_DOWN, free.0, free.1, 0) == .Board
+    move_to(mut a, free.0 - 30.0, free.1 - 50.0, 0)
+    assert view_of_tree(a).x == 30.0 && view_of_tree(a).y == 50.0
+}
+
+test "the agent of the focused pane is brought in sight, unless the pointer is on the tree" {
+    let a = beside(1240.0, 1)
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1") for i in 0..40], messages: [] }, 0)
+    a.update(.Open { id: "t3" }, 0)
+    a.tick(0)
+    let b = a.board()
+    let r = a.spot_rect(b, a.box_of_agent(a.family().view_of(), b, "t3") ?? 999)
+    assert view_of_tree(a).y > 0.0 && r.y >= a.board_rect().y && r.y + r.h <= a.board_rect().y + a.board_rect().h
+    move_to(mut a, 1000.0, 300.0, 0)
+    a.update(.Open { id: "t1" }, 0)
+    let was = view_of_tree(a).y
+    a.tick(0)
+    assert view_of_tree(a).y == was
+}
+
+priv fn told(a: App) -> str {
+    let d = a.diagram(a.board_rect().w)
+    match a.told_about(d) { .Some(i) => d.boxes[i].id.clone(), .None => "" }
+}
+
+test "the lower part tells about the box on which the pointer rests, and then about the focused one" {
+    let a = beside(1240.0, 1)
+    let b = a.board()
+    assert told(a) == "t1"
+    let (one, two) = (a.spot_rect(b, 1), a.spot_rect(b, 2))
+    move_to(mut a, one.x + 5.0, one.y + 5.0, S)
+    a.tick(S + S / 2)
+    assert told(a) == "t1/a1"
+    // One that is only crossed is not told about, and below the board the last one stays.
+    move_to(mut a, two.x + 5.0, two.y + 5.0, 2 * S)
+    a.tick(2 * S + S / 20)
+    move_to(mut a, 1000.0, 740.0, 2 * S + S / 10)
+    a.tick(4 * S)
+    assert told(a) == "t1/a1"
+    a.update(.Open { id: "t2" }, 5 * S)
+    a.tick(5 * S)
+    assert told(a) == "t2"
+}
+
+test "the keyboard goes to the tree and back" {
+    let a = beside(1240.0, 2)
+    a.shortcut(.Go(.Left), 0)
+    assert a.typing_in() is .Some(_) && a.key_target() is .None
+    a.shortcut(.Go(.Right), 0)
+    a.shortcut(.Go(.Right), 0)
+    assert a.typing_in() is .None && a.key_target() == .Some(spot_id(a.focused_agent()).child("open"))
+    a.shortcut(.Go(.Left), 0)
+    assert a.typing_in() is .Some(_) && a.key_target() is .None
+    a.shortcut(.Go(.Right), 0)
+    a.update(.Tree(.Back), 0)
+    assert a.typing_in() is .Some(_) && a.tree is .Some(_)
+    a.shortcut(.Go(.Right), 0)
+    a.update(.Open { id: "t1" }, 0)
+    assert a.typing_in() is .Some(_)
+}
+
+test "nobody types into a pane that the tree hides, or has seen what is there" {
+    let a = beside(620.0, 1)
+    assert a.tree_lies_over() && a.typing_in() is .None && a.in_view().is_empty()
+    a.update(.Tree(.Back), 0)
+    assert a.tree is .None && a.typing_in() == .Some(0) && a.in_view() == ["t1"]
+    a.resized(1240.0, 760.0, 0)
+    a.update(.Tree(.Toggle), 0)
+    assert a.in_view() == ["t1"]
+    a.update(.Tree(.Zoom), 0)
+    assert a.in_view().is_empty()
+}
+
+test "how wide the tree is and whether it is open is kept, and files without that still load" {
+    let a = beside(1240.0, 1)
+    a.server_id = "s1"
+    a.tree_w = 512.0
+    let .Some(s) = a.to_save() else { assert false; return }
+    let back = std.json.decode<Saved>(std.json.encode(s)) catch { _ => { assert false; return } }
+    assert back == s && s.tree && s.tree_w == 512.0
+    let b = App.new(1240.0, 760.0)
+    b.server_id = "s2"
+    b.saved = .Some(move back)
+    b.set_threads([info("t7", .Working)], 0)
+    // Another server has other threads, but the window is the same.
+    assert b.tree is .Some(_) && b.tree_w == 512.0 && b.panes[0].id == "t7"
+    let old = std.json.decode<Saved>("{\"server\":\"s1\",\"focus\":\"t1\",\"layout\":null}") catch { _ => { assert false; return } }
+    assert !old.tree && old.tree_w == TREE_W
+    for bad in [-5.0f32, 0.0, 1e30] {
+        let c = App.new(1240.0, 760.0)
+        c.saved = .Some(Saved { tree_w: bad, tree: true, ..old.clone() })
+        c.set_threads([info("t7", .Working)], 0)
+        assert c.tree_w >= LEAST_TREE_W && c.tree_w <= MOST_TREE_W && side(c).w <= 1000.0
+    }
+}

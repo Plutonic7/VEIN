@@ -1,0 +1,269 @@
+namespace app
+
+priv const MIN_MS: u64 = 60000
+/// Late enough that everything in these tests began after the window did.
+priv const LATE: u64 = 360000 * S
+
+fn know(id: str, task: str = "", result: str = "", since_ms: u64 = 0) -> proto.About { proto.About { id: id.clone(), task: task.clone(), result: result.clone(), since_ms } }
+
+fn visitor(key: str, status: proto.Status, parent: str = "", heard_ms: u64 = 0) -> proto.Guest {
+    proto.Guest { id: "x:$key", name: "name-$key", agent: "codex", parent: parent.clone(), status, heard_ms }
+}
+
+fn step(id: str, state: proto.TaskState, by: str = "", after: Vec<str> = []) -> proto.PlanTask {
+    proto.PlanTask { id: id.clone(), title: "title-$id", after: after.clone(), by: by.clone(), state }
+}
+
+fn asking(id: str) -> proto.Asking {
+    proto.Asking { id: id.clone(), ask: .Some(proto.Ask { id: "q1", title: "May I run a command?", text: "all of it", choices: [], card: .Some(proto.Card { does: "run", what: "bun test", why: "", deed: .Command }) }) }
+}
+
+/// `family`, seen at `LATE`.
+fn later_family() -> App {
+    let a = family()
+    a.now_ns = LATE
+    a
+}
+
+priv fn ids(d: Diagram) -> Vec<str> { [b.id.clone() for b in d.boxes] }
+
+test "a time is said in the largest unit" {
+    let m = MINUTE_NS
+    assert [lasted(ns) for ns in [0u64, m - 1, m, 59 * m, 60 * m, 119 * m, 3000 * m]] == ["just now", "just now", "1 min", "59 min", "1 h", "1 h", "50 h"]
+    assert long_ago(5) == "just now" && long_ago(7 * m) == "7 min ago"
+}
+
+test "a box says since when, and then the task, the result or the question" {
+    let a = later_family()
+    a.know_about(know("t1", "Fix\nthe  login", "", 12 * MIN_MS), LATE)
+    let one = box_of(a.diagram(1000.0), "t1")
+    assert one.said.word == "Working 12 min" && one.said.line == "Fix the login" && one.said.detail.is_empty()
+    // What it said last is not what it does now.
+    a.know_about(know("t1", "Fix it", "## **Done.** See `x`", 3 * MIN_MS), LATE)
+    assert box_of(a.diagram(1000.0), "t1").said.line == "Fix it"
+    a.threads[0].status = .Idle
+    assert box_of(a.diagram(1000.0), "t1").said.line == "Done. See x"
+    a.threads[0].status = .Exited
+    assert box_of(a.diagram(1000.0), "t1").said.word == "Ended 3 min ago"
+    // A question goes before both.
+    a.threads[0].status = .Blocked
+    assert box_of(a.diagram(1000.0), "t1").said.line == "Fix it" && !box_of(a.diagram(1000.0), "t1").said.asks
+    a.know_ask(asking("t1"))
+    let asks = box_of(a.diagram(1000.0), "t1").said
+    assert asks.asks && asks.word == "Needs you 3 min" && asks.line == "May I run a command?" && asks.more == "bun test"
+    // One that is over is not asked for.
+    a.threads[0].status = .Working
+    assert !box_of(a.diagram(1000.0), "t1").said.asks
+    // Without anything it is as it was.
+    assert box_of(a.diagram(1000.0), "t2").said.word == "Working"
+}
+
+test "a subagent does not say its task twice" {
+    let a = later_family()
+    a.know_about(know("t1/a2", "task-t1/a2", "", 0), LATE)
+    let b = box_of(a.diagram(1000.0), "t1/a2")
+    assert b.title == "task-t1/a2" && b.said.line.is_empty() && b.said.word == "Working just now"
+    a.know_about(know("t1/a1", "task-t1/a1", "Found it", 0), LATE)
+    assert box_of(a.diagram(1000.0), "t1/a1").said.line == "Found it"
+}
+
+test "what an agent says cannot hide text or fill the board" {
+    let a = later_family()
+    let long = "\u{202E}evil\u{1b}[31m "
+    for _ in 0..500 { long.push("word ") }
+    a.know_about(know("t1", long), LATE)
+    let line = box_of(a.diagram(1000.0), "t1").said.line
+    assert line.starts_with("\u{FFFD}evil word") && line.len() < 260 && !line.contains("\u{202E}") && !line.contains("\u{1b}")
+}
+
+test "a guest hangs below its parent, or stands alone" {
+    let a = later_family()
+    a.know_guest(visitor("one", .Working, "t1"), LATE)
+    a.know_guest(visitor("two", .Idle, "x:one"), LATE)
+    a.know_guest(visitor("three", .Exited, "nobody"), LATE)
+    a.know_guest(visitor("four", .Working, "x:five"), LATE)
+    a.know_guest(visitor("five", .Working, "x:four"), LATE)
+    let d = a.diagram(1000.0)
+    assert ids(d) == ["t1", "t1/a1", "t1/a2", "t1/a3", "t3", "x:one", "x:two", "x:four", "x:five", "t2", "x:three"]
+    let two = box_of(d, "x:two")
+    assert d.boxes[two.parent ?? 99].id == "x:one" && two.title == "name-two" && two.said.detail == "from another tool"
+    // Nothing is there to open.
+    a.update(.Tree(.Toggle), 0)
+    a.update(.Open { id: "x:one" }, 0)
+    assert a.panes.is_empty() && a.tree is .Some(_)
+}
+
+test "nobody knows what a guest does that was not heard for five minutes" {
+    let a = later_family()
+    a.know_guest(visitor("one", .Working, "t2", 4 * MIN_MS), LATE)
+    a.know_guest(visitor("two", .Blocked, "t2", 7 * MIN_MS), LATE)
+    a.know_guest(visitor("three", .Idle, "t2", 90 * MIN_MS), LATE)
+    let d = a.diagram(1000.0)
+    let old = box_of(d, "x:two").said
+    assert old.word == "Last heard 7 min ago" && old.quiet && box_of(d, "x:one").said.word == "Working" && box_of(d, "x:three").said.word == "Idle"
+    assert box_of(d, "t2").progress == (Progress { all: 3, working: 1 }) && a.at_work() == 4
+    a.now_ns = LATE + 2 * MINUTE_NS
+    assert box_of(a.diagram(1000.0), "x:one").said.word == "Last heard 6 min ago" && a.at_work() == 3
+}
+
+test "progress counts each agent and each task once" {
+    let a = later_family()
+    a.threads[2].status = .Blocked
+    // `t1/a1` has finished, `t1/a2` and `t1/a3` work, `t3` needs the person.
+    assert box_of(a.diagram(1000.0), "t1").progress == Progress { all: 4, done: 1, needs: 1, working: 2 }
+    assert box_of(a.diagram(1000.0), "t1/a2").progress == Progress { all: 1, working: 1 }
+    a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Done, "t1/a1"), step("b", .Working, "t1/a2"), step("c", .Failed, "gone"), step("d", .Done), step("e", .Ready), step("f", .Done, "t1/a2")] })
+    let p = box_of(a.diagram(1000.0), "t1").progress
+    // Six tasks, and `t1/a3` and `t3`, which do none of them.
+    assert p == Progress { all: 8, done: 3, needs: 1, failed: 1, working: 2 }
+    assert [x.0.clone() for x in p.parts()] == ["3 of 8 done", "1 needs you", "1 failed", "2 working"]
+    // Who works for the plan of another branch is still one of its own.
+    a.know_plan(proto.Plan { id: "t1", tasks: [] })
+    a.know_plan(proto.Plan { id: "t2", tasks: [step("a", .Working, "t1/a2")] })
+    let d = a.diagram(1000.0)
+    assert box_of(d, "t1").progress.all == 4 && box_of(d, "t2").progress == (Progress { all: 1 }) && box_of(d, "t2").plan && !box_of(d, "t2").leads
+}
+
+test "an idle thread is not done, and one that has exited is" {
+    let a = three()
+    a.threads[1].parent = .Some("t1")
+    a.threads[2].parent = .Some("t1")
+    a.threads[1].status = .Idle
+    a.threads[2].status = .Exited
+    assert box_of(a.diagram(1000.0), "t1").progress == Progress { all: 2, done: 1 }
+}
+
+test "tasks that nobody does hang below the lead, and others are what their agent does" {
+    let a = later_family()
+    a.know_about(know("t1/a2", "Something else"), LATE)
+    a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Working, "t1/a2"), step("b", .Waiting, "", ["a", "d"]), step("c", .Ready), step("d", .Done), step("e", .Failed), step("f", .Waiting, "", ["e"]), step("g", .Waiting, "", ["a", "b", "c", "f", "d"])] })
+    let d = a.diagram(1000.0)
+    let words = [b.said.word.clone() for b in d.boxes if b.kind is .Task { .. }]
+    assert words == ["Waits for a", "Ready", "Failed", "Waits for e, which failed", "Waits for a, b and 2 more"]
+    assert box_of(d, "t1 task b").title == "title-b" && d.boxes[box_of(d, "t1 task b").parent ?? 99].id == "t1"
+    assert box_of(d, "t1/a2").said.line == "title-a"
+    a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Failed, "t1/a1")] })
+    let failed = box_of(a.diagram(1000.0), "t1/a1").said
+    assert failed.line == "Failed: title-a" && failed.failed
+}
+
+test "a folded box stands for all that is hidden below it" {
+    let a = later_family()
+    a.threads[2].status = .Blocked
+    a.set_agents(proto.Agents { subs: a.subs.clone(), messages: [said(1, "t1/a2", "t2"), said(2, "t1/a1", "t1/a2"), said(3, "t1", "t2"), said(4, "t1", "t1/a1")] }, LATE)
+    a.update(.Tree(.Toggle), LATE)
+    a.now_ns = LATE
+    assert a.diagram(1000.0).talks.len() == 4
+    let open = box_of(a.diagram(1000.0), "t1")
+    assert open.leads && !open.folded && !box_of(a.diagram(1000.0), "t2").leads
+    a.update(.Tree(.Fold { id: "t1" }), LATE)
+    let d = a.diagram(1000.0)
+    let top = box_of(d, "t1")
+    assert ids(d) == ["t1", "t2"] && top.folded && top.leads && top.progress == open.progress && top.progress.needs == 1
+    assert d.talks.len() == 1 && a.partners("t1") == [("t2", 2)]
+    // The button opens as many messages as it says.
+    a.update(.Tree(.Between { a: "t1", b: "t2" }), LATE)
+    assert [m.message.n for m in a.between()] == [1u64, 3]
+    a.update(.Tree(.Fold { id: "t1" }), LATE)
+    assert a.diagram(1000.0).boxes.len() == 6 && [m.message.n for m in a.between()] == [3u64]
+}
+
+test "messages of hidden agents are not left open when they are shown again" {
+    let a = later_family()
+    a.set_agents(proto.Agents { subs: a.subs.clone(), messages: [said(1, "t1/a2", "t2")] }, LATE)
+    a.update(.Tree(.Fold { id: "t1" }), LATE)
+    a.update(.Tree(.Between { a: "t1", b: "t2" }), LATE)
+    a.update(.Tree(.Fold { id: "t1" }), LATE)
+    assert a.tree is .Some(t) && t.side == .Nothing
+}
+
+test "what is folded stays so when the tree is closed" {
+    let a = later_family()
+    a.update(.Tree(.Toggle), 0)
+    a.update(.Tree(.Fold { id: "t1/a2" }), 0)
+    a.update(.Tree(.Toggle), 0)
+    assert a.tree is .None
+    a.update(.Tree(.Toggle), 0)
+    assert a.tree is .Some(t) && t.folded == ["t1/a2"] && !a.diagram(1000.0).boxes.any({ b => b.id == "t1/a3" })
+    a.lost("gone")
+    assert a.tree_kept.folded.is_empty()
+}
+
+test "hidden boxes take no room from those that are shown" {
+    let a = three()
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1") for i in 0..400], messages: [] }, 0)
+    a.update(.Tree(.Fold { id: "t1" }), 0)
+    let d = a.diagram(1000.0)
+    assert ids(d) == ["t1", "t2", "t3"] && d.board.left_out == 0 && box_of(d, "t1").progress.all == 400
+}
+
+test "the board is drawn again when a time on it changes, and not otherwise" {
+    let a = later_family()
+    a.know_about(know("t1", "", "", 30000), LATE)
+    a.know_about(know("t1/a2", "", "", 10000), LATE)
+    a.know_about(know("t9", "", "", 20000), LATE)
+    a.update(.Tree(.Toggle), LATE)
+    a.tick(LATE)
+    a.stale = false
+    let at: Vec<u64> = []
+    for s in 1..130 { a.tick(LATE + s * S); if a.stale { at.push(s); a.stale = false } }
+    assert at == [30u64, 50, 90, 110]
+    // What is hidden is not on it, and behind the panes nothing is.
+    a.update(.Tree(.Fold { id: "t1" }), LATE)
+    a.tick(LATE + 131 * S)
+    a.stale = false
+    at.clear()
+    for s in 132..190 { a.tick(LATE + s * S); if a.stale { at.push(s); a.stale = false } }
+    assert at == [150u64]
+    a.update(.Tree(.Toggle), LATE)
+    a.stale = false
+    for s in 190..400 { a.tick(LATE + s * S); assert !a.stale }
+}
+
+/// `t1` with `n` subagents, of which the first `done` have finished.
+fn with_helpers(n: u64, done: u64) -> App {
+    let a = three()
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1", i < done) for i in 0..n], messages: [] }, 0)
+    a.update(.Tree(.Toggle), 0)
+    a
+}
+
+test "more than two finished helpers are one box, which shows them again" {
+    assert ids(with_helpers(4, 2).diagram(400.0)) == ["t1", "t1/a0", "t1/a1", "t1/a2", "t1/a3", "t2", "t3"]
+    let a = with_helpers(4, 3)
+    let d = a.diagram(400.0)
+    assert ids(d) == ["t1", "t1/a3", "t1 done", "t2", "t3"]
+    let one = box_of(d, "t1 done")
+    assert one.title == "3 done" && one.folded && box_of(d, "t1").progress == (Progress { all: 4, done: 3, working: 1 })
+    assert a.finished_beside(d, 2) == ["task-t1/a0", "task-t1/a1", "task-t1/a2"]
+    a.update(.Tree(.Done { id: "t1" }), 0)
+    assert ids(a.diagram(400.0)) == ["t1", "t1/a3", "t1 done", "t1/a0", "t1/a1", "t1/a2", "t2", "t3"] && !box_of(a.diagram(400.0), "t1 done").folded
+    a.update(.Tree(.Done { id: "t1" }), 0)
+    assert ids(a.diagram(400.0)).len() == 5
+    // A folded lead hides that box too, and one that is inside stands in the same place as the box.
+    a.update(.Tree(.Fold { id: "t1" }), 0)
+    assert ids(a.diagram(400.0)) == ["t1", "t2", "t3"]
+}
+
+test "who has failed, or has helpers, is not put away with the finished" {
+    let a = with_helpers(5, 5)
+    a.subs.push(sub("t1/b", "t1/a1", true))
+    a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Failed, "t1/a2")] })
+    assert ids(a.diagram(400.0)) == ["t1", "t1/a1", "t1/b", "t1/a2", "t1 done", "t2", "t3"]
+    let b = three()
+    for i in 0..3 { let t = info("h$i", .Exited); t.parent = .Some("t1"); t.exit_code = .Some(if i == 0 { 3 } else { 0 }); b.threads.push(move t) }
+    b.know_guest(visitor("one", .Exited, "t1"), 0)
+    assert ids(b.diagram(400.0)) == ["t1", "h0", "t1 done", "t2", "t3"]
+}
+
+test "nothing that an agent says or does moves a box" {
+    let a = with_helpers(5, 1)
+    let places = [b.rect for b in a.diagram(400.0).boxes]
+    a.threads[0].status = .Blocked
+    a.know_ask(asking("t1"))
+    a.know_about(know("t1/a2", "A long task that says a lot about what there is to do", "And its result", 0), 0)
+    a.know_about(know("t2", "", "", 9 * MIN_MS), 0)
+    a.know_sub(sub("t1/a1", "t1", true))
+    a.now_ns = LATE
+    assert [b.rect for b in a.diagram(400.0).boxes] == places
+}

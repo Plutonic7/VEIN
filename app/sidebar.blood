@@ -1,0 +1,278 @@
+/// The sidebar at the right that has the tree: how wide it is, what it leaves for the panes, and moving around in it.
+namespace app
+
+/// How wide it is at first, and how narrow it can get.
+const TREE_W: f32 = 400.0
+const LEAST_TREE_W: f32 = 280.0
+/// More than any screen has.
+const MOST_TREE_W: f32 = 10000.0
+/// The row that says who needs the person, and the one with the names of the columns.
+const NEWS_H: f32 = 32.0
+const LEVELS_H: f32 = 22.0
+/// What the lower part has for the agent under the pointer, and how high the window has to be for that.
+const DETAILS_H: f32 = 124.0
+priv const DETAILS_FROM: f32 = 480.0
+/// How long the pointer has to be on a box before the lower part tells about it.
+priv const REST_NS: u64 = 120_000_000
+/// The sign that folds reaches this far out of a box, and is so large.
+const FOLD_OUT: f32 = 8.0
+const FOLD_PT: f32 = 16.0
+/// Above the first row of boxes.
+const BOARD_TOP: f32 = 4.0
+
+priv fn App.room(a: App) -> f32 { std.num.max<f32>(a.w - SIDE_W, 0.0) }
+
+/// What the panes can spare, if each keeps its smallest size.
+priv fn App.spare(a: App) -> f32 {
+    let least = if a.alone is .None && a.layout is .Some(l) { l.least(false) } else { MIN_PANE_W }
+    (a.room() - GAP - least).floor()
+}
+
+/// Whether the panes have no room beside it, so that it lies over them.
+fn App.tree_lies_over(a: App) -> bool { (a.tree is .Some(_)) && a.spare() < LEAST_TREE_W }
+
+fn App.is_large(a: App) -> bool { a.tree is .Some(t) && t.large }
+
+/// How wide the tree is while it is not large.
+priv fn App.small_tree_w(a: App) -> f32 {
+    let most = if a.tree_lies_over() { a.room() } else { a.spare() }
+    std.num.min<f32>(std.num.max<f32>(a.tree_w, LEAST_TREE_W), most)
+}
+
+/// What it takes from the panes. A large one covers them, and they stay as they are.
+fn App.taken_by_tree(a: App) -> f32 { if (a.tree is .None) || a.tree_lies_over() { 0.0 } else { a.small_tree_w() + GAP } }
+
+/// Where the tree is, or nothing if it is closed or behind a review.
+fn App.tree_rect(a: App) -> Option<ui.Rect> {
+    if (a.tree is .None) || (a.review is .Some(_)) { return .None }
+    let w = if a.is_large() { a.room() } else { a.small_tree_w() }
+    .Some(ui.Rect { x: a.w - w, y: 0.0, w, h: a.h })
+}
+
+/// How high its lower part is.
+fn App.lower_h(a: App) -> f32 {
+    let .Some(t) = a.tree else { return 0.0 }
+    if t.side != .Nothing { (a.h / 2.0).floor() } else if a.h >= DETAILS_FROM { DETAILS_H } else { 0.0 }
+}
+
+/// Where the boxes are, in the window.
+fn App.board_rect(a: App) -> ui.Rect {
+    let r = a.tree_rect() ?? ui.Rect { x: a.w, y: 0.0, w: 0.0, h: 0.0 }
+    let top = HEAD_H + NEWS_H + LEVELS_H
+    ui.Rect { x: r.x, y: top, w: r.w, h: std.num.max<f32>(a.h - top - a.lower_h(), 0.0) }
+}
+
+/// The part of the board at the top left of its place: as far as it was scrolled, but not past its end.
+fn App.board_from(a: App, b: Board) -> (f32, f32) {
+    let .Some(t) = a.tree else { return (0.0, 0.0) }
+    let r = a.board_rect()
+    (std.num.clamp<f32>(t.x, 0.0, std.num.max<f32>(b.w - r.w, 0.0)), std.num.clamp<f32>(t.y, 0.0, std.num.max<f32>(b.h + BOARD_TOP - r.h, 0.0)))
+}
+
+/// Where box `i` is in the window, or would be if there were nothing above and below the board.
+fn App.spot_rect(a: App, b: Board, i: u64) -> ui.Rect {
+    let (r, (x, y)) = (a.board_rect(), a.board_from(b))
+    let s = b.boxes[i].rect
+    ui.Rect { x: r.x + s.x - x, y: r.y + BOARD_TOP + s.y - y, ..s }
+}
+
+/// What of the tree is at a point, if any of it is.
+fn App.tree_under(a: App, x: f32, y: f32, pressed: bool) -> Option<Under> {
+    let .Some(r) = a.tree_rect() else { return .None }
+    let over = a.tree_lies_over()
+    // The edge is the gap beside the panes, or else the first points of the sidebar.
+    let (from, to): (f32, f32) = if over { (r.x - 2.0, r.x + 4.0) } else { (r.x - GAP - 2.0, r.x + 2.0) }
+    if !a.is_large() && x >= from && x < to { return .Some(.Edge) }
+    if x < r.x { return .None }
+    if !pressed || !holds(a.board_rect(), x, y) { return .Some(.Controls) }
+    let b = a.board()
+    for i in 0..b.boxes.len() { let s = a.spot_rect(b, i); if holds(ui.Rect { w: s.w + FOLD_OUT, ..s }, x, y) { return .Some(.Controls) } }
+    .Some(.Board)
+}
+
+/// The left edge has been dragged to `x`.
+fn App.drag_tree(mut a: App, x: f32, now_ns: u64) {
+    let most = if a.tree_lies_over() { a.room() } else { a.spare() }
+    a.tree_w = std.num.min<f32>(std.num.max<f32>((a.w - x).round(), LEAST_TREE_W), most)
+    a.moved = true
+    a.stale = true
+    a.fit(now_ns)
+}
+
+/// Moves the board by that many points.
+fn App.scroll_tree(mut a: App, dx: f32, dy: f32) {
+    let (x, y) = a.board_from(a.board())
+    a.scroll_tree_to(x + dx, y + dy)
+}
+
+fn App.scroll_tree_to(mut a: App, x: f32, y: f32) {
+    if a.tree is .Some(old) {
+        let t = old.clone()
+        t.x = x
+        t.y = y
+        a.tree = .Some(move t)
+        // What is beyond the end is not kept.
+        let (to_x, to_y) = a.board_from(a.board())
+        if a.tree is .Some(now) { a.tree = .Some(TreeView { x: to_x, y: to_y, ..now.clone() }) }
+        a.stale = true
+    }
+}
+
+/// Scrolls just so far that the box of agent `id` is in sight.
+fn App.bring_in_sight(mut a: App, id: str) {
+    if a.tree_rect() is .None { return }
+    let all = a.family()
+    let b = a.board()
+    let .Some(i) = a.box_of_agent(all.view_of(), b, id) else { return }
+    let (r, (x, y)) = (a.board_rect(), a.board_from(b))
+    let s = b.boxes[i].rect
+    let to_x = std.num.max<f32>(std.num.min<f32>(x, s.x - 12.0), s.x + s.w + 12.0 - r.w)
+    let to_y = std.num.max<f32>(std.num.min<f32>(y, s.y), s.y + s.h + 2.0 * BOARD_TOP - r.h)
+    if to_x != x || to_y != y { a.scroll_tree_to(to_x, to_y) }
+}
+
+/// The boxes of the tree at the width that it has.
+fn App.board(a: App) -> Board { board_of(a.family().view_of(), a.board_rect().w) }
+
+/// The box that agent `id` has, or the one that stands for it.
+fn App.box_of_agent(a: App, all: [Member], b: Board, id: str) -> Option<u64> {
+    let .Some(at) = all.find_index({ m => m.id == id }) else { return .None }
+    let who = all[at].inside ?? at
+    b.boxes.find_index { s => s.who == who }
+}
+
+/// The agent in the focused pane.
+fn App.focused_agent(a: App) -> str { if a.focus < a.panes.len() && a.panes[a.focus].empty is .None { a.panes[a.focus].id.clone() } else { "" } }
+
+/// Follows the focus of the panes, unless the person is busy in the tree.
+fn App.follow_focus(mut a: App, now_ns: u64) {
+    a.rest_in_tree(now_ns)
+    let .Some(t) = a.tree else { return }
+    let id = a.focused_agent()
+    if t.follows == id { return }
+    a.tree = .Some(TreeView { follows: id.clone(), about: "", ..t.clone() })
+    a.stale = true
+    if !a.on_tree { a.bring_in_sight(id) }
+}
+
+/// Whether what is typed goes to the tree.
+fn App.tree_has_keys(a: App) -> bool { a.tree is .Some(t) && t.keys && a.review is .None }
+
+/// Whether the tree lies over most of pane `at`.
+fn App.tree_hides(a: App, at: u64) -> bool {
+    if !a.tree_lies_over() { return false }
+    let .Some(t) = a.tree_rect() else { return false }
+    let r = a.areas()[at]
+    r.x + r.w - std.num.max<f32>(t.x, r.x) > r.w / 2.0
+}
+
+/// Whether that is so for the pane with the focus. Then nobody sees what is typed there.
+fn App.tree_hides_focus(a: App) -> bool { a.focus < a.panes.len() && a.tree_hides(a.focus) }
+
+/// Gives the keyboard to the tree, or back to the panes.
+fn App.give_tree_keys(mut a: App, on: bool) {
+    if a.tree is .Some(t) && t.keys != on { a.tree = .Some(TreeView { keys: on, first: a.focused_agent(), ..t.clone() }); a.stale = true }
+}
+
+/// The box that gets the keyboard when the tree does.
+fn App.tree_key(a: App) -> Option<ui.Id> {
+    if a.dialog != .None || !a.tree_has_keys() { return .None }
+    let all = a.family()
+    let b = a.board()
+    if b.boxes.is_empty() { return .None }
+    let first = match a.tree { .Some(t) => t.first.clone(), .None => "" }
+    let at = a.box_of_agent(all.view_of(), b, first) ?? 0
+    let id = all[b.boxes[at].who].id
+    .Some(spot_id(id).child("open"))
+}
+
+fn tree_part(key: str) -> ui.Id { ui.key("all").child("window").child("panes").child("tree").child("side").child(key) }
+
+/// The box of member `id`.
+fn spot_id(id: str) -> ui.Id { tree_part("view").child("board").child("at $id").child("box") }
+
+/// Notices which box has got the keyboard, tells about it and scrolls to it.
+fn App.watch_tree(mut a: App, focused: ui.Id) {
+    if focused == a.key_at { return }
+    a.key_at = focused
+    let .Some(t) = a.tree else { return }
+    if focused.is_none() { return }
+    let found = ""
+    for m in a.family() { if m.inside is .None && (focused == spot_id(m.id).child("open") || focused == spot_id(m.id).child("knob").child("round").child("fold")) { found = m.id.clone() } }
+    // A press with the pointer is on something that is in sight already.
+    if found.is_empty() || a.on_tree { return }
+    // The key that goes from one control to the next one leads here too.
+    a.tree = .Some(TreeView { about: found.clone(), keys: true, first: if t.keys { t.first.clone() } else { found.clone() }, ..t.clone() })
+    a.stale = true
+    a.bring_in_sight(found)
+}
+
+/// Remembers over which box the pointer is.
+fn App.point_in_tree(mut a: App, x: f32, y: f32, now_ns: u64) {
+    let found = ""
+    if a.on_tree && holds(a.board_rect(), x, y) {
+        let all = a.family()
+        let b = a.board()
+        for i in 0..b.boxes.len() { if holds(a.spot_rect(b, i), x, y) { found = all[b.boxes[i].who].id.clone() } }
+    }
+    if found != a.rests_on { a.rests_on = move found; a.rests_since_ns = now_ns }
+}
+
+/// Tells about the box under the pointer once that has been there for a moment, so that it can cross others on its
+/// way to the lower part.
+priv fn App.rest_in_tree(mut a: App, now_ns: u64) {
+    if a.rests_on.is_empty() || now_ns < a.rests_since_ns + REST_NS { return }
+    let id = a.rests_on.clone()
+    a.tell_about(id)
+}
+
+/// The box that the lower part tells about: where the pointer or the keyboard was last, or that of the focused pane.
+fn App.told_about(a: App, d: Diagram) -> Option<u64> {
+    let .Some(t) = a.tree else { return .None }
+    if d.boxes.find_index({ b => b.id == t.about }) is .Some(i) { return .Some(i) }
+    a.box_of_agent(d.all.view_of(), d.board, a.focused_agent())
+}
+
+/// Whether there is anything for Escape to do here.
+fn App.tree_takes_escape(a: App) -> bool { a.review is .None && a.tree is .Some(t) && (t.side != .Nothing || t.large || t.keys || a.tree_hides_focus()) }
+
+/// What Escape does: closes the lower part, makes the tree small, and leaves it.
+fn App.tree_back(mut a: App, now_ns: u64) {
+    let .Some(t) = a.tree else { return }
+    if t.side != .Nothing { a.show_beside(.Nothing); return }
+    if t.large { a.set_large(false); return }
+    a.give_tree_keys(false)
+    if a.tree_hides_focus() { a.close_tree(now_ns) }
+}
+
+fn App.set_large(mut a: App, on: bool) { if a.tree is .Some(t) && t.large != on { a.tree = .Some(TreeView { large: on, ..t.clone() }); a.stale = true } }
+
+/// Opens the tree as it was when it was closed.
+fn App.open_tree(mut a: App, now_ns: u64) {
+    if a.tree is .Some(_) { return }
+    a.tree = .Some(TreeView { side: .Nothing, large: false, keys: false, first: "", about: "", follows: "", ..a.tree_kept.clone() })
+    a.settle_tree(now_ns)
+}
+
+fn App.close_tree(mut a: App, now_ns: u64) {
+    if a.tree is .Some(t) { a.tree_kept = t.clone() }
+    a.tree = .None
+    a.on_tree = false
+    a.settle_tree(now_ns)
+}
+
+/// The panes have another width now.
+priv fn App.settle_tree(mut a: App, now_ns: u64) {
+    if a.pressed is .Some(.Border { .. } | .Edge | .Board) { a.pressed = .None }
+    a.moved = true
+    a.stale = true
+    a.fit(now_ns)
+}
+
+/// An agent has been opened: a large tree makes room for it, and one that lies over the panes goes.
+fn App.show_opened(mut a: App, id: str, now_ns: u64) {
+    if a.pane_of(id) is .None { return }
+    a.set_large(false)
+    a.give_tree_keys(false)
+    if a.tree_lies_over() { a.close_tree(now_ns) }
+}
