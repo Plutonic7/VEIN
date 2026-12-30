@@ -58,6 +58,98 @@ test "the boxes are drawn where the board says, and do what they say" {
     assert !w.wants_frame() && !a.stale
 }
 
+/// Presses and lets go at a point of the window.
+priv fn press_at(mut w: ui.Scene<Msg>, mut a: App, x: f32, y: f32) {
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+}
+
+/// Four levels in a narrow tree, so that it can be scrolled both ways.
+priv fn deep_family() -> App {
+    let a = later_family()
+    a.tree_w = LEAST_TREE_W
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", if i % 10 == 0 { "t1" } else if i % 10 < 3 { "t1/a${i - 1}" } else { "t1/a${i - i % 10}" }) for i in 0..30], messages: [] }, a.now_ns)
+    for i in 0..4 { a.know_sub(sub("t2/b$i", "t2")) }
+    a.update(.Tree(.Toggle), a.now_ns)
+    a
+}
+
+test "a box that is partly out of sight is cut and not moved, at each side" {
+    let w = board_scene(deep_family())
+    let sh = ui.Window.headless(.Dark)
+    let cut: Vec<bool> = [false, false, false, false]
+    for (x, y) in [(0.0f32, 0.0f32), (0.0f32, 20.0f32), (0.0f32, 70.0f32), (30.0f32, 0.0f32), (50.0f32, 33.0f32), (9999.0f32, 0.0f32), (100.0f32, 9999.0f32)] {
+        let a = deep_family()
+        a.scroll_tree_to(x, y)
+        redraw_all(mut a, mut w, mut sh)
+        let b = a.board()
+        let all = a.board_rect()
+        let looked: u64 = 0
+        for i in 0..b.boxes.len() {
+            let r = a.spot_rect(b, i)
+            if r.x >= all.x + all.w || r.x + r.w <= all.x || r.y >= all.y + all.h || r.y + r.h <= all.y { continue }
+            let id = a.family()[b.boxes[i].who].id
+            assert rect_of(w, spot_id(id).child("open")) == r
+            if b.boxes[i].leads { assert rect_of(w, knob_of(id)) == (ui.Rect { x: r.x + r.w - FOLD_OUT, y: r.y + (r.h / 2.0).floor() - FOLD_OUT, w: FOLD_PT, h: FOLD_PT }) }
+            looked += 1
+            if r.x < all.x { cut[0] = true }
+            if r.y < all.y { cut[1] = true }
+            if r.x + r.w > all.x + all.w { cut[2] = true }
+            if r.y + r.h > all.y + all.h { cut[3] = true }
+        }
+        assert looked > 4
+        // The names of the columns go with them.
+        for i in 0..b.heads.len() { if b.heads[i] + b.box_w > a.board_from(b).0 { assert rect_of(w, tree_part("levels").child("level $i").child("name")).x == all.x + b.heads[i] - a.board_from(b).0 } }
+    }
+    assert !cut.any { c => !c }
+}
+
+test "a press hits the box that is seen there, and nothing beyond the edge of the board" {
+    let a = deep_family()
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    a.scroll_tree_to(40.0, 30.0)
+    redraw_all(mut a, mut w, mut sh)
+    let b = a.board()
+    let all = a.board_rect()
+    let first = a.spot_rect(b, 0)
+    assert first.x < all.x && first.y < all.y && first.y + first.h > all.y
+    // Above the edge are the names of the columns.
+    press_at(mut w, mut a, all.x + 10.0, all.y - 6.0)
+    assert a.panes.is_empty()
+    // The part that is left of the first box, and then the sign that hides what is below it.
+    press_at(mut w, mut a, all.x + 10.0, first.y + first.h - 4.0)
+    assert a.panes.len() == 1 && a.panes[0].id == "t1"
+    a.scroll_tree_to(40.0, 10.0)
+    redraw_all(mut a, mut w, mut sh)
+    let now = a.spot_rect(b, 0)
+    press_at(mut w, mut a, now.x + now.w + 4.0, now.y + 22.0)
+    assert a.tree is .Some(t) && t.folded == ["t1"]
+}
+
+test "a second press on the sign shows again what the first one hid, wherever the board was" {
+    for (width, y) in [(LEAST_TREE_W, 0.0f32), (400.0f32, 0.0f32), (400.0f32, 9999.0f32)] {
+        let a = deep_family()
+        a.tree_w = width
+        a.resized(1240.0, 500.0, a.now_ns)
+        let w = board_scene(a)
+        let sh = ui.Window.headless(.Dark)
+        a.scroll_tree_to(0.0, y)
+        redraw_all(mut a, mut w, mut sh)
+        // The last lead whose sign is in sight.
+        let b = a.board()
+        let lead = ""
+        for i in 0..b.boxes.len() { if b.boxes[i].leads && is_within(a.spot_rect(b, i), ui.Rect { w: a.board_rect().w - FOLD_OUT, ..a.board_rect() }) { lead = a.family()[b.boxes[i].who].id.clone() } }
+        assert !lead.is_empty()
+        let at = rect_of(w, knob_of(lead))
+        for folded in [true, false] {
+            press_at(mut w, mut a, at.x + at.w / 2.0, at.y + at.h / 2.0)
+            redraw_all(mut a, mut w, mut sh)
+            assert a.tree is .Some(t) && t.folded.contains(lead) == folded && rect_of(w, knob_of(lead)) == at && a.panes.is_empty()
+        }
+    }
+}
+
 test "the box for the finished opens and closes with a press" {
     let a = with_helpers(4, 3)
     let w = board_scene(a)
@@ -66,6 +158,11 @@ test "the box for the finished opens and closes with a press" {
     press(mut w, mut a, spot_id("t1 done").child("open"))
     redraw_all(mut a, mut w, mut sh)
     assert rect_of(w, spot_id("t1/a0").child("open")).w > 0.0
+    // The lower part says once that they are done, and who they are.
+    a.update(.Tree(.About { id: "t1 done" }), 0)
+    redraw_all(mut a, mut w, mut sh)
+    let told = tree_part("lower").child("details")
+    assert rect_of(w, told.child("top").child("name")).w > 0.0 && w.rect_of(told.child("state")) is .None && rect_of(w, told.child("said").child("line")).w > 0.0
     press(mut w, mut a, spot_id("t1 done").child("open"))
     redraw_all(mut a, mut w, mut sh)
     assert w.rect_of(spot_id("t1/a0")) is .None
@@ -114,9 +211,37 @@ test "all boxes can be reached with the keyboard, also those that are out of sig
     // The one that has the keyboard is brought in sight, and told about.
     let far = spot_id("t2/b29").child("open")
     assert rect_of(w, far).w == 1.0
-    a.watch_tree(far)
+    a.watch_tree(far, true)
     redraw_all(mut a, mut w, mut sh)
     assert rect_of(w, far).w > 80.0 && is_within(rect_of(w, far), a.board_rect()) && a.tree is .Some(t) && t.about == "t2/b29" && t.keys
+}
+
+test "a key moves the board also while the pointer is on it, and a press does not" {
+    let a = deep_family()
+    let far = spot_id("t3").child("open")
+    let r = a.board_rect()
+    let _ = a.pointer(ui.engine.EV_MOVE, r.x + 20.0, r.y + 20.0, a.now_ns)
+    assert a.on_tree
+    a.watch_tree(far, false)
+    assert a.board_from(a.board()).1 == 0.0 && !a.tree_has_keys()
+    a.watch_tree(ui.Id.none(), false)
+    a.watch_tree(far, true)
+    assert a.board_from(a.board()).1 > 0.0 && a.tree_has_keys()
+}
+
+test "no box looks as if it had the keyboard once the tree has given it back" {
+    let a = deep_family()
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    w.input_with(mut a, .Key { key: .Tab }, draw, on)
+    for _ in 0..60 { if w.focused() != spot_id("t1").child("open") { w.input_with(mut a, .Key { key: .Tab }, draw, on) } }
+    a.watch_tree(w.focused(), true)
+    assert a.tree_has_keys() && !a.leaves_tree(w.focused())
+    a.update(.Tree(.Back), a.now_ns)
+    assert a.leaves_tree(w.focused())
+    w.input_with(mut a, .Focus { id: ui.Id.none() }, draw, on)
+    assert w.focused().is_none() && !a.leaves_tree(w.focused())
 }
 
 test "what a box says stays in it, at all widths and in the smallest window" {
