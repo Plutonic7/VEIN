@@ -1,0 +1,80 @@
+/// MCP servers of Claude Code. Its file is only read here: Claude Code writes it all the time, so changes
+/// go through its own command.
+namespace sync
+
+/// A person's own servers in `.claude.json`. Those of a single project are not among them.
+pub fn claude_servers(text: str) -> Vec<(str, Server)> fails { Problem } {
+    let .Some(raw) = json_at(text, [SERVERS])? else { return [] }
+    if !raw.starts_with("{") { fail Problem { message: "$SERVERS in it is not an object" } }
+    [(m.key.clone(), server_from_json(raw[m.at..m.to], true)) for m in members(raw, 0).0]
+}
+
+/// The entry of the server `name` as it is written there, or empty.
+pub fn claude_raw(text: str, name: str) -> str fails { Problem } { json_at(text, [SERVERS, name.clone()])? ?? "" }
+
+/// The entry for `s`. What Vein does not know of `old`, the entry before, stays in it.
+pub fn claude_entry(s: Server, old: str) -> str fails { Problem } {
+    let out = if old.starts_with("{") { old.clone() } else { "{}" }
+    out = json_delete(json_set(out, ["type"], std.json.encode(s.kind))?, ["headersHelper"])?
+    for f in s.fields() { out = if f.1.is_empty() { json_delete(out, [f.0.clone()])? } else { json_set(out, [f.0.clone()], f.1)? } }
+    out
+}
+
+/// One call of Claude Code: what it is started with, and what it then reads.
+struct Call { args: Vec<str>, input: str }
+
+/// An entry can hold a key, and other programs can see arguments, so the entry is not one of them.
+fn add_call(name: str, entry: str) -> Call { Call { args: ["mcp", "add-json", "--scope", "user", name.clone(), "-"], input: "$entry\n" } }
+
+fn remove_call(name: str) -> Call { Call { args: ["mcp", "remove", "--scope", "user", name.clone()], input: "" } }
+
+/// A server that is to be `entry`, and the entry before, or empty.
+pub struct Change { pub name: str, pub entry: str, pub old: str }
+
+/// Changes a server of Claude Code. If Claude Code does not take it, the old entry is put back.
+pub fn claude_put(program: str, c: Change) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    // It does not take a name that it has.
+    if !c.old.is_empty() { claude_drop(program, c.name)? }
+    let .Some(why) = refusal(program, add_call(c.name, c.entry)) else { return }
+    let told = "Claude Code did not take ${c.name}${if why.is_empty() || holds_value(why, c.entry) || holds_value(why, c.old) { "" } else { ": $why" }}"
+    if c.old.is_empty() { fail Problem { message: told } }
+    let back = refusal(program, add_call(c.name, c.old)) is .None
+    fail Problem { message: if back { "$told. The old one is back" } else { "$told, and the old one could not be put back" } }
+}
+
+pub fn claude_drop(program: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    if refusal(program, remove_call(name)) is .Some(why) { fail Problem { message: "Claude Code did not remove $name${if why.is_empty() { "" } else { ": $why" }}" } }
+}
+
+/// Whether `text` could show a value of `entry` that nobody else should see.
+priv fn holds_value(text: str, entry: str) -> bool {
+    if entry.is_empty() { return false }
+    let s = server_from_json(entry, true)
+    // An address can have a key in it as well.
+    s.odd == UNREADABLE || (!s.url.is_empty() && text.contains(s.url)) || s.env.any({ v => !v.1.is_empty() && text.contains(v.1) }) || s.headers.any({ v => !v.1.is_empty() && text.contains(v.1) })
+        || s.args.any({ a => !a.is_empty() && text.contains(a) })
+}
+
+/// Calls Claude Code. Returns nothing if it did as told, and otherwise the first line of what it says.
+priv fn refusal(program: str, c: Call) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = try {
+        let start = hub.resolve(program, c.args)?
+        let cmd = std.sys.command(start.program)
+        cmd.args = start.args.clone()
+        cmd.raw_win_args = start.raw.clone()
+        cmd.timeout_ns = 60_000_000_000
+        let child = std.sys.spawn_stdin(cmd)?
+        // If it ends without reading, how it ended says more than this would.
+        child.write_all(std.bytes.of_str(c.input).view_of()) ?? ()
+        child.close_stdin()
+        std.sys.PipeChild.close(move child)?
+    } catch { std.sys.IoError { .. } => return .Some("cannot start $program") }
+    if out.status is .Code { code: 0 } { return .None }
+    let said = if out.stderr.trim().is_empty() { out.stdout.trim().clone() } else { out.stderr.trim().clone() }
+    let line = said.replace("\r\n", "\n").split("\n")[0].trim().clone()
+    .Some(if line.ends_with(".") { line[0..line.len() - 1].clone() } else { line })
+}
+
+/// Whether this runs inside a session of Claude Code, which takes no new servers from there, so that no
+/// agent adds one unseen.
+pub fn in_claude_session() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("CLAUDECODE") is .Some(_) }

@@ -1,0 +1,101 @@
+/// Where the agents keep their things, and what was there after the last sync.
+namespace sync
+
+/// What went wrong, for a person to read. Never with the value of a variable in it.
+@derive(Eq, Show) pub struct Problem { pub message: str }
+
+/// The folders of the agents, and Vein's own. An agent that is not installed has an empty one.
+@derive(Eq, Show)
+pub struct Homes {
+    pub claude: str,
+    /// Where Claude Code keeps its MCP servers.
+    pub claude_file: str,
+    pub codex: str,
+    /// Holds the skills that Codex and Antigravity share.
+    pub agents: str,
+    pub gemini: str,
+    pub vein: str,
+    /// What Claude Code is started with.
+    pub claude_program: str = "claude",
+}
+
+pub fn homes(vein: str) -> Homes needs { std.sys.Env, std.sys.Fs } {
+    let user = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    let h = Homes { claude: "", claude_file: "", codex: "", agents: "", gemini: "", vein: vein.clone() }
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(dir) {
+        h.claude = dir.clone()
+        h.claude_file = under(dir, ".claude.json")
+    } else {
+        h.claude = under(user, ".claude")
+        h.claude_file = under(user, ".claude.json")
+    }
+    h.codex = std.sys.Env.var_non_empty("CODEX_HOME") ?? under(user, ".codex")
+    h.agents = under(user, ".agents")
+    h.gemini = under(user, ".gemini")
+    if !is_there(h.claude) { h.claude = ""; h.claude_file = "" }
+    if !is_there(h.codex) { h.codex = "" }
+    // The older Gemini CLI has this folder too, but nothing in it that Antigravity would read.
+    if !is_there(under(h.gemini, "config")) && !is_there(under(h.gemini, "antigravity-cli")) { h.gemini = "" }
+    h
+}
+
+fn under(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The sides of the agents that are installed.
+pub fn Homes.there(h: Homes) -> Vec<Side> {
+    let out: Vec<Side> = []
+    if !h.claude.is_empty() { out.push(.Claude) }
+    if !h.codex.is_empty() || !h.gemini.is_empty() { out.push(.Shared) }
+    if !h.codex.is_empty() { out.push(.Codex) }
+    if !h.gemini.is_empty() { out.push(.Agy) }
+    out
+}
+
+priv const VERSION: u64 = 1
+@derive(Eq, Show, std.Json) priv struct Record { version: u64, entries: Vec<Entry> }
+
+/// Vein's own folder for syncing.
+fn Homes.own(h: Homes) -> str { under(h.vein, "sync") }
+
+priv fn Homes.record(h: Homes) -> str { under(h.own(), "record.json") }
+
+/// What was there after the last sync. A record that cannot be read is a problem: without it,
+/// everything would look new, and what was removed would come back.
+pub fn load(h: Homes) -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
+    let path = h.record()
+    if !is_there(path) { return [] }
+    let r = try { std.json.decode<Record>(std.sys.Fs.read_text(path)?)? } catch { _ => fail Problem { message: "cannot read what was synced before from $path" } }
+    if r.version != VERSION { fail Problem { message: "$path is from another version of Vein" } }
+    r.entries.clone()
+}
+
+pub fn keep(h: Homes, entries: Vec<Entry>) needs { std.sys.Fs } fails { Problem } {
+    save(h.record(), std.json.encode(Record { version: VERSION, entries: entries.clone() }))?
+}
+
+/// The text of a file of an agent. A file that is missing is empty.
+fn text_in_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !is_there(path) { return "" }
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail Problem { message: "cannot read $path" } }
+}
+
+/// What came of reading or changing the text of `path`. A problem names the file.
+fn in_file<T>(path: str, move r: std.Result<T, Problem>) -> T fails { Problem } {
+    match move r { .Ok(v) => v, .Err(p) => fail Problem { message: "$path: ${p.message}" } }
+}
+
+/// The folder that `path` is in.
+fn above(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// Writes a whole file in one step, and its folder if that is missing. If the file is a link, what it points
+/// to is written.
+fn save(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    try {
+        let linked = (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind == .Symlink
+        let real = if linked { std.sys.Fs.resolve(path)? } else { path.clone() }
+        std.sys.Fs.make_dir_all(above(real))?
+        std.sys.Fs.write_atomic(real, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => fail Problem { message: "cannot write $path" } }
+}

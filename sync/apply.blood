@@ -1,0 +1,401 @@
+/// Writes a sync, finishes one that was stopped, and takes one back.
+///
+/// A sync is a folder with `run.json`, a list of its changes, and the old and the new form of every item.
+/// All of that is written before the first change.
+namespace sync
+
+pub bundle Needs = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
+
+/// Why nothing of Claude Code is changed from inside one of its sessions.
+pub const SESSION: str = "Claude Code only takes servers outside its own sessions; run vein sync in a terminal of its own"
+priv const CHANGED: str = "it changed meanwhile"
+priv const KEPT_RUNS: u64 = 20
+priv const RUN_VERSION: u64 = 1
+priv const NEVER: u64 = 1_000_000_000
+
+/// A change, and what went wrong with it, or nothing.
+pub struct Done { pub op: Op, pub problem: str }
+
+@derive(Copy, Eq, Show, std.Json) enum State { Started, Done, Undoing, Undone }
+
+/// A change with the state of its item before and after it.
+@derive(Eq, Show, std.Json)
+struct Job {
+    op: Op,
+    /// Which of the steps it is for.
+    step: u64,
+    before: str = "",
+    after: str = "",
+    /// Links that are removed, all to `target`.
+    links: Vec<str> = [],
+    target: str = "",
+    problem: str = "",
+    /// It was never tried, because of `problem`.
+    skipped: bool = false,
+    /// It may be done by halves until it is `finished`. `returning` is the same for taking it back.
+    begun: bool = false,
+    finished: bool = false,
+    returning: bool = false,
+}
+
+@derive(Eq, Show, std.Json) struct Asked { step: Step, choice: Choice }
+
+@derive(Eq, Show, std.Json)
+struct Run {
+    version: u64,
+    state: State,
+    asked: Vec<Asked>,
+    /// What was known of these items before.
+    known: Vec<Entry>,
+    jobs: Vec<Job>,
+}
+
+/// Does what was `chosen` for the steps from `seen`. Refuses if a sync was stopped halfway.
+pub fn apply(h: Homes, seen: Seen, chosen: Vec<(Step, Choice)>, folder: bool = false) -> Vec<Done> needs { Needs } fails { Problem } { run_until(h, seen, chosen, folder, NEVER)? }
+
+/// The same, but as if Vein was stopped after so many changes.
+fn run_until(h: Homes, seen: Seen, chosen: Vec<(Step, Choice)>, folder: bool, stop_after: u64) -> Vec<Done> needs { Needs } fails { Problem } {
+    alone(h, { () -> Vec<Done> =>
+        if left_over(h)? is .Halfway { .. } { fail Problem { message: "a sync was stopped halfway; it has to be finished or undone first" } }
+        let asked: Vec<Asked> = [Asked { step: c.0.clone(), choice: c.1 } for c in chosen if c.1 != .Skip]
+        let name_it = folder && wants_folder(seen, chosen)
+        if asked.is_empty() && !name_it { return [] }
+        let known: Vec<Entry> = [e.clone() for e in load(h)? if asked.any({ a => a.is_for(e) })]
+        let run = Run { version: RUN_VERSION, state: .Started, asked, known, jobs: [] }
+        // Antigravity hears of the folder first, so that its own links can go after that.
+        if name_it { run.jobs.push(Job { op: .NameFolder, step: run.asked.len() }) }
+        for i in 0..run.asked.len() { for op in ops(run.asked[i].step, run.asked[i].choice) { run.jobs.push(Job { op: op.clone(), step: i }) } }
+        // What only has to be remembered is nothing to finish or to undo.
+        if run.jobs.is_empty() { remember_all(h, run)?; return [] }
+        let dir = new_run(h)?
+        for i in 0..run.jobs.len() {
+            let job = run.jobs[i].clone()
+            try { prepare(h, seen, "$dir\\$i", mut job)? } catch { Problem { message } => { job.problem = message.clone(); job.skipped = true } }
+            run.jobs[i] = job
+        }
+        write_run(dir, run)?
+        do_all(h, dir, mut run, stop_after)?
+    })?
+}
+
+/// Whether there are skills in the shared folder, or will be, that Antigravity should hear of.
+pub fn wants_folder(seen: Seen, chosen: Vec<(Step, Choice)>) -> bool {
+    if !seen.unnamed { return false }
+    seen.found.any({ f => f.side == .Shared }) || chosen.any({ c => ops(c.0, c.1).any({ o => o is .Write { to: .Shared, .. } }) })
+}
+
+/// Runs `f` while no other sync can.
+priv fn alone(h: Homes, f: () -> Vec<Done> fails E) -> Vec<Done> needs { std.sys.Fs } fails { Problem, E } {
+    try { std.sys.Fs.make_dir_all(h.own())?; std.sys.Fs.with_lock(under(h.own(), "lock"), .ExclusiveNonBlocking, f)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: if kind == .WouldBlock { "another sync is running" } else { "cannot write to ${h.own()}" } }
+        _ => ?
+    }
+}
+
+priv fn Asked.is_for(a: Asked, e: Entry) -> bool { a.step.kind == e.kind && a.step.name == e.name }
+
+/// The folders of all syncs, the oldest first.
+priv fn all_runs(h: Homes) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let dir = under(h.own(), "runs")
+    if !is_there(dir) { return [] }
+    // The names are times with the same number of digits.
+    let names: Vec<str> = [e.name.clone() for e in entries_of(dir)? if is_there("$dir\\${e.name}\\run.json")]
+    names.sort()
+    ["$dir\\$n" for n in names]
+}
+
+priv fn new_run(h: Homes) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let all = all_runs(h)?
+    for i in 0..all.len() { if i + KEPT_RUNS <= all.len() { drop_quietly(all[i]) } }
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    // Two in one moment, or a clock that was set back, must not mix up their order.
+    if !all.is_empty() { let last = std.num.parse_i64(last_part(all[all.len() - 1])) ?? 0; if ms <= last { ms = last + 1 } }
+    let dir = "${under(h.own(), "runs")}\\$ms"
+    try { drop_dir(dir)?; std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail Problem { message: "cannot write $dir" } }
+    dir
+}
+
+priv fn last_part(path: str) -> str { path[above(path).len() + 1..path.len()].clone() }
+
+fn write_run(dir: str, run: Run) needs { std.sys.Fs } fails { Problem } { save("$dir\\run.json", std.json.encode(run))? }
+
+fn read_run(dir: str) -> Run needs { std.sys.Fs } fails { Problem } {
+    let run = try { std.json.decode<Run>(text_in_file("$dir\\run.json")?)? } catch { _ => fail Problem { message: "cannot read $dir\\run.json" } }
+    if run.version != RUN_VERSION { fail Problem { message: "$dir is from another version of Vein" } }
+    run
+}
+
+/// Fills in `job` from what is there now, and saves the old and the new form of its item in `at`.
+priv fn prepare(h: Homes, seen: Seen, at: str, mut job: Job) needs { Needs } fails { Problem } {
+    let (kind, name, side) = match job.op {
+        .NameFolder => { job.before = "not named"; job.after = "named"; return }
+        .Unlink { name } => {
+            for f in seen.found { if f.kind == .Skill && f.name == name && !f.link.is_empty() && job.target.is_empty() { job.target = f.link.clone() } }
+            job.links = extra_links(h, name, job.target)
+            job.before = state_of(h, job)?
+            return
+        }
+        .Write { kind, name, to, .. } => (kind, name.clone(), to)
+        .Remove { kind, name, side } => (kind, name.clone(), side)
+    }
+    if kind == .Mcp && side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
+    job.before = state_of(h, job)?
+    let planned = match seen.at(kind, name, side) { .Some(f) => if f.link.is_empty() { f.sum.clone() } else { "$LINK${f.link}" }, .None => "" }
+    // A link that leads nowhere is not seen as a skill, and may be replaced.
+    if job.before != planned && !(planned.is_empty() && job.before.starts_with(LINK)) { fail Problem { message: CHANGED } }
+    if kind == .Skill {
+        let dir = skill_dir(h, side, name)
+        if has_history(dir)? { fail Problem { message: HISTORY } }
+        if job.before.starts_with(LINK) { job.target = link_target(dir) } else if !job.before.is_empty() { copy_skill(dir, "$at\\old\\skill")? }
+    } else if !job.before.is_empty() {
+        let s = named_server(servers(h, side)?, name) ?? Server { kind: "" }
+        let raw = server_raw(h, side, name)?
+        // Without a part of its own in the file, only what Vein knows could be put back.
+        if raw.is_empty() && (!s.is_plain() || job.op is .Remove { .. }) { fail Problem { message: "it is written in a way that could not be put back; change it there yourself" } }
+        save("$at\\old.json", claude_entry(s, "")?)?
+        save("$at\\old.txt", raw)?
+    }
+    let .Write { from, .. } = job.op else { return }
+    let .Some(source) = seen.at(kind, name, from) else { fail Problem { message: CHANGED } }
+    if kind == .Skill {
+        copy_skill(skill_dir(h, from, name), "$at\\new\\skill")?
+        job.after = skill_state("$at\\new\\skill")
+    } else {
+        let s = named_server(servers(h, from)?, name) ?? Server { kind: "" }
+        save("$at\\new.json", claude_entry(s, "")?)?
+        job.after = s.sum()
+    }
+    if job.after != source.sum { fail Problem { message: CHANGED } }
+}
+
+priv fn Seen.at(s: Seen, kind: Kind, name: str, side: Side) -> Option<Found> {
+    match s.found.find({ f => f.kind == kind && f.name == name && f.side == side }) { .Some(f) => .Some(f.clone()), .None => .None }
+}
+
+/// What the item of `job` is like now. Nothing is the empty text.
+priv fn state_of(h: Homes, job: Job) -> str needs { std.sys.Fs } fails { Problem } {
+    let (kind, name, side) = match job.op {
+        .NameFolder => return if names_shared_folder(h) { "named" } else { "not named" }
+        .Unlink { .. } => return if job.links.any({ l => link_target(l) == job.target }) { "linked" } else { "" }
+        .Write { kind, name, to, .. } => (kind, name.clone(), to)
+        .Remove { kind, name, side } => (kind, name.clone(), side)
+    }
+    if kind == .Skill { return skill_state(skill_dir(h, side, name)) }
+    match named_server(servers(h, side)?, name) { .Some(s) => s.sum(), .None => "" }
+}
+
+/// Does the changes that are still to do, and then remembers what is there.
+priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> needs { Needs } fails { Problem } {
+    for i in 0..run.jobs.len() {
+        if i == stop_after { return [] }
+        if run.jobs[i].skipped { continue }
+        try {
+            right_skill(h, run.jobs[i])?
+            let job = run.jobs[i].clone()
+            let now = state_of(h, job)?
+            if now != job.after {
+                // One that was stopped in the middle can have left nothing at all.
+                if now != job.before && !(now.is_empty() && job.begun && !job.finished) {
+                    run.jobs[i].problem = CHANGED
+                    run.jobs[i].skipped = true
+                    continue
+                }
+                run.jobs[i].begun = true
+                write_run(dir, run)?
+                change(h, "$dir\\$i", job, now)?
+                if state_of(h, job)? != job.after { fail Problem { message: "it is not there as it should be" } }
+            }
+            run.jobs[i].begun = true
+            run.jobs[i].finished = true
+            run.jobs[i].problem = ""
+        } catch { Problem { message } => run.jobs[i].problem = message.clone() }
+    }
+    if stop_after <= run.jobs.len() { return [] }
+    remember_all(h, run)?
+    run.state = .Done
+    write_run(dir, run)?
+    [Done { op: j.op.clone(), problem: j.problem.clone() } for j in run.jobs]
+}
+
+/// Puts what was asked for into the record, as it is there now.
+priv fn remember_all(h: Homes, run: Run) needs { std.sys.Fs } fails { Problem } {
+    let seen = look(h)
+    let known: Vec<Entry> = []
+    for kind in [Kind.Skill, Kind.Mcp] {
+        for e in still_known([e.clone() for e in load(h)? if e.kind == kind], seen.found, readable(h, seen, kind)) { known.push(e.clone()) }
+    }
+    for i in 0..run.asked.len() {
+        // What went wrong is still to do, so it must look the same the next time.
+        if run.jobs.any({ j => j.step == i && !j.problem.is_empty() }) { continue }
+        let a = run.asked[i].clone()
+        let now: Vec<Found> = [f.clone() for f in seen.found if f.kind == a.step.kind && f.name == a.step.name]
+        let before = known.find({ e => a.is_for(e) })
+        let after = remember(match before { .Some(e) => .Some(e.clone()), .None => .None }, a.step, a.choice, now)
+        known = [e.clone() for e in known if !a.is_for(e)]
+        if after is .Some(e) { known.push(e) }
+    }
+    keep(h, known)?
+}
+
+/// If a change of a skill was stopped between its two renames, the old one takes its place again.
+priv fn right_skill(h: Homes, job: Job) needs { std.sys.Fs } fails { Problem } {
+    let (name, side) = match job.op {
+        .Write { kind: .Skill, name, to, .. } => (name.clone(), to)
+        .Remove { kind: .Skill, name, side } => (name.clone(), side)
+        _ => return
+    }
+    let dir = skill_dir(h, side, name)
+    try { put_right(dir)? } catch { std.sys.IoError { .. } => fail Problem { message: "$dir is in use by another program" } }
+}
+
+/// Makes one change. `at` has the old and the new form, and `now` tells what is there.
+priv fn change(h: Homes, at: str, job: Job, now: str) needs { Needs } fails { Problem } {
+    match job.op {
+        .Write { kind: .Skill, name, to, .. } => copy_skill("$at\\new\\skill", skill_dir(h, to, name))?
+        .Write { kind: .Mcp, name, to, .. } => {
+            // What Vein does not know of the old one is kept, also if that is gone since a stop.
+            let raw = if now.is_empty() && !job.before.is_empty() { text_in_file("$at\\old.txt")? } else { "" }
+            if !raw.is_empty() { put_back(h, to, name, raw)? }
+            put_server(h, to, name, server_from_json(text_in_file("$at\\new.json")?, true))?
+        }
+        .Remove { kind: .Skill, name, side } => remove_skill(skill_dir(h, side, name))?
+        .Remove { kind: .Mcp, name, side } => drop_server(h, side, name)?
+        .NameFolder => name_shared_folder(h)?
+        .Unlink { name } => {
+            // Without the shared one, Antigravity would lose the skill.
+            if !names_shared_folder(h) { fail Problem { message: "Antigravity does not look in the shared folder, so it keeps its link" } }
+            if !is_there("${skill_dir(h, .Shared, name)}\\SKILL.md") { fail Problem { message: "the shared copy is not there, so Antigravity keeps its link" } }
+            for l in job.links { if link_target(l) == job.target { remove_skill(l)? } }
+        }
+    }
+}
+
+/// Whether a sync, or taking one back, was stopped halfway.
+@derive(Eq, Show) pub enum Left { Nothing, Halfway { at: str, undoing: bool } }
+
+pub fn left_over(h: Homes) -> Left needs { std.sys.Fs } fails { Problem } {
+    for at in all_runs(h)? {
+        let state = read_run(at)?.state
+        if state == .Started || state == .Undoing { return .Halfway { at: at.clone(), undoing: state == .Undoing } }
+    }
+    .Nothing
+}
+
+/// Finishes what was stopped halfway, a sync or taking one back.
+pub fn finish(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } {
+    alone(h, { () -> Vec<Done> =>
+        let .Halfway { at, undoing } = left_over(h)? else { return [] }
+        let run = read_run(at)?
+        if undoing { undo_run(h, at, mut run)? } else {
+            outside_session(h, run, false)?
+            do_all(h, at, mut run, NEVER)?
+        }
+    })?
+}
+
+/// Leaves everything as it is now, if taking back a sync cannot be finished.
+pub fn leave(h: Homes) needs { Needs } fails { Problem } {
+    let _ = alone(h, { () -> Vec<Done> =>
+        if left_over(h)? is .Halfway { at, undoing: true } { let run = read_run(at)?; run.state = .Undone; write_run(at, run)? }
+        []
+    })?;
+}
+
+/// Takes back the last sync that changed something and was not taken back yet, whether it was finished or not.
+pub fn undo(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } {
+    alone(h, { () -> Vec<Done> =>
+        let at = ""
+        if left_over(h)? is .Halfway { at: stopped, .. } { at = stopped } else {
+            for dir in all_runs(h)? {
+                let run = read_run(dir)?
+                if run.state == .Done && run.jobs.any({ j => !j.skipped && j.op != .NameFolder }) { at = dir.clone() }
+            }
+        }
+        if at.is_empty() { fail Problem { message: "there is no sync to undo" } }
+        let run = read_run(at)?
+        undo_run(h, at, mut run)?
+    })?
+}
+
+/// Refuses inside a session of Claude Code if one of its servers is still to be changed, or to be changed
+/// `back`. Otherwise it would be done by halves.
+priv fn outside_session(h: Homes, run: Run, back: bool) needs { Needs } fails { Problem } {
+    if !in_claude_session() { return }
+    for j in run.jobs {
+        let claude = j.op is .Write { kind: .Mcp, to: .Claude, .. } || j.op is .Remove { kind: .Mcp, side: .Claude, .. }
+        if claude && !j.skipped && state_of(h, j)? != (if back { j.before } else { j.after }) { fail Problem { message: SESSION } }
+    }
+}
+
+priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } fails { Problem } {
+    outside_session(h, run, true)?
+    run.state = .Undoing
+    write_run(at, run)?
+    let out: Vec<Done> = []
+    // Something that can work another time, such as a file that is in use.
+    let again = false
+    let left: Vec<u64> = []
+    let returned: Vec<u64> = []
+    let i = run.jobs.len()
+    while i > 0 {
+        i -= 1
+        // Other skills in the shared folder may need its name by now.
+        if run.jobs[i].skipped || run.jobs[i].op == .NameFolder { continue }
+        let problem = try {
+            right_skill(h, run.jobs[i])?
+            let job = run.jobs[i].clone()
+            let now = state_of(h, job)?
+            let halves = now.is_empty() && ((job.begun && !job.finished) || job.returning)
+            if now == job.before { "" } else if now != job.after && !halves { "it changed since the sync" } else {
+                run.jobs[i].returning = true
+                write_run(at, run)?
+                take_back(h, "$at\\$i", job, now)?
+                if state_of(h, job)? != job.before { fail Problem { message: "it is not back as it was" } }
+                ""
+            }
+        } catch { Problem { message } => { again = true; message.clone() } }
+        if problem.is_empty() { returned.push(i) } else { left.push(run.jobs[i].step) }
+        out.push(Done { op: run.jobs[i].op.clone(), problem })
+    }
+    let known = load(h)?
+    for n in 0..run.asked.len() {
+        let a = run.asked[n].clone()
+        if !left.contains(n) {
+            known = [e.clone() for e in known if !a.is_for(e)]
+            for e in run.known { if a.is_for(e) { known.push(e.clone()) } }
+            continue
+        }
+        // Those that went back must not look as if a person had changed them.
+        let back: Vec<Side> = [side_of(run.jobs[k].op) for k in returned if run.jobs[k].step == n]
+        for k in 0..known.len() { if a.is_for(known[k]) { known[k].held = [x.clone() for x in known[k].held if !back.contains(x.side)] } }
+    }
+    keep(h, known)?
+    if !again { run.state = .Undone; write_run(at, run)? }
+    out
+}
+
+priv fn side_of(op: Op) -> Side { match op { .Write { to, .. } => to, .Remove { side, .. } => side, .Unlink { .. } | .NameFolder => .Shared } }
+
+/// Puts back what `job` changed. `at` has the old form, and `now` tells what is there.
+priv fn take_back(h: Homes, at: str, job: Job, now: str) needs { Needs } fails { Problem } {
+    let (kind, name, side) = match job.op {
+        .NameFolder => return
+        .Unlink { .. } => { for l in job.links { if !exists_itself(l) { make_link(l, job.target)? } }; return }
+        .Write { kind, name, to, .. } => (kind, name.clone(), to)
+        .Remove { kind, name, side } => (kind, name.clone(), side)
+    }
+    if kind == .Skill {
+        let dir = skill_dir(h, side, name)
+        if !job.before.is_empty() && !job.before.starts_with(LINK) { copy_skill("$at\\old\\skill", dir)?; return }
+        remove_skill(dir)?
+        if !job.target.is_empty() { make_link(dir, job.target)? }
+        return
+    }
+    if job.before.is_empty() { drop_server(h, side, name)?; return }
+    let raw = text_in_file("$at\\old.txt")?
+    let old = if raw.is_empty() { server_from_json(text_in_file("$at\\old.json")?, true) } else { server_in(side, raw)? }
+    // What Vein does not know may have changed since, so only the rest is put back if there is a server.
+    if now.is_empty() && raw.is_empty() || !now.is_empty() && old.is_plain() { put_server(h, side, name, old)?; return }
+    if !now.is_empty() { drop_server(h, side, name)? }
+    put_back(h, side, name, raw)?
+}

@@ -1,0 +1,319 @@
+namespace sync
+
+/// Something that takes the place of Claude Code, with a folder for its servers. Like Claude Code, it takes no
+/// name that it has. It refuses an entry with the word `refuse` in it.
+const KEEPER: str = "@echo off\r\nsetlocal enabledelayedexpansion\r\nset \"D=%~dp0\"\r\nif \"%~2\"==\"remove\" (\r\n  if not exist \"%D%servers\\%~5.json\" exit 1\r\n  type nul >\"%D%servers\\%~5.json\"\r\n)\r\nif \"%~2\"==\"add-json\" (\r\n  findstr \"^\" >\"%D%new.txt\"\r\n  for %%f in (\"%D%servers\\%~5.json\") do if %%~zf GTR 0 exit 1\r\n  findstr /c:\"refuse\" \"%D%new.txt\" >nul\r\n  if not errorlevel 1 exit 1\r\n  copy /y \"%D%new.txt\" \"%D%servers\\%~5.json\" >nul\r\n)\r\nset \"C=\"\r\n>\"%D%..\\.claude.json\" (\r\n  echo {\"mcpServers\": {\r\n  for %%f in (\"%D%servers\\*.json\") do if %%~zf GTR 0 (\r\n    echo !C!\"%%~nf\":\r\n    type \"%%f\"\r\n    set \"C=,\"\r\n  )\r\n  echo }}\r\n)\r\nexit /b 0\r\n"
+
+priv const CODEX_START: str = "model = \"m\"\r\n\r\n[mcp_servers.fight]\r\ncommand = \"codex\"\r\n\r\n# mine\r\n[mcp_servers.gone]\r\ncommand = \"gone\"\r\nstartup_timeout_sec = 9\r\n\r\n[mcp_servers.gone.tools.t]\r\napproval_mode = \"approve\"\r\n\r\n[mcp_servers.srv]\r\ncommand = \"srv\"\r\nenv = { KEY = \"s3cret-value\" }\r\n\r\n[z]\r\nq = 1\r\n"
+
+fn file_codex(h: Homes) -> str { "${h.codex}\\config.toml" }
+
+fn file_agy(h: Homes) -> str { "${h.gemini}\\config\\mcp_config.json" }
+
+/// All three agents with something of every kind of step in them.
+fn busy(dir: str) -> Homes needs { Needs } fails { std.sys.IoError, Problem } {
+    let h = Homes { claude_program: "$dir\\bin\\claude.cmd", ..made_up(dir)? }
+    put(h.claude_program, KEEPER)?
+    std.sys.Fs.make_dir_all("$dir\\bin\\servers")?
+    // These are known from a sync before.
+    put_skill(skill_dir(h, .Claude, "old"), "1")?
+    put(file_codex(h), "[mcp_servers.gone]\r\ncommand = \"gone\"\r\n")?
+    sync_all(h)?
+    put_skill(skill_dir(h, .Shared, "old"), "2")?
+    put(file_codex(h), CODEX_START)?
+    put(file_agy(h), "{\"mcpServers\": {\"fight\": {\"command\": \"agy\", \"disabled\": true}}, \"other\": 1}")?
+    put_skill(skill_dir(h, .Claude, "fresh"), "f")?
+    put_skill("$dir\\far\\linked", "l")?
+    for link in [skill_dir(h, .Claude, "linked"), "${h.gemini}\\config\\skills\\linked"] {
+        std.sys.Fs.make_dir_all(above(link))?
+        std.test.make_dir_link(link, "$dir\\far\\linked")?
+    }
+    h
+}
+
+/// A yes to everything. In a conflict, the first side counts.
+fn yes_to(all: Vec<Step>) -> Vec<(Step, Choice)> {
+    [(s.clone(), match s.what { .Conflict => Choice.Use(s.from[0]), .Gone => .RemoveAll, _ => .Share }) for s in all]
+}
+
+fn sync_all(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } {
+    let seen = look(h)
+    apply(h, seen, yes_to(steps(h, seen)?), seen.unnamed)?
+}
+
+/// Everything that the agents have, and what is known of it, without the names of the test's own folders.
+priv fn all_of(h: Homes, dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let all: Vec<str> = []
+    for f in look(h).found { all.push("${f.kind} ${f.name} ${f.side} ${f.sum} ${f.link}\n") }
+    all.push("${extra_links(h, "linked", "$dir\\far\\linked")} ${text_of(file_agy(h)).contains("disabled")}\n")
+    for e in load(h)? { all.push("${e.kind} ${e.name} ${e.held} ${e.without}\n") }
+    all.sort()
+    let out = ""
+    for l in all { out.push(l) }
+    out.replace(dir, "T").replace(dir.replace("\\", "\\\\"), "T")
+}
+
+fn failures(all: Vec<Done>) -> Vec<str> { [d.problem.clone() for d in all if !d.problem.is_empty()] }
+
+/// A computer without a session of Claude Code around. `claude` is always a stand-in here.
+fn outside() -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    std.sys.EnvMap.from([(v.0.clone(), v.1.clone()) for v in std.sys.Env.vars() if v.0.upper() != "CLAUDECODE"])?
+}
+
+test "what is new, changed, gone or different is found" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let seen = look(h)
+            assert seen.problems.is_empty()
+            assert ["${s.name} ${s.what}" for s in steps(h, seen)?] == ["fresh What.New", "linked What.Linked", "old What.Changed", "fight What.Conflict", "gone What.Gone", "srv What.New"]
+        }
+    }
+}
+
+test "what cannot be read is left out, and not taken for gone" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            put(file_codex(h), "[mcp_servers.srv\nenv = \"s3cret-value")?
+            let seen = look(h)
+            assert seen.problems == ["${file_codex(h)}: it is not valid TOML"]
+            assert ["${s.name} ${s.what}" for s in steps(h, seen)? if s.kind == .Mcp] == ["fight What.New", "gone What.Gone"]
+            // Gone is only what is really gone, and nothing is written to that file.
+            for s in steps(h, seen)? { assert s.kind == .Skill || !(s.from.contains(.Codex) || s.to.contains(.Codex)) }
+        }
+    }
+}
+
+test "everything arrives everywhere, and a second look finds nothing to do" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let done = sync_all(h)?
+            assert failures(done).is_empty() && done.len() == 11
+            assert steps(h, look(h))?.is_empty() && left_over(h)? == .Nothing
+            assert text_of("${skill_dir(h, .Shared, "fresh")}\\SKILL.md") == "f" && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "2"
+            assert text_of("$dir\\far\\linked\\SKILL.md") == "l" && extra_links(h, "linked", "$dir\\far\\linked").is_empty()
+            let codex = text_of(file_codex(h))
+            assert codex == codex_without(CODEX_START, "gone")? && !codex.contains("gone")
+            assert text_of(file_agy(h)).contains("\"other\": 1") && text_of(file_agy(h)).contains("\"disabled\": true") && text_of("${h.gemini}\\config\\skills.json").contains("~/.agents/skills")
+            // The folder of the run names variables, but never shows a value in its list or in what is said.
+            for d in std.sys.Fs.list("${h.own()}\\runs")? { assert !text_of("${h.own()}\\runs\\${d.name}\\run.json").contains("s3cret") }
+        }
+    }
+}
+
+test "what changed since the plan is left alone, and the rest is written" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let seen = look(h)
+            let chosen = yes_to(steps(h, seen)?)
+            // One target and one source change, and an agent writes something else into its file.
+            put("${skill_dir(h, .Claude, "old")}\\SKILL.md", "3")?
+            put("${skill_dir(h, .Claude, "fresh")}\\SKILL.md", "g")?
+            put(file_codex(h), "${text_of(file_codex(h))}\r\n[later]\r\nx = 1\r\n")?
+            let done = apply(h, seen, chosen)?
+            assert failures(done) == ["it changed meanwhile", "it changed meanwhile"]
+            assert text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "3" && !is_there(skill_dir(h, .Shared, "fresh")) && text_of(file_codex(h)).ends_with("[later]\r\nx = 1\r\n")
+            assert ["${s.name} ${s.what}" for s in steps(h, look(h))?] == ["fresh What.New", "old What.Conflict"]
+        }
+    }
+}
+
+test "undo brings back the first state" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let was = all_of(h, dir)?
+            assert failures(sync_all(h)?).is_empty() && all_of(h, dir)? != was
+            assert failures(undo(h)?).is_empty() && all_of(h, dir)? == was
+            // What Vein does not sync came back too.
+            assert text_of(file_codex(h)).contains("startup_timeout_sec = 9") && text_of(file_codex(h)).contains("[mcp_servers.gone.tools.t]\r\napproval_mode = \"approve\"")
+            // The one before it is next, of which one item was changed later. After that there is nothing left.
+            assert failures(undo(h)?) == ["it changed since the sync"]
+            assert message(try { let _ = undo(h)?; }) == "there is no sync to undo"
+        }
+    }
+}
+
+test "undo leaves later changes alone and names them" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            sync_all(h)?
+            put("${skill_dir(h, .Shared, "fresh")}\\SKILL.md", "mine")?
+            let all = undo(h)?
+            assert failures(all) == ["it changed since the sync"] && text_of("${skill_dir(h, .Shared, "fresh")}\\SKILL.md") == "mine" && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "1"
+        }
+    }
+}
+
+/// A sync that stops after `n` changes, and what `then` makes of it.
+priv fn stopped(dir: str, n: u64, back: bool) -> str needs { Needs } fails { std.sys.IoError, Problem } {
+    let here = "$dir\\$n"
+    std.sys.Fs.make_dir_all(here)?
+    let h = busy(here)?
+    let was = all_of(h, here)?
+    let seen = look(h)
+    run_until(h, seen, yes_to(steps(h, seen)?), seen.unnamed, n)?
+    assert left_over(h)? is .Halfway { .. }
+    // Until that is settled, nothing new is written.
+    assert message(try { let _ = apply(h, seen, yes_to(steps(h, seen)?))?; }).contains("stopped halfway")
+    let all = if back { undo(h)? } else { finish(h)? }
+    assert failures(all).is_empty() && left_over(h)? == .Nothing
+    let now = all_of(h, here)?
+    if back { assert now == was }
+    now
+}
+
+test "stopped after any step, finishing gives the same as never stopped" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy("$dir\\whole")?
+            sync_all(h)?
+            let whole = all_of(h, "$dir\\whole")?
+            for n in 0..12 { assert stopped(dir, n, false)? == whole }
+        }
+    }
+}
+
+test "stopped after any step, undoing gives the first state" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            for n in 0..12 { let _ = stopped(dir, n, true)? }
+        }
+    }
+}
+
+test "finishing leaves alone what changed since the stop" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let seen = look(h)
+            run_until(h, seen, yes_to(steps(h, seen)?), seen.unnamed, 0)?
+            put("${skill_dir(h, .Claude, "old")}\\SKILL.md", "3")?
+            assert failures(finish(h)?) == ["it changed meanwhile"] && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "3"
+            assert ["${s.name} ${s.what}" for s in steps(h, look(h))?] == ["old What.Conflict"]
+        }
+    }
+}
+
+test "one that fails does not stop the others" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            put(file_codex(h), CODEX_START.replace("\"srv\"", "\"refuse\""))?
+            let done = sync_all(h)?
+            assert "${failures(done)}" == "[Claude Code did not take srv]"
+            assert first(agy_servers(text_of(file_agy(h)))?, "srv").command == "refuse"
+            assert ["${s.name} ${s.what} ${s.to}" for s in steps(h, look(h))?] == ["srv What.New [Side.Claude]"]
+        }
+    }
+}
+
+test "inside a session of Claude Code only its servers are left" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let map = std.sys.EnvMap.from([("CLAUDECODE", "1")]) ?? outside()?
+            let done = provide { std.sys.Env.Fixed(move map) } { sync_all(h)? }
+            assert failures(done).len() == 3 && failures(done).all({ p => p == SESSION })
+            assert ["${s.name}" for s in steps(h, look(h))?] == ["fight", "gone", "srv"]
+        }
+    }
+}
+
+test "a second sync at the same time is refused" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let was = all_of(h, dir)?
+            // One sync that starts two others.
+            alone(h, { () -> Vec<Done> =>
+                assert message(try { let _ = sync_all(h)?; }) == "another sync is running" && message(try { let _ = undo(h)?; }) == "another sync is running"
+                []
+            })?
+            assert all_of(h, dir)? == was
+        }
+    }
+}
+
+test "what a person does not want elsewhere is remembered" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let seen = look(h)
+            let done = apply(h, seen, [(s.clone(), if s.what == .New { Choice.OnlyHere } else { .Skip }) for s in steps(h, seen)?])?
+            assert done.is_empty() && ["${s.name}" for s in steps(h, look(h))?] == ["linked", "old", "fight", "gone"]
+        }
+    }
+}
+
+test "only the last syncs are kept" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            for i in 0..24 {
+                put("${skill_dir(h, .Claude, "old")}\\n.txt", "$i")?
+                sync_all(h)?
+            }
+            assert std.sys.Fs.list("${h.own()}\\runs")?.len() == 20
+        }
+    }
+}

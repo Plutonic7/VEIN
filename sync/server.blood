@@ -1,0 +1,169 @@
+/// An MCP server in one form for all agents, and what each of them can take.
+namespace sync
+
+/// `${NAME}` in a value stands for a variable of the environment, as Claude Code writes it.
+@derive(Eq)
+pub struct Server {
+    /// `stdio`, `http`, or what an agent calls a connection that not all of them know.
+    pub kind: str,
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    /// Where it starts, or empty.
+    pub cwd: str = "",
+    pub url: str = "",
+    pub env: Vec<(str, str)> = [],
+    pub headers: Vec<(str, str)> = [],
+    /// Why no other agent can have it, or empty.
+    pub odd: str = "",
+    /// Names of what only this agent knows.
+    pub left: Vec<str> = [],
+}
+
+/// A checksum that is the same for servers that mean the same.
+pub fn Server.sum(s: Server) -> str {
+    let all: Vec<str> = [s.kind.clone(), s.odd.clone(), s.command.clone(), s.cwd.clone(), s.url.clone(), "${s.args.len()}"]
+    for a in s.args { all.push(a.clone()) }
+    let env: Vec<str> = [std.json.encode([v.0.clone(), v.1.clone()].to_vec()) for v in s.env]
+    env.sort()
+    let headers: Vec<str> = [std.json.encode([v.0.lower(), v.1.clone()].to_vec()) for v in s.headers]
+    headers.sort()
+    for list in [env, headers] { all.push("${list.len()}"); for v in list { all.push(v.clone()) } }
+    // As JSON, so that two texts are never taken for one.
+    sum_text(std.bytes.of_str(std.json.encode(all)).view_of())
+}
+
+/// Why `side` cannot take this server as `name`, or nothing if it can.
+pub fn Server.cannot(s: Server, name: str, side: Side) -> Option<str> {
+    if name.is_empty() || !plain_name(name) { return .Some("its name may only have letters, digits, - and _") }
+    if !s.odd.is_empty() { return .Some(s.odd.clone()) }
+    if side == .Claude { return if s.cwd.is_empty() { .None } else { .Some("Claude Code cannot set the folder a server starts in") } }
+    if s.kind != "stdio" && s.kind != "http" { return .Some("it uses the connection ${s.kind}, which ${side.title()} does not know") }
+    let texts: Vec<str> = [s.command.clone(), s.url.clone(), s.cwd.clone()]
+    for a in s.args { texts.push(a.clone()) }
+    // Codex can fill in a variable that is passed on under its own name, or that is a whole header.
+    for v in s.env { if side == .Agy || only_variable(v.1) != .Some(v.0.clone()) { texts.push(v.1.clone()) } }
+    for v in s.headers { if side == .Agy || header_variable(v.0, v.1) is .None { texts.push(v.1.clone()) } }
+    for t in texts {
+        if variable_in(t) is .Some(x) {
+            let what = if x.is_empty() { "it has the text $${ in a value" } else { "it uses the variable $x" }
+            return .Some("$what, which ${side.title()} does not fill in${if side == .Codex { " there" } else { "" }}")
+        }
+    }
+    .None
+}
+
+fn plain_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// The name of the first variable that `text` asks for. Empty if what follows is no name: it can be a part
+/// of a password.
+fn variable_in(text: str) -> Option<str> {
+    let parts = text.split("$${")
+    if parts.len() < 2 { return .None }
+    let name = parts[1].split("}")[0].split(":-")[0].clone()
+    .Some(if parts[1].contains("}") && is_variable(name) { name } else { "" })
+}
+
+priv fn is_variable(name: str) -> bool { !name.is_empty() && plain_name(name) && !name.contains("-") && !(name.byte(0) >= '0' && name.byte(0) <= '9') }
+
+/// The variable's name, if `value` is nothing but `${NAME}`.
+fn only_variable(value: str) -> Option<str> {
+    if !value.starts_with("$${") || !value.ends_with("}") { return .None }
+    let name = value[2..value.len() - 1].clone()
+    if is_variable(name) { .Some(name) } else { .None }
+}
+
+const BEARER: str = "Bearer "
+
+fn is_login(header: str) -> bool { header.lower() == "authorization" }
+
+/// The variable that the whole header is taken from, after `Bearer ` if that is how it logs in.
+fn header_variable(header: str, value: str) -> Option<str> {
+    if is_login(header) && value.starts_with(BEARER) { only_variable(value[BEARER.len()..value.len()]) } else { only_variable(value) }
+}
+
+/// The names of the variables and headers whose values are written in it, and would be copied with it.
+pub fn Server.secrets(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in s.env { if !v.1.is_empty() && only_variable(v.1) is .None { out.push(v.0.clone()) } }
+    for v in s.headers { if !v.1.is_empty() && header_variable(v.0, v.1) is .None { out.push(v.0.clone()) } }
+    out
+}
+
+/// Why a server from an agent that fills in no variables cannot be given to one that does.
+const HAS_VARIABLE: str = "it has the text $${ in a value, which other agents would read as a variable"
+const UNREADABLE: str = "Vein cannot read it"
+const NOWHERE: str = "it has neither a command nor an address"
+const HELPER: str = "it gets its headers from a program"
+
+/// Where Claude Code and Antigravity have their servers.
+const SERVERS: str = "mcpServers"
+
+/// A server as Claude Code and Antigravity write it. `fills` tells whether the agent puts in variables.
+fn server_from_json(raw: str, fills: bool) -> Server {
+    let s = try { read_server(raw)? } catch { Problem { .. } | std.json.Bad { .. } => return Server { kind: "stdio", odd: UNREADABLE } }
+    if s.odd.is_empty() && !fills && s.has_variable() { s.odd = HAS_VARIABLE }
+    s
+}
+
+fn Server.has_variable(s: Server) -> bool {
+    [s.command.clone(), s.cwd.clone(), s.url.clone()].any({ t => variable_in(t) is .Some(_) }) || s.args.any({ t => variable_in(t) is .Some(_) })
+        || s.env.any({ v => variable_in(v.1) is .Some(_) }) || s.headers.any({ v => variable_in(v.1) is .Some(_) })
+}
+
+priv fn read_server(raw: str) -> Server fails { Problem, std.json.Bad } {
+    if !raw.starts_with("{") { fail Problem { message: UNREADABLE } }
+    let s = Server { kind: "" }
+    for m in members(raw, 0).0 {
+        let v = raw[m.at..m.to].clone()
+        match m.key {
+            "type" => s.kind = std.json.decode<str>(v)?
+            "command" => s.command = std.json.decode<str>(v)?
+            "args" => s.args = std.json.decode<Vec<str>>(v)?
+            "cwd" => s.cwd = std.json.decode<str>(v)?
+            "url" | "serverUrl" | "httpUrl" => s.url = std.json.decode<str>(v)?
+            "env" => s.env = texts_in(v)?
+            "headers" => s.headers = texts_in(v)?
+            "headersHelper" => s.odd = HELPER
+            "disabled" => if v == "true" { s.left.push("disabled = true") }
+            _ => s.left.push(m.key.clone())
+        }
+    }
+    if s.command.is_empty() && s.url.is_empty() { s.odd = NOWHERE }
+    if s.kind.is_empty() { s.kind = if s.url.is_empty() { "stdio" } else { "http" } }
+    if s.kind == "streamable-http" { s.kind = "http" }
+    s
+}
+
+priv fn texts_in(raw: str) -> Vec<(str, str)> fails { Problem, std.json.Bad } {
+    if !raw.starts_with("{") { fail Problem { message: UNREADABLE } }
+    let out: Vec<(str, str)> = []
+    for m in members(raw, 0).0 { out.push((m.key.clone(), std.json.decode<str>(raw[m.at..m.to])?)) }
+    out
+}
+
+/// The names and JSON texts of what is set in `s`. What is not set is empty.
+fn Server.fields(s: Server) -> Vec<(str, str)> {
+    [
+        ("command", if s.command.is_empty() { "" } else { std.json.encode(s.command) }), ("args", if s.args.is_empty() { "" } else { std.json.encode(s.args) }),
+        ("cwd", if s.cwd.is_empty() { "" } else { std.json.encode(s.cwd) }), ("env", object_of(s.env)),
+        ("url", if s.url.is_empty() { "" } else { std.json.encode(s.url) }), ("headers", object_of(s.headers)),
+    ]
+}
+
+priv fn object_of(all: Vec<(str, str)>) -> str {
+    if all.is_empty() { return "" }
+    let parts: Vec<str> = ["${std.json.encode(v.0)}: ${std.json.encode(v.1)}" for v in all]
+    "{${listed(parts)}}"
+}
+
+/// The server called `name` in `all`.
+fn named_server(all: Vec<(str, Server)>, name: str) -> Option<Server> {
+    for s in all { if s.0 == name { return .Some(s.1.clone()) } }
+    .None
+}

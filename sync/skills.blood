@@ -1,0 +1,207 @@
+/// Skills: folders with a `SKILL.md`, as all the agents know them.
+namespace sync
+
+priv const MAX_FILES: u64 = 2000
+priv const MAX_BYTES: u64 = 67_108_864
+/// What programs leave behind, which is not part of a skill.
+priv const LITTER: [str; 4] = [".git", ".DS_Store", "Thumbs.db", "__pycache__"]
+
+/// The files of a skill: its name with `/` between folders, and its size.
+priv struct Part { name: str, size: u64 }
+
+/// All skills that the agents find in their folders for a person's own skills.
+pub fn skills(h: Homes) -> Vec<Found> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Found> = []
+    let there = h.there()
+    for side in Kind.Skill.sides() {
+        let dir = skill_dir(h, side, "")
+        if !there.contains(side) || !is_there(dir) { continue }
+        let names: Vec<str> = []
+        for e in entries_of(dir)? { if !e.name.starts_with(".") && (e.kind == .Dir || e.kind == .Symlink) && is_there("$dir${e.name}\\SKILL.md") { names.push(e.name.clone()) } }
+        names.sort()
+        for name in names { out.push(skill(side, name, "$dir$name")) }
+    }
+    out
+}
+
+/// Where the skill `name` of `side` is. Without a name, the folder of all of them with a `\` at the end.
+pub fn skill_dir(h: Homes, side: Side, name: str) -> str { "${if side == .Claude { h.claude } else { h.agents }}\\skills\\$name" }
+
+priv fn skill(side: Side, name: str, dir: str) -> Found needs { std.sys.Fs } {
+    let link = link_target(dir)
+    let real = if link.is_empty() { dir.clone() } else { link.clone() }
+    // What cannot be copied is not read either.
+    let (sum, cannot) = try { (sum_of(real, parts(real)?)?, "") } catch { Unfit { why } => ("", why.clone()), Problem { message } => ("", message.clone()) }
+    Found {
+        kind: .Skill, name: name.clone(), side, sum: sum.clone(), same: sum, link
+        cannot: if cannot.is_empty() { [] } else { [Refusal { side: s, why: cannot.clone() } for s in Kind.Skill.sides()] }
+    }
+}
+
+/// The folder that `dir` is a link to, or empty if it is a folder itself.
+fn link_target(dir: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(dir)) is .Ok(s) && s.kind == .Symlink { std.sys.Fs.resolve(dir) ?? "" } else { "" }
+}
+
+/// Why a folder cannot be copied as a skill.
+@derive(Eq, Show) priv struct Unfit { why: str }
+
+/// All files in `dir`, by name.
+priv fn parts(dir: str) -> Vec<Part> needs { std.sys.Fs } fails { Unfit, Problem } {
+    let out: Vec<Part> = []
+    let open: Vec<str> = [""]
+    let bytes: u64 = 0
+    while !open.is_empty() {
+        let sub = open.pop() ?? ""
+        for e in entries_of("$dir\\${sub.replace("/", "\\")}")? {
+            if LITTER.any({ l => l == e.name }) { continue }
+            let name = "$sub${e.name}"
+            if e.kind == .Dir { open.push("$name/"); continue }
+            if e.kind != .File { fail Unfit { why: "it has a link inside: $name" } }
+            let size = try { std.sys.Fs.stat("$dir\\${name.replace("/", "\\")}")?.len } catch { std.sys.IoError { .. } => fail Problem { message: "cannot read $name in $dir" } }
+            bytes += size
+            out.push(Part { name, size })
+            if out.len() > MAX_FILES { fail Unfit { why: "it has more than $MAX_FILES files" } }
+            if bytes > MAX_BYTES { fail Unfit { why: "it is larger than ${MAX_BYTES / 1_048_576} MB" } }
+        }
+    }
+    out.sort_by({ a, b => a.name.cmp(b.name) })
+    out
+}
+
+fn entries_of(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Problem { message: "cannot read the folder $dir" } }
+}
+
+/// A checksum over the names and contents of `all`.
+priv fn sum_of(dir: str, all: Vec<Part>) -> str needs { std.sys.Fs } fails { Problem } {
+    let list = ""
+    for p in all { list.push("${p.name}\0${sum_text(read_part(dir, p.name)?.view_of())}\n") }
+    sum_text(std.bytes.of_str(list).view_of())
+}
+
+fn sum_text(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn read_part(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    try { std.sys.Fs.read("$dir\\${name.replace("/", "\\")}")? } catch { std.sys.IoError { .. } => fail Problem { message: "cannot read $name in $dir" } }
+}
+
+/// Puts a copy of the skill in `from` in the place of whatever is in `to`. A link in `to` is replaced
+/// and not followed. Until the copy is complete, and if it cannot take its place, the old one stays.
+pub fn copy_skill(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    let (fresh, old) = beside(to)
+    try {
+        std.sys.Fs.make_dir_all(above(to))?
+        put_right(to)?
+        drop_dir(fresh)?
+        if has_history(to)? { fail Problem { message: "$to: $HISTORY" } }
+        let all = try { parts(from)? } catch { Unfit { why } => fail Problem { message: "$from cannot be copied: $why" }, Problem { message } => fail Problem { message: message.clone() } }
+        for p in all {
+            let path = "$fresh\\${p.name.replace("/", "\\")}"
+            std.sys.Fs.make_dir_all(above(path))?
+            std.sys.Fs.write(path, read_part(from, p.name)?)?
+        }
+    } catch {
+        std.sys.IoError { path, .. } => { drop_quietly(fresh); fail Problem { message: "cannot write $path" } }
+        Problem { message } => { drop_quietly(fresh); fail Problem { message: message.clone() } }
+    }
+    if exists_itself(to) && (try std.sys.Fs.rename(to, old)) is .Err(_) {
+        drop_quietly(fresh)
+        fail Problem { message: "$to is in use by another program" }
+    }
+    if (try std.sys.Fs.rename(fresh, to)) is .Err(_) {
+        drop_quietly(fresh)
+        if exists_itself(old) && (try std.sys.Fs.rename(old, to)) is .Err(_) { fail Problem { message: "cannot write $to; what was there is in $old now" } }
+        fail Problem { message: "cannot write $to" }
+    }
+    drop_quietly(old)
+}
+
+/// The names for the new and the old version of the skill in `dir` while one takes the other's place.
+/// They are next to the folder of skills, where no agent looks for any.
+priv fn beside(dir: str) -> (str, str) {
+    let all = above(dir)
+    let name = dir[all.len() + 1..dir.len()]
+    ("${above(all)}\\.vein-new-$name", "${above(all)}\\.vein-old-$name")
+}
+
+/// Clears up what is left of a change that was stopped between its two renames.
+fn put_right(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (_, old) = beside(dir)
+    if !exists_itself(old) { return }
+    if exists_itself(dir) { drop_dir(old)? } else { std.sys.Fs.rename(old, dir)? }
+}
+
+/// Whether there is a git history in a folder that is not a link. It is no part of the skill, so a copy or
+/// another version does not have it.
+fn has_history(dir: str) -> bool needs { std.sys.Fs } fails { Problem } {
+    if !exists_itself(dir) || !link_target(dir).is_empty() { return false }
+    let open: Vec<str> = [dir.clone()]
+    while !open.is_empty() {
+        let at = open.pop() ?? ""
+        for e in entries_of(at)? {
+            if e.name == ".git" { return true }
+            if e.kind == .Dir { open.push("$at\\${e.name}") }
+        }
+    }
+    false
+}
+
+/// Whether there is something called `path`, even a link that leads nowhere.
+fn exists_itself(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
+
+/// Removes a folder with everything in it. Of a link, only the link goes.
+fn drop_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !exists_itself(dir) { return }
+    if std.sys.Fs.stat(dir)?.kind == .Symlink { std.sys.Fs.remove(dir)? } else { std.sys.Fs.remove_tree(dir)? }
+}
+
+fn drop_quietly(dir: str) needs { std.sys.Fs } { drop_dir(dir) ?? () }
+
+pub fn remove_skill(dir: str) needs { std.sys.Fs } fails { Problem } {
+    let (_, old) = beside(dir)
+    if !exists_itself(dir) { return }
+    if has_history(dir)? { fail Problem { message: "$dir: $HISTORY" } }
+    // All of it goes, or nothing.
+    try { drop_dir(old)?; std.sys.Fs.rename(dir, old)? } catch { std.sys.IoError { .. } => fail Problem { message: "$dir is in use by another program" } }
+    drop_quietly(old)
+}
+
+/// A text that tells whether what is at `dir` changes: empty for nothing.
+fn skill_state(dir: str) -> str needs { std.sys.Fs } {
+    if !exists_itself(dir) { return "" }
+    let link = link_target(dir)
+    if !link.is_empty() { return "$LINK$link" }
+    try { if std.sys.Fs.stat(dir)?.kind == .Symlink { "${LINK}nowhere" } else { sum_of(dir, parts(dir)?)? } } catch { Unfit { why } => "unfit: $why", Problem { message } => "unreadable: $message", std.sys.IoError { .. } => "unreadable" }
+}
+
+/// The files of a skill with their checksums. Empty for one that cannot be copied.
+fn file_sums(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Problem } {
+    let all = try { parts(dir)? } catch { Unfit { .. } => return [], Problem { message } => fail Problem { message: message.clone() } }
+    let out: Vec<(str, str)> = []
+    for p in all { out.push((p.name.clone(), sum_text(read_part(dir, p.name)?.view_of()))) }
+    out
+}
+
+/// How the state of a link starts.
+const LINK: str = "link to "
+
+/// Makes `dir` a link to the folder `target`. This kind of link needs no special rights on Windows.
+fn make_link(dir: str, target: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let paths: Vec<str> = [dir.clone(), target.clone()]
+    if hub.unsafe_in(paths.view_of()) is .Some(c) { fail Problem { message: "cannot make $dir a link again: there is $c in its path" } }
+    let shell = std.sys.Env.var_non_empty("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe"
+    let cmd = std.sys.command(shell)
+    cmd.raw_win_args = .Some("/d /s /c \"mklink /J \"$dir\" \"$target\"\"")
+    let made = try { std.sys.Fs.make_dir_all(above(dir))?; std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+    if !made { fail Problem { message: "cannot make $dir a link again" } }
+}
+
+/// Antigravity's own links to the skill in `target`, which it also finds in the shared folder.
+pub fn extra_links(h: Homes, name: str, target: str) -> Vec<str> needs { std.sys.Fs } {
+    if h.gemini.is_empty() || target.is_empty() { return [] }
+    let own: Vec<str> = ["${h.gemini}\\config\\skills\\$name", "${h.gemini}\\antigravity-cli\\skills\\$name"]
+    [p.clone() for p in own if link_target(p) == target]
+}
+
+const HISTORY: str = "it is a clone with a git history of its own, which would be lost; bring it up to date there yourself"

@@ -1,0 +1,70 @@
+namespace sync
+
+fn local(env: Vec<(str, str)> = [], cwd: str = "") -> Server { Server { kind: "stdio", command: "uvx", args: ["tool"], env: env.clone(), cwd: cwd.clone() } }
+
+fn remote(headers: Vec<(str, str)> = []) -> Server { Server { kind: "http", url: "https://example.invalid/mcp", headers: headers.clone() } }
+
+fn no(s: Server, side: Side, name: str = "x") -> str { s.cannot(name, side) ?? "" }
+
+test "what every agent can take" {
+    for side in Kind.Mcp.sides() {
+        assert no(local(), side) == "" && no(local([("KEY", "abc")]), side) == "" && no(remote(), side) == ""
+        assert no(remote([("X-Key", "abc")]), side) == "" && no(local(), side, "a-B_9") == ""
+        assert no(local(), side, "my srv") == "its name may only have letters, digits, - and _"
+        assert no(local(), side, "a.b") != "" && no(local(), side, "é") != "" && no(local(), side, "") != ""
+    }
+}
+
+test "connections and folders that not all know" {
+    let old = Server { kind: "sse", url: "https://example.invalid/sse" }
+    assert no(old, .Codex) == "it uses the connection sse, which Codex does not know" && no(old, .Agy).contains("Antigravity") && no(old, .Claude) == ""
+    assert no(local([], "C:\\x"), .Claude) == "Claude Code cannot set the folder a server starts in"
+    assert no(local([], "C:\\x"), .Codex) == "" && no(local([], "C:\\x"), .Agy) == ""
+    for side in Kind.Mcp.sides() { assert no(Server { odd: "it is odd", ..local() }, side) == "it is odd" }
+}
+
+test "variables of the environment" {
+    let filled = local([("KEY", "$${KEY}")])
+    assert no(filled, .Codex) == "" && no(filled, .Claude) == "" && no(filled, .Agy) == "it uses the variable KEY, which Antigravity does not fill in"
+    for v in ["$${J}", "a$${J}", "$${J:-d}"] { assert no(local([("KEY", v.clone())]), .Codex) == "it uses the variable J, which Codex does not fill in there" }
+    assert no(remote([("Authorization", "Bearer $${T}"), ("X", "$${U}")]), .Codex) == ""
+    assert no(remote([("authorization", "Bearer $${T}")]), .Codex) == "" && no(remote([("X", "Bearer $${T}")]), .Codex) != ""
+    let odd = [
+        Server { kind: "stdio", command: "$${HOME}/x" }, Server { kind: "stdio", command: "x", args: ["-k", "$${HOME}"] }, Server { kind: "http", url: "https://$${HOME}/" },
+    ]
+    for s in odd { assert no(s, .Codex) == "it uses the variable HOME, which Codex does not fill in there" && no(s, .Agy) != "" && no(s, .Claude) == "" }
+    assert no(local([("KEY", "costs $5 {x}")]), .Agy) == ""
+}
+
+test "servers that mean the same" {
+    let a = Server { kind: "stdio", command: "x", args: ["1", "2"], env: [("A", "1"), ("B", "2")] }
+    assert a.sum() == Server { env: [("B", "2"), ("A", "1")], ..a.clone() }.sum()
+    assert remote([("X-Key", "1")]).sum() == remote([("x-key", "1")]).sum() && remote([("X-Key", "1")]).sum() != remote([("X-Key", "2")]).sum()
+    let others = [
+        Server { command: "y", ..a.clone() }, Server { args: ["2", "1"], ..a.clone() }, Server { args: ["1 2"], ..a.clone() }, Server { cwd: "C:\\", ..a.clone() },
+        Server { env: [("A", "1")], ..a.clone() }, Server { env: [("A", "1"), ("b", "2")], ..a.clone() }, Server { kind: "http", ..a.clone() }, Server { headers: [("A", "1")], ..a.clone() },
+    ]
+    for o in others { assert o.sum() != a.sum() }
+}
+
+test "which values are written in it" {
+    assert local([("A", "abc"), ("B", "$${B}"), ("C", "x$${C}"), ("D", "")]).secrets() == ["A", "C"]
+    assert remote([("Authorization", "Bearer $${T}"), ("X", "abc")]).secrets() == ["X"] && remote([("Authorization", "Bearer abc")]).secrets() == ["Authorization"]
+}
+
+test "a part of a value is never taken for the name of a variable" {
+    for v in ["abc$${s3cret!tail", "$${s3cret", "$${s3 cret}", "$${}", "$${1s3cret}", "a$${s3cret-x:-y}"] {
+        for side in [Side.Codex, Side.Agy] {
+            let why = no(local([("PW", v.clone())]), side)
+            assert !why.is_empty() && !why.contains("cret")
+        }
+    }
+}
+
+test "what stays behind is named, without its value" {
+    let s = server_from_json("{\"command\": \"c\", \"disabled\": true, \"timeout\": 5, \"note\": \"s3cret\"}", true)
+    assert s.left == ["disabled = true", "timeout", "note"] && s.sum() == server_from_json("{\"command\": \"c\", \"disabled\": false}", true).sum()
+    assert server_from_json("{\"command\": \"c\", \"disabled\": false}", true).left.is_empty()
+    let c = first(codex_servers("[mcp_servers.x]\ncommand = \"c\"\nenabled = false\nenabled_tools = [\"a\"]\n")?, "x")
+    assert c.left == ["enabled = false", "enabled_tools"] && first(codex_servers("[mcp_servers.x]\ncommand = \"c\"\nenabled = true\n")?, "x").left.is_empty()
+}

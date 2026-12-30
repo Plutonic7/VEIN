@@ -1,0 +1,358 @@
+namespace sync
+
+// Things that would lose something of a person's, each found by a review.
+
+priv fn plain(dir: str) -> Homes needs { Needs } fails { std.sys.IoError } {
+    let h = Homes { claude_program: "$dir\\bin\\claude.cmd", ..made_up(dir)? }
+    put(h.claude_program, KEEPER)?
+    std.sys.Fs.make_dir_all("$dir\\bin\\servers")?
+    h
+}
+
+priv fn in_session() -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    let all: Vec<(str, str)> = [(v.0.clone(), v.1.clone()) for v in std.sys.Env.vars() if v.0.upper() != "CLAUDECODE"]
+    all.push(("CLAUDECODE", "1"))
+    std.sys.EnvMap.from(all)?
+}
+
+/// The server x, known everywhere as `one` and then changed in Codex to `two`.
+priv fn edited(dir: str) -> Homes needs { Needs } fails { std.sys.IoError, Problem } {
+    let h = plain(dir)?
+    put(file_codex(h), "[mcp_servers.x]\ncommand = \"one\"\n")?
+    sync_all(h)?
+    put(file_codex(h), "[mcp_servers.x]\ncommand = \"two\"\n")?
+    h
+}
+
+/// The command of x in each agent.
+priv fn cmds(h: Homes) -> str needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    for s in Kind.Mcp.sides() { out.push(match named_server(servers(h, s)?, "x") { .Some(v) => v.command.clone(), .None => "none" }) }
+    listed(out)
+}
+
+test "a stop between removing and adding a server can be finished and undone" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            for back in [false, true] {
+                let h = edited("$dir\\$back")?
+                put("$dir\\$back\\bin\\servers\\x.json", "{\"command\": \"one\", \"timeout\": 5}")?
+                claude_put(h.claude_program, Change { name: "other", entry: "{\"command\": \"o\"}", old: "" })?
+                let seen = look(h)
+                run_until(h, seen, yes_to(steps(h, seen)?), seen.unnamed, 0)?
+                // The first half of what do_all does to Claude Code.
+                begin_claude(h)?
+                claude_drop(h.claude_program, "x")?
+                if back { assert failures(undo(h)?).is_empty() && cmds(h)? == "one, two, one" } else {
+                    assert failures(finish(h)?).is_empty() && cmds(h)? == "two, two, two"
+                }
+                assert left_over(h)? == .Nothing && claude_raw(text_of(h.claude_file), "x")?.contains("\"timeout\": 5")
+                if !back { undo(h)?; assert cmds(h)? == "one, two, one" }
+            }
+        }
+    }
+}
+
+test "a stop between the two renames of a skill can be finished and undone" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            for back in [false, true] {
+                let h = busy("$dir\\$back")?
+                let seen = look(h)
+                run_until(h, seen, yes_to(steps(h, seen)?), seen.unnamed, 0)?
+                std.sys.Fs.rename(skill_dir(h, .Claude, "old"), "${h.claude}\\.vein-old-old")?
+                let done = if back { undo(h)? } else { finish(h)? }
+                assert failures(done).is_empty() && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == (if back { "1" } else { "2" })
+                assert !is_there("${h.claude}\\.vein-old-old")
+            }
+        }
+    }
+}
+
+test "a server that a person removed after the sync does not come back with undo" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = edited(dir)?
+            sync_all(h)?
+            claude_drop(h.claude_program, "x")?
+            assert failures(undo(h)?) == ["it changed since the sync"] && cmds(h)? == "none, two, one"
+        }
+    }
+}
+
+test "inside a session of Claude Code nothing is taken back or finished by halves" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = edited(dir)?
+            assert failures(sync_all(h)?).is_empty() && cmds(h)? == "two, two, two"
+            let map = in_session()?
+            assert provide { std.sys.Env.Fixed(move map) } { message(try { let _ = undo(h)?; }) } == SESSION
+            assert cmds(h)? == "two, two, two" && steps(h, look(h))?.is_empty() && left_over(h)? == .Nothing
+            undo(h)?
+            let seen = look(h)
+            run_until(h, seen, yes_to(steps(h, seen)?), seen.unnamed, 0)?
+            let map = in_session()?
+            assert provide { std.sys.Env.Fixed(move map) } { message(try { let _ = finish(h)?; }) } == SESSION
+            assert cmds(h)? == "one, two, one" && failures(finish(h)?).is_empty() && cmds(h)? == "two, two, two"
+        }
+    }
+}
+
+test "an undo that cannot be finished holds up the next sync until it is settled" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            for given_up in [false, true] {
+                let h = busy("$dir\\$given_up")?
+                sync_all(h)?
+                let file = std.sys.Fs.open("${skill_dir(h, .Claude, "old")}\\scripts\\run.ps1", .Read)?
+                let tried = try undo(h)
+                let left = try left_over(h)
+                let refused = message(try { let _ = sync_all(h)?; })
+                std.sys.Fs.close(move file)?
+                let (all, still) = (tried?, left?)
+                assert failures(all).len() == 1 && still is .Halfway { undoing: true, .. } && refused.contains("stopped halfway")
+                if !given_up {
+                    assert failures(finish(h)?).is_empty() && left_over(h)? == .Nothing && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "1"
+                    continue
+                }
+                leave(h)?
+                assert left_over(h)? == .Nothing && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "2"
+            }
+        }
+    }
+}
+
+test "after an undo by halves an edit is not overwritten without a question" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = edited(dir)?
+            sync_all(h)?
+            // Claude Code does not take the old one, so only Antigravity goes back.
+            put("$dir\\bin\\refused.txt", "")?
+            put(h.claude_program, KEEPER.replace("if \"%~2\"==\"remove\" (\r\n", "if \"%~2\"==\"remove\" (\r\n  exit 1\r\n"))?
+            assert failures(undo(h)?).len() == 1 && cmds(h)? == "two, two, one"
+            leave(h)?
+            put(h.claude_program, KEEPER)?
+            assert ["${s.what}" for s in steps(h, look(h))?] == ["What.Conflict"]
+        }
+    }
+}
+
+test "the history of a skill that is a clone is never lost" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let head = "${skill_dir(h, .Claude, "old")}\\.git\\HEAD"
+            put(head, "commits")?
+            assert failures(sync_all(h)?) == [HISTORY] && text_of(head) == "commits" && text_of("${skill_dir(h, .Claude, "old")}\\SKILL.md") == "1"
+            for why in [message(try { remove_skill(skill_dir(h, .Claude, "old"))? }), message(try { copy_skill(skill_dir(h, .Shared, "old"), skill_dir(h, .Claude, "old"))? })] { assert why.contains(HISTORY) }
+            assert text_of(head) == "commits"
+            // It can still be shared from there.
+            put_skill(skill_dir(h, .Claude, "clone"), "c")?
+            put("${skill_dir(h, .Claude, "clone")}\\inner\\.git\\HEAD", "x")?
+            sync_all(h)?
+            assert text_of("${skill_dir(h, .Shared, "clone")}\\SKILL.md") == "c"
+        }
+    }
+}
+
+test "Antigravity never loses a skill, and hears of the shared folder" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            put_skill("$dir\\far\\linked", "l")?
+            put_skill(skill_dir(h, .Shared, "linked"), "l")?
+            for link in [skill_dir(h, .Claude, "linked"), "${h.gemini}\\config\\skills\\linked"] {
+                std.sys.Fs.make_dir_all(above(link))?
+                std.test.make_dir_link(link, "$dir\\far\\linked")?
+            }
+            let seen = look(h)
+            let file = "${h.gemini}\\config\\skills.json"
+            assert seen.unnamed && own_links(h, seen, steps(h, seen)?[0]) == ["${h.gemini}\\config\\skills\\linked"]
+            // It is only told if a person said yes, and keeps its link as long as it is not.
+            let without = apply(h, seen, yes_to(steps(h, seen)?))?
+            assert failures(without).len() == 1 && is_there("${h.gemini}\\config\\skills\\linked") && !is_there(file)
+            undo(h)?
+            put(file, "{ // mine\n}")?
+            assert failures(sync_all(h)?).len() == 2 && is_there("${h.gemini}\\config\\skills\\linked")
+            undo(h)?
+            put(file, "")?
+            assert failures(sync_all(h)?).is_empty() && !is_there("${h.gemini}\\config\\skills\\linked") && text_of(file).contains("~/.agents/skills") && !look(h).unnamed
+        }
+    }
+}
+
+test "Antigravity hears of skills that are shared already" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            for side in Kind.Skill.sides() { put_skill(skill_dir(h, side, "s"), "l")? }
+            let seen = look(h)
+            apply(h, seen, yes_to(steps(h, seen)?))?
+            assert steps(h, look(h))?.is_empty() && look(h).unnamed
+            let seen = look(h)
+            run_until(h, seen, [], true, 0)?
+            assert left_over(h)? is .Halfway { .. } && failures(finish(h)?).is_empty() && !look(h).unnamed
+        }
+    }
+}
+
+test "undo brings back what Vein cannot carry over" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            let entries = [
+                "{\"url\": \"https://a.invalid\", \"headersHelper\": \"helper.exe\"}", "{\"type\": \"sse\", \"url\": \"https://a.invalid\"}",
+                "{\"disabled\": true, \"command\": \"$${HOME}\"}",
+            ]
+            for e in entries {
+                put(file_agy(h), "{\"mcpServers\": {\"x\": $e}}")?
+                put(file_codex(h), "[mcp_servers.x]\nurl = \"https://b.invalid\"\n")?
+                let seen = look(h)
+                let done = apply(h, seen, [(s.clone(), Choice.Use(.Codex)) for s in steps(h, seen)?])?
+                assert failures(done).is_empty() && failures(undo(h)?).is_empty() && server_raw(h, .Agy, "x")? == e
+            }
+            let mine = "[mcp_servers.x]\nurl = \"https://b.invalid\"\nhttp_headers = { Authorization = \"Bearer $${TOKEN}\" }\n"
+            put(file_codex(h), mine)?
+            put(file_agy(h), "{\"mcpServers\": {\"x\": {\"url\": \"https://a.invalid\"}}}")?
+            let seen = look(h)
+            apply(h, seen, [(s.clone(), Choice.Use(.Agy)) for s in steps(h, seen)?])?
+            assert failures(undo(h)?).is_empty() && text_of(file_codex(h)).trim() == mine.trim()
+        }
+    }
+}
+
+test "a server that could not be put back is not removed" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            let mine = "[mcp_servers]\nx = { command = \"one\", startup_timeout_sec = 90, enabled = false }\n"
+            put(file_codex(h), mine)?
+            sync_all(h)?
+            put(file_agy(h), "{}")?
+            let done = sync_all(h)?
+            assert failures(done).len() == 1 && text_of(file_codex(h)) == mine
+        }
+    }
+}
+
+test "undo passes over a sync that changed nothing" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = edited(dir)?
+            sync_all(h)?
+            for side in Kind.Skill.sides() { put_skill(skill_dir(h, side, "s"), "l")? }
+            let seen = look(h)
+            apply(h, seen, yes_to(steps(h, seen)?))?
+            assert steps(h, look(h))?.is_empty() && undo(h)?.len() == 2 && cmds(h)? == "one, two, one"
+        }
+    }
+}
+
+test "only here counts only for those that were asked about" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            put(file_agy(h), "{\"mcpServers\": {\"x\": {\"command\": \"one\"}}}")?
+            put(file_codex(h), "[mcp_servers.x\n")?
+            let seen = look(h)
+            apply(h, seen, [(s.clone(), Choice.OnlyHere) for s in steps(h, seen)?])?
+            assert steps(h, look(h))?.is_empty()
+            put(file_codex(h), "[mcp_servers.x]\ncommand = \"other\"\n")?
+            assert ["${s.what} ${s.to}" for s in steps(h, look(h))?] == ["What.Conflict [Side.Codex, Side.Agy]"]
+            // A person can be asked again.
+            assert kept_apart(h, look(h))? == ["x"] && ["${s.what} ${s.to}" for s in steps(h, look(h), true)?] == ["What.Conflict [Side.Claude, Side.Codex, Side.Agy]"]
+        }
+    }
+}
+
+test "a file that is a link stays one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\dots")?
+        std.sys.Fs.make_dir_all("C:\\user")?
+        std.sys.write_text("C:\\dots\\config.toml", "old")?
+        std.sys.Fs.symlink("../dots/config.toml", "C:\\user\\config.toml")?
+        save("C:\\user\\config.toml", "new")?
+        assert text_of("C:\\dots\\config.toml") == "new" && std.sys.Fs.stat("C:\\user\\config.toml")?.kind == .Symlink
+    }
+}
+
+test "nothing calls Claude Code to change a server inside one of its sessions" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = plain(dir)?
+            let one = server_from_json("{\"command\": \"one\"}", true)
+            put_server(h, .Claude, "x", one)?
+            let map = in_session()?
+            provide { std.sys.Env.Fixed(move map) } {
+                assert message(try { put_server(h, .Claude, "y", one)? }) == SESSION && message(try { put_back(h, .Claude, "y", "{}")? }) == SESSION
+                assert message(try { drop_server(h, .Claude, "x")? }) == SESSION
+            }
+            assert ["${e.0}" for e in servers(h, .Claude)?] == ["x"]
+        }
+    }
+}
+
+/// Marks the change of x in Claude Code as begun, as `do_all` does before it makes it.
+priv fn begin_claude(h: Homes) needs { std.sys.Fs } fails { Problem } {
+    let .Halfway { at, .. } = left_over(h)? else { return }
+    let run = read_run(at)?
+    for i in 0..run.jobs.len() { if run.jobs[i].op is .Write { kind: .Mcp, name: "x", to: .Claude, .. } { run.jobs[i].begun = true } }
+    write_run(at, run)?
+}

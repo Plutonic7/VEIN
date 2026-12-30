@@ -1,0 +1,91 @@
+namespace sync
+
+priv const CLAUDE: str = "{\n  \"projects\": {\"C:/x\": {\"mcpServers\": {\"far\": {\"command\": \"no\"}}}},\n  \"mcpServers\": {\n    \"x\": {\"type\": \"stdio\", \"command\": \"uvx\", \"args\": [\"tool\"], \"env\": {\"KEY\": \"$${KEY}\"}, \"timeout\": 5},\n    \"y\": {\"type\": \"sse\", \"url\": \"https://y.invalid\"}\n  }\n}\n"
+
+test "only a person's own servers of Claude Code are read" {
+    let all = claude_servers(CLAUDE)?
+    assert ["${s.0} ${s.1.kind} ${s.1.odd}" for s in all] == ["x stdio ", "y sse "]
+    assert first(all, "x").env == [("KEY", "$${KEY}")] && claude_servers("")?.is_empty() && claude_servers("{\"projects\": {}}")?.is_empty()
+    assert claude_raw(CLAUDE, "y")? == "{\"type\": \"sse\", \"url\": \"https://y.invalid\"}" && claude_raw(CLAUDE, "far")? == ""
+}
+
+priv fn there_and_back(s: Server, old: str) -> Server fails { Problem } {
+    first(claude_servers("{\"mcpServers\": {\"x\": ${claude_entry(s, old)?}}}")?, "x")
+}
+
+test "servers go to Claude Code and come back" {
+    let old = claude_raw(CLAUDE, "x")?
+    for s in samples() {
+        // It has no setting for the folder.
+        if !s.cwd.is_empty() { continue }
+        assert there_and_back(s, "")?.sum() == s.sum() && there_and_back(s, old)?.sum() == s.sum()
+        assert there_and_back(s, claude_raw(CLAUDE, "y")?)?.sum() == s.sum() && claude_entry(s, old)?.contains("\"timeout\": 5")
+    }
+}
+
+test "what Claude Code is called with" {
+    let entry = claude_entry(local([("KEY", "secret")]), "")?
+    let add = add_call("x", entry)
+    assert listed(add.args) == "mcp, add-json, --scope, user, x, -" && add.input.trim() == entry && entry.contains("secret")
+    assert listed(remove_call("x").args) == "mcp, remove, --scope, user, x" && remove_call("x").input.is_empty()
+}
+
+/// Something that takes the place of Claude Code. It writes down how it was called. It refuses an entry with
+/// the word `refuse` in it, and does not remove a server called `stuck`.
+priv fn stand_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = [
+        "@echo off", "echo %~2 %~5>>\"%~dp0args.txt\"", "if \"%~2\"==\"remove\" if \"%~5\"==\"stuck\" exit /b 1", "if \"%~2\"==\"remove\" exit /b 0",
+        "findstr \"^\" >\"%~dp0last.txt\"", "type \"%~dp0last.txt\" >>\"%~dp0in.txt\"", "findstr /c:\"refuse\" \"%~dp0last.txt\" >nul || exit /b 0",
+        "type \"%~dp0says.txt\" 1>&2", "exit /b 1",
+    ]
+    let text = ""
+    for l in lines { text.push("$l\r\n") }
+    put("$dir\\claude.cmd", text)?
+    put("$dir\\says.txt", "bad name\r\n")?
+    "$dir\\claude.cmd"
+}
+
+priv fn lines_of(path: str) -> str needs { std.sys.Fs } { text_of(path).replace("\r\n", "\n") }
+
+test "a server that Claude Code does not take leaves the old one" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let claude = stand_in(dir)?
+        claude_put(claude, Change { name: "x", entry: "{\"n\": 1}", old: "" })?
+        claude_put(claude, Change { name: "x", entry: "{\"n\": 2}", old: "{\"n\": 1}" })?
+        assert lines_of("$dir\\args.txt") == "add-json x\nremove x\nadd-json x\n" && lines_of("$dir\\in.txt") == "{\"n\": 1}\n{\"n\": 2}\n"
+        put("$dir\\in.txt", "")?
+        let why = message(try { claude_put(claude, Change { name: "x", entry: "{\"refuse\": 3}", old: "{\"n\": 2}" })? })
+        assert why == "Claude Code did not take x: bad name. The old one is back" && lines_of("$dir\\in.txt") == "{\"refuse\": 3}\n{\"n\": 2}\n"
+        let why = message(try { claude_put(claude, Change { name: "x", entry: "{\"refuse\": 3}", old: "{\"refuse\": 2}" })? })
+        assert why.contains("could not be put back")
+        // What it says is not passed on if a value is in it.
+        put("$dir\\says.txt", "cannot use s3cret-value\r\n")?
+        assert message(try { claude_put(claude, Change { name: "x", entry: "{\"env\": {\"refuse\": \"s3cret-value\"}}", old: "" })? }) == "Claude Code did not take x"
+        assert message(try { claude_drop(claude, "stuck")? }) == "Claude Code did not remove stuck"
+        // Nothing is added over one that is still there.
+        put("$dir\\in.txt", "")?
+        assert message(try { claude_put(claude, Change { name: "stuck", entry: "{\"n\": 2}", old: "{\"n\": 1}" })? }) == "Claude Code did not remove stuck" && lines_of("$dir\\in.txt") == ""
+        assert message(try { claude_put("$dir\\nobody.exe", Change { name: "x", entry: "{}", old: "" })? }).contains("nobody.exe")
+    }
+}
+
+priv fn noticed(value: str) -> bool fails { std.Malformed } {
+    let map = std.sys.EnvMap.from([("CLAUDECODE", value.clone())])?
+    provide { std.sys.Env.Fixed(move map) } { in_claude_session() }
+}
+
+test "a session of Claude Code is noticed" { assert noticed("1")? && !noticed("")? }
+
+test "a program for headers does not stay behind" {
+    let helped = "{\"type\": \"http\", \"url\": \"https://y.invalid\", \"headersHelper\": \"h.exe\"}"
+    let all = "{\"mcpServers\": {\"x\": $helped}}"
+    let codex = "[mcp_servers.x]\nurl = \"https://y.invalid\"\nhttp_headers_helper = \"h.exe\"\n"
+    assert first(claude_servers(all)?, "x").odd == HELPER && first(codex_servers(codex)?, "x").odd == HELPER
+    for s in samples() {
+        assert first(codex_servers(codex_with(codex, "x", s)?)?, "x").sum() == s.sum() && first(agy_servers(agy_with(all, "x", s)?)?, "x").sum() == s.sum()
+        if s.cwd.is_empty() { assert there_and_back(s, helped)?.sum() == s.sum() }
+    }
+}

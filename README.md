@@ -81,8 +81,8 @@ writes none to disk.
 
 To hear of subagents, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own
 folder. They run `vein hook` in the background, so that Claude Code does not wait for them, and add
-nothing to what the model reads. Your own settings and hooks keep working, and Vein changes none of
-them.
+nothing to what the model reads. Your own settings and hooks keep working, and starting a thread changes
+none of them. Only `vein sync` does, for what you say yes to.
 
 - If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
   The same goes for threads from before this version, and where an administrator has forbidden hooks
@@ -127,6 +127,46 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   message.
 - A conversation is kept as long as the server runs and its thread is there.
 
+## One setup for all agents
+
+`vein sync` gives Claude Code, Codex and Antigravity the same skills and MCP servers. Set something up
+in one of them, run it, and it offers the rest:
+
+```
+> vein sync
+  new       tidy (skill)             Claude Code -> Codex and Antigravity
+  changed   blender (MCP)            Codex -> Claude Code, Antigravity
+  conflict  notes (MCP)              differs in Claude Code, Codex
+```
+
+It asks about everything that is new, gone or different on both sides, then once more before it writes.
+`vein sync --show` only shows this, `--yes` only passes on changes to what is shared already, and
+`--undo` takes back the last sync, except for what has changed since. `--again` also asks about what you
+kept out of some agents before. It needs no server, and only looks
+at your own setup, not at that of a project.
+
+- Skills are copied to `~/.claude/skills` and to `~/.agents/skills`, which Codex and Antigravity read.
+  Once you say yes, Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A
+  skill that is a link to another folder can become a real copy. What the link points to stays as it is.
+- A skill that is a git clone is shared without its history, and Vein never replaces or removes the clone
+  itself. Bring that up to date with git.
+- Servers of Claude Code are changed with its own command, which does not work inside one of its
+  sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
+  to sign in to a remote server again.
+- A server that an agent cannot take as it is, for example because it fills in no variables, is left out
+  there, and the plan says why.
+- If a key is written into a server, it is copied with it. The plan shows its name and never its value.
+- What only one agent knows, such as a timeout or that a server is off, stays as it is there. The plan
+  names it, because the server is on and without that setting in the others.
+- An agent that was away, or whose settings could not be read, is asked about when it is back if it still
+  has another version.
+- Only `~/.claude/skills` and `~/.agents/skills` are compared. A skill that is only in `~/.codex/skills`, or
+  a real folder in Antigravity's own folder, is not noticed.
+- Claude Code's command drops settings that it does not know, so they do not come back with `--undo` either.
+- If a sync or an undo is stopped halfway, the next `vein sync` asks what to do about it before anything else.
+- The old and the new version of everything are kept for the last 20 syncs in `sync` in Vein's own
+  folder. With servers, that includes the keys written into them.
+
 ## Worktrees and reviews
 
 Tick "In its own git worktree" when you start a thread, or use `vein run --worktree NAME`, and the
@@ -165,6 +205,7 @@ vein answer <id> <question> <answer>...
 vein interrupt <id>
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
 vein diff <id> [--json | --stat | FILE...]
+vein sync [--show [--json] | --again | --yes | --undo]
 vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
@@ -236,6 +277,7 @@ powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vei
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
 ```
 
 ## Credits

@@ -1,0 +1,63 @@
+namespace sync
+
+/// Servers with everything that can go from one agent to another.
+fn samples() -> Vec<Server> {
+    [
+        local(), Server { args: [], ..local() }, local([("KEY", "a\"b\\c\nd é"), ("KEY_2", "")], "C:\\some dir"), remote(),
+        remote([("X-Key", "abc"), ("X.Odd Name", "1")]), Server { args: ["--x=\"y\"", "", "é"], ..local() },
+    ]
+}
+
+fn first(all: Vec<(str, Server)>, name: str) -> Server { match all.find({ s => s.0 == name }) { .Some(s) => s.1.clone(), .None => Server { kind: "missing" } } }
+
+priv const CODEX: str = "model = \"m\" # mine\r\n\r\n[mcp_servers.x]\r\ncommand = \"uvx\" # why\r\nargs = [\"tool\"]\r\nstartup_timeout_sec = 5\r\n\r\n[mcp_servers.x.env]\r\nKEY = \"secret\"\r\n\r\n[mcp_servers.x.tools.t]\r\napproval_mode = \"approve\"\r\n\r\n[mcp_servers.y]\r\nurl = \"https://y.invalid\"\r\n\r\n[z]\r\nq = 1\r\n"
+
+test "servers go to Codex and come back" {
+    let some = samples()
+    some.push(local([("KEY", "$${KEY}"), ("B", "1")]))
+    some.push(remote([("Authorization", "Bearer $${T}"), ("X", "$${U}"), ("Y", "1")]))
+    for s in some {
+        let fresh = codex_with("", "x", s)?
+        assert first(codex_servers(fresh)?, "x").sum() == s.sum()
+        // Over another one, of which nothing may be left.
+        let over = codex_with(CODEX, "x", s)?
+        assert first(codex_servers(over)?, "x").sum() == s.sum() && first(codex_servers(over)?, "y").url == "https://y.invalid"
+        assert over.contains("startup_timeout_sec = 5\r\n") && over.contains("[mcp_servers.x.tools.t]\r\napproval_mode = \"approve\"\r\n") && over.starts_with("model = \"m\" # mine\r\n")
+        assert codex_without(over, "x")? == codex_without(CODEX, "x")?
+    }
+}
+
+test "Codex's file keeps everything else" {
+    let s = first(codex_servers(CODEX)?, "x")
+    assert s.env == [("KEY", "secret")] && codex_with(CODEX, "x", s)? == CODEX
+    assert codex_with(CODEX, "x", Server { command: "new", ..s.clone() })? == CODEX.replace("\"uvx\"", "\"new\"")
+    assert codex_without(CODEX, "x")? == "model = \"m\" # mine\r\n\r\n[mcp_servers.y]\r\nurl = \"https://y.invalid\"\r\n\r\n[z]\r\nq = 1\r\n"
+    assert codex_without(CODEX, "nobody")? == CODEX && codex_without("", "x")? == ""
+}
+
+priv fn codex_odd(text: str) -> str { first(codex_servers("[mcp_servers.x]\ncommand = \"c\"\n$text\n") ?? [], "x").odd }
+
+test "what Codex has and others would not understand" {
+    assert codex_odd("args = [\"$${HOME}\"]").contains("$${") && codex_odd("env = { A = \"$${B}\" }").contains("$${")
+    assert codex_odd("args = 5") == "Vein cannot read it" && codex_odd("env_vars = [{ name = \"A\" }]") == "Vein cannot read it" && codex_odd("args = [\"a\"]") == ""
+    assert first(codex_servers("[mcp_servers.x]\nurl = \"u\"\nhttp_headers_helper = \"secret.exe\"\n")?, "x").odd == "it gets its headers from a program"
+    assert first(codex_servers("[mcp_servers.x]\nenabled = false\n")?, "x").odd == "it has neither a command nor an address"
+}
+
+test "a broken file of Codex is not changed, and not shown" {
+    let bad = "[mcp_servers.x]\nenv = { A = \"secret }\n"
+    let said = [
+        try { let _ = codex_servers(bad)?; "" } catch { Problem { message } => message.clone() },
+        try { codex_with(bad, "x", local())? } catch { Problem { message } => message.clone() },
+        try { codex_without(bad, "x")? } catch { Problem { message } => message.clone() },
+    ]
+    for s in said { assert s == "it is not valid TOML" }
+}
+
+test "names that look like a path" {
+    let t = "[mcp_servers.a]\ncommand = \"a\"\n\n[mcp_servers.a.b]\nq = 1\n\n[mcp_servers.\"a.b\"]\ncommand = \"dot\"\n\n[mcp_servers.1]\ncommand = \"one\"\n"
+    assert codex_without(t, "a.b")? == "[mcp_servers.a]\ncommand = \"a\"\n\n[mcp_servers.a.b]\nq = 1\n\n[mcp_servers.1]\ncommand = \"one\"\n"
+    assert first(codex_servers(codex_with(t, "1", local())?)?, "1").sum() == local().sum()
+    assert first(codex_servers(codex_with("", "1", local())?)?, "1").sum() == local().sum() && codex_servers(codex_without(t, "1")?)?.len() == 2
+    assert codex_servers(codex_with(t, "A-b_9", local())?)?.len() == 4
+}

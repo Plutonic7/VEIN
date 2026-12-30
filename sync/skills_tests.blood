@@ -1,0 +1,185 @@
+namespace sync
+
+bundle Real = { std.sys.Fs, std.sys.Env, std.sys.Process }
+
+/// All three agents, in folders of their own under `dir`.
+fn made_up(dir: str) -> Homes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = Homes { claude: "$dir\\.claude", claude_file: "$dir\\.claude.json", codex: "$dir\\.codex", agents: "$dir\\.agents", gemini: "$dir\\.gemini", vein: "$dir\\vein" }
+    for d in [h.claude.clone(), h.codex.clone(), h.agents.clone(), "${h.gemini}\\config"] { std.sys.Fs.make_dir_all(d)? }
+    h
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(above(path))?
+    std.sys.write_text(path, text)?
+}
+
+/// A skill in `dir`, with a file in a folder of its own.
+fn put_skill(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$dir\\SKILL.md", text)?
+    put("$dir\\scripts\\run.ps1", "run $text")?
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(missing)" }
+
+fn message(r: std.Result<(), Problem>) -> str { match r { .Ok(_) => "", .Err(p) => p.message.clone() } }
+
+/// The only skill called `name` on `side`.
+fn skill_on(h: Homes, side: Side, name: str) -> Option<Found> needs { std.sys.Fs } fails { Problem } {
+    let all = skills(h)?
+    match all.find({ f => f.side == side && f.name == name }) { .Some(f) => .Some(f.clone()), .None => .None }
+}
+
+test "a folder without SKILL.md is no skill" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        assert skills(h)?.is_empty()
+        put_skill("${h.claude}\\skills\\one", "1")?
+        put_skill("${h.claude}\\skills\\synced\\inner", "1")?
+        put_skill("${h.claude}\\skills\\.hidden", "1")?
+        put("${h.claude}\\skills\\note.txt", "n")?
+        put_skill("${h.agents}\\skills\\two", "1")?
+        assert ["${f.side} ${f.name}" for f in skills(h)?] == ["Side.Claude one", "Side.Shared two"]
+        // Without Claude Code, nothing of it is looked at.
+        assert skills(Homes { claude: "", ..h.clone() })?.len() == 1
+    }
+}
+
+test "a copy is the same skill, and any other change makes it another" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let from = skill_dir(h, .Claude, "one")
+        let to = skill_dir(h, .Shared, "one")
+        assert to == "${h.agents}\\skills\\one"
+        put_skill(from, "1")?
+        std.sys.Fs.write("$from\\data.bin", [0u8, 255u8, 13u8, 10u8])?
+        put("$from\\.git\\HEAD", "x")?
+        put("$from\\scripts\\__pycache__\\a.pyc", "x")?
+        copy_skill(from, to)?
+        let a = skill_on(h, .Claude, "one")?
+        assert a is .Some(f) && skill_on(h, .Shared, "one")? is .Some(g) && f.sum == g.sum && f.same == g.sum
+        assert std.sys.Fs.read("$to\\data.bin")? == [0u8, 255u8, 13u8, 10u8] && !is_there("$to\\.git") && !is_there("$to\\scripts\\__pycache__")
+        // Nothing is left beside it.
+        assert std.sys.Fs.list(h.agents)?.len() == 1
+        let was = if a is .Some(f) { f.sum.clone() } else { "" }
+        put("$from\\scripts\\run.ps1", "run 2")?
+        assert skill_on(h, .Claude, "one")? is .Some(f) && f.sum != was
+        put("$from\\scripts\\run.ps1", "run 1")?
+        assert skill_on(h, .Claude, "one")? is .Some(f) && f.sum == was
+        std.sys.Fs.rename("$from\\scripts\\run.ps1", "$from\\scripts\\ran.ps1")?
+        assert skill_on(h, .Claude, "one")? is .Some(f) && f.sum != was
+    }
+}
+
+test "copying over an older one leaves nothing of it" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let (from, to) = (skill_dir(h, .Claude, "one"), skill_dir(h, .Shared, "one"))
+        put_skill(from, "new")?
+        put_skill(to, "old")?
+        put("$to\\only-old.txt", "x")?
+        copy_skill(from, to)?
+        assert text_of("$to\\SKILL.md") == "new" && !is_there("$to\\only-old.txt") && std.sys.Fs.list(h.agents)?.len() == 1
+        remove_skill(to)?
+        assert !is_there(to) && is_there(from)
+        // What is gone already needs no removing.
+        remove_skill(to)?
+    }
+}
+
+test "what a link points to stays as it is" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let far = "${tmp.path()}\\far\\one"
+        put_skill(far, "1")?
+        let (here, there) = (skill_dir(h, .Claude, "one"), skill_dir(h, .Shared, "one"))
+        let extra = "${h.gemini}\\config\\skills\\one"
+        let other = "${h.gemini}\\antigravity-cli\\skills\\one"
+        for link in [here.clone(), there.clone(), extra.clone()] {
+            std.sys.Fs.make_dir_all(above(link))?
+            std.test.make_dir_link(link, far)?
+        }
+        put_skill(other, "a real one")?
+        assert skill_on(h, .Claude, "one")? is .Some(f) && f.link == far
+        assert extra_links(h, "one", far) == [extra.clone()] && extra_links(h, "one", "C:\\other").is_empty()
+        // A link is made real from itself, and another from the one that is real now.
+        copy_skill(here, here)?
+        copy_skill(here, there)?
+        assert skill_on(h, .Claude, "one")? is .Some(f) && f.link.is_empty() && skill_on(h, .Shared, "one")? is .Some(g) && g.link.is_empty() && f.sum == g.sum
+        put("$here\\SKILL.md", "changed")?
+        remove_skill(extra)?
+        assert text_of("$far\\SKILL.md") == "1" && text_of("$far\\scripts\\run.ps1") == "run 1" && !is_there(extra)
+    }
+}
+
+test "a link inside keeps a skill where it is" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let from = skill_dir(h, .Claude, "one")
+        put_skill(from, "1")?
+        put("${tmp.path()}\\private\\key.txt", "k")?
+        std.test.make_dir_link("$from\\more", "${tmp.path()}\\private")?
+        let f = skill_on(h, .Claude, "one")? ?? knew_nothing()
+        assert f.cannot.len() == 2 && f.cannot[0].why == "it has a link inside: more"
+        let why = message(try { copy_skill(from, skill_dir(h, .Shared, "one"))? })
+        assert why.contains("link inside") && !is_there(skill_dir(h, .Shared, "one")) && text_of("${tmp.path()}\\private\\key.txt") == "k"
+    }
+}
+
+fn knew_nothing() -> Found { Found { kind: .Skill, name: "", side: .Claude, sum: "", same: "" } }
+
+test "a skill that is in use stays as it was" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let (from, to) = (skill_dir(h, .Claude, "one"), skill_dir(h, .Shared, "one"))
+        put_skill(from, "new")?
+        put_skill(to, "old")?
+        let busy = std.sys.Fs.open("$to\\scripts\\run.ps1", .Read)?
+        let why = message(try { copy_skill(from, to)? })
+        std.sys.Fs.close(move busy)?
+        assert why.contains("in use") && text_of("$to\\SKILL.md") == "old" && text_of("$to\\scripts\\run.ps1") == "run old"
+        assert std.sys.Fs.list(h.agents)?.len() == 1
+        copy_skill(from, to)?
+        assert text_of("$to\\SKILL.md") == "new"
+    }
+}
+
+test "a copy that was stopped between two steps is put right by the next" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let (from, to) = (skill_dir(h, .Claude, "one"), skill_dir(h, .Shared, "one"))
+        put_skill(from, "new")?
+        put_skill("${h.agents}\\.vein-new-one", "half")?
+        put_skill("${h.agents}\\.vein-old-one", "old")?
+        copy_skill(from, to)?
+        assert text_of("$to\\SKILL.md") == "new" && std.sys.Fs.list(h.agents)?.len() == 1
+    }
+}
+
+test "names and paths that are long or not English" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let (from, to) = (skill_dir(h, .Claude, "größe 日本"), skill_dir(h, .Shared, "größe 日本"))
+        put_skill(from, "1")?
+        let deep = "${"d".repeat(80)}\\${"e".repeat(80)}\\${"f".repeat(80)}\\é.txt"
+        put("$from\\$deep", "deep")?
+        copy_skill(from, to)?
+        assert text_of("$to\\$deep") == "deep" && skill_on(h, .Claude, "größe 日本")? is .Some(f) && skill_on(h, .Shared, "größe 日本")? is .Some(g) && f.sum == g.sum
+    }
+}
