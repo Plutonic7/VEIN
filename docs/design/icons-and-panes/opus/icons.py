@@ -59,6 +59,10 @@ def star(x, y, r):
 def drop(x, y, s): return f'M{n(x)} {n(y - 1.45 * s)}C{n(x + .3 * s)} {n(y - .75 * s)} {n(x + s)} {n(y - .4 * s)} {n(x + s)} {n(y + .2 * s)}A{n(s)} {n(s)} 0 0 1 {n(x - s)} {n(y + .2 * s)}C{n(x - s)} {n(y - .4 * s)} {n(x - .3 * s)} {n(y - .75 * s)} {n(x)} {n(y - 1.45 * s)}Z'
 
 
+# An arrow into the top right corner: a corner with bent edges, and a shaft that ends in a point
+CORNER = 'M15.2 .8Q11.6 1.9 7.8 .9L10.9 3.7L8.3 6.4L9.6 7.7L12.3 5.1L15.1 8.2Q14.1 4.4 15.2 .8Z'
+
+
 def turned(d, a): return f'<path transform="rotate({a} 8 8)" d="{d}"/>'
 
 
@@ -104,7 +108,8 @@ GROUPS = [
   ('more', 'More', S(star(2.7, 8, 2.1) + star(8, 8, 2.1) + star(13.3, 8, 2.1))),
   ('close-pane', 'Close pane', frame(IN) + S(vein([(5, 5), (11, 11)], .6, .6, 2)) + S(vein([(11, 5), (5, 11)], .6, .6, 2))),
   ('open-beside', 'Open beside', S(hide(.4, 2.4, 8.6, 13.6, .5) + hole(2.2, 4.3, 6.8, 11.7)) + S(vein([(12.4, 4.6), (12.4, 11.4)], 1.2, 1.2, 2.1)) + S(vein([(9, 8), (15.8, 8)], 1.2, 1.2, 2.1))),
-  ('zoom', 'Zoom one pane', S('M1 1.6L6 2.3L4.4 3.6H3V5L1.7 6.4ZM15 1.6L14.3 6.4L13 5V3.6H11.6L10 2.3ZM15 14.4L10 13.7L11.6 12.4H13V11L14.3 9.6ZM1 14.4L1.7 9.6L3 11V12.4H4.4L6 13.7Z') + S(star(8, 8, 3.4))),
+  ('zoom', 'Show only this pane', S(CORNER) + turned(CORNER, 180)),
+  ('unzoom', 'Show all panes', f'<g transform="translate(-8 8)">{S(CORNER)}</g><g transform="translate(8 -8)">{turned(CORNER, 180)}</g>'),
  ]),
  ('Thread states', [
   ('working', 'Working', S('M.3 8.9Q2.5 9.1 3.6 7.9L5.9 1.2L9 11L10.7 7.3Q12.6 9.1 15.7 8.5Q13 10.4 11.2 9.7L9 15.4L5.9 6L4.8 9.1Q2.6 10.4 .3 8.9Z')),

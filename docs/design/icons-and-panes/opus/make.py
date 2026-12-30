@@ -38,11 +38,12 @@ def side(rows):
 CORNER = f'<div class="corner"><button aria-label="Minimize">{i("minimize")}</button><button aria-label="Maximize">{i("maximize")}</button><button aria-label="Close the window">{i("close")}</button></div>'
 
 
-def head(state, name, corner=False, late=False, word=None, tools=None, sign=None):
+def head(state, name, corner=False, late=False, word=None, tools=None, sign=None, more=False):
     """A sign, the name, and a word only for what is out of the ordinary. The menu shows in the pane with the focus;
-    `Review` and `Close pane` come with the pointer, and in a pane without the focus (`late`) the menu does too."""
+    The other buttons come with the pointer, and in a pane without the focus (`late`) the menu does too. `more`: there are
+    more panes, so this one can be shown alone."""
     word = (WORDS[state] if state in ('needs-you', 'ended') else '') if word is None else word
-    if tools is None: tools = tool('review', 'Review', 'late', 'Review') + tool('close-pane', 'Close pane, thread keeps running', 'late') + tool('more', 'More', 'late' if late else '')
+    if tools is None: tools = tool('review', 'Review', 'late', 'Review') + (tool('zoom', 'Show only this pane', 'late') if more else '') + tool('close-pane', 'Close pane, thread keeps running', 'late') + tool('more', 'More', 'late' if late else '')
     tools = f'<div class="tools">{tools}</div>' if tools else ''
     return (f'<div class="head"><div class="plate">{sign or i(state, "s-" + state)}<span class="n">{name}</span>{f"<span class=w>{word}</span>" if word else ""}</div>'
             f'{tools}{CORNER if corner else ""}</div>')
@@ -114,9 +115,9 @@ def three_window():
     rows = [row('working', 'Fix the login tests', 'web-shop', cls='here'), row('needs-you', 'Token refresh', 'token-refresh'),
             row('ended', 'Review the docs', 'web-shop', cls='open'), row('idle', 'Ask about the cache', 'web-shop', 'codex', kind='chat')]
     return win(side(rows) + '<div class="panes" style="--x:560px">'
-               + pane('left:0;top:0;bottom:0;width:var(--x)', 'focus framed', head('working', 'Fix the login tests'), term(LOGIN))
-               + pane('left:calc(var(--x) + 6px);top:0;right:0;height:377px', 'wait', head('needs-you', 'Token refresh', True, late=True), term(TOKEN))
-               + pane('left:calc(var(--x) + 6px);top:383px;right:0;bottom:0', '', head('ended', 'Review the docs', late=True), term(DOCS))
+               + pane('left:0;top:0;bottom:0;width:var(--x)', 'focus framed', head('working', 'Fix the login tests', more=True), term(LOGIN))
+               + pane('left:calc(var(--x) + 6px);top:0;right:0;height:377px', 'wait', head('needs-you', 'Token refresh', True, late=True, more=True), term(TOKEN))
+               + pane('left:calc(var(--x) + 6px);top:383px;right:0;bottom:0', '', head('ended', 'Review the docs', late=True, more=True), term(DOCS))
                + '<div class="split v" style="left:var(--x);top:0;bottom:0"></div><div class="split h" style="left:calc(var(--x) + 6px);right:0;top:377px"></div>'
                + '<div class="size a"></div><div class="size b"></div></div>', extra='id="three"')
 
@@ -186,7 +187,7 @@ def menu(style, small=False, first=''):
 def states():
     def col(name, *what): return f'<div><span>{name}</span>{"".join(what)}</div>'
     def bar(x): return f'<div class="win part" style="width:auto;height:36px;padding:5px 8px;display:inline-flex;gap:2px;border-radius:4px;color:var(--grey)">{x}</div>'
-    keys = '<div class="keys">' + ''.join(col(n, bar(tool('review', 'Review', c, 'Review') + tool('close-pane', 'Close pane', c) + tool('more', 'More', c))) for n, c in
+    keys = '<div class="keys">' + ''.join(col(n, bar(tool('review', 'Review', c, 'Review') + tool('zoom', 'Show only this pane', c) + tool('close-pane', 'Close pane', c) + tool('more', 'More', c))) for n, c in
         [('At rest', ''), ('Pointer over it', 'is-hover'), ('Pressed', 'is-down'), ('Focus by keyboard', 'is-focus'), ('Not possible now', 'off')]) + '</div>'
     corners = ''
     for n, k in [('At rest', None), ('Pointer over minimize', 'Minimize'), ('Pointer over close', 'Close the window')]:
@@ -206,9 +207,9 @@ def states():
     borders = f'''<div class="side-by-side">{"".join(f'<div>{w}<p class="cap">{c}</p></div>' for w, c in [
         (border(""), "At rest only a quiet gap lies between two panes."), (border("is-hover"), "Pointer over it: a line shows what will move."),
         (border("is-drag", chips), "While it is dragged, each side says how many columns its terminal gets.")])}</div>'''
-    menu_open = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 330), 'focus', head('working', 'Fix the login tests', tools=tool('review', 'Review', text='Review') + tool('close-pane', 'Close pane') + tool('more', 'More', 'is-down')), term('<i>npm test -- login</i>\n<u>pass</u>  signs in with a password\n<u>pass</u>  signs in again after an hour')) + menu('right:6px;top:40px', first='is-hover') + '</div>', 606, 330, 'part')
-    pointed = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 330), 'wait is-over', head('needs-you', 'Token refresh', tools=tool('review', 'Review', text='Review') + tool('close-pane', 'Close pane', 'is-hover') + tool('more', 'More')), term(TOKEN)) + '<div class="tip" style="right:6px;top:40px">Close pane · thread keeps running</div></div>', 606, 330, 'part')
-    zoomed = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 230), 'focus', head('working', 'Fix the login tests', tools=tool('zoom', 'Show all three panes', text='1 of 3 panes') + tool('more', 'More')), term('<i>npm test -- login</i>\n<u>pass</u>  signs in with a password\n<u>pass</u>  signs in again after an hour')) + '</div>', 606, 230, 'part')
+    menu_open = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 330), 'focus', head('working', 'Fix the login tests', tools=tool('review', 'Review', text='Review') + tool('zoom', 'Show only this pane') + tool('close-pane', 'Close pane') + tool('more', 'More', 'is-down')), term('<i>npm test -- login</i>\n<u>pass</u>  signs in with a password\n<u>pass</u>  signs in again after an hour')) + menu('right:6px;top:40px', first='is-hover') + '</div>', 606, 330, 'part')
+    pointed = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 330), 'wait is-over', head('needs-you', 'Token refresh', tools=tool('review', 'Review', text='Review') + tool('zoom', 'Show only this pane') + tool('close-pane', 'Close pane', 'is-hover') + tool('more', 'More')), term(TOKEN)) + '<div class="tip" style="right:6px;top:40px">Close pane · thread keeps running</div></div>', 606, 330, 'part')
+    zoomed = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 230), 'focus', head('working', 'Fix the login tests', tools=tool('unzoom', 'Show all three panes', text='1 of 3 panes') + tool('more', 'More')), term('<i>npm test -- login</i>\n<u>pass</u>  signs in with a password\n<u>pass</u>  signs in again after an hour')) + '</div>', 606, 230, 'part')
     empty_sign = i('split-right')
     line = lambda s, n, who: f'<button class="line">{i(s, "s-" + s)}<span>{n}</span><small>{WORDS[s]}</small>{i(who, "s-idle")}</button>'
     empty = win('<div class="panes" style="left:0">' + pane(at(0, 0, 606, 230), 'focus', head('idle', 'Empty pane', word='', sign=empty_sign, tools=tool('close-pane', 'Close pane')),
@@ -220,9 +221,9 @@ def states():
 <h3>Menu open, and the pointer over a pane without the focus</h3>
 <div class="side-by-side">
 <div>{menu_open}<p class="cap">Every button of the pane is in the menu too, with its name and its keys. The entry that stops the program stands alone at the end, and still asks.</p></div>
-<div>{pointed}<p class="cap">“Review” and “Close pane” come when the pointer does, left of the menu, so that nothing moves. “Close pane” is a pane with a cross, so that it is not taken for the cross that closes the window.</p></div></div>
+<div>{pointed}<p class="cap">“Review”, “Show only this pane” and “Close pane” come when the pointer does, left of the menu, so that nothing moves. “Close pane” is a pane with a cross, so that it is not taken for the cross that closes the window.</p></div></div>
 <h3>One pane shown alone, and an empty pane</h3>
-<div class="side-by-side"><div>{zoomed}<p class="cap">A new idea: one pane fills the space for a while. The button that says “1 of 3 panes” brings the others back.</p></div>
+<div class="side-by-side"><div>{zoomed}<p class="cap">The arrows that point outwards let one pane fill the space for a while. Here they point inwards, and the button brings the others back.</p></div>
 <div>{empty}<p class="cap">An empty pane offers a new thread and the ones that are not open, with the same signs as in the list.</p></div></div>'''
 
 
@@ -236,7 +237,7 @@ def in_place():
     return '<table class="places">' + ''.join([
         line('Window', f'<span style="display:flex;width:138px">{CORNER.replace(chr(34) + "corner" + chr(34), chr(34) + "corner" + chr(34) + " style=margin:0")}</span>', 'At the top right, each 46 by 32.'),
         line('List header', bar(tool('tree', 'Agent tree'), tool('settings', 'Settings'), tool('new-thread', 'New thread')), 'The tree is a vein with drops. The gear keeps a tooth at the top and at the bottom, and the star of the logo.'),
-        line('Pane', bar(tool('review', 'Review', text='Review'), tool('split-right', 'Split right'), tool('split-down', 'Split down'), tool('more', 'More'), tool('close-pane', 'Close pane')), 'An eye looks over the changes. The splits are in the menu: the full half is the pane that you get.'),
+        line('Pane', bar(tool('review', 'Review', text='Review'), tool('split-right', 'Split right'), tool('split-down', 'Split down'), tool('zoom', 'Show only this pane'), tool('unzoom', 'Show all panes'), tool('close-pane', 'Close pane'), tool('more', 'More')), 'An eye looks over the changes. Two arrows outwards show one pane alone, and inwards all of them again. The splits are in the menu: the full half is the pane that you get.'),
         line('Thread states', named('working', 'Working', 's-working') + named('needs-you', 'Needs you', 's-needs-you') + named('idle', 'Idle', 's-idle') + named('ended', 'Ended', 's-ended') + named('new', 'New', '').replace('class="i "', 'class="i" style="color:var(--accent)"'), 'A pulse, a full drop, an empty drop, a coffin, and the star of the logo. They differ without colour.'),
         line('Kinds of thread', kinds, 'A bubble with a fang for a chat, and a small bat for a subagent. In the list only for what is not a plain terminal.'),
         line('Agents', agents, 'Their own logos, in their own colours. A command of your own has a prompt.'),
@@ -250,7 +251,7 @@ CHANGES = [
  ('Every sign comes from one drawn family, not from the icons of Windows.', 'One font file made from the SVG files, by the script that already makes the logo’s font. <code>draw_sign</code> writes a letter instead of a system symbol. All but the logos of the agents are filled shapes of one colour, as a font needs them.'),
  ('The header has no line and no colour of its own. In the pane with the focus a dark red fades into the terminal, and in one that needs you a dark amber.', 'A box with a <code>gradient</code> from top to bottom that ends in the colour of the terminal. The rule below the header goes.'),
  ('With more than one pane, a thin dark red frame shows the focus. With one pane there is none.', '<code>draw_edge</code> with a darker red, and 1 point at the top too.'),
- ('The header holds a sign, the name and “More”. “Review” and “Close pane” come with the pointer, and both splits move into the menu. The state is a word only for “Needs you” and “Ended”.', 'Fewer buttons in <code>draw_tools</code>, and more entries in <code>draw_menu</code>, with signs and keys.'),
+ ('The header holds a sign, the name and “More”. “Review”, “Show only this pane” and “Close pane” come with the pointer, and both splits move into the menu. The state is a word only for “Needs you” and “Ended”.', 'Fewer buttons in <code>draw_tools</code>, and more entries in <code>draw_menu</code>, with signs and keys.'),
  ('In a pane at the top right that is narrower than 500 points only “More” stays.', 'The pane that touches that corner has 138 points less room. What is not a button is reported to Windows as a title bar.'),
  ('The panes have slightly round corners and lie on the colour of the list, which is a little lighter than before. The lines around the list and the solid bar between panes are gone.', 'A <code>radius</code> of 8 with <code>clip_children</code>, like the corners of a window. To be tried first: whether the library also cuts the corners of a terminal. The gap stays 6 points wide.'),
  ('A gap shows a line under the pointer, and while it is dragged the number of columns on each side.', 'The columns are known from the terminals. The pointer already changes over a border.'),
@@ -259,7 +260,7 @@ CHANGES = [
  ('The state stands first in the header, with the same sign as in the list.', '<code>draw_mark</code> with a letter of the icon font, in both places.'),
  ('The working sign is a pulse and does not move.', 'Nothing. A turning sign would make the window draw all the time.'),
  ('Tool calls show what kind they are.', 'The server has to pass on the kind: a new last field in the protocol, with “other” as its default. Codex, Claude Code and the others name it in different ways.'),
- ('One pane can be shown alone for a while.', 'New: a value for which pane it is, and one shortcut. The other panes keep their places and sizes.'),
+ ('One pane can be shown alone for a while, with a button that is only there when there is more than one pane.', 'New: a value for which pane it is, a button with two signs, and one shortcut. The other panes keep their places and sizes.'),
 ]
 
 SCRIPT = '''
@@ -300,7 +301,7 @@ def page():
 <p>Nothing parts the header from the terminal. Everything in it that is not a button drags the window.</p>
 <div id="one">{one_window()}</div>
 <h2>Three panes</h2>
-<p>The left one has the focus: a dark red that fades, and a thin red frame. The one at the top right waits, in amber. Point at the left pane to see “Review” and “Close pane”, and drag the gap in the middle.</p>
+<p>The left one has the focus: a dark red that fades, and a thin red frame. The one at the top right waits, in amber. Point at the left pane to see its other buttons, and drag the gap in the middle.</p>
 <div id="threes">{three_window()}</div>
 <h2>A chat</h2>
 <div class="side-by-side"><div>{chat_ask()}<p class="cap">A question stands where you write. “Allow once” is the only full button. Vein never presses it for you.</p></div>
