@@ -100,6 +100,14 @@ the number to read the messages. They come from `vein send` inside a thread, and
 `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
+"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with
+its whole question and buttons for the answer. An answer counts once the list has been the same for half a
+second, so that a click never lands on a question that has just come up. For Claude Code and Codex in a
+terminal, Vein reads the question from the screen. It offers buttons only when it is certain that all of the
+question is there, and presses the key only while that very question is still on the screen. A request for
+permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
+files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
+
 To hear of subagents, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own
 folder. They run `vein hook` in the background, so that Claude Code does not wait for them, and add
 nothing to what the model reads. Your own settings and hooks keep working, and starting a thread changes
@@ -286,8 +294,11 @@ an agent that asks another one two commands and most of the text it would have t
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
 after the message, which can include parts of their screen such as the line where you type.
 
-If the agent asks something, `vein ask` prints the question and ends with code 4. Answer with `vein keys`,
-for example `vein keys t1 down enter`, and wait on with `vein ask t1`. `vein send`, `vein wait` and
+If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
+as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
+`vein answer`, for example `vein answer t1 s3f09c2a7b815 allow`. That is refused if the question has changed
+or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
+`vein ask t1`. `vein send`, `vein wait` and
 `vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
 would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
 and `vein wait` says `blocked`.

@@ -1,4 +1,105 @@
-/// Draws the list of all agents that need the person, at the side of the tree.
+/// Draws the list of all agents that need the person.
 namespace app
 
-fn draw_asks(a: App, mut v: ui.View<Msg>) {}
+/// The least width that the list is made for, and what its edges and those of a question take of it.
+priv const LEAST_ASKS_W: f32 = 280.0
+priv const ASK_EDGES: f32 = 48.0
+
+/// Fills the space it is given. If that is known to be `w` points wide, more buttons stand beside each other.
+fn draw_asks(a: App, mut v: ui.View<Msg>, w: f32 = LEAST_ASKS_W) {
+    let needs = a.needs()
+    let side = v.style(ui.Style { bg: .Some(color(SIDE_BG)), clip_children: true })
+    v.col("asks", ui.Box { style: side, w: .Fill, h: .Fill }) { mut v =>
+        v.row("title", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) }), w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("who", needing(needs.len()), .Fill, .Hug, words(mut v, 13.0, TEXT))
+            button(mut v, "hide", "Hide", .Quiet, true, Msg.Tree(.Hide))
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 12.0, top: 2.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+            for n in needs { draw_need(a, n, std.num.max<f32>(w, LEAST_ASKS_W) - ASK_EDGES, mut v) }
+        }
+    }
+}
+
+/// How many need the person, in words.
+fn needing(n: u64) -> str { if n == 0 { "Nobody needs you now." } else { "$n ${if n == 1 { "needs" } else { "need" }} you" } }
+
+/// One agent that needs the person, and what it asks. Its buttons have `room` in a row.
+fn draw_need(a: App, n: Need, room: f32, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(color(WAIT_BG)), border_w: 1.0, border: .Some(color(AMBER)), radius: 4.0, pad: ui.Insets.xy(12.0, 10.0) })
+    // A key that was meant for one question must not find the button of the next one.
+    v.col("need ${n.id} ${match n.ask { .Some(q) => q.id.clone(), .None => "" }}", ui.Box { style: look, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_mark(mut v, .Blocked)
+            let name = match a.guest(n.id) { .Some(g) => a.guests[g].guest.name.clone(), .None => a.name_of(n.id) }
+            v.text_box("name", one_line(name), .Fill, .Hug, written(mut v, 13.0, SANS_MEDIUM, TEXT))
+            if !n.guest { button(mut v, "open", "Open", .Quiet, true, Msg.Open { id: n.id.clone() }) }
+        }
+        if n.guest { said_below(a, mut v, "Answer it where it runs."); return }
+        let .Some(q) = n.ask else { said_below(a, mut v, "Open it to see what it asks."); return }
+        v.text_box("title", clean(match q.card { .Some(c) => c.does.clone(), .None => q.title.clone() }), .Fill, .Hug, written(mut v, 13.0, SANS_BOLD, AMBER))
+        if q.text.len() > MOST_ASK {
+            // Cut before it is made fit to show, so that a very long one costs no more than others.
+            let start = clean(q.text[0..std.text.floor_char_boundary(q.text, 600)].clone())
+            v.text_box("start", start, .Fill, .Hug, written(mut v, 12.0, MONO, TEXT))
+            said_below(a, mut v, "This is only the start. Open it to read all of it and to answer.")
+        } else {
+            v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v => draw_ask_words(a, q, mut v) }
+            let why = a.refusal(n.id)
+            if !why.is_empty() { v.text_box("problem", clean(sentence(why)), .Fill, .Hug, words(mut v, 12.0, RED)) }
+            if is_simple(q) { draw_answers(a, n.id, q, room, mut v) } else if q.many || q.free { said_below(a, mut v, "Open it to answer.") }
+        }
+    }
+}
+
+priv fn said_below(a: App, mut v: ui.View<Msg>, text: str) { v.text_box("below", text, .Fill, .Hug, words(mut v, 12.0, a.grey())) }
+
+/// The buttons that answer `q`, as many beside each other as fit. One that needs more words has a row of its own.
+priv fn draw_answers(a: App, id: str, q: proto.Ask, room: f32, mut v: ui.View<Msg>) {
+    let on = a.asking.ready && !a.is_answering(id)
+    let font = ui.Font.sized(13.0, SANS_MEDIUM)
+    let rows: Vec<Vec<u64>> = []
+    let left: f32 = 0.0
+    let shorts: Vec<str> = []
+    for i in 0..q.choices.len() {
+        let c = q.choices[i]
+        let label = one_line(c.label)
+        let short = shortened(mut v, label, font, room - 52.0, false)
+        let w = v.measure_text(short, font).ceil() + 28.0 + if c.id == "allow" { 24.0 } else { 0.0 }
+        let alone = !c.detail.is_empty() || short != label
+        if alone || w + 8.0 > left { rows.push([i]); left = room - w } else { let last = rows.len() - 1; rows[last].push(i); left -= w + 8.0 }
+        if alone { left = 0.0 }
+        shorts.push(short)
+    }
+    v.col("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        for row in rows {
+            let c = q.choices[row[0]]
+            v.col("choice ${c.id}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                // A button has one line. What does not fit there stands above it.
+                if shorts[row[0]] != one_line(c.label) { v.text_box("label", clean(c.label), .Fill, .Hug, words(mut v, 13.0, TEXT)) }
+                v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v => for i in row { draw_answer(id, q, q.choices[i], shorts[i], on, mut v) } }
+                if !c.detail.is_empty() { v.text_box("detail", clean(c.detail), .Fill, .Hug, words(mut v, 12.0, a.grey())) }
+            }
+        }
+    }
+}
+
+priv fn one_line(text: str) -> str { clean(text).replace("\n", " ") }
+
+priv fn draw_answer(id: str, q: proto.Ask, c: proto.Choice, label: str, on: bool, mut v: ui.View<Msg>) {
+    let m = Msg.Tree(.Reply { id: id.clone(), ask: q.id.clone(), answer: [c.id.clone()] })
+    if c.id == "allow" { sign_button(mut v, c.id, Sign { label: label.clone(), sign: SIGN_CHECK, kind: .Main, on }, move m) } else { button(mut v, c.id, label, .Plain, on, move m) }
+}
+
+/// The button in the head of the tree that says how many need the person, and shows or hides who. Gives what is
+/// left of the row.
+fn draw_asks_button(a: App, mut v: ui.View<Msg>, left: f32) -> f32 {
+    let n = a.needs().len()
+    if n == 0 { return left }
+    let full = needing(n)
+    let text = if text_tool_w(mut v, full) <= left - 10.0 { full.clone() } else { "$n" }
+    let w = text_tool_w(mut v, text)
+    if w > left - 10.0 { return left }
+    let open = a.shows_asks()
+    tool(mut v, "waiting", Sign { label: if open { "Hide who needs you" } else { "$full. Show who" }, sign: SIGN_NEEDS_YOU, text, ink: AMBER, w, h: 22.0 }, Msg.Tree(if open { TreeMsg.Hide } else { TreeMsg.Asks }))
+    std.num.max<f32>(left - 10.0 - w, 0.0)
+}
