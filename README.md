@@ -158,6 +158,7 @@ vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
 vein ls [--json]
 vein read <id> [--lines N]
+vein ask <id> [<text>] [--timeout SECONDS]
 vein send <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
@@ -174,14 +175,17 @@ vein server status | stop [--force]
 
 ```powershell
 $id = vein run claude             # starts the server if needed and prints the thread's id
-vein wait $id                     # idle or blocked
-vein send $id "Fix the failing test"
-vein wait $id --timeout 600
-vein read $id
+vein ask $id "Fix the failing test" --timeout 600
 ```
 
-`blocked` means the agent is asking something. Look with `vein read` and answer with `vein keys`,
-for example `vein keys t1 down enter`. `vein send` refuses while an agent is asking, because its Enter
+`vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
+an agent that asks another one two commands and most of the text it would have to read. Claude Code tells
+Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
+after the message, which can include parts of their screen such as the line where you type.
+
+If the agent asks something, `vein ask` prints the question and ends with code 4. Answer with `vein keys`,
+for example `vein keys t1 down enter`, and wait on with `vein ask t1`. `vein send`, `vein wait` and
+`vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
 would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
 and `vein wait` says `blocked`.
 
@@ -194,13 +198,13 @@ vein pr $id                       # pushes and prints the link
 
 ```powershell
 $id = vein run --chat codex
-vein send $id "Run the tests"
-vein wait $id                     # blocked: it asks something
-vein read $id                     # ends with the question, its id and what can be answered
+vein ask $id "Run the tests"      # code 4: a question, its id and what can be answered
 vein answer $id q1 allow
+vein ask $id                      # waits for the answer
 ```
 
-Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait timed out.
+Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 4 the agent that was asked has a
+question itself, 124 the time ran out.
 
 `skills/vein/SKILL.md` teaches an agent to use these commands.
 

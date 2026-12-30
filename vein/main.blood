@@ -1,13 +1,15 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.5.0"
+priv const VERSION: str = "0.6.0"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
 priv const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
 priv const FAILED: u8 = 1
 priv const BAD_USAGE: u8 = 2
 priv const PROTECTED: u8 = 3
+/// The agent has a question of its own.
+priv const ASKS: u8 = 4
 priv const TIMED_OUT: u8 = 124
 
 bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc, hub.HubSys }
@@ -88,6 +90,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             say("$text\n")?
         }
         .Send { id, text, from } => c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone() })?
+        .Ask { id, text, from, timeout_ms } => return ask_agent(mut c, id, text, from, timeout_ms)?
         .Keys { id, keys } => c.tell("thread.keys", proto.KeysParams { id: id.clone(), keys: keys.clone() })?
         .Answer { id, ask, answer } => c.tell("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?
         .Interrupt { id } => c.tell("chat.interrupt", proto.IdParams { id: id.clone() })?
@@ -108,6 +111,45 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Help | .Version => {}
     }
     0
+}
+
+/// Sends `text`, unless it is empty, once the agent is ready, and prints what it answers.
+priv fn ask_agent(mut c: proto.Client, id: str, text: str, from: str, timeout_ms: u64) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let until = std.perf.now_ns() + timeout_ms * 1_000_000
+    if !text.is_empty() {
+        let ready = wait_answer(mut c, id, until)?
+        if ready.text is .None && !ready.timed_out { return complain(OLD_SERVER) }
+        if ready.timed_out { return stopped(TIMED_OUT, "$id is still busy; the message was not sent") }
+        if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.")? }
+        c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone() })?
+    }
+    let r = wait_answer(mut c, id, until)?
+    if r.timed_out { return stopped(TIMED_OUT, "$id is still working; vein ask $id waits for its answer") }
+    if r.text is .None { return complain(OLD_SERVER) }
+    tell_answer(r, "")?
+}
+
+priv fn wait_answer(mut c: proto.Client, id: str, until_ns: u64) -> proto.WaitResult needs { std.sys.Net } fails { proto.ClientError } {
+    let now = std.perf.now_ns()
+    // 0 would wait for ever.
+    let left = if until_ns > now { (until_ns - now) / 1_000_000 + 1 } else { 1 }
+    c.call<proto.WaitParams, proto.WaitResult>("thread.wait", proto.WaitParams { id: id.clone(), until: [.Idle, .Blocked], timeout_ms: left, answer: true })?
+}
+
+/// Prints what the agent said, and on stderr what is to be done if it is not ready for more.
+priv fn tell_answer(r: proto.WaitResult, also: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let id = r.info.id
+    say("${r.text ?? ""}\n")?
+    match r.info.status {
+        .Blocked => stopped(ASKS, "$id asks this. ${also}${if also.is_empty() { "" } else { " " }}Answer with ${if r.info.chat { "vein answer $id" } else { "vein keys $id" }}, then vein ask $id")
+        .Exited => stopped(FAILED, "$id has ended. $also".trim())
+        _ => 0
+    }
+}
+
+priv fn stopped(code: u8, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $why")
+    code
 }
 
 priv fn status_name(s: proto.Status) -> str {

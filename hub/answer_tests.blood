@@ -1,0 +1,126 @@
+namespace hub
+
+test "frames and empty rows go, and the rest stays as it is" {
+    assert tidy(["", "────────", "  a:", "", "", "    b  c", "├───┼───┤", "│ x │ y │", "--------", "╰──╯", ""]) == ["  a:", "", "    b  c", "│ x │ y │", "--------"]
+    assert tidy(["───", ""]).is_empty()
+}
+
+test "what came after a message" {
+    let rows = ["> Fix it", "old", "› Fix the login page, which is", "  broken since Monday", "", "• Done.", "  Fix the login page was easy.", ""]
+    assert after_message(rows, "Fix the login page, which is broken since Monday") == ["", "• Done.", "  Fix the login page was easy.", ""]
+    // A shell shows its folder before it, and only what was typed is left out.
+    assert after_message(["C:\\>echo hello", "hello"], "echo hello") == ["hello"]
+    // Several lines, and a message that is nowhere to be seen.
+    assert after_message(["> one", "  two", "", "ok"], "one\ntwo") == ["", "ok"]
+    assert after_message(["a", "b"], "gone") == ["a", "b"] && after_message(["a"], "") == ["a"]
+}
+
+/// The line that a wait for the answer of t1 ends with, in at most 10 seconds.
+priv fn answer_soon(mut h: Hub) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let now = std.perf.now_ns()
+    let line = ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\",\"Blocked\"],\"timeout_ms\":10000,\"answer\":true}", now)
+    while line == "later" && std.perf.now_ns() < now + 11000 * MS {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        for d in h.due(std.perf.now_ns()) { line = d.1.clone() }
+    }
+    line
+}
+
+test "a program's answer is what it printed after the message" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.6.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"echo fine\"}", std.perf.now_ns()).contains("null")
+        let line = answer_soon(mut h)
+        assert line.contains("\"text\":\"fine") && !line.contains("ready") && line.contains("Idle")
+        // Without asking for it nobody gets it.
+        assert !ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\"]}", 0).contains("fine")
+    }
+}
+
+/// Claude Code as far as its name goes. It takes messages, and its hooks are only written down.
+priv const TALKER: str = "@echo off\r\necho ready\r\n:again\r\nset x=\r\nset /p x=\r\necho on screen\r\ngoto again\r\n"
+
+test "Claude Code's answer is what it says at the end of its turn" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-answer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let shim = "${tmp.path()}\\claude.cmd"
+        std.sys.write_text(shim, TALKER)?
+        let h = Hub.new("s", "0.6.0", tmp.path())
+        defer Hub.close(move h)
+        start(mut h, shim, [])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns() + 5000 * MS
+        let _ = h.step(now)
+        let wait = "{\"id\":\"t1\",\"until\":[\"Idle\",\"Blocked\"],\"answer\":true}"
+        // It has just started, so there is no end of a turn to wait for.
+        assert ask(mut h, "thread.wait", wait, now).contains("ready")
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"hello\"}", now).contains("null")
+        // The end of the turn before, told late.
+        assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Resting\",\"running\":[],\"text\":\"old\"}", now + 100 * MS).contains("null")
+        assert ask(mut h, "thread.wait", wait, now) == "later"
+        let _ = h.step(now + 200 * MS)
+        let _ = h.step(now + 2000 * MS)
+        // The screen is quiet, but Claude Code has not said that it is done.
+        assert h.threads[0].info.status == .Idle && h.due(now + 2100 * MS).is_empty()
+        assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Answered\",\"running\":[],\"text\":\"**new**\\u001b\"}", now + 2200 * MS).contains("null")
+        let done = h.due(now + 2200 * MS)
+        assert done.len() == 1 && done[0].1.contains("\"text\":\"**new**␛\"")
+        // It stays until the next message, and is not made up when none is told.
+        assert ask(mut h, "thread.wait", wait, now + 2300 * MS).contains("**new**")
+        // What someone types at the keys has another answer.
+        assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"x\"]}", now + 2400 * MS).contains("null")
+        let _ = h.step(now + 2450 * MS)
+        h.threads[0].info.status = .Idle
+        assert !ask(mut h, "thread.wait", wait, now + 2500 * MS).contains("new")
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"again\"}", now + 3000 * MS).contains("null")
+        assert ask(mut h, "thread.wait", wait, now + 3000 * MS) == "later"
+        let _ = h.step(now + 3200 * MS)
+        assert step_until(mut h, "thread.read", "t1", "again\\non screen")
+        let _ = h.step(now + 5000 * MS)
+        assert h.due(now + 6900 * MS).is_empty()
+        let done = h.due(now + 7100 * MS)
+        assert done.len() == 1 && done[0].1.contains("on screen") && !done[0].1.contains("new")
+    }
+}
+
+test "a question is an answer too" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.6.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo one&echo Delete it all?&echo Esc to cancel - enter to confirm"])
+        let line = answer_soon(mut h)
+        assert line.contains("Blocked") && line.contains("one\\nDelete it all?")
+        // However few lines are read, all of the question is there.
+        assert ask(mut h, "thread.read", "{\"id\":\"t1\",\"lines\":1}", 0).contains("Delete it all?")
+    }
+}
+
+test "a chat's answer" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-answer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.6.0")
+        defer Hub.close(move h)
+        let _ = ask(mut h, "thread.run", chat_params(stand_in(tmp.path())?), std.perf.now_ns())
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"please ask\"}", std.perf.now_ns()).contains("null")
+        let line = answer_soon(mut h)
+        assert line.contains("Blocked") && line.contains("\"text\":\"Question q1: Bash dir") && !line.contains("please ask")
+        assert ask(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}", std.perf.now_ns()).contains("null")
+        assert answer_soon(mut h).contains("\"text\":\"All done.\"")
+    }
+}
+
+test "reading leaves out frames" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.6.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo one&echo.&echo.&echo two&echo three"])
+        assert step_until(mut h, "thread.read", "t1", "three")
+        assert ask(mut h, "thread.read", "{\"id\":\"t1\",\"lines\":1000}", 0).contains("one\\n\\ntwo\\nthree")
+    }
+}
