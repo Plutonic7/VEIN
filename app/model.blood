@@ -20,6 +20,8 @@ enum Msg {
     /// Makes an empty pane beside pane `at`, or below it.
     Split { at: u64, down: bool },
     Focus { at: u64 },
+    /// Shows a space.
+    Space { at: u64 },
     /// Shows only pane `at` for a while, or all of them again.
     Alone { at: u64 },
     /// Shows what else can be done with thread `id`, or stops showing it.
@@ -174,6 +176,10 @@ struct App {
     server_id: str = "",
     settings: Settings = Settings {},
     spaces: Vec<Space>,
+    /// The space that is shown. The panes above are its own; `Space.tabs` has what the others will show.
+    chosen: Option<u64> = .None,
+    /// A thread that was started here, until it has a space to be shown in.
+    to_open: Option<str> = .None,
     /// The space of each thread.
     homes: Vec<Home>,
     /// What git has said about folders, by `folder_key`, and what it is being asked since when.
@@ -204,6 +210,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.leave(at)
             a.drop_pane(at, now_ns)
         }
+        .Space { at } => a.show_space(at, now_ns)
         .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
         .Alone { at } => a.show_alone(at, now_ns)
@@ -223,7 +230,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else { a.dialog = .None }
         .NewThread => {
             if a.link != .Live || a.dialog != .None { return }
-            let folder = if a.focus < a.panes.len() { a.folder_of(a.focus) } else { a.home.clone() }
+            let folder = a.new_folder()
             a.dialog = .New(Form { folder, program: a.settings.program.clone(), chat: a.settings.chat })
         }
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
@@ -238,7 +245,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.link = .Starting
             a.effects.push(.StartServer)
         }
-        .NextBlocked => a.step_to(1, true, now_ns)
+        .NextBlocked => a.step_blocked(now_ns)
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub)
         .Pr(sub) => a.pr_msg(sub)
@@ -303,7 +310,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             if !old.busy || old.start != n { a.notice(done); return }
             if done.code == 0 {
                 a.dialog = .None
-                a.open(done.out.trim().clone(), false, now_ns)
+                a.show_new(done.out.trim(), now_ns)
                 a.notice(done)
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
@@ -334,7 +341,7 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
             a.know(info, now_ns)
             if a.dialog is .New(f) && f.waits_for_server() {
                 a.dialog = .None
-                a.open(info.id, false, now_ns)
+                a.show_new(info.id, now_ns)
             }
         }
         .Err(problem) => if a.dialog is .New(old) && old.waits_for_server() { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
@@ -409,12 +416,6 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
     let known = [t.id.clone() for t in a.threads]
     a.homes.retain { h => known.contains(h.thread) }
     a.house(now_ns)
-    if a.panes.is_empty() { a.restore(now_ns) }
-    if !a.panes.is_empty() { return }
-    let pick: Option<str> = .None
-    for t in a.threads { if t.status != .Exited { pick = .Some(t.id.clone()) } }
-    for t in a.threads { if t.status == .Blocked { pick = .Some(t.id.clone()); break } }
-    if pick is .Some(id) { a.open(id, false, now_ns) }
 }
 
 /// Takes a notification from the server. One that makes no sense, or that a newer server sends, is
@@ -430,6 +431,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             let id = n.decode_params<proto.IdParams>()?.id.clone()
             a.threads.retain { t => t.id != id }
             a.homes.retain { h => h.thread != id }
+            if a.to_open is .Some(o) && o == id { a.to_open = .None }
             a.unseen.retain { u => u != id }
             if a.review is .Some(r) && r.id == id { a.end_review() }
             a.forget_agents(id, now_ns)
@@ -614,9 +616,9 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .Review => if a.focus < a.panes.len() && (a.thread(a.panes[a.focus].id) is .Some(_)) { a.start_review(a.panes[a.focus].id.clone()) }
         .Tree => a.tree_msg(.Toggle)
         .NewThread => a.update(.NewThread, now_ns)
-        .NextThread => a.step_to(1, false, now_ns)
-        .PrevThread => a.step_to(std.num.max(a.threads.len(), 1) - 1, false, now_ns)
-        .NextBlocked => a.step_to(1, true, now_ns)
+        .NextThread => a.step_to(false, now_ns)
+        .PrevThread => a.step_to(true, now_ns)
+        .NextBlocked => a.step_blocked(now_ns)
         .ClosePane => a.update(.ClosePane { at: a.focus }, now_ns)
         .SplitRight => a.split(a.focus, false, now_ns)
         .SplitDown => a.split(a.focus, true, now_ns)
@@ -638,19 +640,35 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     }
 }
 
-/// Opens the thread that is `by` places after the focused one in the list, which has no end. With
-/// `blocked`, goes on to the first that needs a person.
-priv fn App.step_to(mut a: App, by: u64, blocked: bool, now_ns: u64) {
-    let rows = a.rows()
-    if rows.is_empty() { return }
-    let from: u64 = rows.len() - 1
-    if a.focus < a.panes.len() { for i in 0..rows.len() { if rows[i].id == a.panes[a.focus].id { from = i } } }
-    for n in 0..rows.len() {
-        let r = rows[(from + by + n) % rows.len()]
-        if blocked && r.status != .Blocked { continue }
-        a.open(r.id, false, now_ns)
-        return
-    }
+/// Opens the thread after the focused one in the list of this space, or the one before it. The list has no end.
+priv fn App.step_to(mut a: App, back: bool, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let ids = a.agents_in(space)
+    if ids.is_empty() { return }
+    let from = a.place_in(ids.view_of())
+    a.open(ids[(from + if back { ids.len() - 1 } else { 1 }) % ids.len()], false, now_ns)
+}
+
+/// Opens the next thread that needs a person: first in this space, then in those after it. From one that needs
+/// a person itself it goes on, so that all of them have their turn.
+priv fn App.step_blocked(mut a: App, now_ns: u64) {
+    let waits = [t.id.clone() for t in a.threads if t.status == .Blocked]
+    let here = a.chosen ?? 0
+    let own = if here < a.spaces.len() { a.agents_in(here) } else { [] }
+    let from = a.place_in(own.view_of())
+    let before = [own[i].clone() for i in 0..own.len() if i <= from]
+    let order = [own[i].clone() for i in 0..own.len() if i > from]
+    let on = from < own.len() && waits.contains(own[from]) && (a.pane_of(own[from]) == .Some(a.focus))
+    if !on { for id in before { order.push(id.clone()) } }
+    for n in 1..a.spaces.len() { for id in a.agents_in((here + n) % a.spaces.len()) { order.push(id.clone()) } }
+    if on { for id in before { order.push(id.clone()) } }
+    for id in order { if waits.contains(id) { a.open(id, false, now_ns); return } }
+}
+
+/// Where the thread with the focus is among `ids`, else the last place.
+priv fn App.place_in(a: App, ids: [str]) -> u64 {
+    if a.focus < a.panes.len() { for i in 0..ids.len { if ids[i] == a.panes[a.focus].id { return i } } }
+    std.num.max(ids.len, 1) - 1
 }
 
 /// The window has got or lost the keyboard.
@@ -734,7 +752,13 @@ priv fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
 
 fn App.can_split(a: App, at: u64, down: bool) -> bool { a.with_split(at, "", down) is .Some(_) }
 
-/// Where a new agent starts from pane `at`.
+/// Where a new agent starts: where the empty pane with the focus was made, else in the folder of the space.
+priv fn App.new_folder(a: App) -> str {
+    if a.focus < a.panes.len() && (a.panes[a.focus].empty is .Some(_)) { return a.folder_of(a.focus) }
+    match a.chosen { .Some(at) => a.spaces[at].folder.clone(), .None => a.home.clone() }
+}
+
+/// The folder that pane `at` is about.
 priv fn App.folder_of(a: App, at: u64) -> str {
     if a.panes[at].empty is .Some(folder) { return folder.clone() }
     // A subagent works where its thread does.
@@ -782,9 +806,18 @@ priv fn App.size_up(mut a: App, at: u64, now_ns: u64) {
 
 /// Shows thread `id`: where it is already open, else in the empty pane that has the focus, else in a
 /// new pane if `beside` and there is room, else in place of the focused one.
-priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
+fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
     a.uncover()
     if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
+    // A subagent is where its thread is.
+    let thread = id.split("/")[0].clone()
+    if a.thread(thread) is .Some(_) {
+        let .Some(space) = a.space_of(thread) else { a.to_open = .Some(id.clone()); return }
+        if a.chosen != .Some(space) {
+            a.go_to(space, false, now_ns)
+            if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
+        }
+    }
     let .Some(l) = a.layout else { a.show_in(.One { id: id.clone() }, id, now_ns); return }
     let at = a.focus
     if beside && (a.panes[at].empty is .None) {
@@ -800,7 +833,7 @@ priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
 }
 
 /// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
-priv fn App.leave(mut a: App, at: u64) {
+fn App.leave(mut a: App, at: u64) {
     if a.panes[at].empty is .Some(_) { return }
     a.effects.push(.Detach { id: a.panes[at].id.clone() })
     let kept: Vec<(Vec<str>, str)> = []

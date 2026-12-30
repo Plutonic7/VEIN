@@ -77,8 +77,21 @@ fn App.space_for(mut a: App, folder: str) -> u64 {
 }
 
 /// Puts every thread that has no space yet into one, as far as it is known where it belongs. It stays there.
+/// Shows what was waiting for that.
 fn App.house(mut a: App, now_ns: u64) {
-    if !a.threads.any({ t => a.home_of(t.id) is .None }) { return }
+    if a.has_homeless() { a.place_all(now_ns) }
+    if a.chosen is .None { a.choose_first(now_ns) }
+    if a.to_open is .Some(id) && a.space_of(id.split("/")[0]) is .Some(_) {
+        let ready = id.clone()
+        a.to_open = .None
+        a.open(ready, false, now_ns)
+    }
+}
+
+/// Whether it is not known yet for some thread where it belongs.
+priv fn App.has_homeless(a: App) -> bool { a.threads.any { t => a.home_of(t.id) is .None } }
+
+priv fn App.place_all(mut a: App, now_ns: u64) {
     // The agent that started another can come after it in the list. Those that name each other as parent wait
     // for nobody.
     for wait in [true, false] {
@@ -143,4 +156,93 @@ fn App.empty_spaces(mut a: App) {
     for i in 0..a.spaces.len() { a.spaces[i].tabs.clear(); a.spaces[i].shown = 0 }
     a.homes.clear()
     a.asked.clear()
+    a.chosen = .None
+    a.to_open = .None
+}
+
+/// Shows a space for the first time, once every thread has one: that of the arrangement that was kept, else
+/// that of the thread that most needs a person.
+priv fn App.choose_first(mut a: App, now_ns: u64) {
+    if a.link != .Live || a.threads.is_empty() || a.has_homeless() { return }
+    a.restore(now_ns)
+    if a.chosen is .Some(_) { return }
+    let all = [t.id.clone() for t in a.threads]
+    let first = a.neediest(all.view_of()) ?? all[all.len() - 1].clone()
+    if a.space_of(first) is .Some(at) { a.go_to(at, true, now_ns) }
+}
+
+/// Of these threads the first that waits for a person, else the last that has not ended.
+priv fn App.neediest(a: App, ids: [str]) -> Option<str> {
+    let pick: Option<str> = .None
+    for id in ids {
+        let .Some(at) = a.thread(id) else { continue }
+        if a.threads[at].status == .Blocked { return .Some(id.clone()) }
+        if a.threads[at].status != .Exited { pick = .Some(id.clone()) }
+    }
+    pick
+}
+
+/// The threads of a space, each below the one of that space that started it.
+fn App.agents_in(a: App, space: u64) -> Vec<str> {
+    let own = [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)]
+    let out: Vec<str> = []
+    for t in own { if !own.any({ o => t.parent == .Some(o.id.clone()) }) { add_agents(own.view_of(), t.id, mut out) } }
+    // Threads that name each other as parent have no top.
+    for t in own { add_agents(own.view_of(), t.id, mut out) }
+    out
+}
+
+priv fn add_agents(own: [proto.ThreadInfo], id: str, mut out: Vec<str>) {
+    if out.contains(id) { return }
+    out.push(id.clone())
+    for t in own { if t.parent == .Some(id.clone()) { add_agents(own, t.id, mut out) } }
+}
+
+/// Shows a thread that was started here, as soon as it has a space.
+fn App.show_new(mut a: App, id: str, now_ns: u64) {
+    a.to_open = .Some(id.clone())
+    a.house(now_ns)
+}
+
+/// Shows space `at` as it was left.
+fn App.show_space(mut a: App, at: u64, now_ns: u64) {
+    if at >= a.spaces.len() { return }
+    a.uncover()
+    if a.chosen != .Some(at) { a.go_to(at, true, now_ns) }
+}
+
+/// Goes to space `at`. If it has not been shown yet, it opens who most needs a person only if `pick`.
+fn App.go_to(mut a: App, at: u64, pick: bool, now_ns: u64) {
+    a.stow()
+    a.chosen = .Some(at)
+    a.moved = true
+    let own = a.agents_in(at)
+    if a.spaces[at].tabs.is_empty() {
+        if pick && a.neediest(own.view_of()) is .Some(id) { a.open(id, false, now_ns) }
+        return
+    }
+    let tab = a.spaces[at].tabs[a.spaces[at].shown].clone()
+    let .Some(l) = tab.layout else { return }
+    let ids: Vec<str> = []
+    if l.mended(own.view_of(), mut ids) is .Some(left) { a.show_all(left, ids.view_of(), tab.focus, now_ns) }
+}
+
+/// Puts what is shown away, for the next time that its space is shown. Empty panes and the conversations of
+/// subagents are not kept.
+priv fn App.stow(mut a: App) {
+    if a.chosen is .Some(at) {
+        let own = a.agents_in(at)
+        let ids: Vec<str> = []
+        let layout: Option<Tiles> = match a.layout { .Some(l) => l.mended(own.view_of(), mut ids), .None => .None }
+        a.spaces[at].tabs = [Tab { layout, focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" } }]
+        a.spaces[at].shown = 0
+    }
+    for i in 0..a.panes.len() { a.leave(i) }
+    a.panes.clear()
+    a.layout = .None
+    a.alone = .None
+    a.focus = 0
+    a.over = .None
+    a.line = .None
+    a.pressed = .None
 }
