@@ -32,6 +32,7 @@ and a number of two digits just fit into the 240 points of the list.
 
 ## Rules
 
+- What all agents have is listed row by row and not folded together.
 - "Write" does nothing for the first half second, like the answers to an agent, because it is where "Review 8 changes" was.
   The keyboard starts at "Back", and holding Enter does not go on into the next step.
 - The box looks again each time it opens and after each sync. It never works out the new state by itself.
@@ -93,6 +94,4 @@ To watch for:
 
 ## Left to decide
 
-- What all agents have is listed row by row. Astra would fold it into "19 skills in all three". The box is there to show what is
-  synced, so it stays open here; folding is a small addition to the headings.
 - The icon is a plain stand-in until the new icons are chosen.

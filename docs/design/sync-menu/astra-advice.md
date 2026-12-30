@@ -20,7 +20,7 @@ means "there" or "kept in sync", and whether Sync writes at once. The worst wron
 | 6 | One page with "Later" chosen is right. What goes along by itself comes first. "Only in Claude Code" in place of "Leave it". Answers that write nothing get their own yes. "Share all" leaves "Only here" alone | Taken |
 | 7 | A sync that was stopped halfway gets its own view with what is done and what is not. Undo only what was written. A stopped undo can also be left as it is. Say when Vein runs inside Claude Code | Taken |
 | 8 | Put what is not for every agent below the differences | Taken |
-| 8 | Fold what all agents have: "19 skills in all three" | Not taken. Seeing what is synced is what the box is for, and the kinds at the top already shorten the list. Left open |
+| 8 | Fold what all agents have: "19 skills in all three" | Not taken. Seeing what is synced is what the box is for, and the kinds at the top already shorten the list. Decided: the rows stay |
 | 9 | Scroll an opened row into view. One stop for Tab, arrows within. Keep the place on "Back". A fresh press for "Write" | Taken |
 | 10 | The place of the sign is right. A number in place of the red star, which means "new" | Taken. The design of the sync had asked for the number already |
 | 10 | An amber "!" when a decision blocks the sync | Taken without amber, which only means that an agent waits for a person. The sign is in plain ink |
