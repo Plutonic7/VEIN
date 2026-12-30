@@ -1,0 +1,175 @@
+namespace sync
+
+/// Does what a person said yes to, and notes every line about it.
+priv fn carried(h: Homes, asked: Answers) -> (Vec<Done>, Vec<str>) needs { Needs } fails { Problem } {
+    let lines: Vec<str> = []
+    let done = carry_out(h, asked) { m => lines.push("${name_of(m.op)} ${if m.done { "done" } else { "begins" }}${if m.problem.is_empty() { "" } else { ": ${m.problem}" }}") }?
+    (done, lines)
+}
+
+priv fn name_of(op: Op) -> str { match op { .Write { name, to, .. } => "$name>$to".replace("Side.", ""), .Remove { name, side, .. } => "$name<$side".replace("Side.", ""), .Unlink { name } => "$name link", .NameFolder => "folder" } }
+
+/// A yes to everything that is shown, like `yes_to`.
+priv fn agreed(s: Shown) -> Answers {
+    let out = Answers { act: .Write, folder: true }
+    let all = yes_to(s.steps)
+    for i in 0..all.len() { out.answers.push(Answer { step: all[i].0.clone(), stamp: s.facts[i].stamp.clone(), choice: all[i].1 }) }
+    out
+}
+
+priv fn refused(h: Homes, asked: Answers) -> str needs { Needs } { try { let _ = carry_out(h, asked) { _ => }?; "it did it" } catch { Problem { message } => message.clone() } }
+
+test "what is shown has a row for everything, and does not say a value" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let dir = tmp.path().clone()
+            let h = busy(dir)?
+            let s = show(h)?
+            assert ["${r.name} ${r.words}".replace("Word.", "") for r in s.rows] == [
+                "fresh [There, Missing, Missing]", "linked [Link, Missing, Missing]", "old [Unchanged, Changed, Changed]"
+                "fight [Missing, Copy { n: 0 }, Copy { n: 1 }]", "gone [There, There, Gone]", "srv [Missing, There, Missing]"
+            ]
+            assert s.agents == [Side.Claude, .Codex, .Agy] && !s.unnamed && s.unread.is_empty() && !s.inside && !s.halfway
+            assert s.steps.len() == 6 && s.facts.len() == 6 && s.facts[3].differs == ["Antigravity: command not as in Codex"] && s.facts[1].links.len() == 1
+            // It has been synced once.
+            assert s.last is .Some(r) && r.stage == .Written && r.jobs.len() == 3
+            assert s.rows[5].secrets == ["KEY"] && !std.json.encode(s).contains("s3cret-value")
+        }
+    }
+}
+
+test "what a person agreed to is done, and told line by line" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let (done, lines) = carried(h, agreed(show(h)?))?
+            assert failures(done).is_empty() && done.len() == 11 && lines.len() == 22
+            assert lines[0] == "fresh>Shared begins" && lines[1] == "fresh>Shared done"
+            let s = show(h)?
+            assert s.steps.is_empty() && !s.unnamed && s.rows.all({ r => r.words.all({ w => w == .There }) })
+            assert s.last is .Some(r) && r.jobs.len() == 11 && r.jobs.all({ j => j.done && j.problem.is_empty() })
+        }
+    }
+}
+
+test "the setting for the shared folder comes first, and is not in what an undo takes back" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = made_up(tmp.path())?
+            put_skill(skill_dir(h, .Shared, "both"), "b")?
+            let s = show(h)?
+            assert s.unnamed && s.folder && s.rows[0].words == [Word.Missing, .There, .Missing] && s.last is .None
+            let (_, lines) = carried(h, agreed(s))?
+            assert lines == ["folder begins", "folder done", "both>Claude begins", "both>Claude done"]
+            let now = show(h)?
+            assert !now.unnamed && now.rows[0].words == [Word.There, .There, .There] && now.last is .Some(r) && r.jobs.len() == 1 && r.jobs[0].was == .Nothing
+        }
+    }
+}
+
+test "an answer to something that has changed since is refused, and nothing is written" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let yes = agreed(show(h)?)
+            // The step is the same, but not what would be copied.
+            put_skill(skill_dir(h, .Claude, "fresh"), "f2")?
+            let before = text_of(file_codex(h))
+            assert refused(h, yes) == "fresh has changed since it was shown"
+            assert text_of(file_codex(h)) == before && !is_there(skill_dir(h, .Shared, "fresh"))
+            let odd = agreed(show(h)?)
+            odd.answers[0].choice = .RemoveAll
+            assert refused(h, odd) == "that is no answer for fresh"
+        }
+    }
+}
+
+test "undoing takes back only the sync that was shown, and tells it" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let first = show(h)?.last
+            assert first is .Some(_)
+            let _ = carried(h, agreed(show(h)?))?
+            let .Some(old) = first else { return }
+            assert refused(h, Answers { act: .Undo, run: old.id.clone() }) == "it is not the last sync any more"
+            let .Some(last) = show(h)?.last else { return }
+            let (done, lines) = carried(h, Answers { act: .Undo, run: last.id.clone() })?
+            assert done.len() == 11 && failures(done).is_empty() && lines.len() == 22 && lines[lines.len() - 1] == "fresh>Shared done"
+            assert !is_there(skill_dir(h, .Shared, "fresh"))
+            // Now the one before is the last one.
+            assert show(h)?.last is .Some(r) && r.id == old.id
+        }
+    }
+}
+
+test "a sync that was stopped says how far it came, and can be finished" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let seen = look(h)
+            let _ = run_until(h, seen, yes_to(steps(h, seen)?), true, 4)?
+            let s = show(h)?
+            let .Some(r) = s.last else { return }
+            assert s.halfway && r.stage == .Halfway && r.jobs.len() == 11 && r.jobs.count({ j => j.done }) == 4
+            assert refused(h, agreed(s)).contains("stopped halfway")
+            let (done, lines) = carried(h, Answers { act: .Finish, run: r.id.clone() })?
+            assert failures(done).is_empty() && lines[lines.len() - 1].ends_with("done") && !show(h)?.halfway
+        }
+    }
+}
+
+test "while a sync runs, it is not called stopped" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let stages: Vec<str> = []
+            let _ = carry_out(h, agreed(show(h)?)) { m => if m.op is .Write { name: "srv", .. } { stages.push(stage_of(h)) } }?
+            assert !stages.is_empty() && stages.all({ s => s == "Stage.Running" })
+            assert stage_of(h) == "Stage.Written"
+        }
+    }
+}
+
+priv fn stage_of(h: Homes) -> str needs { std.sys.Fs, std.sys.Env } { match try show(h) { .Ok(s) => match s.last { .Some(r) => "${r.stage}", .None => "none" }, .Err(_) => "problem" } }
+
+test "who said only here can be asked again" {
+    provide { std.sys.Host } {
+        let vars = outside()?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let tmp = std.test.TempDir.with_prefix("vein-sync")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = busy(tmp.path())?
+            let seen = look(h)
+            let _ = apply(h, seen, [(s.clone(), if s.name == "fresh" { Choice.OnlyHere } else { .Skip }) for s in steps(h, seen)?])?
+            let s = show(h)?
+            assert s.rows[0].apart && (s.rows[0].step is .None) && s.again.len() == 1 && s.again[0].step.name == "fresh"
+            let yes = Answers { act: .Write, answers: [Answer { step: s.again[0].step.clone(), stamp: s.again[0].facts.stamp.clone(), choice: .Share, again: true }] }
+            let (done, _) = carried(h, yes)?
+            assert done.len() == 1 && failures(done).is_empty() && text_of("${skill_dir(h, .Shared, "fresh")}\\SKILL.md") == "f"
+            // Without being asked again it is no answer.
+            assert refused(h, Answers { act: .Write, answers: [Answer { again: false, ..yes.answers[0].clone() }] }) == "fresh has changed since it was shown"
+        }
+    }
+}

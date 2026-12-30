@@ -1,0 +1,128 @@
+/// What each agent has, item by item, for a person to look at. No files here.
+namespace sync
+
+/// How an agent has an item.
+@derive(Copy, Eq, Show, std.Json) pub enum Word {
+    There,
+    Missing,
+    /// It differs, and nobody knows which one counts. The same number is the same copy.
+    Copy { n: u64 },
+    /// Changed since the last sync, and as it was then.
+    Changed,
+    Unchanged,
+    /// A plugin that is behind.
+    Older,
+    Gone,
+    Link,
+    /// A person did not want it there.
+    KeptOut,
+    Cannot,
+    /// What the agent has could not be read.
+    Unknown,
+    /// The agent is not installed.
+    Absent,
+}
+
+@derive(Eq, Show, std.Json) pub struct Version { pub side: Side, pub text: str }
+
+/// An item, with a word for each of Claude Code, Codex and Antigravity.
+@derive(Eq, Show, std.Json)
+pub struct Row {
+    pub kind: Kind,
+    pub name: str,
+    pub words: Vec<Word>,
+    /// The number of its step, if there is something to do.
+    pub step: Option<u64> = .None,
+    /// A person did not want it in every agent.
+    pub apart: bool = false,
+    /// Why the others cannot have it.
+    pub why: Vec<Note> = [],
+    /// Names of variables whose values are written in it.
+    pub secrets: Vec<str> = [],
+    /// What is in a plugin, and which version each agent has.
+    pub brings: Vec<str> = [],
+    pub versions: Vec<Version> = [],
+}
+
+/// Which agents there are, and what is not known of them.
+struct Around { there: Vec<Side>, unread: Vec<Place> = [], unnamed: bool = false }
+
+/// The agents, in the order in which they are shown.
+const AGENTS: [Side; 3] = [.Claude, .Codex, .Agy]
+
+/// Where `agent` has its items of this kind.
+priv fn Kind.place(k: Kind, agent: Side) -> Side { if k == .Skill && agent != .Claude { .Shared } else { agent } }
+
+/// A row for everything that is `found`, the skills first. `all` are the steps for it.
+fn table(known: Vec<Entry>, found: Vec<Found>, all: Vec<Step>, around: Around) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for kind in KINDS {
+        let names: Vec<str> = []
+        for f in found { if f.kind == kind && !names.contains(f.name) { names.push(f.name.clone()) } }
+        names.sort()
+        for name in names {
+            let have = [f.clone() for f in found if f.kind == kind && f.name == name]
+            let without: Vec<Side> = match known.find({ e => e.kind == kind && e.name == name }) { .Some(e) => e.without.clone(), .None => [] }
+            let at = all.find_index({ s => s.kind == kind && s.name == name })
+            let step: Option<Step> = match at { .Some(i) => .Some(all[i].clone()), .None => .None }
+            let row = Row { kind, name: name.clone(), words: [word_for(a, have, without, step, around) for a in AGENTS], step: at }
+            row.apart = without.any({ s => around.there.contains(s) })
+            for f in have {
+                for r in f.cannot { if around.there.contains(r.side) && !have.any({ g => g.side == r.side }) && !row.why.any({ n => n.to == r.side }) { row.why.push(Note { from: f.side, to: r.side, why: r.why.clone() }) } }
+                for n in f.secrets { if !row.secrets.contains(n) { row.secrets.push(n.clone()) } }
+                for n in f.brings { if !row.brings.contains(n) { row.brings.push(n.clone()) } }
+                if !f.version.is_empty() { row.versions.push(Version { side: f.side, text: f.version.clone() }) }
+            }
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// How `agent` has the item of which there is `have`.
+priv fn word_for(agent: Side, have: Vec<Found>, without: Vec<Side>, step: Option<Step>, around: Around) -> Word {
+    let kind = have[0].kind
+    let side = kind.place(agent)
+    if !around.there.contains(agent) { return .Absent }
+    if around.unread.any({ p => p.kind == kind && p.side == side }) { return .Unknown }
+    if kind == .Skill && agent == .Agy && around.unnamed { return .Missing }
+    let what: Option<What> = match step { .Some(s) => .Some(s.what), .None => .None }
+    let .Some(f) = have.find({ f => f.side == side }) else {
+        if without.contains(side) { return .KeptOut }
+        if step is .Some(s) && s.what == .Gone && s.to.contains(side) { return .Gone }
+        return if have.any({ f => f.cannot.any({ r => r.side == side }) }) { .Cannot } else { .Missing }
+    }
+    if kind == .Plugin { return if side == .Agy && what == .Some(.Conflict) { .Older } else { .There } }
+    if what == .Some(.Linked) { return if f.link.is_empty() { .There } else { .Link } }
+    let kinds: Vec<str> = []
+    for g in have { if !kinds.contains(g.same) { kinds.push(g.same.clone()) } }
+    if kinds.len() < 2 { return .There }
+    // One that differs and cannot be passed on has changed too.
+    if step is .Some(s) && (s.what == .Changed || s.what == .Cannot) { return if s.from.contains(side) { .Changed } else { .Unchanged } }
+    .Copy { n: kinds.find_index({ k => k == f.same }) ?? 0 }
+}
+
+/// The steps for what a person did not want everywhere, as if that had not been said.
+fn again(known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Step> {
+    let apart = [e.clone() for e in known if !e.without.is_empty()]
+    let open = [Entry { without: [], ..e.clone() } for e in apart]
+    [s.clone() for s in decide(open, [f.clone() for f in found if apart.any({ e => e.kind == f.kind && e.name == f.name })], there)]
+}
+
+/// Stands for all that `step` was made from. If it is another one later, the answer to that step does not count.
+fn stamp(known: Vec<Entry>, found: Vec<Found>, step: Step) -> str {
+    let all = std.json.encode(step)
+    for e in known { if e.kind == step.kind && e.name == step.name { all.push("\n${std.json.encode(e)}") } }
+    for f in found { if f.kind == step.kind && f.name == step.name { all.push("\n${f.side} ${f.sum} ${f.same} ${f.link} ${f.version} ${f.state}") } }
+    sum_text(std.bytes.of_str(all).view_of())
+}
+
+/// What a person can answer to `step`. `Skip` leaves it for later.
+pub fn choices(step: Step) -> Vec<Choice> {
+    match step.what {
+        .New => [.Share, .OnlyHere, .Skip]
+        .Conflict => { let out: Vec<Choice> = [Choice.Use(s) for s in step.from]; out.push(.Skip); out }
+        .Gone => [.RemoveAll, .PutBack, .Leave, .Skip]
+        .Known | .Changed | .Linked | .Cannot => [.Share, .Skip]
+    }
+}
