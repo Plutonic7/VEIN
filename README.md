@@ -20,7 +20,8 @@ language that is still in pre-alpha.
    powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.26
    ```
 
-3. In a new terminal, build both programs and put them in one folder on your `PATH`:
+3. In a new terminal, build both programs and put them, with the `fonts` folder, in one folder on your
+   `PATH`. Without that folder the window uses the fonts of Windows:
 
    ```powershell
    blood build vein.main -o vein.exe
@@ -241,3 +242,6 @@ powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vei
 
 The rules that recognise an agent's status were adapted from herdr; see `NOTICE`. Vein is not
 affiliated with or endorsed by herdr, T3 Code, Anthropic or OpenAI.
+
+The window uses IBM Plex Sans and IBM Plex Mono, copyright IBM Corp., under the SIL Open Font License
+1.1. The files in `fonts` are unchanged and come with their licences.
