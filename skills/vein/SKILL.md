@@ -31,7 +31,7 @@ vein read $id --lines 80
 
 ## Talk to it without a terminal
 
-Claude Code and Codex can also run as a chat. There is no screen to interpret: `read` shows the
+Agents can also run as a chat: `claude`, `codex`, `agy`, `grok`, `cursor-agent` and `opencode`. There is no screen to interpret: `read` shows the
 conversation, and at the end the question that is open.
 
 ```bash
@@ -48,7 +48,8 @@ vein answer $id q1 decline             # or allow, one of the choices, or a text
 - `answer` fails if that question is no longer open. Read again; do not send the answer to the next one.
 - A message sent while the agent works waits until it is done. `vein interrupt $id` stops it and drops
   the messages that wait.
-- `keys` does not work here, and Claude Code does not ask whether you trust the folder.
+- `keys` does not work here. Claude Code and Antigravity do not ask whether you trust the folder, and
+  Antigravity may change files in it without asking.
 
 ## Give it its own checkout
 

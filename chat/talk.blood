@@ -15,15 +15,16 @@ priv const MAX_WAITING: u64 = 20
 priv const MAX_PREVIEW: u64 = 1000
 /// How many lines of plain text are kept.
 priv const MAX_PLAIN: u64 = 10
-priv const STOPPED: str = "The person stopped this."
+/// Why a question is taken back when a person stops the turn.
+const STOPPED: str = "The person stopped this."
 
-@derive(Copy, Eq, Show) pub enum Agent { Claude, Codex }
+@derive(Copy, Eq, Show) pub enum Agent { Claude, Codex, Antigravity, Cursor, Grok, OpenCode }
 
 /// `Starting` until the agent has said that it is ready, and `Busy` during a turn.
 @derive(Copy, Eq, Show) priv enum Phase { Starting, Ready, Busy }
 
 /// How the answer to a question is worded.
-@derive(Copy, Eq, Show) enum Wording { ClaudeTool, ClaudeChoice, CodexDecision, CodexPermissions, CodexInput, CodexForm }
+@derive(Copy, Eq, Show) enum Wording { ClaudeTool, ClaudeChoice, CodexDecision, CodexPermissions, CodexInput, CodexForm, Acp }
 
 /// A request that the agent waits for. It can hold several questions, which are asked in turn.
 struct Open {
@@ -32,10 +33,10 @@ struct Open {
     wording: Wording,
     /// The tool call it is about, or empty.
     tool: str,
-    /// What the agent sent and wants back, as JSON.
+    /// What the agent sent and wants back, as JSON. For the Agent Client Protocol, who asks.
     input: str,
     asks: Vec<proto.Ask>,
-    /// The agent's name for each question.
+    /// The agent's name for each question. For the Agent Client Protocol, its names for no and for each yes.
     keys: Vec<str>,
     given: Vec<Vec<str>>,
 }
@@ -63,10 +64,16 @@ pub struct Talk {
     spoke: bool = false,
     /// Whether a person has stopped this turn.
     stopping: bool = false,
-    /// Codex's names for the conversation and for the turn, and how many turns there have been.
+    /// Codex's name for the conversation. The agent's for the turn, and how many turns there have been.
     thread: str = "",
     turn: str = "",
     turns: u64 = 0,
+    /// The Agent Client Protocol's name for the conversation, what has been said about its tool calls, the
+    /// name of the message that came last, and its entry.
+    session: str = "",
+    calls: Vec<Call>,
+    message: str = "",
+    last: Option<u64> = .None,
     /// The files of each change that Codex has made or wants to make in this turn.
     patches: Vec<(str, str)>,
     /// Whether the agent cannot go on.
@@ -75,20 +82,38 @@ pub struct Talk {
     plain: Vec<str>,
 }
 
-pub fn agent_of(name: str) -> Option<Agent> { match name { "claude" => .Some(.Claude), "codex" => .Some(.Codex), _ => .None } }
+/// The agent whose program has this name.
+pub fn agent_of(name: str) -> Option<Agent> {
+    match name {
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        "agy" => .Some(.Antigravity)
+        "cursor-agent" => .Some(.Cursor)
+        "grok" => .Some(.Grok)
+        "opencode" => .Some(.OpenCode)
+        _ => .None
+    }
+}
+
+/// The agent's name, for a person.
+pub fn Agent.label(a: Agent) -> str {
+    match a { .Claude => "Claude Code", .Codex => "Codex", .Antigravity => "Antigravity", .Cursor => "Cursor", .Grok => "Grok Build", .OpenCode => "OpenCode" }
+}
 
 /// The arguments with which the agent's program talks to Vein. A person's own come first.
 pub fn Agent.args(a: Agent) -> Vec<str> {
     match a {
         .Claude => ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
         .Codex => ["app-server"]
+        .Grok => ["agent", "stdio"]
+        .Antigravity | .Cursor | .OpenCode => ["acp"]
     }
 }
 
 /// Starts a conversation, with the first lines ready to be sent.
 pub fn Talk.new(agent: Agent, cwd: str) -> Talk {
-    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], patches: [], plain: [] }
-    match agent { .Claude => t.claude_hello(), .Codex => t.codex_hello() }
+    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], calls: [], patches: [], plain: [] }
+    match agent { .Claude => t.claude_hello(), .Codex => t.codex_hello(), _ => t.acp_hello() }
     t
 }
 
@@ -102,7 +127,7 @@ pub fn Talk.take(mut t: Talk, line: str) {
         return
     }
     let c = std.json.Cursor.new(std.bytes.of_str(line))
-    let got: std.Result<(), std.json.Bad> = match t.agent { .Claude => try t.claude_take(c), .Codex => try t.codex_take(c) }
+    let got: std.Result<(), std.json.Bad> = match t.agent { .Claude => try t.claude_take(c), .Codex => try t.codex_take(c), _ => try t.acp_take(c) }
     // What it was about cannot be told, and the next line may be fine.
     if got is .Err(_) { return }
 }
@@ -120,7 +145,7 @@ pub fn Talk.interrupt(mut t: Talk) {
     while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
     if t.phase != .Busy || t.stopping { return }
     t.stopping = true
-    match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt() }
+    match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt(), _ => t.acp_interrupt() }
 }
 
 /// Answers a question. Returns false, and does nothing, if it is not the one that is open or the
@@ -225,7 +250,7 @@ pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
 }
 
 /// The program's name, for a person.
-pub fn Talk.program(t: Talk) -> str { match t.agent { .Claude => "Claude Code", .Codex => "Codex" } }
+pub fn Talk.program(t: Talk) -> str { t.agent.label() }
 
 fn Talk.send(mut t: Talk, line: str) { t.out.push(line.clone()) }
 
@@ -318,6 +343,13 @@ fn approval(title: str, text: str) -> proto.Ask {
     proto.Ask { id: "", title: visible(title), text: visible(cut(text, MAX_ASK)), choices: [proto.Choice { id: "allow", label: "Allow" }, proto.Choice { id: "decline", label: "Decline" }] }
 }
 
+/// A request that can only be refused.
+fn refusal(title: str, text: str) -> proto.Ask {
+    let a = approval(title, text)
+    a.choices = [proto.Choice { id: "decline", label: "Decline" }]
+    a
+}
+
 /// A question with choices, which can also be left without an answer.
 fn question(title: str, text: str, q: std.json.Cursor) -> proto.Ask fails { std.json.Bad } {
     let choices: Vec<proto.Choice> = []
@@ -334,14 +366,14 @@ fn question(title: str, text: str, q: std.json.Cursor) -> proto.Ask fails { std.
 
 priv fn Talk.reply(mut t: Talk, o: Open) {
     let choice = o.wording == .ClaudeChoice || o.wording == .CodexInput
-    if !choice && o.given[0][0] != "allow" { t.refuse(o, "The person said no."); return }
-    match t.agent { .Claude => t.claude_reply(o), .Codex => t.codex_reply(o) }
+    if !choice && !o.given[0][0].starts_with("allow") { t.refuse(o, "The person said no."); return }
+    match t.agent { .Claude => t.claude_reply(o), .Codex => t.codex_reply(o), _ => t.acp_reply(o) }
 }
 
 /// Says no to a request.
 priv fn Talk.refuse(mut t: Talk, o: Open, why: str) {
     if !o.tool.is_empty() { t.refused.push(o.tool.clone()) }
-    match t.agent { .Claude => t.claude_refuse(o, why), .Codex => t.codex_refuse(o) }
+    match t.agent { .Claude => t.claude_refuse(o, why), .Codex => t.codex_refuse(o), _ => t.acp_refuse(o, why) }
 }
 
 /// The agent can take a message now.
@@ -376,7 +408,7 @@ priv fn Talk.next_turn(mut t: Talk) {
     let _ = t.add(.Person, "", text)
     t.phase = .Busy
     t.spoke = false
-    match t.agent { .Claude => t.claude_say(text), .Codex => t.codex_say(text) }
+    match t.agent { .Claude => t.claude_say(text), .Codex => t.codex_say(text), _ => t.acp_say(text) }
 }
 
 priv fn Talk.drop_queue(mut t: Talk) {

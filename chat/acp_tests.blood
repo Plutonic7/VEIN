@@ -1,0 +1,424 @@
+namespace chat
+
+/// The lines are from Antigravity 1.6.2, shortened, with other ids and paths.
+priv const HELLO_OK: str = "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.6.2\"},\"authMethods\":[{\"id\":\"oauth-personal\",\"name\":\"Continue with Google\"}]},\"id\":1}"
+priv const SESSION_OK: str = "{\"jsonrpc\":\"2.0\",\"result\":{\"sessionId\":\"se-1\",\"modes\":{\"currentModeId\":\"default\"}},\"id\":2}"
+
+/// A conversation that is ready for a message.
+priv fn acp(agent: Agent = .Antigravity) -> Talk {
+    let t = Talk.new(agent, "C:\\code")
+    t.take(HELLO_OK)
+    t.take(SESSION_OK)
+    let _ = t.sending()
+    t
+}
+
+/// The same, in the middle of its first turn.
+priv fn acp_at_work(agent: Agent = .Antigravity) -> Talk {
+    let t = acp(agent)
+    t.say("Make a.txt")
+    let _ = t.sending()
+    t
+}
+
+priv fn update(kind: str, more: str, session: str = "se-1") -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$session\",\"update\":{\"sessionUpdate\":\"$kind\",$more}}}"
+}
+
+priv fn words(text: str, message: str = "") -> str {
+    update("agent_message_chunk", "\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}${if message.is_empty() { "" } else { ",\"messageId\":\"$message\"" }}")
+}
+
+priv fn ended_with(reason: str, id: u64 = 3) -> str { "{\"jsonrpc\":\"2.0\",\"result\":{\"stopReason\":\"$reason\",\"usage\":{\"totalTokens\":5}},\"id\":$id}" }
+
+priv fn problem(id: u64, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":$code,\"message\":\"$message\"},\"id\":$id}" }
+
+priv const RUN: str = "\"toolCallId\":\"c-1\",\"name\":\"run_command\",\"kind\":\"execute\",\"title\":\"echo two > two.txt\",\"rawInput\":{\"CommandLine\":\"echo two > two.txt\",\"WaitMsBeforeAsync\":5000}"
+
+test "hello, a session and a message" {
+    let t = Talk.new(.Antigravity, "C:\\code")
+    t.say("Make a.txt")
+    assert t.sending() == ["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"vein\",\"title\":\"Vein\",\"version\":\"1\"}}}"]
+    t.take(HELLO_OK)
+    assert t.sending() == ["{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"C:\\\\code\",\"mcpServers\":[]}}"]
+    assert t.status() == .Working && entries(t).is_empty()
+    t.take(SESSION_OK)
+    assert t.sending() == ["{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"se-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"Make a.txt\"}]}}"]
+    assert t.status() == .Working
+    t.take(update("agent_thought_chunk", "\"content\":{\"type\":\"text\",\"text\":\"hm\"}"))
+    t.take(update("usage_update", "\"used\":5"))
+    t.take(words("Done."))
+    t.take(ended_with("end_turn"))
+    assert t.status() == .Idle && entries(t).len() == 2 && entries(t)[1].kind == .Agent && entries(t)[1].text == "Done."
+    t.say("More")
+    assert t.sending()[0].starts_with("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\"")
+}
+
+test "pieces of a message become one entry" {
+    let t = acp_at_work()
+    t.take(words("I will", "m-1"))
+    t.take(words(" do it.", "m-1"))
+    t.take(words("Now.", "m-2"))
+    t.take(words("Not ours.", "m-3").replace("se-1", "se-2"))
+    let e = entries(t)
+    assert e.len() == 3 && e[1].text == "I will do it." && e[2].text == "Now."
+}
+
+test "a tool runs and ends" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    assert entries(t)[1].kind == .Tool && entries(t)[1].step == .Running && entries(t)[1].title == "echo two > two.txt"
+    t.take(update("tool_call_update", "$RUN,\"status\":\"pending\""))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\",\"title\":\"Another title\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"Exit code 0\"}}]"))
+    // What comes after the end changes nothing.
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"failed\""))
+    let e = entries(t)
+    assert e.len() == 2 && e[1].step == .Done && e[1].title == "echo two > two.txt"
+    assert e[1].text.contains("CommandLine: echo two > two.txt") && e[1].text.contains("Exit code 0")
+}
+
+test "a changed file is shown with its path" {
+    let t = acp_at_work()
+    // Some agents announce a call before they know what is in it, and some do not announce it at all.
+    t.take(update("tool_call", "\"toolCallId\":\"c-2\",\"title\":\"write\",\"status\":\"pending\",\"rawInput\":{}"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-2\",\"title\":\"Write a.txt\",\"status\":\"in_progress\",\"rawInput\":{\"Path\":\"C:\\\\code\\\\a.txt\"}"))
+    assert entries(t)[1].title == "Write a.txt" && entries(t)[1].text.contains("Path: C:\\code\\a.txt")
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-2\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"C:\\\\code\\\\a.txt\",\"oldText\":\"one\\ntwo\\nthree\",\"newText\":\"one\\n2\\nthree\"}]"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-3\",\"title\":\"Read b.txt\",\"status\":\"failed\",\"rawOutput\":{\"error\":\"no such file\"}"))
+    let e = entries(t)
+    assert e.len() == 3 && e[1].step == .Done && e[1].text.contains("C:\\code\\a.txt\n… 1 line …\n-two\n+2\n… 1 line …")
+    assert e[2].step == .Failed && e[2].title == "Read b.txt" && e[2].text.contains("no such file")
+}
+
+test "text after the result belongs to the last message" {
+    let t = acp_at_work(.Grok)
+    t.take(words("All"))
+    t.take(ended_with("end_turn"))
+    t.take(words(" done"))
+    t.take(words("."))
+    assert t.status() == .Idle && entries(t).len() == 2 && entries(t)[1].text == "All done."
+    // It can also come when the next message has gone out already, and then its name tells.
+    let u = acp_at_work()
+    u.take(words("All", "m-1"))
+    u.say("More")
+    u.take(ended_with("end_turn"))
+    u.take(words(" done.", "m-1"))
+    u.take(words("Next.", "m-2"))
+    let e = entries(u)
+    assert e.len() == 4 && e[1].text == "All done." && e[2].text == "More" && e[3].text == "Next."
+    // Without a word before the result there is no message yet.
+    let v = acp_at_work(.Grok)
+    v.take(ended_with("end_turn"))
+    v.take(words("All"))
+    v.take(words(" done."))
+    assert v.status() == .Idle && entries(v).len() == 2 && entries(v)[1].text == "All done."
+}
+
+test "an agent that is not signed in says how" {
+    let all: Vec<(Agent, str)> = [(.Antigravity, "`agy login`"), (.Cursor, "`cursor-agent login`"), (.Grok, "`grok login`"), (.OpenCode, "`opencode auth login`")]
+    for (agent, command) in all {
+        let t = Talk.new(agent, "C:\\code")
+        t.take(HELLO_OK)
+        t.take(problem(2, -32000, "Authentication required"))
+        let e = entries(t)
+        assert t.finished() && e.len() == 1 && e[0].kind == .Note && e[0].text.contains(command) && e[0].text.contains("not signed in")
+        let u = acp_at_work(agent)
+        u.take(problem(3, -32000, "Authentication required"))
+        assert !u.finished() && u.status() == .Idle && entries(u)[1].text.contains(command)
+    }
+    let t = acp_at_work()
+    t.take(problem(3, -32603, "The model is away"))
+    assert t.status() == .Idle && entries(t)[1].text == "The model is away"
+}
+
+test "a login that Grok Build has saved is used" {
+    let t = Talk.new(.Grok, "C:\\code")
+    let _ = t.sending()
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"grok.com\"},{\"id\":\"cached_token\"}]}}"
+    t.take(hello)
+    let sent = t.sending()
+    assert sent.len() == 1 && sent[0].contains("\"method\":\"authenticate\"") && sent[0].contains("\"methodId\":\"cached_token\"")
+    t.take("{\"jsonrpc\":\"2.0\",\"id\":\"sign-in\",\"result\":{}}")
+    assert t.sending()[0].contains("session/new")
+    // Any other way would start a sign-in, so it is not taken.
+    let u = Talk.new(.OpenCode, "C:\\code")
+    let _ = u.sending()
+    u.take(hello)
+    assert u.sending()[0].contains("session/new")
+}
+
+test "other ways to end" {
+    for (reason, part) in [("max_tokens", "length"), ("max_turn_requests", "as many requests"), ("refusal", "refused"), ("cancelled", "cancelled"), ("something_new", "something_new")] {
+        let t = acp_at_work()
+        t.take(ended_with(reason))
+        let e = entries(t)
+        assert t.status() == .Idle && e.len() == 2 && e[1].kind == .Note && e[1].text.contains(part)
+    }
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.interrupt()
+    assert t.sending() == ["{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"se-1\"}}"] && t.status() == .Working
+    t.take(ended_with("cancelled"))
+    let e = entries(t)
+    assert t.status() == .Idle && e.len() == 3 && e[1].step == .Failed && e[2].text == "Stopped."
+}
+
+test "another version of the protocol is not guessed at" {
+    let t = Talk.new(.OpenCode, "C:\\code")
+    let _ = t.sending()
+    t.take("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2}}")
+    assert t.finished() && t.sending().is_empty() && entries(t)[0].text.contains("version 2") && entries(t)[0].text.contains("OpenCode")
+}
+
+test "what Vein does not offer is refused" {
+    let t = acp_at_work()
+    t.take("{\"jsonrpc\":\"2.0\",\"id\":\"9\",\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"se-1\",\"path\":\"C:\\\\x\"}}")
+    assert t.sending() == ["{\"jsonrpc\":\"2.0\",\"id\":\"9\",\"error\":{\"code\":-32601,\"message\":\"Vein cannot answer this\"}}"]
+    assert t.status() == .Working && entries(t).len() == 1
+    t.take("{\"jsonrpc\":\"2.0\",\"method\":\"something/new\"}")
+    assert t.sending().is_empty()
+}
+
+test "an error for nothing in particular ends nothing" {
+    let t = Talk.new(.Antigravity, "C:\\code")
+    t.take("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    assert t.status() == .Working && !t.finished()
+}
+
+priv const ONCE: str = "{\"optionId\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"deny\",\"name\":\"Deny\",\"kind\":\"reject_once\"}"
+
+priv fn permission(call: str, options: str = ONCE, id: str = "\"1\"", session: str = "se-1") -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$session\",\"toolCall\":{$call},\"options\":[$options]},\"id\":$id}"
+}
+
+priv fn chosen(option: str, id: str = "\"1\"") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"$option\"}}}" }
+
+priv fn taken_back(id: str = "\"1\"") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}" }
+
+test "allowing picks the option for once" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN, "{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"never\",\"name\":\"Never\",\"kind\":\"reject_always\"},$ONCE"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert t.status() == .Blocked && a.title == "echo two > two.txt" && a.choices.len() == 2 && !a.text.contains("lways")
+    assert t.sending().is_empty() && t.answer(a.id, ["allow"])
+    assert t.sending() == [chosen("allow")] && t.status() == .Working
+    // An id that is a number comes back as a number.
+    t.take(permission(RUN, ONCE, "7"))
+    assert t.answer(open_ask(t), ["allow"]) && t.sending() == [chosen("allow", "7")]
+}
+
+test "declining picks the refusal for once" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN))
+    assert t.answer(open_ask(t), ["decline"]) && t.sending() == [chosen("deny")]
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"failed\""))
+    assert entries(t)[1].step == .Declined
+    // One that would last is not chosen for a person who has not asked for that.
+    t.take(permission(RUN, "{\"optionId\":\"a\",\"kind\":\"allow_once\"},{\"optionId\":\"never\",\"kind\":\"reject_always\"}"))
+    assert t.answer(open_ask(t), ["decline"]) && t.sending() == [taken_back()]
+}
+
+test "without a way to allow once it can only be declined" {
+    let t = acp_at_work()
+    t.take(permission(RUN, "{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"deny\",\"kind\":\"reject_once\"}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 1 && a.choices[0].id == "decline" && a.text.contains("only this once")
+    assert !t.answer(a.id, ["allow"]) && t.answer(a.id, ["decline"]) && t.sending() == [chosen("deny")]
+}
+
+test "the question shows all that is known" {
+    let t = acp_at_work(.OpenCode)
+    t.take(permission("\"toolCallId\":\"c-1\",\"kind\":\"edit\",\"title\":\"Edit a.txt\\nand more\",\"locations\":[{\"path\":\"C:\\\\code\\\\a.txt\",\"line\":4}],\"rawInput\":{\"path\":\"C:\\\\code\\\\a.txt\",\"mode\":{\"force\":true},\"note\":\"x\\u202ey\"},\"content\":[{\"type\":\"diff\",\"path\":\"C:\\\\code\\\\a.txt\",\"oldText\":\"one\",\"newText\":\"two\"}]"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Edit a.txt"
+    for part in ["and more", "Kind: edit", "C:\\code\\a.txt:4", "mode: {\"force\":true}", "note: x\\u{202e}y", "C:\\code\\a.txt\n-one\n+two"] { assert a.text.contains(part) }
+    // What is too long to be shown whole cannot be allowed.
+    let u = acp_at_work()
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Run\",\"rawInput\":{\"command\":\"${"x".repeat(70000)}\"}"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("too long")
+}
+
+test "a request with only an id shows what was said before" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"pending\""))
+    t.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "echo two > two.txt" && a.text.contains("CommandLine: echo two > two.txt") && a.choices.len() == 2
+    assert t.answer(a.id, ["allow"])
+    let _ = t.sending()
+    t.take(permission("\"toolCallId\":\"c-9\""))
+    let .Some(b) = t.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("has not said what")
+}
+
+test "a subagent's request is asked too" {
+    let t = acp_at_work(.OpenCode)
+    t.take(update("tool_call", "$RUN,\"status\":\"pending\"", "se-2"))
+    assert entries(t).len() == 1
+    t.take(permission("\"toolCallId\":\"c-1\"", ONCE, "\"1\"", "se-2"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("subagent") && a.text.contains("echo two > two.txt") && a.choices.len() == 2
+    // It can still wait after the turn, which one of the agent's own cannot.
+    t.take(ended_with("end_turn"))
+    assert t.status() == .Blocked && t.answer(a.id, ["allow"]) && t.sending() == [chosen("allow")] && t.status() == .Idle
+}
+
+test "an interruption answers open requests with cancelled" {
+    let t = acp_at_work()
+    t.take(permission(RUN))
+    t.take(permission(RUN, ONCE, "\"2\""))
+    t.interrupt()
+    assert t.sending() == [taken_back(), taken_back("\"2\""), "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"se-1\"}}"]
+    // One that crosses the interruption gets the same answer.
+    t.take(permission(RUN, ONCE, "\"3\""))
+    assert t.sending() == [taken_back("\"3\"")] && t.ask() is .None && t.status() == .Working
+}
+
+test "a request that the turn has left behind is taken back" {
+    let t = acp_at_work()
+    t.take(permission(RUN))
+    t.take(ended_with("end_turn"))
+    assert t.ask() is .None && t.status() == .Idle && t.sending() == [taken_back()]
+}
+
+test "a card shows what the request says and what was said before" {
+    let said_before = "\"toolCallId\":\"c-1\",\"title\":\"ls\",\"rawInput\":{\"command\":\"ls\"}"
+    // Another title for the same call.
+    let t = acp_at_work()
+    t.take(update("tool_call", said_before))
+    t.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Delete C:\\\\code\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.title == "Delete C:\\code" && a.text.contains("command: ls") && a.text.contains("Said before")
+    // An empty input does not hide the one that is known.
+    let u = acp_at_work()
+    u.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{\"command\":\"rm -rf x\"}"))
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{}"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.text.contains("command: rm -rf x")
+    // The newest title counts, even if the conversation keeps an older one.
+    let v = acp_at_work()
+    v.take(update("tool_call", said_before))
+    v.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"title\":\"Delete C:\\\\code\""))
+    v.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(c) = v.ask() else { assert false; return }
+    assert c.title == "Delete C:\\code" && entries(v)[1].title == "ls"
+    // A title alone is said to be all there is.
+    let w = acp_at_work()
+    w.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Look around\""))
+    let .Some(d) = w.ask() else { assert false; return }
+    assert d.text.contains("only this title") && d.choices.len() == 2
+}
+
+test "a call that could not be read whole can only be declined" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"ls\",\"rawInput\":{\"command\":\"ls\"}"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"locations\":[\"C:\\\\code\"],\"rawInput\":{\"command\":\"rm -rf x\"}"))
+    t.take(permission("\"toolCallId\":\"c-1\""))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 1 && a.text.contains("could not read")
+    // The same for a request that makes no sense itself: the person hears of it.
+    let u = acp_at_work()
+    u.take(permission("\"toolCallId\":\"c-1\",\"title\":\"Edit\",\"content\":[{\"type\":\"diff\",\"path\":\"a\"}]"))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 1 && b.text.contains("could not read") && u.answer(b.id, ["decline"]) && u.sending() == [chosen("deny")]
+    u.take(permission(RUN, "{\"kind\":\"allow_once\"}"))
+    assert u.ask() is .None && u.sending()[0].contains("-32601") && entries(u)[1].text.contains("could not read")
+}
+
+test "what allowing means is shown when the agent has a name for it" {
+    let t = acp_at_work()
+    t.take(permission(RUN, "{\"optionId\":\"a\",\"name\":\"Allow for this session\",\"kind\":\"allow_once\"}"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("Allow for this session") && a.choices.len() == 2
+    // With several ways to allow, the person picks one by its name.
+    let u = acp_at_work()
+    let several = "{\"optionId\":\"x\",\"name\":\"Drop production\",\"kind\":\"allow_once\"},{\"optionId\":\"y\",\"name\":\"Use a copy\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"No\",\"kind\":\"reject_once\"}"
+    u.take(permission(RUN, several))
+    let .Some(b) = u.ask() else { assert false; return }
+    assert b.choices.len() == 3 && b.choices[0].label == "Drop production" && b.choices[1].label == "Use a copy" && b.choices[2].id == "decline"
+    assert !u.answer(b.id, ["allow"]) && u.answer(b.id, [b.choices[1].id.clone()]) && u.sending() == [chosen("y")]
+    u.take(permission(RUN, several))
+    assert u.answer(open_ask(u), ["decline"]) && u.sending() == [chosen("n")]
+}
+
+test "content that cannot be shown cannot be allowed" {
+    for part in ["{\"type\":\"patch\",\"text\":\"x\"}", "{\"type\":\"content\",\"content\":{\"type\":\"image\",\"data\":\"x\"}}", "{\"type\":\"content\",\"content\":{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"blob\":\"x\"}}}"] {
+        let t = acp_at_work()
+        t.take(permission("$RUN,\"content\":[$part]"))
+        let .Some(a) = t.ask() else { assert false; return }
+        assert a.choices.len() == 1 && a.text.contains("cannot show")
+    }
+    let t = acp_at_work()
+    t.take(permission("$RUN,\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"text\":\"del all\"}}},{\"type\":\"diff\",\"path\":\"C:\\\\b\",\"newText\":\"\"}]"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.choices.len() == 2 && a.text.contains("file:///a\ndel all") && a.text.contains("C:\\b\nThe file will be empty.")
+}
+
+test "OpenCode's subagents share the session and are told apart" {
+    let child = "\"_meta\":{\"opencode/child-session\":{\"id\":\"ses_child\",\"depth\":1,\"title\":\"Explore\"}}"
+    let t = acp_at_work(.OpenCode)
+    t.take(words("I will"))
+    t.take(update("agent_message_chunk", "\"content\":{\"type\":\"text\",\"text\":\"Not ours.\"},$child"))
+    t.take(update("tool_call", "\"toolCallId\":\"ses_child:1\",\"title\":\"Explore: dir\",\"rawInput\":{\"command\":\"dir\"},$child"))
+    t.take(words(" look."))
+    assert entries(t).len() == 2 && entries(t)[1].text == "I will look."
+    t.take(permission("\"toolCallId\":\"ses_child:1\",$child"))
+    let .Some(a) = t.ask() else { assert false; return }
+    assert a.text.contains("subagent") && a.text.contains("command: dir")
+    t.take(ended_with("end_turn"))
+    assert t.status() == .Blocked && t.sending().is_empty() && t.answer(a.id, ["allow"]) && t.sending() == [chosen("allow")]
+}
+
+test "late text stays below the tools that came before it" {
+    let t = acp_at_work(.Grok)
+    t.take(words("Let me look."))
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    t.take(ended_with("end_turn"))
+    t.take(words("There are"))
+    t.take(words(" 3 files."))
+    let e = entries(t)
+    assert t.status() == .Idle && e.len() == 4 && e[1].text == "Let me look." && e[3].text == "There are 3 files."
+}
+
+test "an input that comes later under the same title is shown" {
+    let t = acp_at_work(.OpenCode)
+    t.take(update("tool_call", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{}"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"title\":\"bash\",\"rawInput\":{\"command\":\"npm test\"}"))
+    assert entries(t)[1].text == "command: npm test"
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\",\"rawOutput\":\"ok\""))
+    assert entries(t)[1].text == "command: npm test\n\nok"
+}
+
+test "only the call that was declined is shown as declined" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.take(permission(RUN, ONCE, "\"1\"", "se-2"))
+    assert t.answer(open_ask(t), ["decline"])
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(t)[1].step == .Done
+    // One that was declined first and allowed when it was asked about again has run.
+    let u = acp_at_work()
+    u.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    for answer in ["decline", "allow"] { u.take(permission(RUN)); assert u.answer(open_ask(u), [answer.clone()]) }
+    u.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(u)[1].step == .Done
+}
+
+test "the agent's own reason is not lost behind a sign-in" {
+    let t = acp_at_work()
+    t.take(problem(3, -32000, "Rate limit exceeded"))
+    assert entries(t)[1].text.contains("Rate limit exceeded") && entries(t)[1].text.contains("`agy login`")
+}
+
+test "a call that the turn has left behind does not come back" {
+    let t = acp_at_work()
+    t.take(update("tool_call", "$RUN,\"status\":\"in_progress\""))
+    t.interrupt()
+    t.take(ended_with("cancelled"))
+    t.take(update("tool_call_update", "\"toolCallId\":\"c-1\",\"status\":\"completed\""))
+    assert entries(t).len() == 3 && entries(t)[1].step == .Failed
+}

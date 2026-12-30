@@ -3,8 +3,8 @@
 Vein runs coding agents such as Claude Code, Codex and OpenCode in terminals that keep going when
 you close the window you started them from. It shows which ones are working, which are waiting for
 you and which are done, and lets agents start and message each other. An agent can work in its own
-git worktree, and you can review, commit and publish what it did. Claude Code and Codex can also run
-as a conversation in the window, without a terminal. The design is in `docs/superpowers/specs/`.
+git worktree, and you can review, commit and publish what it did. Claude Code, Codex, Antigravity,
+Grok Build, Cursor and OpenCode can also run as a conversation in the window, without a terminal. The design is in `docs/superpowers/specs/`.
 
 Vein runs on Windows 11 (x64) and is written in [Blood](https://github.com/anomalyco/blood), a
 language that is still in pre-alpha.
@@ -50,7 +50,7 @@ Everything else goes to the program in the focused pane. In a chat, Enter sends 
 Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
 
 The taskbar button flashes and Windows shows a notification when a thread that you are not looking
-at needs you or ends, and when Claude Code or Codex has been done for two seconds. The thread stays
+at needs you or ends, and when Claude Code, Codex or any chat has been done for two seconds. The thread stays
 marked in the sidebar until you open it. Vein never answers an agent's question for you.
 
 Limits:
@@ -62,18 +62,33 @@ Limits:
 
 ## Chats
 
-Choose "Chat" when you start Claude Code or Codex, or use `vein run --chat`. The window then shows the
-messages, what each tool was given and said, and a card with buttons when the agent asks for
-something. Everything else about a thread stays the same: it keeps running when you close the window,
-it can have its own worktree, and other agents can write to it.
+Choose "Chat" when you start an agent, or use `vein run --chat`. The window then shows the messages,
+what each tool was given and said, and a card with buttons when the agent asks for something.
+Everything else about a thread stays the same: it keeps running when you close the window, it can have
+its own worktree, and other agents can write to it.
+
+| Agent | Program | Sign in with |
+|---|---|---|
+| Claude Code | `claude` | `claude` |
+| Codex | `codex` | `codex login` |
+| Antigravity | `agy` | `agy login` |
+| Grok Build | `grok` | `grok login` |
+| Cursor | `cursor-agent`, under "Other…" | `cursor-agent login` |
+| OpenCode | `opencode` | `opencode auth login` |
+
+Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
 
 - The agent uses the login and the settings of its own command line. Vein passes no approval mode,
   sandbox or model; give them as arguments if you want others.
 - Vein shows the whole request before you allow it. Characters that you would not see, or that could
   hide others, are written out, such as `␛` or `\u{200b}`. If it is over 64,000 bytes, the card says how much
-  is missing; one that is too long to be shown is refused. A click in the half second after a question
+  is missing, and from an agent other than Claude Code and Codex it can only be declined. One that is too
+  long to be shown is refused. A click in the half second after a question
   appears does nothing, so that a double click cannot allow the next one.
+- Vein only ever allows something once. An agent that offers no way to do that can only be told no.
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
+  Antigravity does not ask either, and may change files in the folder without asking, depending on its
+  settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
 - The text is plain: no bold, no links to click, and no selecting with the mouse. "Copy" copies a whole
@@ -108,7 +123,7 @@ work on one repository without touching each other's files or yours.
 ```text
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
 vein run --worktree NAME [--base REF] ... <program> [args...]
-vein run --chat ... claude|codex [args...]
+vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
 vein ls [--json]
 vein read <id> [--lines N]
 vein send <id> <text>
@@ -169,8 +184,8 @@ Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 124 wait t
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
   ends them.
-- A chat is `claude -p` with JSON over its pipes, or `codex app-server`. Their protocols can change with
-  an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
+- A chat is `claude -p` with JSON over its pipes, `codex app-server`, or for the other agents the
+  [Agent Client Protocol](https://agentclientprotocol.com), version 1. These can change with an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
 - In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
   update to either can change those. Any other program counts as idle after two quiet seconds.
 

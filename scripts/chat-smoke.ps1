@@ -1,4 +1,5 @@
-# Checks a chat's way over the command line, with a stand-in for Claude Code.
+# Checks a chat's way over the command line, with stand-ins for Claude Code and for OpenCode, which
+# speaks the Agent Client Protocol.
 #
 # Uses a server of its own in a temporary folder, and leaves nothing running.
 param([string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'))
@@ -39,6 +40,34 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 '@
 
+# The same over the Agent Client Protocol. It tells which option it was given, and ends a turn that was
+# cancelled only once its question has been answered.
+$acp = @'
+$out = [Console]::OpenStandardOutput()
+function Say($o) { $b = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json $o -Compress -Depth 9) + "`n"); $out.Write($b, 0, $b.Length); $out.Flush() }
+function Tell($text) { Say @{ jsonrpc = '2.0'; method = 'session/update'; params = @{ sessionId = 's1'; update = @{ sessionUpdate = 'agent_message_chunk'; content = @{ type = 'text'; text = $text } } } } }
+function Over($why) { Say @{ jsonrpc = '2.0'; id = $script:turn; result = @{ stopReason = $why } } }
+$asked = 0
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $m = $line | ConvertFrom-Json
+  if ($m.method -eq 'initialize') { Say @{ jsonrpc = '2.0'; id = $m.id; result = @{ protocolVersion = 1; authMethods = @() } } }
+  elseif ($m.method -eq 'session/new') { Say @{ jsonrpc = '2.0'; id = $m.id; result = @{ sessionId = 's1' } } }
+  elseif ($m.method -eq 'session/cancel') { Over 'cancelled' }
+  elseif ($m.method -eq 'session/prompt') {
+    $turn = $m.id
+    $asked++
+    $call = @{ toolCallId = "c$asked"; title = 'del old.txt'; kind = 'execute'; status = 'pending'; rawInput = @{ command = 'del old.txt' } }
+    Say @{ jsonrpc = '2.0'; method = 'session/update'; params = @{ sessionId = 's1'; update = $call + @{ sessionUpdate = 'tool_call' } } }
+    $options = @(@{ optionId = 'always'; kind = 'allow_always'; name = 'Always allow' }, @{ optionId = 'once'; kind = 'allow_once'; name = 'Allow once' }, @{ optionId = 'reject'; kind = 'reject_once'; name = 'Reject' })
+    Say @{ jsonrpc = '2.0'; id = "p$asked"; method = 'session/request_permission'; params = @{ sessionId = 's1'; toolCall = @{ toolCallId = "c$asked" }; options = $options } }
+  }
+  elseif ($m.id -eq "p$asked") {
+    Tell "Outcome $asked`: $($m.result.outcome.outcome) $($m.result.outcome.optionId)"
+    if ($m.result.outcome.outcome -eq 'selected') { Over 'end_turn' }
+  }
+}
+'@
+
 $code = 1
 try {
     New-Item -ItemType Directory $root | Out-Null
@@ -74,8 +103,26 @@ try {
     Check (-not (Get-Process -Id $agentId -ErrorAction SilentlyContinue)) 'the agent is still running'
     Check ((Vein 0 "read $t") -match 'Answer: deny') 'the conversation is gone'
     Vein 0 "rm $t" | Out-Null
-    Check ((Vein 1 'run --chat cmd.exe') -match 'only claude and codex') 'a shell ran as a chat'
-    Write-Output 'ok: run --chat, send, answer, interrupt, kill and rm'
+    Check ((Vein 1 'run --chat cmd.exe') -match 'only claude, codex, agy') 'a shell ran as a chat'
+
+    Set-Content -Encoding ascii (Join-Path $root 'acp.ps1') $acp
+    Set-Content -Encoding ascii (Join-Path $root 'opencode.cmd') '@powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0acp.ps1"'
+    $t = Vein 0 "run --chat --cwd `"$root`" `"$root\opencode.cmd`""
+    $n = 0
+    foreach ($answer in 'decline', 'allow', 'interrupt') {
+        $n++
+        Vein 0 "send $t `"delete the old file`"" | Out-Null
+        Check ((Vein 0 "wait $t --for blocked --timeout 30") -eq 'blocked') "question $n did not come"
+        $seen = Vein 0 "read $t --lines 1"
+        Check ($seen -match "Question q$n" -and $seen -match 'command: del old\.txt' -and $seen -notmatch 'Always') "question $n was not shown: $seen"
+        if ($answer -eq 'interrupt') { Vein 0 "interrupt $t" | Out-Null } else { Vein 0 "answer $t q$n $answer" | Out-Null }
+        Vein 0 "wait $t --for idle --timeout 30" | Out-Null
+    }
+    $seen = Vein 0 "read $t"
+    Check ($seen -match 'Outcome 1: selected reject' -and $seen -match 'Outcome 2: selected once' -and $seen -match 'Outcome 3: cancelled' -and $seen -match 'Stopped') "the answers did not arrive: $seen"
+    Vein 0 "kill $t" | Out-Null
+    Vein 0 "wait $t --for exited --timeout 15" | Out-Null
+    Write-Output 'ok: run --chat, send, answer, interrupt, kill and rm, with both kinds of agent'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
