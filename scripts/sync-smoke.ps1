@@ -11,7 +11,7 @@ $key = 'planted-' + [Guid]::NewGuid().ToString('N')
 $said = New-Object Text.StringBuilder
 
 # Runs vein with the made-up homes, inside what looks like a session of Claude Code, and checks its exit code.
-function Vein([int]$Code, [string]$Line, [string]$Typed = "") {
+function Vein([int]$Code, [string]$Line, [string]$Typed = "", [switch]$Leave) {
     $start = New-Object Diagnostics.ProcessStartInfo $Vein, $Line
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -27,7 +27,7 @@ function Vein([int]$Code, [string]$Line, [string]$Typed = "") {
     if ($Typed) { $p.StandardInput.Write($Typed) }
     $p.StandardInput.Close()
     $problems = $p.StandardError.ReadToEndAsync()
-    $out = $p.StandardOutput.ReadToEnd()
+    $out = if ($Leave) { $p.StandardOutput.ReadLine(); $p.StandardOutput.Close() } else { $p.StandardOutput.ReadToEnd() }
     if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "vein $Line does not end" }
     $text = ($out + $problems.Result).Trim()
     [void]$said.AppendLine($text)
@@ -96,6 +96,15 @@ try {
     Vein 0 'sync --answers' (@{ act = 'Undo'; run = $run } | ConvertTo-Json -Compress) | Out-Null
     Check (-not (Test-Path "$user\.agents\skills\fresh")) 'sync --answers did not take it back'
     Check ((Vein 1 'sync --answers' 'x') -match 'cannot be read') 'answers that make no sense were taken'
+    # When the window closes, nobody reads what it says any more. It goes on all the same.
+    1..12 | ForEach-Object { Put "$user\.claude\skills\many$_\SKILL.md" 'one of many' }
+    $now = (Vein 0 'sync --show --json') | ConvertFrom-Json
+    $many = @(0..($now.steps.Count - 1) | Where-Object { $now.steps[$_].name -like 'many*' } | ForEach-Object { @{ step = $now.steps[$_]; stamp = $now.facts[$_].stamp; choice = 'Share' } })
+    Vein 0 'sync --answers' (@{ act = 'Write'; answers = $many } | ConvertTo-Json -Depth 9 -Compress) -Leave | Out-Null
+    Check (@(Get-ChildItem "$user\.agents\skills" -Filter 'many*').Count -eq 12) 'a sync that nobody listens to any more did not finish'
+    $run = ((Vein 0 'sync --show --json') | ConvertFrom-Json).last.id
+    Vein 0 'sync --answers' (@{ act = 'Undo'; run = $run } | ConvertTo-Json -Compress) | Out-Null
+    1..12 | ForEach-Object { Remove-Item -Recurse "$user\.claude\skills\many$_" }
 
     # A file that is not valid stays, and is named.
     Put "$user\.codex\config.toml" "[mcp_servers.box`r`nenv = `"$key`""

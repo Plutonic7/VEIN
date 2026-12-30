@@ -60,6 +60,7 @@ size of the window itself does not.
 | Ctrl+Shift+J | Next thread that needs you |
 | Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+G | All agents as a tree, and back |
+| Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+arrow | Go to the pane on that side |
@@ -190,6 +191,12 @@ It asks about everything that is new, gone or different on both sides, then once
 `--undo` takes back the last sync, except for what has changed since. `--again` also asks about what you
 kept out of some agents before. It needs no server, and only looks
 at your own setup, not at that of a project.
+
+The window has the same behind the sign with two arrows, above the list of threads, or Ctrl+Shift+Y. The
+number beside the sign says how many things differ. The box lists every skill, MCP server and plugin with
+what Claude Code, Codex and Antigravity have of it. "Sync" asks about what differs, shows the changes, and
+writes them when you press "Write". "Later" leaves something as it is and asks again next time. If you
+close the box or the window while it is writing, it goes on. "Undo it" takes back the last sync.
 
 - Skills are copied to `~/.claude/skills` and to `~/.agents/skills`, which Codex and Antigravity read.
   Once you say yes, Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A

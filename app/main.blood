@@ -128,7 +128,11 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
             }
         }
         let ended = jobs.step()
-        for e in ended { w.app.finished(e.0, e.1, std.perf.now_ns()) }
+        for l in jobs.sync_lines() { w.app.sync_told(l) }
+        for e in ended {
+            w.app.finished(e.0, e.1, std.perf.now_ns())
+            if e.0 == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
+        }
         if !events.is_empty() || !ended.is_empty() { w.dirty = true }
         if w.app.link == .Live { w.alert() }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
@@ -149,6 +153,9 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
             } else if e is .Cli { job, args } {
                 let exe = server_exe()
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
+            } else if e is .Sync { answers } {
+                let exe = server_exe()
+                try { jobs.write_sync(exe, answers)? } catch { e => w.app.finished(.SyncWrite, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else { send(mut s, e)? }
         }
     }
@@ -219,6 +226,9 @@ priv fn Win.select_number(mut w: Win) {
     w.dirty = true
 }
 
+/// Brings the keyboard to where it should be in the box for sync, once that has been drawn.
+priv fn Win.focus_sync(mut w: Win) { if !w.app.stale && !w.dirty && w.app.sync_goes(mut w.scene) { w.dirty = true } }
+
 /// Does what the settings say, and keeps them, if they have changed.
 priv fn Win.apply(mut w: Win) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
     defer w.load_logos()
@@ -267,7 +277,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } => {}
+        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -324,6 +334,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     w.ready_fonts()
     if w.wants_frame() && !w.quit { w.draw_frame() }
     w.select_number()
+    w.focus_sync()
     w.keep_field()
 }
 
@@ -431,12 +442,14 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
 }
 
 priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    w.app.box.at = w.scene.focused()
     if w.sh.event_input(ev, w.x, w.y) is .Some(inp) { w.scene.input_with(mut w.app, inp, draw, on_msg) }
     w.dirty = true
 }
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let opens_form = m is .NewThread
+    let goes: Option<SyncMove> = if m is .Sync(.Move(to)) { .Some(to) } else { .None }
     let opens_menu = m is .Menu { .. }
     // After a button of a conversation, what is typed is the message again.
     let types = match m { .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
@@ -444,6 +457,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     a.update(move m, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
     if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
+    if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }
