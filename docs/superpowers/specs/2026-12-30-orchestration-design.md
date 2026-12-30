@@ -45,6 +45,8 @@ Ages are told in milliseconds, as for messages, so that no two clocks have to ag
 
 ## In the window
 
+Where the diagram is and how its boxes stand is in `2026-12-30-tree-sidebar-design.md`, which counts where the two differ.
+
 - A box has the name, then what the agent does and since when, then its task, or its result once it has finished, or its question. A box with others below also has their progress, such as "3 of 5 done, 1 needs you", and a sign that folds them.
 - A folded box stands for all that is hidden below it, also for the lines of messages.
 - Tasks that nobody has begun hang below the lead as quieter boxes that say what they wait for.
