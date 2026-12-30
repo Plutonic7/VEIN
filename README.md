@@ -154,8 +154,8 @@ at your own setup, not at that of a project.
   itself. Bring that up to date with git.
 - Each agent installs plugins itself, from the same marketplace. Vein never agrees to a command that a
   marketplace wants to run. Claude Code and Codex then update a plugin on their own. Antigravity gets a
-  copy, which Vein offers to update when it is behind. Vein names the parts of a plugin that Antigravity
-  does not use.
+  copy, which Vein brings up to date. It asks first if that copy was changed or is not from Vein, and
+  `--undo` leaves a changed one alone. Vein names the parts of a plugin that Antigravity does not use.
 - Plugins that come with an agent or an account are left out, and so are those of one project. A plugin
   from a marketplace on your own computer, or from one branch of a repository, only goes to Antigravity.
   `--undo` removes a plugin again, but not its marketplace. What you entered in the settings of a plugin,

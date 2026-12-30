@@ -8,6 +8,8 @@ namespace sync
     pub source: str = "",
     /// Why there is no such address.
     pub why: str = "",
+    /// Whether the plugin from there is switched on.
+    pub on: bool = true,
 }
 
 @derive(Eq, Show) pub struct Plugin {
@@ -21,9 +23,9 @@ namespace sync
 }
 
 const LOCAL: str = "its marketplace is only on this computer"
+const ODD: str = "its marketplace is of a kind that Vein cannot pass on"
 const PART: str = "its marketplace is set to one branch or part of a repository"
 const NO_MARKET: str = "Antigravity does not say where it came from"
-const HERE: str = "here"
 
 pub fn plugins(h: Homes, side: Side) -> Vec<Plugin> needs { std.sys.Fs } fails { Problem } {
     match side { .Claude => claude_plugins(h)?, .Codex => codex_plugins(h)?, .Agy => agy_plugins(h)?, .Shared => [] }
@@ -66,7 +68,8 @@ priv fn claude_market(name: str, entry: str) -> Market fails { Problem } {
     match word(entry, ["source", "source"])? {
         "github" => market_at(name, "https://github.com/${word(entry, ["source", "repo"])?}.git")
         "git" => market_at(name, word(entry, ["source", "url"])?)
-        _ => Market { name: name.clone(), why: LOCAL }
+        "directory" | "file" | "local" => Market { name: name.clone(), why: LOCAL }
+        _ => Market { name: name.clone(), why: ODD }
     }
 }
 
@@ -109,7 +112,7 @@ priv fn bare(source: str) -> str {
 }
 
 /// Whether a name can be given to a program without being taken for something else.
-fn safe_name(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && !name.starts_with(".") && plain_name(name.replace(".", "")) }
+fn safe_name(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && !name.starts_with(".") && !name.ends_with(".") && plain_name(name.replace(".", "")) }
 
 /// The parts of `NAME@MARKETPLACE`, or nothing if it is not of that form.
 priv fn parts_of(id: str) -> Option<(str, str)> {
@@ -144,7 +147,7 @@ priv fn claude_plugins(h: Homes) -> Vec<Plugin> needs { std.sys.Fs } fails { Pro
         // Others come with Claude Code or with an account.
         let .Some(m) = known.find({ m => m.name == e.market }) else { continue }
         let on = in_file(settings, try json_at(rules, ["enabledPlugins", "${e.name}@${e.market}"]))? != .Some("false")
-        add_to(mut out, Plugin { name: e.name.clone(), markets: [m.clone()], version: e.version.clone(), on, dir: e.dir.clone() })
+        add_to(mut out, Plugin { name: e.name.clone(), markets: [Market { on, ..m.clone() }], version: e.version.clone(), on, dir: e.dir.clone() })
     }
     out
 }
@@ -199,7 +202,7 @@ priv fn codex_plugins(h: Homes) -> Vec<Plugin> needs { std.sys.Fs } fails { Prob
         let version = ""
         for d in entries_of(home)? { if d.kind == .Dir && (version.is_empty() || is_older(version, d.name)) { version = d.name.clone() } }
         if version.is_empty() { continue }
-        add_to(mut out, Plugin { name, markets: [m.clone()], version: version.clone(), on, dir: under(home, version) })
+        add_to(mut out, Plugin { name, markets: [Market { on, ..m.clone() }], version: version.clone(), on, dir: under(home, version) })
     }
     out
 }
@@ -240,6 +243,9 @@ fn is_older(a: str, b: str) -> bool {
     false
 }
 
+/// Whether a copy of version `of` is behind `now`. Any other version is a newer one if they are not numbers.
+fn is_behind(of: str, now: str) -> bool { if numbers(of) is .Some(_) && numbers(now) is .Some(_) { is_older(of, now) } else { of != now } }
+
 priv fn numbers(version: str) -> Option<Vec<u64>> {
     let out: Vec<u64> = []
     for p in version.split("+")[0].split("-")[0].split(".") {
@@ -252,29 +258,43 @@ priv fn numbers(version: str) -> Option<Vec<u64>> {
 /// What is in a plugin, as far as it does something by itself or can be called.
 fn brings(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let named = text_in_file("$dir\\.claude-plugin\\plugin.json") ?? ""
+    if dir.is_empty() { return out }
+    let named = [text_in_file("$dir\\$m\\plugin.json") ?? "" for m in [".claude-plugin", ".codex-plugin"]]
     for p in [("skills", "skills", "skills"), ("commands", "commands", "commands"), ("agents", "agents", "subagents"), ("hooks", "hooks\\hooks.json", "hooks that run by themselves"), ("mcpServers", ".mcp.json", "MCP servers")] {
-        let said = try { json_at(named, [p.0.clone()])? is .Some(_) } catch { Problem { .. } => false }
+        let said = named.any({ t => try { json_at(t, [p.0.clone()])? is .Some(_) } catch { Problem { .. } => false } })
         if said || is_there("$dir\\${p.1}") { out.push(p.2.clone()) }
     }
     out
 }
 
-/// The plugins of all agents, as items. Those that are read stand for the ones to compare with.
-fn found_plugins(all: Vec<(Side, Vec<Plugin>)>, known: Vec<(Side, Vec<Market>)>) -> Vec<Found> needs { std.sys.Fs } {
+/// The plugins of all agents, as items.
+fn found_plugins(h: Homes, all: Vec<(Side, Vec<Plugin>)>, known: Vec<(Side, Vec<Market>)>) -> Vec<Found> needs { std.sys.Fs } {
     let out: Vec<Found> = []
     for one in all {
         for p in one.1 {
-            let others: Vec<str> = []
-            for o in all { if o.0 != .Agy { for q in o.1 { if q.name == p.name && q.on { others.push(q.version.clone()) } } } }
-            // Only the copy in Antigravity stays behind. The others update their own.
-            let old = one.0 == .Agy && !others.is_empty() && others.all({ v => is_older(p.version, v) })
             let cannot: Vec<Refusal> = []
-            for to in Kind.Plugin.sides() { if to != one.0 && p.refused_by(one.0, to, known) is .Some(why) { cannot.push(Refusal { side: to, why }) } }
-            out.push(Found { kind: .Plugin, name: p.name.clone(), side: one.0, sum: "v${p.version}", same: if old { "old" } else { "" }, cannot, brings: brings(p.dir) })
+            let taken = !h.gemini.is_empty() && !all.any({ o => o.0 == .Agy && o.1.any({ q => q.name == p.name }) }) && exists_itself(agy_plugin_dir(h, p.name))
+            for to in Kind.Plugin.sides() { if to != one.0 && p.refused_by(one.0, to, known) is .Some(why) { cannot.push(Refusal { side: to, why }) } else if to == .Agy && taken { cannot.push(Refusal { side: to, why: other_there(p.name) }) } }
+            // One that cannot be looked at must not seem to be the same as before.
+            let state = p.state(one.0) ?? "?"
+            out.push(Found { kind: .Plugin, name: p.name.clone(), side: one.0, sum: if one.0 == .Agy { state.clone() } else { "v${p.version}" }, same: "", cannot, brings: brings(p.dir), version: p.version.clone(), state })
         }
     }
     out
+}
+
+fn other_there(name: str) -> str { "Antigravity has something else called $name in its folder for plugins" }
+
+/// All that a change of `p` depends on: where it is from, or in Antigravity, what its files are.
+fn Plugin.state(p: Plugin, side: Side) -> str needs { std.sys.Fs } fails { Problem } {
+    if side != .Agy {
+        let ids: Vec<str> = ["${p.name}@${m.name}${if m.on { "" } else { " (off)" }}" for m in p.markets]
+        ids.sort()
+        return listed(ids)
+    }
+    let files = skill_state(p.dir)
+    if files.starts_with("un") { fail Problem { message: "Vein cannot tell whether it changes in Antigravity: $files" } }
+    "v${p.version} $files"
 }
 
 /// Why `p`, which is in `from`, cannot go to `to`.
@@ -282,11 +302,14 @@ priv fn Plugin.refused_by(p: Plugin, from: Side, to: Side, known: Vec<(Side, Vec
     if !safe_name(p.name) { return .Some("Vein does not pass on a name like this") }
     if from == .Agy { return .Some(NO_MARKET) }
     if !p.on { return .Some("it is switched off in ${from.title()}") }
-    if to == .Agy { return .None }
+    if to == .Agy {
+        if p.name.lower() == "vein" { return .Some("Vein keeps things of its own under that name there") }
+        return if p.dir.is_empty() { .Some("${from.title()} does not say where its files are") } else { .None }
+    }
     let .Some(m) = p.market() else { return .Some(if p.markets.is_empty() { NO_MARKET } else { p.markets[0].why.clone() }) }
     for k in known { if k.0 == to { for x in k.1 { if x.name == m.name && (x.source.is_empty() || !same_place(x.source, m.source)) { return .Some("${to.title()} knows another marketplace called ${m.name}") } } } }
     .None
 }
 
 /// The first marketplace that another agent can add.
-fn Plugin.market(p: Plugin) -> Option<Market> { match p.markets.find({ m => !m.source.is_empty() }) { .Some(m) => .Some(m.clone()), .None => .None } }
+fn Plugin.market(p: Plugin) -> Option<Market> { match p.markets.find({ m => m.on && !m.source.is_empty() }) { .Some(m) => .Some(m.clone()), .None => .None } }

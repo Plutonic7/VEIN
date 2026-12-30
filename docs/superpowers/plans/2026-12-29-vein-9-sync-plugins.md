@@ -17,7 +17,8 @@
 ## Constraints
 
 - Only plugins that a person installed for all projects. What comes with an agent or an account is left out: `@synced`, `@builtin`, and Codex's `openai-` marketplaces.
-- The name counts, not the marketplace. Different versions in Claude Code and Codex are no conflict, because each updates its own. Antigravity's copy is behind if its version is lower than all others.
+- The name counts, not the marketplace. Different versions in Claude Code and Codex are no conflict, because each updates its own. Antigravity's copy is behind if the version that it was made from is lower than all others, or another one if they are not numbers.
+- Antigravity replaces and removes whole folders. So Vein knows its copy by a checksum of the files. One that was changed or is not from Vein is only replaced after a question, and never taken back. A git history, a link, or anything that Vein does not take for a plugin there stays.
 - A marketplace is only added from `https://` or `git@`, without a branch or part of its own. If the other agent knows one of that name from elsewhere, nothing is installed.
 - Names have only letters, digits, `-`, `_` and `.`, and start with a letter or digit, so that none can be an option.
 - `-y` and `--accept-command` are never used. `--keep-data` is, when removing from Claude Code.

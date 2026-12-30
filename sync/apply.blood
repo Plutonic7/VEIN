@@ -8,7 +8,7 @@ pub bundle Needs = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 
 /// Why nothing of Claude Code is changed from inside one of its sessions.
 pub const SESSION: str = "Claude Code only takes servers outside its own sessions; run vein sync in a terminal of its own"
-priv const CHANGED: str = "it changed meanwhile"
+const CHANGED: str = "it changed meanwhile"
 priv const KEPT_RUNS: u64 = 20
 priv const RUN_VERSION: u64 = 1
 priv const NEVER: u64 = 1_000_000_000
@@ -147,9 +147,9 @@ priv fn prepare(h: Homes, seen: Seen, at: str, mut job: Job) needs { Needs } fai
     if kind == .Mcp && side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
     job.before = state_of(h, job)?
     if kind == .Plugin {
-        let there = match seen.at(kind, name, side) { .Some(f) => if side == .Agy { f.sum.clone() } else { HERE }, .None => "" }
+        let there = match seen.at(kind, name, side) { .Some(f) => f.state.clone(), .None => "" }
         if job.before != there { fail Problem { message: CHANGED } }
-        job.after = prepare_plugin(h, at, job.op)?
+        job.after = prepare_plugin(h, at, job.op, if job.op is .Write { from, .. } { seen.at(kind, name, from) } else { .None })?
         return
     }
     let planned = match seen.at(kind, name, side) { .Some(f) => if f.link.is_empty() { f.sum.clone() } else { "$LINK${f.link}" }, .None => "" }
@@ -208,7 +208,7 @@ priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> n
             let now = state_of(h, job)?
             if now != job.after {
                 // One that was stopped in the middle can have left nothing at all.
-                if now != job.before && !(now.is_empty() && job.begun && !job.finished) {
+                if now != job.before && !(job.begun && !job.finished && (now.is_empty() || job.is_loose())) {
                     run.jobs[i].problem = CHANGED
                     run.jobs[i].skipped = true
                     continue
@@ -216,7 +216,14 @@ priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> n
                 run.jobs[i].begun = true
                 write_run(dir, run)?
                 run.jobs[i].unused = change(h, "$dir\\$i", job, now)?
-                if state_of(h, job)? != job.after { fail Problem { message: "it is not there as it should be" } }
+                let made = state_of(h, job)?
+                if job.is_copy() && !made.is_empty() {
+                    // Only now it is known what Antigravity made of the files.
+                    run.jobs[i].after = made.clone()
+                    run.jobs[i].finished = true
+                    made = if made.starts_with("${job.after} ") { job.after.clone() } else { "" }
+                }
+                if made != job.after { fail Problem { message: "it is not there as it should be" } }
             }
             run.jobs[i].begun = true
             run.jobs[i].finished = true
@@ -230,6 +237,12 @@ priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> n
     [Done { op: j.op.clone(), problem: j.problem.clone(), unused: j.unused.clone() } for j in run.jobs]
 }
 
+/// Whether it puts a plugin into Antigravity.
+priv fn Job.is_copy(j: Job) -> bool { j.op is .Write { kind: .Plugin, to: .Agy, .. } }
+
+/// Whether something can be there when it was stopped in the middle, or when a part of it failed.
+priv fn Job.is_loose(j: Job) -> bool { j.is_copy() || j.op is .Remove { kind: .Plugin, .. } }
+
 /// Puts what was asked for into the record, as it is there now.
 priv fn remember_all(h: Homes, run: Run) needs { std.sys.Fs } fails { Problem } {
     let seen = look(h)
@@ -239,7 +252,8 @@ priv fn remember_all(h: Homes, run: Run) needs { std.sys.Fs } fails { Problem } 
     }
     for i in 0..run.asked.len() {
         // What went wrong is still to do, so it must look the same the next time.
-        if run.jobs.any({ j => j.step == i && !j.problem.is_empty() }) { continue }
+        // But a plugin that did get into Antigravity is Vein's own from now on, and what is missing still is.
+        if run.jobs.any({ j => j.step == i && !j.problem.is_empty() }) && !run.jobs.any({ j => j.step == i && j.is_copy() && j.problem.is_empty() }) { continue }
         let a = run.asked[i].clone()
         let now: Vec<Found> = [f.clone() for f in seen.found if f.kind == a.step.kind && f.name == a.step.name]
         let before = known.find({ e => a.is_for(e) })
@@ -274,7 +288,7 @@ priv fn change(h: Homes, at: str, job: Job, now: str) -> Vec<str> needs { Needs 
         }
         .Remove { kind: .Skill, name, side } => remove_skill(skill_dir(h, side, name))?
         .Remove { kind: .Mcp, name, side } => drop_server(h, side, name)?
-        .Write { kind: .Plugin, name, to, .. } => return put_plugin(h, at, to, name)?
+        .Write { kind: .Plugin, name, to, .. } => return put_plugin(h, at, to, name, job.begun)?
         .Remove { kind: .Plugin, name, side } => drop_plugin(h, .None, side, name)?
         .NameFolder => name_shared_folder(h)?
         .Unlink { name } => {
@@ -362,7 +376,7 @@ priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } f
             right_skill(h, run.jobs[i])?
             let job = run.jobs[i].clone()
             let now = state_of(h, job)?
-            let halves = now.is_empty() && ((job.begun && !job.finished) || job.returning)
+            let halves = (job.begun && !job.finished && (now.is_empty() || job.is_loose())) || (now.is_empty() && job.returning)
             if now == job.before { "" } else if now != job.after && !halves { "it changed since the sync" } else {
                 run.jobs[i].returning = true
                 write_run(at, run)?
