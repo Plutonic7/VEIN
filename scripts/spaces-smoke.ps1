@@ -1,7 +1,7 @@
-# Checks the spaces in the real window: which agents share one, dropdowns, going from one to another and coming back.
+# Checks the spaces and tabs in the real window: which agents share one, dropdowns, going from one to another and coming back.
 #
 # Uses a temporary VEIN_HOME with folders of its own, keeps the window below every screen, and stops only
-# the window and the server that it started. Ctrl and Alt are held down in that window's own keyboard state only.
+# the window and the server that it started. Ctrl, Alt and Shift are held down in that window's own keyboard state only.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe'),
@@ -29,12 +29,13 @@ Add-Type -Namespace VeinSpaces -Name Win -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 public struct Rect { public int Left, Top, Right, Bottom; }
 // All in one go, so that the script cannot be on another thread in the middle.
-public static void CtrlAlt(IntPtr window, int key) {
+public static void Shortcut(IntPtr window, int key, bool alt) {
     uint me = GetCurrentThreadId(), it = GetWindowThreadProcessId(window, IntPtr.Zero);
     if (!AttachThreadInput(me, it, true)) throw new System.Exception("the window's keyboard could not be reached");
     byte[] keys = new byte[256];
-    keys[0x11] = 0x80; keys[0xA2] = 0x80; keys[0x12] = 0x80; keys[0xA4] = 0x80;
-    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)0x1000001); System.Threading.Thread.Sleep(200); }
+    keys[0x11] = 0x80; keys[0xA2] = 0x80;
+    if (alt) { keys[0x12] = 0x80; keys[0xA4] = 0x80; } else { keys[0x10] = 0x80; keys[0xA0] = 0x80; }
+    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)(alt ? 0x1000001 : 1)); System.Threading.Thread.Sleep(200); }
     finally { SetKeyboardState(new byte[256]); AttachThreadInput(me, it, false); }
 }
 '@
@@ -107,6 +108,20 @@ function Wait-Kept([scriptblock]$Right, [string]$What) {
         $file = Join-Path $home_ 'window.json'
         if (Test-Path $file) { $kept = Get-Content $file -Raw | ConvertFrom-Json; if (& $Right $kept) { $kept } }
     } $What
+}
+
+# How many columns a thread has, asked in its own terminal.
+function Get-ThreadWidth([string]$Of) {
+    $mark = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    & $Vein send $Of "'$mark ' + [Console]::WindowWidth" | Out-Null
+    [int]((Wait-Until { Read-Lines $Of "^$mark \d+$" } "the width of $Of") -split ' ')[1]
+}
+
+# The tabs of the space "shop", such as "t1 | t2+t3": who is in them, and which one is shown.
+function Get-Tabs($Kept) {
+    $space = @($Kept.spaces | Where-Object { (Split-Path $_.folder -Leaf) -eq 'shop' })[0]
+    $all = foreach ($tab in $space.tabs) { ([regex]::Matches(($tab.layout | ConvertTo-Json -Depth 20 -Compress), '"id":"([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join '+' }
+    "$($all -join ' | ') ($($space.shown))"
 }
 
 function Get-Home($Kept, [string]$Id) { Split-Path (@($Kept.homes | Where-Object { $_.thread -eq $Id })[0].folder) -Leaf }
@@ -186,19 +201,50 @@ try {
     # The keys: Page Down twice, and Page Up around the start of the list.
     $h = $window.MainWindowHandle
     foreach ($step in @(0x22, 'blog'), @(0x22, 'notes'), @(0x21, 'blog'), @(0x21, 'shop'), @(0x21, 'notes'), @(0x22, 'shop')) {
-        [VeinSpaces.Win]::CtrlAlt($h, $step[0])
+        [VeinSpaces.Win]::Shortcut($h, $step[0], $true)
         Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq $step[1] } "the space $($step[1]) by its key" | Out-Null
     }
-    $kept = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
+
+    # Each of them has a tab of its own, and so the whole width.
+    Press 60 230
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$login | $tests | $search (0)" } 'a tab for each agent' | Out-Null
+    Press 60 276
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$login | $tests | $search (1)" } 'the tab of the second agent' | Out-Null
+    Start-Sleep -Milliseconds 500
+    $wide = Get-ThreadWidth $tests
+    if ((Get-ThreadWidth $login) -ne $wide) { throw "one agent alone has $wide columns, and another $(Get-ThreadWidth $login)" }
+    # An empty pane beside it takes the first one, and they share a tab.
+    [VeinSpaces.Win]::Shortcut($h, 0x44, $false)
+    Start-Sleep -Milliseconds 500
+    Press 60 230
+    $both = (@($login, $tests) | Sort-Object) -join '+'
+    $kept = Wait-Kept { param($k) (Get-Tabs $k) -match "^$([regex]::Escape($both)) \| $search \(0\)$" } 'the tab that they share'
+    Start-Sleep -Milliseconds 500
+    $half = Get-ThreadWidth $tests
+    if ([Math]::Abs((Get-ThreadWidth $login) - $half) -gt 1 -or $half -gt $wide / 2) { throw "beside each other they have $half and $(Get-ThreadWidth $login) of $wide columns" }
+    Save-Picture
     Close-Window
 
     Open-Window
     Start-Sleep -Milliseconds 700
     $again = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
     if ($again.chosen -ne $kept.chosen -or @($again.unfolded).Count -ne 1) { throw "the window came back with $($again.chosen)" }
+    if ((Get-Tabs $again) -ne (Get-Tabs $kept) -or (Get-ThreadWidth $tests) -ne $half) { throw "the tabs came back as $(Get-Tabs $again)" }
+    Close-Window
+
+    # The same tabs when the person makes them, who gives the first one a name.
+    [IO.File]::WriteAllText((Join-Path $home_ 'settings.json'), '{"by_hand":true}')
+    Open-Window
+    Start-Sleep -Milliseconds 700
+    Press 60 213
+    Press 60 213
+    Start-Sleep -Milliseconds 300
+    Send-Line 'Login'
+    $again = Wait-Kept { param($k) @($k.spaces | ForEach-Object { $_.tabs } | Where-Object { $_.name -eq 'Login' -and $_.named }).Count -eq 1 } 'the name of the tab'
+    if ((Get-Tabs $again) -ne (Get-Tabs $kept) -or (Get-ThreadWidth $tests) -ne $half) { throw "made by hand, the tabs are $(Get-Tabs $again)" }
     Close-Window
     if (@(& $Vein ls --json | ConvertFrom-Json | ForEach-Object { $_ }).Count -ne 5) { throw 'a thread ended with the window' }
-    Write-Output "ok: agents share the space of their repository, get what is typed there, and all came back"
+    Write-Output "ok: agents share the space of their repository, get what is typed there, can share a tab, and all came back"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

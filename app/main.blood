@@ -59,6 +59,7 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
     w.apply()
+    w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
@@ -219,12 +220,14 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
     }
 }
 
-/// Selects the number of a size that has just got the keyboard, so that typing replaces it. A press with the mouse has
+/// Selects the number of a size, or the name of a tab, that has just got the keyboard, so that typing replaces it. A press with the mouse has
 /// to be over, and the number to be drawn.
 priv fn Win.select_number(mut w: Win) {
-    if !(w.app.dialog is .Settings(b) && b.select) || !(w.app.pressed is .None) || w.app.stale || w.dirty { return }
+    let named = w.app.select_name && w.app.renaming is .Some((at, _)) && w.scene.focused() == name_field(at)
+    if !(w.app.dialog is .Settings(b) && b.select) && !named || !(w.app.pressed is .None) || w.app.stale || w.dirty { return }
     w.scene.input_with(mut w.app, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on_msg)
     w.app.number_selected()
+    w.app.select_name = false
     w.dirty = true
 }
 
@@ -341,6 +344,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     if w.wants_frame() && !w.quit { w.draw_frame() }
     w.select_number()
     w.focus_sync()
+    if !w.app.stale && !w.dirty && w.app.brings_row(mut w.scene) { w.dirty = true }
     w.keep_field()
 }
 
@@ -387,6 +391,7 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, W
 
 priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost, Win32 } {
     if ev.kind != ui.engine.EV_SCROLL { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
+    if ev.kind == ui.engine.EV_DOWN { w.app.press_beside_name(w.scene, w.x, w.y) }
     let grabs = w.grabs(ev)
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
@@ -434,6 +439,7 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
+    let goes_on = w.app.goes_on(ev, w.scene.focused())
     let .Some(at) = w.app.typing_in() else {
         // The arrows would also move the caret in a field, and the others scroll.
         if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
@@ -446,7 +452,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
                 return
             }
         }
-        w.to_controls(ev)
+        if goes_on { w.to_controls(ev) }
         if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.shortcut(s, now_ns); w.dirty = true }
         return
     }
@@ -455,7 +461,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         // The scene has the same key, and also puts the caret in the form.
         if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
         w.dirty = true
-    } else { w.to_pane(ev, at, now_ns) }
+    } else if goes_on { w.to_pane(ev, at, now_ns) }
 }
 
 priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
@@ -470,11 +476,13 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let opens_menu = (m is .Menu { .. }) || (m is .MoveMenu { .. })
     // After a button of a conversation, what is typed is the message again.
     let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let names = (m is .Rename { .. }) || (m is .ShowTab { .. })
     let list = a.open_list()
     a.update(move m, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
-    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
+    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program", .Tabs => "tabs" })) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
+    if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }
@@ -498,6 +506,7 @@ priv fn Win.to_pane(mut w: Win, ev: ui.engine.HostEvent, at: u64, now_ns: u64) n
 fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
     w.dirty = false
     w.app.stale = false
+    w.app.keys_at = w.scene.focused()
     for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
     w.scene.invalidate()
     let kind = w.scene.step_host_with(w.app, mut w.sh, draw)

@@ -1,9 +1,6 @@
 /// Spaces: a folder, usually that of a repository, with the agents that work in it.
 namespace app
 
-/// An arrangement of panes that is not shown at the moment. `focus` is the thread that has the focus in it.
-@derive(Eq, Show, std.Json) struct Tab { name: str = "", layout: Option<Tiles> = .None, focus: str = "" }
-
 /// It has no tab until it is first shown.
 @derive(Eq, Show, std.Json) struct Space { folder: str, tabs: Vec<Tab>, shown: u64 = 0 }
 
@@ -82,7 +79,11 @@ fn App.space_for(mut a: App, folder: str) -> u64 {
 /// Puts every thread that has no space yet into one, as far as it is known where it belongs. It stays there.
 /// Shows what was waiting for that.
 fn App.house(mut a: App, now_ns: u64) {
-    if a.has_homeless() { a.place_all(now_ns) }
+    if a.has_homeless() {
+        let had = a.homes.len()
+        a.place_all(now_ns)
+        if a.homes.len() != had { a.tidy() }
+    }
     if a.chosen is .None { a.choose_first(now_ns) }
     a.use_found(now_ns)
     if a.to_open is .Some(id) && a.space_of(id.split("/")[0]) is .Some(_) {
@@ -185,7 +186,7 @@ priv fn App.choose_first(mut a: App, now_ns: u64) {
     }
     let all = [t.id.clone() for t in a.threads]
     let first = a.neediest(all.view_of()) ?? all[all.len() - 1].clone()
-    if a.space_of(first) is .Some(at) { a.go_to(at, true, now_ns) }
+    if a.space_of(first) is .Some(at) { a.go_to(at, now_ns) }
 }
 
 /// Of these threads the first that waits for a person, else the last that has not ended.
@@ -225,7 +226,7 @@ fn App.show_new(mut a: App, id: str, now_ns: u64) {
 fn App.show_space(mut a: App, at: u64, now_ns: u64) {
     if at >= a.spaces.len() || a.link != .Live { return }
     a.end_review()
-    if a.chosen != .Some(at) { a.go_to(at, true, now_ns) }
+    if a.chosen != .Some(at) { a.go_to(at, now_ns) }
     a.show_panes(now_ns)
 }
 
@@ -235,45 +236,38 @@ fn App.step_space(mut a: App, back: bool, now_ns: u64) {
     if n == 0 { return }
     let at = match a.chosen { .Some(from) => (from + if back { n - 1 } else { 1 }) % n, .None => if back { n - 1 } else { 0 } }
     a.show_space(at, now_ns)
+    a.reveal = true
 }
 
-/// Goes to space `at`. If it has not been shown yet, it opens who most needs a person only if `pick`.
-fn App.go_to(mut a: App, at: u64, pick: bool, now_ns: u64) {
+/// Goes to space `at`, of which nothing is shown yet then.
+fn App.enter(mut a: App, at: u64) {
+    a.take_name()
     a.stow()
     a.chosen = .Some(at)
     a.moved = true
-    let own = a.agents_in(at)
-    if a.spaces[at].tabs.is_empty() {
-        if pick && a.neediest(own.view_of()) is .Some(id) { a.open(id, false, now_ns) }
-        return
-    }
-    let tab = a.spaces[at].tabs[a.spaces[at].shown].clone()
-    let .Some(l) = tab.layout else { return }
-    let ids: Vec<str> = []
-    if l.mended(own.view_of(), mut ids) is .Some(left) { a.show_all(left, ids.view_of(), tab.focus, now_ns) }
+    a.tidy()
 }
 
-/// What is shown at the moment, for space `at`, without empty panes and the conversations of subagents. A
-/// space without threads has none, so that it opens its first one like a new space.
-fn App.shown_tabs(a: App, at: u64) -> Vec<Tab> {
-    let own = a.agents_in(at)
-    if own.is_empty() { return [] }
-    let ids: Vec<str> = []
-    let layout: Option<Tiles> = match a.layout { .Some(l) => l.mended(own.view_of(), mut ids), .None => .None }
-    [Tab { layout, focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" } }]
+/// Shows the tab of space `at` that was shown last, and the first time that of who most needs a person.
+fn App.go_to(mut a: App, at: u64, now_ns: u64) {
+    let first = a.is_new(at)
+    a.enter(at)
+    if !first { a.show_stored(now_ns) } else if a.neediest(a.agents_in(at).view_of()) is .Some(id) { a.open(id, false, now_ns) }
 }
 
-/// Puts what is shown away, for the next time that its space is shown.
-priv fn App.stow(mut a: App) {
-    if a.chosen is .Some(at) {
-        a.spaces[at].tabs = a.shown_tabs(at)
-        a.spaces[at].shown = 0
-    }
+/// Puts what is shown away, for the next time that its tab is shown.
+fn App.stow(mut a: App) {
+    if a.chosen is .Some(at) { a.spaces[at] = a.with_shown(at) }
+    a.clear_panes()
+}
+
+fn App.clear_panes(mut a: App) {
     for i in 0..a.panes.len() { a.leave(i) }
     if a.has_menu() { a.dialog = .None }
     a.panes.clear()
     a.layout = .None
     a.alone = .None
+    a.lone_sub = .None
     a.focus = 0
     a.over = .None
     a.line = .None
@@ -306,7 +300,7 @@ fn App.drop_space(mut a: App, at: u64, now_ns: u64) {
     if a.link != .Live || at >= a.spaces.len() || !a.agents_in(at).is_empty() { return }
     if a.chosen == .Some(at) {
         a.end_review()
-        if a.spaces.len() > 1 { a.go_to(if at > 0 { at - 1 } else { 1 }, true, now_ns) } else { a.stow(); a.chosen = .None }
+        if a.spaces.len() > 1 { a.go_to(if at > 0 { at - 1 } else { 1 }, now_ns) } else { a.stow(); a.chosen = .None }
         a.show_panes(now_ns)
     }
     let _ = a.spaces.try_remove(at)
@@ -330,7 +324,7 @@ fn App.move_to(mut a: App, id: str, folder: str, now_ns: u64) {
     for m in moving { a.homes.push(Home { thread: m.clone(), folder: key.clone() }) }
     a.moved = true
     a.end_review()
-    if a.chosen != .Some(to) { a.go_to(to, false, now_ns) }
+    if a.chosen != .Some(to) { a.enter(to) }
     a.open(id, false, now_ns)
     a.show_opened(id, now_ns)
 }

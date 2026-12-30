@@ -1,0 +1,365 @@
+namespace app
+
+/// The rows with what is new for tabs: headings with "#", and "|" with the tab that an agent shares.
+priv fn grouped(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.rows() {
+        let what = match r.kind { .Heading { tab } => "# $tab ${r.title}, ${r.word}", .NoTab => "# none", .NewTab => "+", .Agent => "${r.depth} ${r.id}", .Sub => "${r.depth} sub", .Done { count } => "${r.depth} $count done" }
+        out.push("$what${match r.shared { .Some(n) => " |$n", .None => "" }}")
+    }
+    out
+}
+
+priv fn helper_of(parent: str, id: str) -> proto.ThreadInfo { proto.ThreadInfo { parent: .Some(parent.clone()), ..info(id, .Working) } }
+
+/// Presses the cross of heading `at`, which is there under the pointer.
+priv fn press_cross(mut w: ui.Scene<Msg>, mut sh: ui.Window, mut a: App, at: u64) {
+    let r = rect_of(w, line_id("tab $at"))
+    w.input_with(mut a, .Move { x: r.x + 30.0, y: r.y + 10.0 }, draw, on)
+    list_again(a, mut w, mut sh)
+    press(mut w, mut a, line_id("tab $at").child("face").child("close"))
+}
+
+/// Five agents of one project, `t4` and `t5` started by `t2`. Nothing is shown.
+priv fn five(by_hand: bool) -> App {
+    let a = App.new(1240.0, 700.0)
+    one_project(mut a)
+    a.settings.by_hand = by_hand
+    a.link = .Live
+    a.threads = [info("t1", .Working), info("t2", .Working), info("t3", .Working), helper_of("t2", "t4"), helper_of("t2", "t5")]
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }]
+    a.homes = [Home { thread: t.id.clone(), folder: "C:\\code" } for t in a.threads]
+    a.chosen = .Some(0)
+    a
+}
+
+/// Has these threads in one tab, which is shown then.
+priv fn together(mut a: App, ids: Vec<str>) {
+    a.update(.Open { id: ids[0].clone() }, S)
+    for i in 1..ids.len() { a.update(.OpenBeside { id: ids[i].clone() }, S) }
+}
+
+priv fn drawn_wide(a: App) -> (ui.Scene<Msg>, ui.Window) {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    (move w, move sh)
+}
+
+priv fn line_id(id: str) -> ui.Id { ui.key("all").child("window").child("side").child("rows").child(id).child("row") }
+
+/// The names of the tabs of the space that is shown, from the top.
+priv fn tab_names(a: App) -> Vec<str> { [t.name.clone() for t in a.spaces[a.chosen ?? 0].tabs] }
+
+test "agents that share a tab stand together where the first of them would be" {
+    let a = five(false)
+    a.update(.Open { id: "t2" }, S)
+    assert grouped(a) == ["0 t1", "0 t2", "0 t3"]
+    together(mut a, ["t3", "t1"])
+    assert grouped(a) == ["0 t3 |3", "0 t1 |3", "0 t2"]
+}
+
+test "a helper in the tab of its agent is below that, and one that shares another tab is there" {
+    let a = five(false)
+    together(mut a, ["t2", "t4"])
+    // Its dropdown is closed, but it is on the screen, and so is the line for both.
+    assert [e.split(" |")[0].clone() for e in grouped(a)] == ["0 t1", "0 t2", "1 t4", "0 t3"]
+    let marks = [r.shared is .Some(_) for r in a.rows()]
+    assert marks == [false, true, true, false]
+    a.update(.Open { id: "t1" }, S)
+    assert [e.split(" |")[0].clone() for e in grouped(a)] == ["0 t1", "0 t2", "1 t4", "0 t3"]
+    together(mut a, ["t3", "t4"])
+    assert [e.split(" |")[0].clone() for e in grouped(a)] == ["0 t1", "0 t2", "0 t4", "0 t3"] || [e.split(" |")[0].clone() for e in grouped(a)] == ["0 t1", "0 t2", "0 t3", "0 t4"]
+    // The one that is alone is in the dropdown.
+    assert a.rows()[1].inside == 1
+    a.unfolded = ["t2"]
+    assert [e.split(" |")[0].clone() for e in grouped(a)].contains("1 t5")
+}
+
+test "two helpers that share a tab stand after the agent that started them" {
+    let a = five(false)
+    together(mut a, ["t4", "t5"])
+    assert [e.split(" |")[0].clone() for e in grouped(a)] == ["0 t1", "0 t2", "0 t4", "0 t5", "0 t3"]
+    assert a.rows()[1].fold == .Nothing
+}
+
+test "by hand each tab has a heading, and the others are in no tab" {
+    let a = five(true)
+    assert grouped(a) == ["# none", "0 t1", "0 t2", "0 t3", "+"]
+    together(mut a, ["t3", "t4"])
+    together(mut a, ["t2"])
+    assert grouped(a) == ["# 0 name-t3, 2 agents", "0 t3", "0 t4", "# 1 name-t2, 1 agent", "0 t2", "# none", "0 t1", "+"]
+    // `t5` is in no tab, and in the dropdown of the one that started it.
+    a.unfolded = ["t2"]
+    assert grouped(a)[5] == "1 t5"
+    a.update(.Open { id: "t1" }, S)
+    a.update(.NewTab, S)
+    assert grouped(a) == ["# 0 name-t3, 2 agents", "0 t3", "0 t4", "# 1 name-t2, 1 agent", "0 t2", "1 t5", "# 2 name-t1, 1 agent", "0 t1", "# 3 New tab, no agents", "+"]
+}
+
+test "threads that name each other as parent are listed once in tabs too" {
+    for by_hand in [false, true] {
+        let a = five(by_hand)
+        a.threads[0].parent = .Some("t3")
+        a.threads[2].parent = .Some("t1")
+        together(mut a, ["t1", "t3"])
+        for id in ["t1", "t2", "t3"] { assert a.rows().count({ r => r.id == id }) == 1 }
+    }
+}
+
+test "the keys go through the agents in the order of the list" {
+    let a = five(false)
+    together(mut a, ["t3", "t1"])
+    a.update(.Open { id: "t3" }, S)
+    a.unfolded = ["t2"]
+    let want = [r.id.clone() for r in a.rows() if r.kind == .Agent]
+    a.unfolded.clear()
+    let got: Vec<str> = []
+    for _ in 0..5 { got.push(a.panes[a.focus].id.clone()); a.shortcut(.NextThread, S) }
+    assert got == want && a.reveal
+}
+
+test "a press on a heading shows its tab, and the last line makes a new one" {
+    let a = five(true)
+    together(mut a, ["t1", "t2"])
+    a.update(.Open { id: "t3" }, S)
+    let (w, sh) = drawn_wide(a)
+    press(mut w, mut a, line_id("tab 0"))
+    assert open_ids(a) == ["t1", "t2"]
+    list_again(a, mut w, mut sh)
+    press(mut w, mut a, line_id("new tab"))
+    assert a.panes.len() == 1 && a.panes[0].empty == .Some("C:\\code") && a.spaces[0].shown == 2 && a.key_target() is .Some(_)
+    // The next agent goes there.
+    a.update(.Open { id: "t1" }, S)
+    assert tab_names(a) == ["name-t2", "name-t3", "name-t1"] && open_ids(a) == ["t1"]
+}
+
+test "the cross closes a tab, and its agents run on in no tab" {
+    let a = five(true)
+    together(mut a, ["t1", "t2"])
+    a.update(.Open { id: "t3" }, S)
+    a.tick(3 * S)
+    let _ = done(mut a)
+    let (w, sh) = drawn_wide(a)
+    // One that is not shown.
+    assert rect_of(w, line_id("tab 0").child("face").child("close")).w == 0.0
+    press_cross(mut w, mut sh, mut a, 0)
+    assert done(mut a).is_empty() && tab_names(a) == ["name-t3"] && open_ids(a) == ["t3"] && a.threads.len() == 5
+    a.update(.Open { id: "t1" }, S)
+    a.update(.Open { id: "t2" }, S)
+    // The first has none before it, so the next is shown.
+    a.update(.ShowTab { at: 0 }, S)
+    let _ = done(mut a)
+    a.update(.CloseTab { at: 0 }, S)
+    assert done(mut a) == ["detach t3", "attach t1"] && tab_names(a) == ["name-t1", "name-t2"]
+    a.update(.ShowTab { at: 1 }, S)
+    a.update(.CloseTab { at: 1 }, S)
+    assert open_ids(a) == ["t1"]
+    // The last leaves an empty one, which has no cross.
+    a.update(.CloseTab { at: 0 }, S)
+    assert tab_names(a) == ["New tab"] && a.panes.len() == 1 && (a.panes[0].empty is .Some(_))
+    a.keys_at = line_id("tab 0").child("open")
+    list_again(a, mut w, mut sh)
+    assert rect_of(w, line_id("tab 0").child("face").child("close")).w == 0.0
+    a.update(.CloseTab { at: 0 }, S)
+    a.update(.CloseTab { at: 7 }, S)
+    assert tab_names(a) == ["New tab"] && a.panes.len() == 1
+}
+
+test "with one for each agent there is nothing to make, to close or to name" {
+    let a = five(false)
+    a.update(.Open { id: "t1" }, S)
+    let before = a.spaces.clone()
+    let ways: Vec<Msg> = [.NewTab, .CloseTab { at: 0 }, .Rename { at: 0 }]
+    for m in ways { a.update(m.clone(), S); assert a.spaces == before && a.renaming is .None && open_ids(a) == ["t1"] }
+}
+
+test "a message that was being written is kept when its tab is closed" {
+    let a = five(true)
+    a.threads[0].chat = true
+    a.update(.Open { id: "t1" }, S)
+    a.update(.Talk { id: "t1", sub: .Line("not sent yet") }, S)
+    a.update(.CloseTab { at: 0 }, S)
+    a.update(.Open { id: "t1" }, S)
+    assert a.panes[0].talk is .Some(t) && t.line == "not sent yet"
+}
+
+test "a tab is named with a double press, and Enter takes the name" {
+    let a = five(true)
+    together(mut a, ["t1", "t2"])
+    let (w, sh) = drawn_wide(a)
+    press(mut w, mut a, line_id("tab 0"))
+    // Two presses that are far apart in time only show it.
+    a.update(.ShowTab { at: 0 }, 1)
+    a.update(.ShowTab { at: 0 }, S)
+    assert a.renaming is .None
+    a.update(.ShowTab { at: 0 }, S + 200_000_000)
+    assert a.renaming == .Some((0, "name-t1")) && a.typing_in() is .None && a.key_target() == .Some(name_field(0))
+    list_again(a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: name_field(0) }, draw, on)
+    w.input_with(mut a, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on)
+    w.input_with(mut a, .Commit { text: "Login" }, draw, on)
+    assert a.renaming == .Some((0, "Login"))
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.renaming is .None && tab_names(a) == ["Login"] && a.to_save() is .Some(_)
+    // It stays when another one is the first there.
+    a.update(.ClosePane { at: 0 }, S)
+    assert tab_names(a) == ["Login"]
+}
+
+test "Escape leaves the name, an empty one gives back that of the first agent, and a press elsewhere takes it" {
+    let a = five(true)
+    together(mut a, ["t1", "t2"])
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName("Login"), S)
+    let (w, sh) = drawn_wide(a)
+    w.input_with(mut a, .Focus { id: name_field(0) }, draw, on)
+    w.input_with(mut a, .Key { key: .Escape }, draw, on)
+    assert a.renaming is .None && tab_names(a) == ["name-t1"] && !a.spaces[0].tabs[0].named
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName(" Login "), S)
+    list_again(a, mut w, mut sh)
+    let r = rect_of(w, name_field(0))
+    a.press_beside_name(w, r.x + 5.0, r.y + 5.0)
+    assert a.renaming is .Some(_)
+    a.press_beside_name(w, 700.0, 300.0)
+    assert a.renaming is .None && tab_names(a) == ["Login"]
+    // So does whatever else is done, such as a key.
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName("Two"), S)
+    a.shortcut(.Paste, S)
+    a.shortcut(.Copy, S)
+    assert a.renaming is .Some(_) && !done(mut a).contains("paste")
+    a.shortcut(.NextThread, S)
+    assert a.renaming is .None && tab_names(a)[0] == "Two"
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName("  "), S)
+    a.update(.TakeName, S)
+    assert tab_names(a)[0] == "name-t1" && !a.spaces[0].tabs[0].named
+    // Taking it as it was is no new name.
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TakeName, S)
+    assert !a.spaces[0].tabs[0].named
+}
+
+test "F2 names the tab whose heading has the keyboard, and in a terminal it is for the program" {
+    let a = five(true)
+    together(mut a, ["t1"])
+    a.update(.NewTab, S)
+    let (w, sh) = drawn_wide(a)
+    w.input_with(mut a, .Focus { id: line_id("tab 0").child("open") }, draw, on)
+    w.input_with(mut a, .Key { key: .F { n: 2 } }, draw, on)
+    assert a.renaming == .Some((0, "name-t1"))
+    a.update(.LeaveName, S)
+    // The cross is there for the keyboard too.
+    a.keys_at = line_id("tab 0").child("open")
+    list_again(a, mut w, mut sh)
+    assert rect_of(w, line_id("tab 0").child("face").child("close")).w > 0.0
+    let f2 = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: ui.engine.HOST_KEY_F2, b: 0, t_ns: 0 }
+    a.update(.ShowTab { at: 0 }, 9 * S)
+    assert shortcut(f2, AtHand { panes: true, spaces: true }) is .None && a.typing_in() == .Some(0)
+}
+
+test "a thread that is removed while its tab is being named leaves the name and no pointer to it" {
+    let a = five(true)
+    together(mut a, ["t1"])
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName("Login"), S)
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+    a.update(.TakeName, S)
+    assert tab_names(a) == ["Login", "name-t3"] && a.spaces[0].tab_of("t1") is .None && open_ids(a) == ["t3"]
+    a.update(.Rename { at: 1 }, S)
+    a.lost("gone")
+    assert a.renaming is .None
+}
+
+test "a name that is being typed goes to its own tab, also when another space comes" {
+    let a = two_projects()
+    a.settings.by_hand = true
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName("Login"), S)
+    // One that was started here comes late.
+    a.show_new("t3", S)
+    assert a.chosen == .Some(1) && a.renaming is .None && a.spaces[0].tabs[0].name == "Login" && a.spaces[1].tabs[0].name == "name-t3"
+}
+
+test "beside is dim without room and says why" {
+    let a = five(false)
+    together(mut a, ["t1", "t2"])
+    let button = line_id("t3").child("face").child("beside")
+    assert a.tips().any({ t => t.0 == button && t.1 == "Open beside the others" })
+    a.resized(900.0, 300.0, S)
+    assert a.tips().any({ t => t.0 == button && t.1 == "No room beside the others" })
+    let (w, sh) = drawn_wide(a)
+    let r = rect_of(w, line_id("t3"))
+    w.input_with(mut a, .Move { x: r.x + 30.0, y: r.y + 20.0 }, draw, on)
+    list_again(a, mut w, mut sh)
+    assert rect_of(w, button).w > 0.0 && rect_of(w, button.child("press")).w == 0.0
+}
+
+test "a shared tab has a line at the left of its rows" {
+    let a = five(false)
+    together(mut a, ["t1", "t2"])
+    let (w, sh) = drawn_wide(a)
+    let rows = ui.key("all").child("window").child("side").child("rows")
+    let (one, two) = (rect_of(w, rows.child("t1").child("line")), rect_of(w, rows.child("t2").child("line")))
+    // It has no gap.
+    assert one.w == 2.0 && two.w == 2.0 && one.x == two.x && one.y + one.h == two.y && one.x + one.w <= rect_of(w, line_id("t1")).x
+    assert rect_of(w, rows.child("t3").child("line")).w == 0.0
+    list_again(a, mut w, mut sh)
+}
+
+test "forty tabs and a long name leave the crosses in the list, and the keys bring the shown one into view" {
+    let a = App.new(1240.0, 700.0)
+    a.settings.by_hand = true
+    a.link = .Live
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }]
+    a.chosen = .Some(0)
+    for n in 1..41 { a.threads.push(info("t$n", .Working)); a.homes.push(Home { thread: "t$n", folder: "C:\\code" }) }
+    for n in 1..41 { a.update(.Open { id: "t$n" }, S) }
+    a.spaces[0].tabs[39].name = "W".repeat(200)
+    a.spaces[0].tabs[39].named = true
+    a.update(.Open { id: "t1" }, S)
+    let (w, sh) = drawn_wide(a)
+    let list = rect_of(w, ui.key("all").child("window").child("side").child("rows"))
+    a.shortcut(.PrevThread, S)
+    assert open_ids(a) == ["t40"]
+    a.keys_at = line_id("tab 39").child("open")
+    for _ in 0..6 { list_again(a, mut w, mut sh); if !a.brings_row(mut w) { break } }
+    list_again(a, mut w, mut sh)
+    assert !a.reveal
+    for id in [line_id("tab 39").child("face").child("name"), line_id("tab 39").child("face").child("close"), line_id("t40")] {
+        let r = rect_of(w, id)
+        assert r.w > 10.0 && r.x + r.w <= SIDE_W - 4.0 && r.y >= list.y && r.y + r.h <= list.y + list.h
+    }
+    press(mut w, mut a, line_id("tab 39").child("face").child("close"))
+    assert a.spaces[0].tabs.len() == 39
+}
+
+test "a tab that is shown, made or closed is not behind the tree, and one beside the panes stays" {
+    for (w, large) in [(1240.0f32, false), (700.0f32, false), (1240.0f32, true)] {
+        for how in 0..3 {
+            let a = five(true)
+            a.resized(w, 700.0, S)
+            a.update(.Open { id: "t1" }, S)
+            a.update(.Open { id: "t3" }, S)
+            a.update(.Tree(.Toggle), S)
+            if large { a.update(.Tree(.Zoom), S) }
+            assert a.typing_in() is .None || w > 1000.0
+            if how == 0 { a.update(.ShowTab { at: 0 }, S) } else if how == 1 { a.update(.CloseTab { at: 1 }, S) } else { a.update(.NewTab, S) }
+            assert (a.tree is .Some(_)) == (w > 1000.0) && !a.is_large() && !a.tree_lies_over() && !a.keys_elsewhere()
+            assert if how == 2 { a.key_target() is .Some(_) } else { open_ids(a) == ["t1"] && a.typing_in() == .Some(0) }
+        }
+    }
+}
+
+test "a name is typed in the list although the tree has the keyboard" {
+    let a = five(true)
+    a.update(.Open { id: "t1" }, S)
+    a.update(.Tree(.Toggle), S)
+    a.shortcut(.Go(.Right), S)
+    assert a.tree_has_keys()
+    a.update(.Rename { at: 0 }, S)
+    assert a.key_target() == .Some(name_field(0))
+}

@@ -1,49 +1,110 @@
 /// What the list on the left has: the spaces, and the agents of the one that is shown with what they started.
 namespace app
 
-/// `Done` is the one line for the subagents that have finished.
-@derive(Copy, Eq, Show) enum Entity { Agent, Sub, Done { count: u64 } }
+/// `Done` is the one line for the subagents that have finished. Where a person makes the tabs, there is also a heading for
+/// each of them, one for the agents in none, and a line that makes a new one.
+@derive(Copy, Eq, Show) enum Entity { Agent, Sub, Done { count: u64 }, Heading { tab: u64 }, NoTab, NewTab }
 
 /// Whether a row has something below it that can be shown.
 @derive(Copy, Eq, Show) enum Fold { Nothing, Closed, Open }
 
 /// A line of the list. `depth` is 1 or more for what another agent started. `inside` is how many run in its closed
-/// dropdown, without those that are listed all the same.
+/// dropdown, without those that are listed all the same. `shared` is the tab of a group of agents that have one together.
 struct Row {
     id: str, title: str, detail: str, word: str, status: proto.Status, agent: str, chat: bool, depth: u64, open: bool, focus: bool, unseen: bool,
-    kind: Entity = .Agent, fold: Fold = .Nothing, inside: u64 = 0,
+    kind: Entity = .Agent, fold: Fold = .Nothing, inside: u64 = 0, shared: Option<u64> = .None,
 }
 
 /// What a space says about its threads.
 @derive(Copy, Eq, Show) struct Tally { waiting: u64, working: u64, news: bool }
 
-/// The list for the space that is shown, with every thread below the one that started it.
-fn App.rows(a: App) -> Vec<Row> {
+/// The threads of the space that is shown, and those of them that stand with their tab: where a person makes the tabs all
+/// that are in one, else those that share one. With `all`, every dropdown counts as open.
+priv struct Listing { own: Vec<proto.ThreadInfo>, tabs: Vec<(str, u64)>, all: bool }
+
+priv fn Listing.tab_of(l: Listing, id: str) -> Option<u64> {
+    for t in l.tabs { if t.0 == id { return .Some(t.1) } }
+    .None
+}
+
+/// Whether thread `t` is below the one that started it. It is not if it stands with a tab that the other is not in.
+priv fn Listing.hangs(l: Listing, t: proto.ThreadInfo) -> bool {
+    let .Some(p) = t.parent else { return false }
+    l.own.any({ o => o.id == p }) && (l.tab_of(t.id) is .None || l.tab_of(t.id) == l.tab_of(p))
+}
+
+/// The list for the space that is shown, with every thread below the one that started it, or with its tab.
+fn App.rows(a: App) -> Vec<Row> { a.rows_of(false) }
+
+/// The threads of the space that is shown, in the order of the list, also those in closed dropdowns.
+fn App.order(a: App) -> Vec<str> { [r.id.clone() for r in a.rows_of(true) if r.kind == .Agent] }
+
+priv fn App.rows_of(a: App, all: bool) -> Vec<Row> {
     let out: Vec<Row> = []
     let .Some(space) = a.chosen else { return out }
-    let own = [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)]
+    let s = a.spaces[space]
+    let by_hand = a.settings.by_hand
+    let l = Listing { own: [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)], tabs: [], all }
+    for i in 0..s.tabs.len() {
+        let ids = s.tabs[i].threads()
+        if by_hand || ids.len() > 1 { for id in ids { l.tabs.push((id.clone(), i)) } }
+    }
     let used: Vec<str> = []
-    for t in own { if !own.any({ o => t.parent == .Some(o.id.clone()) }) { a.add_rows(own.view_of(), t, 0, mut used, mut out) } }
+    if by_hand {
+        for i in 0..s.tabs.len() {
+            let ids = s.tabs[i].threads()
+            let word = if ids.is_empty() { "no agents" } else { counted(ids.len(), "agent") }
+            out.push(Row { open: i == s.shown && (a.lone_sub is .None), kind: .Heading { tab: i }, ..line_of("tab $i", s.tabs[i].name, word) })
+            a.add_tab(l, i, mut used, mut out)
+        }
+        let at = out.len()
+        for t in l.own { if !l.hangs(t) { a.add_rows(l, t, 0, mut used, mut out) } }
+        for t in l.own { a.add_rows(l, t, 0, mut used, mut out) }
+        if out.len() > at { out.insert(at, Row { kind: .NoTab, ..line_of("no tab", "In no tab", "") }) ?? () }
+        out.push(Row { kind: .NewTab, ..line_of("new tab", "New tab", "") })
+        return out
+    }
+    for id in a.agents_in(space) {
+        if used.contains(id) { continue }
+        let .Some(t) = a.thread(id) else { continue }
+        if l.hangs(a.threads[t]) { continue }
+        let .Some(tab) = l.tab_of(id) else { a.add_rows(l, a.threads[t], 0, mut used, mut out); continue }
+        let from = out.len()
+        a.add_tab(l, tab, mut used, mut out)
+        for i in from..out.len() { out[i].shared = .Some(tab) }
+    }
     // Threads that name each other as parent have no top.
-    for t in own { a.add_rows(own.view_of(), t, 0, mut used, mut out) }
+    for t in l.own { a.add_rows(l, t, 0, mut used, mut out) }
     out
 }
 
+/// A row that is no agent.
+priv fn line_of(id: str, title: str, word: str) -> Row {
+    Row { id: id.clone(), title: title.clone(), detail: "", word: word.clone(), status: .Exited, agent: "", chat: false, depth: 0, open: false, focus: false, unseen: false }
+}
+
+/// Adds the threads of a tab, from the left and the top, each below its own agent if that is there too.
+priv fn App.add_tab(a: App, l: Listing, tab: u64, mut used: Vec<str>, mut out: Vec<Row>) {
+    for again in [false, true] {
+        for e in l.tabs { if e.1 == tab && a.thread(e.0) is .Some(t) && (again || !l.hangs(a.threads[t])) { a.add_rows(l, a.threads[t], 0, mut used, mut out) } }
+    }
+}
+
 /// Adds thread `t` and what its dropdown shows. `used` has the threads that are listed or counted already.
-priv fn App.add_rows(a: App, own: [proto.ThreadInfo], t: proto.ThreadInfo, depth: u64, mut used: Vec<str>, mut out: Vec<Row>) {
+priv fn App.add_rows(a: App, l: Listing, t: proto.ThreadInfo, depth: u64, mut used: Vec<str>, mut out: Vec<Row>) {
     if used.contains(t.id) { return }
     used.push(t.id.clone())
     let subs = [s.clone() for s in a.subs if s.thread == t.id]
-    let has = !subs.is_empty() || own.any({ o => o.parent == .Some(t.id.clone()) && !used.contains(o.id) })
-    let fold: Fold = if !has { .Nothing } else if a.unfolded.contains(t.id) { .Open } else { .Closed }
+    let below = [o.clone() for o in l.own if o.parent == .Some(t.id.clone()) && !used.contains(o.id) && l.hangs(o)]
+    let fold: Fold = if subs.is_empty() && below.is_empty() { .Nothing } else if l.all || a.unfolded.contains(t.id) { .Open } else { .Closed }
     let at = out.len()
     out.push(Row {
         id: t.id.clone(), title: t.name.clone(), detail: match t.tree { .Some(tree) => tree.branch.clone(), .None => last_part(t.cwd) }, word: word_of(t),
         status: t.status, agent: t.agent.clone(), chat: t.chat, depth, open: a.pane_of(t.id) is .Some(_), focus: a.pane_of(t.id) == .Some(a.focus), unseen: a.unseen.contains(t.id), fold,
     })
-    if fold == .Closed { out[at].inside = a.add_waiting(own, t.id, depth + 1, mut used, mut out) }
+    if fold == .Closed { out[at].inside = a.add_waiting(l, t.id, depth + 1, mut used, mut out) }
     if fold != .Open { return }
-    for o in own { if o.parent == .Some(t.id.clone()) { a.add_rows(own, o, depth + 1, mut used, mut out) } }
+    for o in below { a.add_rows(l, o, depth + 1, mut used, mut out) }
     for s in subs { if !s.done { out.push(a.sub_row(s, depth + 1)) } }
     let count = subs.count { s => s.done }
     if count == 0 { return }
@@ -56,15 +117,16 @@ priv fn App.add_rows(a: App, own: [proto.ThreadInfo], t: proto.ThreadInfo, depth
     if shown { for s in subs { if s.done { out.push(a.sub_row(s, depth + 2)) } } }
 }
 
-/// Adds only those below thread `id` that need a person, have news or have the focus, and returns how many of the others run.
-priv fn App.add_waiting(a: App, own: [proto.ThreadInfo], id: str, depth: u64, mut used: Vec<str>, mut out: Vec<Row>) -> u64 {
+/// Adds only those below thread `id` that need a person, have news, have the focus or share its tab, and returns how many
+/// of the others run.
+priv fn App.add_waiting(a: App, l: Listing, id: str, depth: u64, mut used: Vec<str>, mut out: Vec<Row>) -> u64 {
     let n = a.subs.count { s => s.thread == id && !s.done }
-    for o in own {
-        if o.parent != .Some(id.clone()) || used.contains(o.id) { continue }
-        if o.status == .Blocked || a.unseen.contains(o.id) || a.pane_of(o.id) == .Some(a.focus) { a.add_rows(own, o, depth, mut used, mut out); continue }
+    for o in l.own {
+        if o.parent != .Some(id.clone()) || used.contains(o.id) || !l.hangs(o) { continue }
+        if o.status == .Blocked || a.unseen.contains(o.id) || a.pane_of(o.id) == .Some(a.focus) || l.tab_of(o.id) is .Some(_) { a.add_rows(l, o, depth, mut used, mut out); continue }
         used.push(o.id.clone())
         if o.status != .Exited { n += 1 }
-        n += a.add_waiting(own, o.id, depth, mut used, mut out)
+        n += a.add_waiting(l, o.id, depth, mut used, mut out)
     }
     n
 }
