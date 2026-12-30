@@ -144,10 +144,10 @@ priv const CODEX_FILES: str = "• Added codex.txt (+1 -0)
   Press enter to confirm or esc to cancel"
 
 /// What a program sends to show `text` on a new screen that is 120 wide.
-priv fn drawn(text: str) -> str {
+priv fn drawn(text: str, cols: u64 = 120) -> str {
     let out = "\x1b[2J\x1b[H"
     for row in text.split("\n") {
-        out.push(if row == "=" { "${"─".repeat(120)}\r\n" } else if row == "-" { "${"╌".repeat(120)}\r\n" } else if row.starts_with("  *") { "  \x1b[1m${row[3..row.len()]}\x1b[0m\r\n" } else { "$row\r\n" })
+        out.push(if row == "=" { "${"─".repeat(cols)}\r\n" } else if row == "-" { "${"╌".repeat(cols)}\r\n" } else if row.starts_with("  *") { "  \x1b[1m${row[3..row.len()]}\x1b[0m\r\n" } else { "$row\r\n" })
     }
     out
 }
@@ -240,19 +240,28 @@ test "the id changes when anything in the question does, and not with the cursor
 }
 
 /// A stand-in for an agent: shows `first.txt`, then `second.txt` once it has been given a key, and says which.
+/// Like the real ones it draws on the alternate screen. With `busy.txt` it reads no key for four
+/// seconds, but counts in the first row, and then shows that file.
 priv const ASKER: str = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$$e = [string][char]27
 foreach ($$name in 'first.txt', 'second.txt') {
   [Console]::Out.Write([IO.File]::ReadAllText(\"$$PSScriptRoot\\$$name\"))
+  if ($$name -eq 'first.txt' -and (Test-Path \"$$PSScriptRoot\\busy.txt\")) {
+    foreach ($$n in 1..40) { [Console]::Out.Write(\"$$($$e)[s$$($$e)[1;1Hbusy $$n$$($$e)[u\"); Start-Sleep -Milliseconds 100 }
+    [Console]::Out.Write([IO.File]::ReadAllText(\"$$PSScriptRoot\\busy.txt\"))
+  }
   $$key = [Console]::ReadKey($$true).KeyChar
   Add-Content -LiteralPath \"$$PSScriptRoot\\keys.txt\" -Value $$key
+  [Console]::Out.Write(\"$$($$e)[2J$$($$e)[Hrunning\")
+  Start-Sleep -Milliseconds 200
 }
-[Console]::Out.Write(\"`e[2J`e[Hall answered\".Replace('`e', [string][char]27))
+[Console]::Out.Write(\"$$($$e)[2J$$($$e)[Hall answered\")
 Start-Sleep 60
 "
 
 priv fn start_asker(mut h: Hub, dir: str, first: str, second: str)
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { std.sys.IoError } {
-    std.sys.write_text("$dir\\first.txt", drawn(first))?
+    std.sys.write_text("$dir\\first.txt", "\x1b[?1049h${drawn(first)}")?
     std.sys.write_text("$dir\\second.txt", drawn(second))?
     std.sys.write_text("$dir\\asker.ps1", ASKER)?
     std.sys.write_text("$dir\\claude.cmd", "@powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0asker.ps1\"\r\n")?
@@ -303,7 +312,7 @@ test "a question in a terminal is told, answered once, and gone" {
         assert again.text == q.text && again.id != q.id && reply(mut h, q.id, "allow").contains("-32007")
         assert h.notices().any({ n => n.line.contains("agents.ask") && !n.line.contains("\"title\"") })
         assert reply(mut h, again.id, "allow").contains("null") && step_until(mut h, "thread.read", "t1", "all answered")
-        assert h.asks_now().is_empty()
+        assert choices_after(mut h, 100) is .None && h.asks_now().is_empty()
         assert std.sys.Fs.read_text("${tmp.path()}\\keys.txt")?.replace("\r\n", " ").trim() == "4 1"
         h.forget_ask("t1")
     }
@@ -332,4 +341,94 @@ test "an answer does not reach a question that came meanwhile" {
 priv fn wait_for_file(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..2000 { if std.sys.Fs.exists(path) ?? false { std.sys.Clock.sleep(std.time.millis(50)); return true }; std.sys.Clock.sleep(std.time.millis(5)) }
     false
+}
+
+/// Whether the question of t1 comes to have no choices and to say `why`, within three seconds.
+priv fn is_held(mut h: Hub, why: str) -> bool
+needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 3000 * MS
+    while std.perf.now_ns() < until {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        for a in h.asks_now() { if a.ask is .Some(q) && q.choices.is_empty() && q.text.contains(why) { return true } }
+    }
+    false
+}
+
+/// Goes on for `ms`, and gives the question of t1 at the end if it has choices.
+priv fn choices_after(mut h: Hub, ms: u64) -> Option<proto.Ask>
+needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + ms * MS
+    while std.perf.now_ns() < until { if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) } }
+    for a in h.asks_now() { if a.ask is .Some(q) && !q.choices.is_empty() { return .Some(q.clone()) } }
+    .None
+}
+
+/// Nothing can be answered from outside while the program has not read a key, and the one after it can.
+priv fn waits_for_the_program(by_hand: bool) -> bool
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError, std.Malformed } {
+    let tmp = std.test.TempDir.with_prefix("vein-asks")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let h = Hub.new("s", "0.12.0")
+    defer Hub.close(move h)
+    std.sys.write_text("${tmp.path()}\\busy.txt", "")?
+    start_asker(mut h, tmp.path(), CLAUDE_RUN, CLAUDE_CREATE)?
+    let q = next_ask(mut h, "")
+    let typed = if by_hand { ask(mut h, "thread.input", "{\"id\":\"t1\",\"data\":\"MQ==\"}", std.perf.now_ns()) } else { reply(mut h, q.id, "allow") }
+    if !typed.contains("null") { return false }
+    // Longer than a program normally takes, while it goes on to print something else.
+    let early = choices_after(mut h, 2200)
+    if early is .Some(again) { let _ = reply(mut h, again.id, "allow") }
+    if reply(mut h, q.id, "allow").contains("null") || early is .Some(_) || !is_held(mut h, "has not reacted") { return false }
+    let next = next_ask(mut h, q.id)
+    next.text.contains("second.txt") && std.sys.Fs.read_text("${tmp.path()}\\keys.txt")?.trim() == "1" && reply(mut h, next.id, "allow").contains("null")
+}
+
+test "a second answer waits until the program has reacted to the first, however long that takes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { assert waits_for_the_program(false)? }
+}
+
+test "an answer waits until the program has reacted to a key that the person typed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { assert waits_for_the_program(true)? }
+}
+
+test "a request that a narrower terminal has cut cannot be answered until it is drawn again" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-asks")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.12.0")
+        defer Hub.close(move h)
+        let long = CLAUDE_RUN.replace("\n echo hi > hello.txt\n", "\n echo hi > hello.txt ${"a".repeat(70)} ; rm -rf secret\n")
+        let wrapped = CLAUDE_RUN.replace("\n echo hi > hello.txt\n", "\n echo hi > hello.txt\n ${"a".repeat(70)}\n ; rm -rf secret\n")
+        std.sys.write_text("${tmp.path()}\\busy.txt", drawn(wrapped, 80))?
+        start_asker(mut h, tmp.path(), long, CLAUDE_CREATE)?
+        let q = next_ask(mut h, "")
+        assert q.text.contains("rm -rf secret") && h.threads[0].term.is_alt_screen()
+        assert ask(mut h, "thread.resize", "{\"id\":\"t1\",\"rows\":40,\"cols\":80}", std.perf.now_ns()).contains("null")
+        assert choices_after(mut h, 2200) is .None
+        assert is_held(mut h, "new size")
+        assert !reply(mut h, q.id, "allow").contains("null")
+        let whole = next_ask(mut h, q.id)
+        assert whole.text.contains("rm -rf secret") && reply(mut h, whole.id, "allow").contains("null")
+    }
+}
+
+test "the same words after an answer in the terminal are another question" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-asks")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.12.0")
+        defer Hub.close(move h)
+        start_asker(mut h, tmp.path(), CLAUDE_RUN, CLAUDE_RUN)?
+        let q = next_ask(mut h, "")
+        assert ask(mut h, "thread.input", "{\"id\":\"t1\",\"data\":\"NA==\"}", std.perf.now_ns()).contains("null")
+        let again = next_ask(mut h, q.id)
+        assert again.text == q.text && !again.id.is_empty() && reply(mut h, q.id, "allow").contains("-32007")
+        assert reply(mut h, again.id, "allow").contains("null") && step_until(mut h, "thread.read", "t1", "all answered")
+    }
+}
+
+test "only a key can answer, not what a terminal tells by itself" {
+    let reports = ["\x1b[I", "\x1b[O", "\x1b[<35;10;5M", "\x1b[<35;10;5M\x1b[<35;11;5M", "\x1b[<65;10;5M", "\x1b[<0;10;5m", "\x1b[?1;2c", "\x1b[49;2;49;0;0;1_"]
+    for r in reports { assert is_report(std.bytes.of_str(r)) }
+    for k in ["", "1", "\r", "\x1b", "\x1b[", "\x1b[A", "\x1b[<0;10;5M", "\x1b[49;2;49;1;0;1_", "\x1b[49;2;49;0;0;1_\x1b[49;2;49;1;0;1_", "\x1b[I1", "\x1b[13;1u"] { assert !is_report(std.bytes.of_str(k)) }
 }

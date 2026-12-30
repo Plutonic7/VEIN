@@ -123,7 +123,9 @@ writes none to disk.
 its whole question and buttons for the answer. An answer counts once the list has been the same for half a
 second, so that a click never lands on a question that has just come up. For Claude Code and Codex in a
 terminal, Vein reads the question from the screen. It offers buttons only when it is certain that all of the
-question is there, and presses the key only while that very question is still on the screen. A request for
+question is there, and presses the key only while that very question is still on the screen. It offers none
+while the program has not reacted to a key that was typed before, by you or by Vein, or has not drawn the
+question again after the terminal got another size; the list says so then. A request for
 permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
 files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
 
