@@ -51,6 +51,12 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     say(mut h, "thread.switch", std.json.encode(proto.SwitchParams { id: "t1", program: "$dir\\$agent.cmd" }))
 }
 
+/// The same, even if something is still at work.
+priv fn force(mut h: Hub, dir: str, agent: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    say(mut h, "thread.switch", std.json.encode(proto.SwitchParams { id: "t1", program: "$dir\\$agent.cmd", force: true }))
+}
+
 /// The answer to the request with which a switch began, or nothing if none comes.
 priv fn answer_to(mut h: Hub) -> str needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, HubSys } {
     let got = notices_until(mut h, "\"id\":1}", 20000)
@@ -185,8 +191,54 @@ test "the old agent's subagents end with it" {
         assert with_chat(mut h, tmp.path())
         h.chats[0].info.name = "my work"
         assert say(mut h, "agents.report", std.json.encode(proto.Report { thread: "t1", what: .Started, agent: "a1", kind: "Explore", running: [] })).contains("null") && h.subs.len() == 1 && !h.subs[0].info.done
-        assert change(mut h, tmp.path(), "opencode") == "later"
+        // That would stop its work, so a person has to say that they want it.
+        let no = change(mut h, tmp.path(), "opencode")
+        assert no.contains("-32005") && no.contains("Claude Code still has 1 subagent at work") && no.contains("--force") && h.switches.is_empty()
+        assert force(mut h, tmp.path(), "opencode") == "later"
         // A name that a person has given stays.
         assert answer_to(mut h).contains("\"name\":\"my work\"") && h.subs[0].info.done
+    }
+}
+
+/// Something in the background asks while Claude Code has no turn.
+priv const FROM_BEHIND: str = "{\"type\":\"control_request\",\"request_id\":\"r-behind\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"build\"},\"tool_use_id\":\"x\"}}"
+
+test "what a person allows during a switch is not cut off by it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-switch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        stand_ins(tmp.path())?
+        let h = Hub.new("s", "0.9.1")
+        defer Hub.close(move h)
+        assert with_chat(mut h, tmp.path())
+        assert force(mut h, tmp.path(), "opencode") == "later"
+        h.chats[0].talk.take(FROM_BEHIND)
+        assert say(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}").contains("null")
+        let line = answer_to(mut h)
+        assert line.contains("-32003") && line.contains("Claude Code may still be doing what you allowed") && h.switches.is_empty()
+        assert h.chats[0].info.agent == "claude" && h.chats[0].info.status == .Idle
+        // It is not cut off by the next switch either, unless a person wants that.
+        assert change(mut h, tmp.path(), "opencode").contains("may still be doing what you allowed")
+        // It is over when Claude Code has had a turn, which it starts by itself.
+        h.chats[0].talk.take("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Built.\"}]}}")
+        h.chats[0].talk.take("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Built.\"}")
+        assert change(mut h, tmp.path(), "opencode") == "later"
+        // What is declined does nothing, and holds nothing up.
+        h.chats[0].talk.take(FROM_BEHIND)
+        assert say(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q2\",\"answer\":[\"decline\"]}").contains("null")
+        assert answer_to(mut h).contains("\"agent\":\"opencode\"")
+    }
+}
+
+test "subagents that begin during a switch are not cut off by it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-switch")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        stand_ins(tmp.path())?
+        let h = Hub.new("s", "0.9.1")
+        defer Hub.close(move h)
+        assert with_chat(mut h, tmp.path()) && change(mut h, tmp.path(), "opencode") == "later"
+        assert say(mut h, "agents.report", std.json.encode(proto.Report { thread: "t1", what: .Started, agent: "a1", kind: "Explore", running: [] })).contains("null")
+        assert answer_to(mut h).contains("Claude Code still has 1 subagent at work") && h.chats[0].info.agent == "claude" && !h.subs[0].info.done
     }
 }

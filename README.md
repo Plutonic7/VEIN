@@ -149,12 +149,17 @@ not Cursor, for which there is `vein switch t1 cursor-agent`.
 
 - The new agent starts first. The old one only ends once the new one is ready, and stays if that does
   not happen within a minute. The conversation then says why.
+- What the old agent still does in the background ends with it. If Vein knows of subagents at work, the menu
+  says how many, and `vein switch` refuses without `--force`. It cannot know of commands in the background.
+  If you allow the old agent something while the new one starts, the old one stays.
 - The new agent gets the conversation with your next message, so what was said before goes to its provider then.
   That is what everyone said, and for each tool its title and how it ended, but not what it printed. Of
   more than 60,000 bytes it gets your first message and the newest part, and is told that the rest is missing.
 - What you allowed one agent does not count for the next one, which asks for itself.
 - Going back starts a new session, which gets the conversation too. The arguments that you started the
   thread with were for the first agent and are not used again.
+- A command such as `/review` only works from the second message on, because the conversation stands before
+  the first one.
 
 ## One setup for all agents
 
@@ -242,7 +247,7 @@ vein send <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
-vein switch <id> <agent>
+vein switch <id> <agent> [--force]
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
 vein diff <id> [--json | --stat | FILE...]
 vein sync [--show [--json] | --again | --yes | --undo]

@@ -41,7 +41,8 @@ of the choices, or a text where that is offered.
 - `answer` fails if that question is no longer open. Ask again; do not send the answer to the next one.
 - `vein interrupt $id` stops the agent and drops the messages that wait.
 - `vein switch $id codex` lets an idle conversation go on with another agent. That one, and its provider,
-  gets what was said before. Only do it if your person wants that.
+  gets what was said before. Only do it if your person wants that. It refuses while subagents of the old one
+  work; `--force` stops them, so leave that to your person too.
 - Claude Code and Antigravity do not ask whether you trust the folder, and Antigravity may change files
   without asking.
 

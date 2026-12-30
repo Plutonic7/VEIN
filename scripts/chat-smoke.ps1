@@ -146,6 +146,7 @@ try {
     Check ((Vein 1 "switch $t `"$root\codex.cmd`"") -match 'Could not switch to Codex: [\s\S]*Log in first') 'a failed switch did not say why'
     Check ([bool](Get-Process -Id $agentId -ErrorAction SilentlyContinue)) 'the agent is gone although the new one did not start'
     Remove-Item (Join-Path $root 'heard.txt')
+    Check ((Vein 2 "switch $t codex --fast") -match 'only --force') 'a wrong flag was taken'
     Check ((Vein 0 "switch $t `"$root\opencode.cmd`"") -eq "$t goes on with opencode") 'the switch was not reported'
     for ($i = 0; $i -lt 50 -and (Get-Process -Id $agentId -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
     Check (-not (Get-Process -Id $agentId -ErrorAction SilentlyContinue)) 'the old agent is still running'
