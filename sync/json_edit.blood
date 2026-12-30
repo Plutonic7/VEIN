@@ -1,0 +1,149 @@
+/// Changes single values in a JSON text and leaves every other byte as it is.
+namespace sync
+
+/// A name and its value in an object: where the name starts, and where the value starts and ends.
+struct Member { key: str, from: u64, at: u64, to: u64 }
+
+/// How a text is laid out: what each level is moved in by, and how a line ends.
+priv struct Style { unit: str, nl: str }
+
+/// Sets the value at `path` to the JSON text `value`. Objects that are missing on the way are added.
+pub fn json_set(text: str, path: [str], value: str) -> str fails { Problem } {
+    if text.trim().is_empty() { return "${nested(path, value, "", Style { unit: "  ", nl: "\n" })}\n" }
+    let at = root_of(text)?
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let unit = "  "
+    let own = ""
+    for d in 0..path.len {
+        let (all, close) = members(text, at)
+        let gap = if all.is_empty() { "" } else { text[at + 1..all[0].from].clone() }
+        let in_lines = gap.contains("\n")
+        let indent = if in_lines { after_line(gap) } else { "$own$unit" }
+        if d == 0 && in_lines && !indent.is_empty() { unit = indent.clone() }
+        if one_of(all, path[d])? is .Some(m) {
+            if d + 1 == path.len { return "${text[0..m.at]}$value${text[m.to..text.len()]}" }
+            if text.byte(m.at) != '{' { fail Problem { message: "${path[d]} in it is not an object" } }
+            at = m.at
+            own = indent
+            continue
+        }
+        let name = std.json.encode(path[d])
+        let rest = path[d + 1..path.len]
+        if all.is_empty() { return "${text[0..at]}{$nl$indent$name: ${nested(rest, value, indent, Style { unit: unit.clone(), nl: nl.clone() })}$nl$own}${text[close + 1..text.len()]}" }
+        let end = all[all.len() - 1].to
+        let more = if in_lines { ",$nl$indent$name: ${nested(rest, value, indent, Style { unit: unit.clone(), nl: nl.clone() })}" } else { ", $name: ${nested(rest, value, "", Style { unit: "", nl: "" })}" }
+        return "${text[0..end]}$more${text[end..text.len()]}"
+    }
+    text.clone()
+}
+
+/// Removes the name at the end of `path` and its value, if it is there.
+pub fn json_delete(text: str, path: [str]) -> str fails { Problem } {
+    if text.trim().is_empty() { return text.clone() }
+    let at = root_of(text)?
+    for d in 0..path.len {
+        if text.byte(at) != '{' { break }
+        let (all, close) = members(text, at)
+        let .Some(m) = one_of(all, path[d])? else { break }
+        if d + 1 < path.len { at = m.at; continue }
+        if all.len() == 1 { return "${text[0..at]}{}${text[close + 1..text.len()]}" }
+        let i = all.find_index({ x => x.from == m.from }) ?? 0
+        let (from, to) = if i == 0 { (m.from, all[1].from) } else { (all[i - 1].to, m.to) }
+        return "${text[0..from]}${text[to..text.len()]}"
+    }
+    text.clone()
+}
+
+/// The JSON text of the value at `path`, if there is one.
+fn json_at(text: str, path: [str]) -> Option<str> fails { Problem } {
+    if text.trim().is_empty() { return .None }
+    let at = root_of(text)?
+    for d in 0..path.len {
+        if text.byte(at) != '{' { return .None }
+        let .Some(m) = one_of(members(text, at).0, path[d])? else { return .None }
+        if d + 1 == path.len { return .Some(text[m.at..m.to].clone()) }
+        at = m.at
+    }
+    .None
+}
+
+/// Where the object that is the whole text starts.
+priv fn root_of(text: str) -> u64 fails { Problem } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let whole = try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+    let at = skip_space(text, 0)
+    if !whole || text.byte(at) != '{' { fail Problem { message: "it is not valid JSON" } }
+    at
+}
+
+/// The member called `name`. Two of them are a problem, because agents differ in which one they take.
+priv fn one_of(all: Vec<Member>, name: str) -> Option<Member> fails { Problem } {
+    let found: Option<Member> = .None
+    for m in all {
+        if m.key != name { continue }
+        if found is .Some(_) { fail Problem { message: "it has $name twice" } }
+        found = .Some(m.clone())
+    }
+    found
+}
+
+/// What is in the object that starts at `at`, and where its `}` is. The text is known to be valid.
+fn members(text: str, at: u64) -> (Vec<Member>, u64) {
+    let out: Vec<Member> = []
+    let i = skip_space(text, at + 1)
+    while text.byte(i) != '}' {
+        let from = i
+        let end = value_end(text, from)
+        let value = skip_space(text, skip_space(text, end) + 1)
+        let to = value_end(text, value)
+        out.push(Member { key: std.json.decode<str>(text[from..end]) ?? "", from, at: value, to })
+        i = skip_space(text, to)
+        if text.byte(i) == ',' { i = skip_space(text, i + 1) }
+    }
+    (out, i)
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// Where the value ends that starts at `from`.
+fn value_end(text: str, from: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let i = from
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quoted {
+            if c == '\\' { i += 1 }
+            if c == '"' { quoted = false; if depth == 0 { return i } }
+            continue
+        }
+        if c == '"' { quoted = true; continue }
+        if c == '{' || c == '[' { depth += 1; continue }
+        if c == '}' || c == ']' {
+            if depth == 0 { return i - 1 }
+            depth -= 1
+            if depth == 0 { return i }
+            continue
+        }
+        if depth == 0 && (c == ',' || c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r') { return i - 1 }
+    }
+    i
+}
+
+/// `value` inside an object for each name in `rest`.
+priv fn nested(rest: [str], value: str, indent: str, s: Style) -> str {
+    if rest.len == 0 { return value.clone() }
+    let more = "$indent${s.unit}"
+    "{${s.nl}$more${std.json.encode(rest[0].clone())}: ${nested(rest[1..rest.len], value, more, s)}${s.nl}$indent}"
+}
+
+priv fn after_line(gap: str) -> str {
+    let lines = gap.split("\n")
+    lines[lines.len() - 1].clone()
+}

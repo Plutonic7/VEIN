@@ -1,13 +1,10 @@
 /// An MCP server in one form for all agents, and what each of them can take.
 namespace sync
 
-/// The kind of a server whose text would mean something else in other agents.
-const LITERAL: str = "literal"
-
 /// `${NAME}` in a value stands for a variable of the environment, as Claude Code writes it.
 @derive(Eq)
 pub struct Server {
-    /// `stdio`, `http`, `LITERAL`, or what an agent calls a connection that not all of them know.
+    /// `stdio`, `http`, or what an agent calls a connection that not all of them know.
     pub kind: str,
     pub command: str = "",
     pub args: Vec<str> = [],
@@ -16,11 +13,13 @@ pub struct Server {
     pub url: str = "",
     pub env: Vec<(str, str)> = [],
     pub headers: Vec<(str, str)> = [],
+    /// Why no other agent can have it, or empty.
+    pub odd: str = "",
 }
 
 /// A checksum that is the same for servers that mean the same.
 pub fn Server.sum(s: Server) -> str {
-    let all: Vec<str> = [s.kind.clone(), s.command.clone(), s.cwd.clone(), s.url.clone(), "${s.args.len()}"]
+    let all: Vec<str> = [s.kind.clone(), s.odd.clone(), s.command.clone(), s.cwd.clone(), s.url.clone(), "${s.args.len()}"]
     for a in s.args { all.push(a.clone()) }
     let env: Vec<str> = [std.json.encode([v.0.clone(), v.1.clone()].to_vec()) for v in s.env]
     env.sort()
@@ -34,7 +33,7 @@ pub fn Server.sum(s: Server) -> str {
 /// Why `side` cannot take this server as `name`, or nothing if it can.
 pub fn Server.cannot(s: Server, name: str, side: Side) -> Option<str> {
     if name.is_empty() || !plain_name(name) { return .Some("its name may only have letters, digits, - and _") }
-    if s.kind == LITERAL { return .Some("it has the text $${ in a value, which other agents would read as a variable") }
+    if !s.odd.is_empty() { return .Some(s.odd.clone()) }
     if side == .Claude { return if s.cwd.is_empty() { .None } else { .Some("Claude Code cannot set the folder a server starts in") } }
     if s.kind != "stdio" && s.kind != "http" { return .Some("it uses the connection ${s.kind}, which ${side.title()} does not know") }
     let texts: Vec<str> = [s.command.clone(), s.url.clone(), s.cwd.clone()]
@@ -48,7 +47,7 @@ pub fn Server.cannot(s: Server, name: str, side: Side) -> Option<str> {
     .None
 }
 
-priv fn plain_name(name: str) -> bool {
+fn plain_name(name: str) -> bool {
     for i in 0..name.len() {
         let c = name.byte(i)
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false }
@@ -70,7 +69,7 @@ fn only_variable(value: str) -> Option<str> {
     if name.is_empty() || name.contains("}") || name.contains("$${") || name.contains(":-") { .None } else { .Some(name) }
 }
 
-priv const BEARER: str = "Bearer "
+const BEARER: str = "Bearer "
 
 fn is_login(header: str) -> bool { header.lower() == "authorization" }
 
@@ -85,4 +84,73 @@ pub fn Server.secrets(s: Server) -> Vec<str> {
     for v in s.env { if !v.1.is_empty() && only_variable(v.1) is .None { out.push(v.0.clone()) } }
     for v in s.headers { if !v.1.is_empty() && header_variable(v.0, v.1) is .None { out.push(v.0.clone()) } }
     out
+}
+
+/// Why a server from an agent that fills in no variables cannot be given to one that does.
+const HAS_VARIABLE: str = "it has the text $${ in a value, which other agents would read as a variable"
+const UNREADABLE: str = "Vein cannot read it"
+const NOWHERE: str = "it has neither a command nor an address"
+const HELPER: str = "it gets its headers from a program"
+
+/// A server as Claude Code and Antigravity write it. `fills` tells whether the agent puts in variables.
+fn server_from_json(raw: str, fills: bool) -> Server {
+    let s = try { read_server(raw)? } catch { Problem { .. } | std.json.Bad { .. } => return Server { kind: "stdio", odd: UNREADABLE } }
+    if s.odd.is_empty() && !fills && s.has_variable() { s.odd = HAS_VARIABLE }
+    s
+}
+
+fn Server.has_variable(s: Server) -> bool {
+    [s.command.clone(), s.cwd.clone(), s.url.clone()].any({ t => variable_in(t) is .Some(_) }) || s.args.any({ t => variable_in(t) is .Some(_) })
+        || s.env.any({ v => variable_in(v.1) is .Some(_) }) || s.headers.any({ v => variable_in(v.1) is .Some(_) })
+}
+
+priv fn read_server(raw: str) -> Server fails { Problem, std.json.Bad } {
+    if !raw.starts_with("{") { fail Problem { message: UNREADABLE } }
+    let s = Server { kind: "" }
+    for m in members(raw, 0).0 {
+        let v = raw[m.at..m.to].clone()
+        match m.key {
+            "type" => s.kind = std.json.decode<str>(v)?
+            "command" => s.command = std.json.decode<str>(v)?
+            "args" => s.args = std.json.decode<Vec<str>>(v)?
+            "cwd" => s.cwd = std.json.decode<str>(v)?
+            "url" | "serverUrl" | "httpUrl" => s.url = std.json.decode<str>(v)?
+            "env" => s.env = texts_in(v)?
+            "headers" => s.headers = texts_in(v)?
+            "headersHelper" => s.odd = HELPER
+            _ => {}
+        }
+    }
+    if s.command.is_empty() && s.url.is_empty() { s.odd = NOWHERE }
+    if s.kind.is_empty() { s.kind = if s.url.is_empty() { "stdio" } else { "http" } }
+    if s.kind == "streamable-http" { s.kind = "http" }
+    s
+}
+
+priv fn texts_in(raw: str) -> Vec<(str, str)> fails { Problem, std.json.Bad } {
+    if !raw.starts_with("{") { fail Problem { message: UNREADABLE } }
+    let out: Vec<(str, str)> = []
+    for m in members(raw, 0).0 { out.push((m.key.clone(), std.json.decode<str>(raw[m.at..m.to])?)) }
+    out
+}
+
+/// The names and JSON texts of what is set in `s`. What is not set is empty.
+fn Server.fields(s: Server) -> Vec<(str, str)> {
+    [
+        ("command", if s.command.is_empty() { "" } else { std.json.encode(s.command) }), ("args", if s.args.is_empty() { "" } else { std.json.encode(s.args) }),
+        ("cwd", if s.cwd.is_empty() { "" } else { std.json.encode(s.cwd) }), ("env", object_of(s.env)),
+        ("url", if s.url.is_empty() { "" } else { std.json.encode(s.url) }), ("headers", object_of(s.headers)),
+    ]
+}
+
+priv fn object_of(all: Vec<(str, str)>) -> str {
+    if all.is_empty() { return "" }
+    let parts: Vec<str> = ["${std.json.encode(v.0)}: ${std.json.encode(v.1)}" for v in all]
+    "{${listed(parts)}}"
+}
+
+/// The server called `name` in `all`.
+fn named_server(all: Vec<(str, Server)>, name: str) -> Option<Server> {
+    for s in all { if s.0 == name { return .Some(s.1.clone()) } }
+    .None
 }

@@ -1,0 +1,117 @@
+/// MCP servers in Codex's `config.toml`. These work on the text of the file only.
+namespace sync
+
+pub fn codex_servers(text: str) -> Vec<(str, Server)> fails { Problem } {
+    // What the parser says could show a part of the file.
+    let all = try { toml.parse(text)? } catch { _ => fail Problem { message: "it is not valid TOML" } }
+    match all.get("mcp_servers") {
+        .Some(.Table { entries }) => [(e.key.clone(), codex_server(e.value)) for e in entries]
+        _ => []
+    }
+}
+
+priv fn codex_server(v: toml.Value) -> Server {
+    let s = try { read_codex(v)? } catch { Problem { .. } => return Server { kind: "stdio", odd: UNREADABLE } }
+    if s.command.is_empty() && s.url.is_empty() { s.odd = NOWHERE }
+    s
+}
+
+priv fn read_codex(v: toml.Value) -> Server fails { Problem } {
+    let .Table { entries } = v else { fail Problem { message: UNREADABLE } }
+    let s = Server { kind: "stdio" }
+    // Codex fills in variables only where it is told to, by name.
+    let filled: Vec<(str, str)> = []
+    let filled_headers: Vec<(str, str)> = []
+    for e in entries {
+        match e.key {
+            "command" => s.command = text_in(e.value)?
+            "cwd" => s.cwd = text_in(e.value)?
+            "url" => { s.url = text_in(e.value)?; s.kind = "http" }
+            "args" => s.args = list_in(e.value)?
+            "env" => s.env = table_in(e.value)?
+            "http_headers" => s.headers = table_in(e.value)?
+            "env_vars" => for n in list_in(e.value)? { filled.push((n.clone(), variable(n))) }
+            "env_http_headers" => for h in table_in(e.value)? { filled_headers.push((h.0.clone(), variable(h.1))) }
+            "bearer_token_env_var" => filled_headers.push(("Authorization", "$BEARER${variable(text_in(e.value)?)}"))
+            "http_headers_helper" => s.odd = HELPER
+            _ => {}
+        }
+    }
+    if s.odd.is_empty() && s.has_variable() { s.odd = HAS_VARIABLE }
+    for x in filled { s.env.push(x.clone()) }
+    for x in filled_headers { s.headers.push(x.clone()) }
+    s
+}
+
+priv fn variable(name: str) -> str { "$${$name}" }
+
+priv fn text_in(v: toml.Value) -> str fails { Problem } { match v { .Str { v: t } => t.clone(), _ => fail Problem { message: UNREADABLE } } }
+
+priv fn list_in(v: toml.Value) -> Vec<str> fails { Problem } {
+    let .Array { items } = v else { fail Problem { message: UNREADABLE } }
+    let out: Vec<str> = []
+    for i in items { out.push(text_in(i)?) }
+    out
+}
+
+priv fn table_in(v: toml.Value) -> Vec<(str, str)> fails { Problem } {
+    let .Table { entries } = v else { fail Problem { message: UNREADABLE } }
+    let out: Vec<(str, str)> = []
+    for e in entries { out.push((e.key.clone(), text_in(e.value)?)) }
+    out
+}
+
+/// The names and TOML texts of what Codex needs for `s`. What it does not need is empty.
+priv fn codex_fields(s: Server) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = [v.clone() for v in s.env if only_variable(v.1) != .Some(v.0.clone())]
+    let names: Vec<str> = [v.0.clone() for v in s.env if only_variable(v.1) == .Some(v.0.clone())]
+    let headers: Vec<(str, str)> = []
+    let filled: Vec<(str, str)> = []
+    let bearer = ""
+    for h in s.headers {
+        match header_variable(h.0, h.1) {
+            .Some(x) => if is_login(h.0) && h.1.starts_with(BEARER) { bearer = x } else { filled.push((h.0.clone(), x)) }
+            .None => headers.push(h.clone())
+        }
+    }
+    [
+        ("command", one_text(s.command)), ("args", list_text(s.args)), ("cwd", one_text(s.cwd)), ("env", table_text(env)), ("env_vars", list_text(names)),
+        ("url", one_text(s.url)), ("bearer_token_env_var", one_text(bearer)), ("http_headers", table_text(headers)), ("env_http_headers", table_text(filled)),
+    ]
+}
+
+priv fn one_text(t: str) -> str { if t.is_empty() { "" } else { toml.format_toml_string(t) } }
+
+priv fn list_text(all: Vec<str>) -> str { if all.is_empty() { "" } else { "[${listed([toml.format_toml_string(t) for t in all])}]" } }
+
+priv fn table_text(all: Vec<(str, str)>) -> str {
+    if all.is_empty() { "" } else { "{ ${listed(["${toml.format_toml_string(v.0)} = ${toml.format_toml_string(v.1)}" for v in all])} }" }
+}
+
+/// The text with `s` as the server `name`. What Vein does not know of an older one stays.
+pub fn codex_with(text: str, name: str, s: Server) -> str fails { Problem } {
+    let was = named_server(codex_servers(text)?, name)
+    let old = match was { .Some(o) => if o.odd.is_empty() { codex_fields(o) } else { [] }, .None => [] }
+    let edits: Vec<toml.EditOp> = []
+    for f in codex_fields(s) {
+        if old.any({ o => o.0 == f.0 && o.1 == f.1 }) { continue }
+        let path = "${path_of(name)}.${f.0}"
+        // A table can have a heading of its own, and then it cannot be set, only replaced.
+        if f.1.is_empty() || f.1.starts_with("{") { edits.push(.Del { path: path.clone(), if_exists: true }) }
+        if !f.1.is_empty() { edits.push(.Set { path, raw_value: f.1.clone(), as_string: false }) }
+    }
+    changed_toml(text, edits)?
+}
+
+pub fn codex_without(text: str, name: str) -> str fails { Problem } {
+    if named_server(codex_servers(text)?, name) is .None { return text.clone() }
+    changed_toml(text, [.Del { path: path_of(name), if_exists: true }])?
+}
+
+/// Where the server `name` is. A dot in a name would lead somewhere else without the quotes.
+priv fn path_of(name: str) -> str { "mcp_servers.${if plain_name(name) { name.clone() } else { toml.format_toml_string(name) }}" }
+
+priv fn changed_toml(text: str, edits: Vec<toml.EditOp>) -> str fails { Problem } {
+    if edits.is_empty() { return text.clone() }
+    try { toml.edit(text, edits.view_of())? } catch { _ => fail Problem { message: "its MCP servers are written in a way that Vein cannot change" } }
+}
