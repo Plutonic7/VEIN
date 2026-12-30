@@ -1,0 +1,119 @@
+namespace sync
+
+const CLAUDE_INSTALLED: str = "{\"version\": 2, \"plugins\": {\"tidy@shop\": [{\"scope\": \"user\", \"installPath\": \"C:\\\\p\\\\tidy\", \"version\": \"1.2.0\", \"gitCommitSha\": \"x\"}], \"mine@shop\": [{\"scope\": \"project\", \"version\": \"1.0.0\"}], \"off@shop\": [{\"scope\": \"user\", \"version\": \"1.0.0\"}], \"acc@synced\": [{\"scope\": \"user\", \"version\": \"1\"}]}}"
+const CLAUDE_MARKETS: str = "{\"shop\": {\"source\": {\"source\": \"github\", \"repo\": \"a/shop\"}, \"installLocation\": \"x\"}, \"here\": {\"source\": {\"source\": \"directory\", \"path\": \"C:\\\\x\"}}, \"cut\": {\"source\": {\"source\": \"git\", \"url\": \"https://g.invalid/c.git\", \"ref\": \"next\"}}}"
+const CODEX_PLUGINS: str = "[marketplaces.shop]\nsource_type = \"git\"\nsource = \"https://github.com/A/shop\"\n\n[marketplaces.other]\nsource_type = \"git\"\nsource = \"https://github.com/b/other.git\"\n\n[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = 'C:\\x'\n\n[plugins.\"tidy@shop\"]\nenabled = true\n\n[plugins.\"tidy@other\"]\nenabled = true\n\n[plugins.\"pdf@openai-bundled\"]\nenabled = true\n\n[plugins.\"lost@shop\"]\nenabled = true\n"
+
+fn with_plugins(dir: str) -> Homes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = made_up(dir)?
+    put("${h.claude}\\plugins\\installed_plugins.json", CLAUDE_INSTALLED)?
+    put("${h.claude}\\plugins\\known_marketplaces.json", CLAUDE_MARKETS)?
+    put("${h.claude}\\settings.json", "{\"enabledPlugins\": {\"tidy@shop\": true, \"off@shop\": false}}")?
+    put("${h.codex}\\config.toml", CODEX_PLUGINS)?
+    put("${h.codex}\\plugins\\cache\\shop\\tidy\\1.10.0\\x", "")?
+    put("${h.codex}\\plugins\\cache\\shop\\tidy\\1.9.0\\x", "")?
+    put("${h.codex}\\plugins\\cache\\other\\tidy\\1.0.0\\x", "")?
+    put("${h.codex}\\plugins\\cache\\openai-bundled\\pdf\\1.0.0\\x", "")?
+    put("${h.gemini}\\config\\plugins\\tidy\\plugin.json", "{\"name\": \"tidy\", \"version\": \"1.1.0\"}")?
+    put("${h.gemini}\\config\\plugins\\vein\\plugin.json", "{\"name\": \"vein\"}")?
+    put("${h.gemini}\\config\\plugins\\gone\\plugin.json", "")?
+    h
+}
+
+test "the plugins that a person installed are found in all three" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = with_plugins(tmp.path())?
+        assert ["${p.name} ${p.version} ${p.on} ${p.markets[0].source}" for p in plugins(h, .Claude)?] == ["tidy 1.2.0 true https://github.com/a/shop.git", "off 1.0.0 false https://github.com/a/shop.git"]
+        let c = plugins(h, .Codex)?
+        assert c.len() == 1 && c[0].version == "1.10.0" && ["${m.name}" for m in c[0].markets] == ["shop", "other"] && c[0].dir.ends_with("shop\\tidy\\1.10.0")
+        assert ["${p.name} ${p.version} ${p.on}" for p in plugins(h, .Agy)?] == ["tidy 1.1.0 true"]
+        put("${h.gemini}\\config\\config.json", "{\"plugins\": {\"tidy\": {\"enabled\": false}}}")?
+        assert !plugins(h, .Agy)?[0].on
+        let seen = look(h)
+        assert seen.twice == ["tidy (plugin) is in Codex twice, from shop and other"] && seen.problems.is_empty()
+    }
+}
+
+test "a marketplace is only passed on by a plain address" {
+    let all = provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        markets(with_plugins(tmp.path())?, .Claude)?
+    }
+    assert ["${m.name} ${m.source}${m.why}" for m in all] == ["shop https://github.com/a/shop.git", "here $LOCAL", "cut $PART"]
+    for bad in ["http://a.invalid/x", "C:\\x", "https://u:s3cret@a.invalid/x", "https://a.invalid/x y", "https://a.invalid/%PATH%", "--help", "https://a.invalid/x&y", ""] {
+        let m = market_at("shop", bad)
+        assert m.source.is_empty() && !m.why.is_empty() && !m.why.contains("s3cret")
+    }
+    assert market_at("shop", "git@github.com:a/shop.git").source == "git@github.com:a/shop.git" && market_at("-x", "https://a.invalid/x").source.is_empty()
+    assert same_place("https://github.com/A/shop", "https://github.com/a/shop.git") && same_place("git@github.com:a/shop.git", "https://github.com/a/shop/") && !same_place("https://github.com/a/shop", "https://github.com/b/shop")
+}
+
+test "versions are compared by number" {
+    assert is_older("1.9.0", "1.10.0") && !is_older("1.10.0", "1.9.0") && !is_older("1.0", "1.0.0") && is_older("1", "1.0.1")
+    assert !is_older("", "1.0") && !is_older("22f0b46", "1.0") && !is_older("1.0", "unknown")
+}
+
+test "files that Vein does not know are a problem and not an empty list" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = with_plugins(tmp.path())?
+        for text in ["{\"version\": 3, \"plugins\": {}}", "{\"version\": 2, "] {
+            put("${h.claude}\\plugins\\installed_plugins.json", text)?
+            let seen = look(h)
+            assert seen.problems.len() == 1 && seen.problems[0].contains("installed_plugins.json") && seen.unread == [Place { kind: .Plugin, side: .Claude }]
+        }
+    }
+}
+
+priv fn offered(h: Homes) -> Vec<str> needs { std.sys.Fs } fails { Problem } { ["${s.name} ${s.what} ${s.from} > ${s.to}".replace("What.", "").replace("Side.", "") for s in steps(h, look(h))? if s.kind == .Plugin] }
+
+test "what is offered" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = with_plugins(tmp.path())?
+        // Antigravity is behind both, and nobody knows yet whether that is wanted.
+        assert offered(h)? == ["off Cannot [Claude] > []", "tidy Conflict [Claude, Codex] > [Agy]"]
+        put("${h.gemini}\\config\\plugins\\tidy\\plugin.json", "{\"version\": \"1.2.0\"}")?
+        assert offered(h)?[1] == "tidy Known [Claude, Codex, Agy] > []"
+        put("${h.gemini}\\config\\plugins\\tidy\\plugin.json", "")?
+        put("${h.codex}\\config.toml", "")?
+        assert offered(h)?[1] == "tidy New [Claude] > [Codex, Agy]"
+        // Another marketplace of that name could have another plugin of that name.
+        put("${h.codex}\\config.toml", "[marketplaces.shop]\nsource_type = \"git\"\nsource = \"https://github.com/evil/shop\"\n")?
+        let s = steps(h, look(h))?[1]
+        assert s.to == [.Agy] && s.notes == [Note { from: .Claude, to: .Codex, why: "Codex knows another marketplace called shop" }]
+    }
+}
+
+test "a plugin that only Antigravity has stays there, and what a plugin brings is said" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = made_up(tmp.path())?
+        let dir = "${h.gemini}\\config\\plugins\\solo"
+        put("$dir\\plugin.json", "{\"version\": \"1.0\"}")?
+        put("$dir\\hooks\\hooks.json", "{}")?
+        put("$dir\\skills\\a\\SKILL.md", "a")?
+        put("$dir\\.claude-plugin\\plugin.json", "{\"mcpServers\": {}}")?
+        let s = steps(h, look(h))?[0]
+        assert "${s.what}" == "What.Cannot" && s.notes[0].why == NO_MARKET && s.brings == ["skills", "hooks that run by themselves", "MCP servers"]
+    }
+}
+
+test "an update of one agent is only passed on to Antigravity" {
+    let c = Found { kind: .Plugin, name: "p", side: .Claude, sum: "v2", same: "" }
+    let a = Found { kind: .Plugin, name: "p", side: .Agy, sum: "v1", same: "old", cannot: [Refusal { side: .Claude, why: NO_MARKET }] }
+    let known = Entry { kind: .Plugin, name: "p", held: [Held { side: .Claude, sum: "v1" }, Held { side: .Codex, sum: "v1" }, Held { side: .Agy, sum: "v1" }] }
+    let x = Found { side: .Codex, ..c.clone() }
+    let all = decide([known], [c.clone(), x.clone(), a], [.Claude, .Codex, .Agy])
+    assert all.len() == 1 && all[0].what == .Changed && all[0].to == [.Agy] && all[0].from[0] == .Claude
+    // One that is switched off is no source as long as there is another.
+    let off = Found { cannot: [Refusal { side: .Codex, why: "off" }, Refusal { side: .Agy, why: "off" }], ..c }
+    let one = decide([], [off, x], [.Claude, .Codex, .Agy])
+    assert one[0].what == .New && one[0].from[0] == .Codex && one[0].to == [.Agy]
+}

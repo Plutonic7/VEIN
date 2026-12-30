@@ -1,0 +1,149 @@
+namespace sync
+
+/// Stands in for Claude Code and Codex. It writes down how it was called, and then puts the files in place
+/// that the test has laid out for that command. Without any, it refuses.
+priv const TOOL: str = "@echo off\r\necho %*>>\"%~dp0called.txt\"\r\nset \"F=%~dp0%~n0-%~2\"\r\nif \"%~2\"==\"marketplace\" set \"F=%~dp0%~n0-market\"\r\nif not exist \"%F%\\\" (\r\n  echo WARNING: something else 1>&2\r\n  echo Error: no such plugin 1>&2\r\n  exit 1\r\n)\r\nxcopy /e /y /q \"%F%\" \"%~dp0..\" >nul\r\nexit /b 0\r\n"
+
+/// Stands in for Antigravity, which takes a folder.
+priv const AGY_TOOL: str = "@echo off\r\necho %~1 %~2 %~nx3>>\"%~dp0called.txt\"\r\nset \"P=%~dp0..\\.gemini\\config\\plugins\"\r\nif \"%~2\"==\"validate\" (\r\n  type \"%~dp0findings.json\"\r\n  exit 1\r\n)\r\nif \"%~2\"==\"install\" (\r\n  if exist \"%~3\\refuse.txt\" exit 1\r\n  xcopy /e /i /y /q \"%~3\" \"%P%\\%~nx3\" >nul\r\n  exit 0\r\n)\r\ntype nul >\"%P%\\%~3\\plugin.json\"\r\nexit /b 0\r\n"
+
+priv const SHOP: str = "{\"shop\": {\"source\": {\"source\": \"github\", \"repo\": \"a/shop\"}}}"
+priv const CODEX_SHOP: str = "[marketplaces.shop]\nsource_type = \"git\"\nsource = \"https://github.com/a/shop.git\"\n"
+priv const CODEX_TIDY: str = "\n[plugins.\"tidy@shop\"]\nenabled = true\n"
+
+priv fn installed(dir: str, version: str) -> str { "{\"version\": 2, \"plugins\": {\"tidy@shop\": [{\"scope\": \"user\", \"installPath\": \"${dir.replace("\\", "\\\\")}\\\\far\\\\$version\", \"version\": \"$version\"}]}}" }
+
+/// Claude Code has the plugin tidy. The others know nothing of it.
+priv fn shop(dir: str) -> Homes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = Homes { claude_program: "$dir\\bin\\claude.cmd", codex_program: "$dir\\bin\\codex.cmd", agy_program: "$dir\\bin\\agy.cmd", ..made_up(dir)? }
+    put(h.claude_program, TOOL)?
+    put(h.codex_program, TOOL)?
+    put(h.agy_program, AGY_TOOL)?
+    put("$dir\\bin\\findings.json", "{\"findings\": [{\"severity\": \"error\", \"file\": \"agents/a.md\", \"message\": \"m\"}, {\"severity\": \"warning\", \"file\": \"README.md\"}, {\"severity\": \"note\", \"file\": \"plugin.json\"}, {\"severity\": \"warning\", \"file\": \"hooks/hooks.json\"}]}")?
+    for v in ["1.0.0", "1.1.0"] { put("$dir\\far\\$v\\plugin.json", "{\"version\": \"$v\"}")?; put("$dir\\far\\$v\\skills\\s\\SKILL.md", v)? }
+    put("${h.claude}\\plugins\\known_marketplaces.json", SHOP)?
+    put("${h.claude}\\plugins\\installed_plugins.json", installed(dir, "1.0.0"))?
+    put("$dir\\bin\\claude-uninstall\\.claude\\plugins\\installed_plugins.json", "{\"version\": 2, \"plugins\": {}}")?
+    put("$dir\\bin\\claude-install\\.claude\\plugins\\installed_plugins.json", installed(dir, "1.0.0"))?
+    put("$dir\\bin\\codex-market\\.codex\\config.toml", CODEX_SHOP)?
+    put("$dir\\bin\\codex-add\\.codex\\config.toml", "$CODEX_SHOP$CODEX_TIDY")?
+    put("$dir\\bin\\codex-add\\.codex\\plugins\\cache\\shop\\tidy\\1.0.0\\x", "")?
+    put("$dir\\bin\\codex-remove\\.codex\\config.toml", CODEX_SHOP)?
+    h
+}
+
+/// Where tidy is, and in which version.
+priv fn where_is(h: Homes) -> str needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    for s in Kind.Plugin.sides() { out.push(match plugins(h, s)?.find({ p => p.name == "tidy" }) { .Some(p) => p.version.clone(), .None => "-" }) }
+    listed(out)
+}
+
+priv fn calls(dir: str) -> Vec<str> needs { std.sys.Fs } { [l.trim().replace("\"", "") for l in text_of("$dir\\bin\\called.txt").split("\n") if !l.trim().is_empty()] }
+
+test "a plugin is installed by each agent itself, and taken back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        let done = sync_all(h)?
+        assert failures(done).is_empty() && where_is(h)? == "1.0.0, 1.0.0, 1.0.0" && steps(h, look(h))?.is_empty()
+        assert calls(dir) == ["plugin marketplace add https://github.com/a/shop.git --json", "plugin add tidy@shop --json", "plugin install tidy", "plugin validate tidy"]
+        // Not what is only for people to read.
+        assert done[1].unused == ["agents/a.md", "hooks/hooks.json"] && done[0].unused.is_empty()
+        assert failures(undo(h)?).is_empty() && where_is(h)? == "1.0.0, -, -" && left_over(h)? == .Nothing
+        assert calls(dir)[4..6].to_vec() == ["plugin uninstall tidy", "plugin remove tidy@shop --json"]
+    }
+}
+
+test "a newer version goes to Antigravity, and undo brings the old one back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        sync_all(h)?
+        put("${h.claude}\\plugins\\installed_plugins.json", installed(dir, "1.1.0"))?
+        put("${h.codex}\\plugins\\cache\\shop\\tidy\\1.1.0\\x", "")?
+        let all = steps(h, look(h))?
+        assert all.len() == 1 && all[0].what == .Changed && all[0].to == [.Agy]
+        assert failures(sync_all(h)?).is_empty() && where_is(h)? == "1.1.0, 1.1.0, 1.1.0" && steps(h, look(h))?.is_empty()
+        assert failures(undo(h)?).is_empty() && where_is(h)? == "1.1.0, 1.1.0, 1.0.0" && text_of("${agy_plugin_dir(h, "tidy")}\\skills\\s\\SKILL.md") == "1.0.0"
+    }
+}
+
+test "a plugin that is gone from one agent can go everywhere, and come back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        sync_all(h)?
+        put(file_codex(h), CODEX_SHOP)?
+        assert ["${s.what} ${s.to}" for s in steps(h, look(h))?] == ["What.Gone [Side.Codex]"]
+        assert failures(sync_all(h)?).is_empty() && where_is(h)? == "-, -, -"
+        assert calls(dir).contains("plugin uninstall tidy@shop --scope user --keep-data --json")
+        assert failures(undo(h)?).is_empty() && where_is(h)? == "1.0.0, -, 1.0.0"
+        assert calls(dir).contains("plugin install tidy@shop --scope user --json")
+    }
+}
+
+test "one that is switched off is not removed, because undo would switch it on" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        sync_all(h)?
+        put(file_codex(h), CODEX_SHOP)?
+        put("${h.claude}\\settings.json", "{\"enabledPlugins\": {\"tidy@shop\": false}}")?
+        let done = sync_all(h)?
+        assert failures(done) == ["it is switched off there; remove it yourself"] && where_is(h)? == "1.0.0, -, -"
+    }
+}
+
+test "what an agent refuses is said, and offered again" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        std.sys.Fs.remove_tree("$dir\\bin\\codex-add")?
+        put("$dir\\far\\1.0.0\\refuse.txt", "")?
+        assert failures(sync_all(h)?) == ["Codex did not do it: no such plugin", "Antigravity did not do it"] && where_is(h)? == "1.0.0, -, -"
+        assert steps(h, look(h))?.len() == 1
+        // A marketplace that turns out to have another name is not used.
+        put("$dir\\bin\\codex-market\\.codex\\config.toml", CODEX_SHOP.replace("shop]", "trick]"))?
+        put(file_codex(h), "")?
+        undo(h)?;
+        assert failures(sync_all(h)?)[0] == "the marketplace at https://github.com/a/shop.git is not called shop"
+        assert !calls(dir)[calls(dir).len() - 2].contains("tidy@shop")
+    }
+}
+
+test "a stop before a plugin is installed can be finished, also if it is gone by then" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        let seen = look(h)
+        run_until(h, seen, yes_to(steps(h, seen)?), false, 1)?
+        assert where_is(h)? == "1.0.0, 1.0.0, -"
+        std.sys.Fs.remove_tree("$dir\\far")?
+        assert failures(finish(h)?).is_empty() && where_is(h)? == "1.0.0, 1.0.0, 1.0.0"
+    }
+}
+
+test "which versions differ is said" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-sync")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let h = shop(dir)?
+        put("${agy_plugin_dir(h, "tidy")}\\plugin.json", "{\"version\": \"0.9\"}")?
+        let s = steps(h, look(h))?[0]
+        assert "${s.what}" == "What.Conflict" && differences(h, s)? == ["Antigravity: version 0.9 not as in Claude Code: 1.0.0"]
+    }
+}
