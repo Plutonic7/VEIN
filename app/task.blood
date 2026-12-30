@@ -7,7 +7,7 @@ priv const TAKE: u64 = 1048576
 /// What a command is run for. `n` tells the starts apart, because one that nobody waits for any more
 /// can still be under way when the next one begins.
 @derive(Eq, Show)
-enum Job { Start { n: u64 }, Look { id: str }, Where { cwd: str }, Commit { id: str }, Push { id: str }, Pr { id: str }, Remove { id: str } }
+enum Job { Start { n: u64 }, Look { id: str }, Where { cwd: str }, Commit { id: str }, Push { id: str }, Pr { id: str }, Remove { id: str }, SyncLook, SyncWrite }
 
 /// How a command ended. `problem` is what it said was wrong, without its name in front.
 @derive(Eq, Show) struct Done { code: u8, out: str, problem: str }
@@ -26,6 +26,36 @@ fn Jobs.start(mut j: Jobs, job: Job, exe: str, args: Vec<str>) needs { std.sys.P
     how.stdin = .Null
     let child = std.sys.spawn_io(cmd, how)?
     j.tasks.push(Task { job: job.clone(), child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+}
+
+/// Hands `text` to `vein sync --answers`, which goes on when the window closes.
+fn Jobs.write_sync(mut j: Jobs, exe: str, text: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args = ["sync", "--answers"]
+    cmd.env = .Some(own_env(std.sys.Env.vars().view_of()))
+    let how = std.sys.SpawnOptions.piped()
+    how.own_group = true
+    let child = std.sys.spawn_io(cmd, how)?
+    // If it ends at once, what it says about that is worth more than that it took nothing.
+    child.write_all(std.bytes.of_str(text).view_of()) ?? ()
+    child.close_stdin()
+    j.tasks.push(Task { job: .SyncWrite, child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+}
+
+/// The whole lines that it has written since the last call.
+fn Jobs.sync_lines(mut j: Jobs) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..j.tasks.len() {
+        if j.tasks[i].job != .SyncWrite { continue }
+        let text = std.text.from_utf8_lossy(j.tasks[i].out.view_of())
+        let last: Option<u64> = try text.rfind("\n")
+        let .Some(end) = last else { continue }
+        for l in text[0..end].lines() { out.push(l.clone()) }
+        let rest = text[end + 1..text.len()].clone()
+        j.tasks[i].out.clear()
+        j.tasks[i].out.push_str(rest)
+    }
+    out
 }
 
 /// The window's own variables, but not the thread that it may have been started from.
@@ -71,22 +101,26 @@ priv fn problem_in(err: str) -> str {
 }
 
 /// Ends the commands when the window closes. One that is changing something may finish first, for
-/// at most `within_ns`. Git that was only asked something is left to end by itself: when it hangs on a drive that does
-/// not answer, Windows cannot end it at once, and the window would wait for that.
+/// at most `within_ns`. A sync is never ended: it goes on without the window. Git that was only asked something is left
+/// to end by itself: when it hangs on a drive that does not answer, Windows cannot end it at once, and the window would
+/// wait for that.
 fn Jobs.finish(move j: Jobs, within_ns: u64) needs { std.sys.Process, std.sys.Clock } {
     let from = std.perf.now_ns()
-    while j.tasks.any({ t => !(t.job is .Look { .. }) && !(t.job is .Where { .. }) }) && std.perf.now_ns() - from < within_ns {
+    while j.tasks.any({ t => !(t.job is .Look { .. }) && !(t.job is .Where { .. }) && t.job != .SyncLook && t.job != .SyncWrite }) && std.perf.now_ns() - from < within_ns {
         let _ = j.step()
         std.sys.Clock.sleep(std.time.millis(10))
     }
     let Jobs { tasks } = move j
     Vec.drain_with(move tasks) { move t =>
         let Task { job, child, .. } = move t
-        if job is .Where { .. } {
-            match std.sys.IoChild.detach(move child) {
-                .Ok(_) => {}
-                .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; std.sys.IoChild.abort(move left) }
+        let asks = job is .Where { .. }
+        if job != .SyncWrite && !asks { std.sys.IoChild.abort(move child); return }
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, .. } = move e
+                if asks { std.sys.IoChild.abort(move left) } else { let _ = std.sys.IoChild.close_exit(move left) ?? .Unknown }
             }
-        } else { std.sys.IoChild.abort(move child) }
+        }
     }
 }

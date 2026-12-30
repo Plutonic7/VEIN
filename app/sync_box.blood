@@ -1,0 +1,493 @@
+/// What the box for `vein sync` knows and does. It writes nothing itself: it hands `vein` what a person said yes to.
+namespace app
+
+/// How long a list of changes has to be there before a press can say yes to it.
+priv const SURE_NS: u64 = 500_000_000
+/// How often it looks how far a sync is that another program runs.
+priv const POLL_NS: u64 = 2_000_000_000
+/// The key of Antigravity's setting for the shared folder, which is asked about like an item.
+const SETTING: str = "setting"
+
+/// `Sure` is the list of all changes, which waits for the yes.
+@derive(Copy, Eq, Show) enum SyncView { Rest, Questions, Sure, Writing, Ended, Halfway }
+
+@derive(Eq, Show)
+enum SyncMsg {
+    /// Opens the box, or closes it.
+    Toggle,
+    Only { kind: Option<sync.Kind> },
+    /// Shows what there is to say about an item, or hides it.
+    Open { key: str },
+    /// Asks again about something that a person did not want everywhere.
+    AskAgain { key: str },
+    Questions,
+    Choose { key: str, choice: sync.Choice },
+    ShareAll,
+    Review,
+    Back,
+    Undo,
+    /// The yes.
+    Go,
+    Finish,
+    Leave,
+    Retry,
+    End,
+    /// Moves the keyboard to the next part, or within one.
+    Move(SyncMove),
+}
+
+@derive(Copy, Eq, Show) enum SyncMove { Part { back: bool }, Step { back: bool }, Side { back: bool } }
+
+/// A question: a difference and what goes with it.
+@derive(Eq, Show) struct Case { key: str, step: sync.Step, facts: sync.Facts, again: bool = false }
+
+/// What a person answered, and to what.
+@derive(Eq, Show) struct Said { key: str, stamp: str, choice: sync.Choice }
+
+/// How far a change is. `Kept` changes nothing and is only remembered.
+@derive(Copy, Eq, Show) enum Stand { Waiting, Now, Done, Failed, Kept }
+@derive(Copy, Eq, Show) enum Turn { Adds, Removes, Replaces, Keeps }
+
+/// A line in the list of changes. `warn` is what a person should know before the yes.
+@derive(Eq, Show) struct Change { key: str, name: str, kind: Option<sync.Kind> = .None, op: Option<sync.Op> = .None, turn: Turn, text: str, warn: str = "", stand: Stand = .Waiting, problem: str = "" }
+
+/// All of it outlives the box, so that closing it loses nothing.
+@derive(Eq, Show)
+struct SyncBox {
+    view: SyncView = .Rest,
+    seen: Option<sync.Shown> = .None,
+    /// It has to look at what there is, and when it last did.
+    wants_look: bool = false,
+    looked_ns: u64 = 0,
+    /// When the last sync was, for a person to read.
+    last_at: str = "",
+    /// What went wrong, or changed under the person's hands.
+    problem: str = "",
+    kind: Option<sync.Kind> = .None,
+    open: str = "",
+    /// What a person wants to be asked about again.
+    asked: Vec<str> = [],
+    said: Vec<Said> = [],
+    changes: Vec<Change> = [],
+    /// Whether they take back a sync, and where that was asked for.
+    undoing: bool = false,
+    from: SyncView = .Rest,
+    since_ns: u64 = 0,
+    ready: bool = false,
+    /// The keyboard was here last, and whether it has to go where the view begins.
+    at: ui.Id = ui.NO_KEY,
+    refocus: bool = false,
+    /// Where it is on its way to. What is out of sight cannot have the keyboard, so the list scrolls there first.
+    goal: Option<ui.Id> = .None,
+}
+
+fn item_key(kind: sync.Kind, name: str) -> str { "${match kind { .Skill => "skill", .Plugin => "plugin", .Mcp => "mcp" }} $name" }
+
+fn kind_name(k: sync.Kind) -> str { match k { .Skill => "skill", .Plugin => "plugin", .Mcp => "MCP server" } }
+
+/// Takes what has become of the box. Another view begins with the keyboard at its start.
+priv fn App.put_box(mut a: App, b: SyncBox) {
+    let moved = b.view != a.box.view
+    a.box = b.clone()
+    if moved { a.box.refocus = true }
+}
+
+/// What there is to ask about, without the setting: conflicts first, and what is new last.
+fn SyncBox.cases(b: SyncBox) -> Vec<Case> {
+    let .Some(s) = b.seen else { return [] }
+    let all: Vec<Case> = []
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        if step.what != .Known && step.what != .Cannot { all.push(Case { key: item_key(step.kind, step.name), step: step.clone(), facts: s.facts[i].clone() }) }
+    }
+    for g in s.again {
+        let key = item_key(g.step.kind, g.step.name)
+        if b.asked.contains(key) && g.step.what != .Known && g.step.what != .Cannot { all.push(Case { key, step: g.step.clone(), facts: g.facts.clone(), again: true }) }
+    }
+    let out: Vec<Case> = []
+    let order: [sync.What; 5] = [.Changed, .Conflict, .Gone, .Linked, .New]
+    for what in order { for c in all { if c.step.what == what { out.push(c.clone()) } } }
+    out
+}
+
+/// How many differences there are.
+fn SyncBox.differences(b: SyncBox) -> u64 { b.cases().len() + if b.asks_setting() { 1 } else { 0 } }
+
+fn SyncBox.asks_setting(b: SyncBox) -> bool { b.seen is .Some(s) && s.folder }
+
+/// How many items only have to be remembered.
+fn SyncBox.silent(b: SyncBox) -> u64 {
+    let .Some(s) = b.seen else { return 0 }
+    s.steps.count({ t => t.what == .Known || t.what == .Cannot })
+}
+
+/// What can be answered. Claude Code takes no servers from inside a session of its own.
+fn SyncBox.choices(b: SyncBox, c: Case) -> Vec<sync.Choice> { [o for o in sync.choices(c.step) if !b.is_refused(c, o)] }
+
+priv fn SyncBox.is_refused(b: SyncBox, c: Case, o: sync.Choice) -> bool {
+    let inside = b.seen is .Some(s) && s.inside
+    inside && c.step.kind == .Mcp && sync.ops(c.step, o).any({ p => match p { .Write { to, .. } => to == .Claude, .Remove { side, .. } => side == .Claude, _ => false } })
+}
+
+/// The answer to `c`. A change to what is shared already goes along unless a person says no.
+fn SyncBox.answer(b: SyncBox, c: Case) -> sync.Choice {
+    let can = b.choices(c)
+    if b.said.find({ s => s.key == c.key && s.stamp == c.facts.stamp }) is .Some(s) && can.contains(s.choice) { return s.choice }
+    if c.step.what == .Changed && can.contains(.Share) { .Share } else { .Skip }
+}
+
+fn SyncBox.takes_setting(b: SyncBox) -> bool { !b.said.any({ s => s.key == SETTING && s.choice == .Skip }) }
+
+/// The changes that the answers lead to, in the order in which they are made.
+fn SyncBox.plan(b: SyncBox) -> Vec<Change> {
+    let .Some(s) = b.seen else { return [] }
+    let real: Vec<Change> = []
+    let kept: Vec<Change> = []
+    let shares = s.folder_now
+    for (c, choice) in b.in_order() {
+        let ops = sync.ops(c.step, choice)
+        for op in ops {
+            if op is .Write { to: .Shared, .. } { shares = true }
+            real.push(change_for(s, c, op))
+        }
+        if choice == .OnlyHere || choice == .Leave { kept.push(Change { key: c.key.clone(), name: c.step.name.clone(), kind: .Some(c.step.kind), turn: .Keeps, text: "stays only in ${side_titles(s, c.step.from)}. Vein remembers this", stand: .Kept }) }
+    }
+    let out: Vec<Change> = if s.unnamed && shares && b.takes_setting() { [setting_change()] } else { [] }
+    for c in real { out.push(c.clone()) }
+    for k in kept { out.push(k.clone()) }
+    if b.silent() > 0 { out.push(Change { key: "same", name: counted(b.silent(), "item"), turn: .Keeps, text: "the same everywhere, or only for one agent. Vein remembers this", stand: .Kept }) }
+    out
+}
+
+priv fn setting_change() -> Change { Change { key: SETTING, name: "Setting", op: .Some(.NameFolder), turn: .Adds, text: "Antigravity also looks in the skills folder that Codex uses", warn: "An undo leaves this as it is" } }
+
+/// The questions with their answers, as `vein` goes through them.
+priv fn SyncBox.in_order(b: SyncBox) -> Vec<(Case, sync.Choice)> {
+    let .Some(s) = b.seen else { return [] }
+    let all = b.cases()
+    let out: Vec<(Case, sync.Choice)> = []
+    for t in s.steps { if all.find({ c => !c.again && c.step == t }) is .Some(c) { out.push((c.clone(), b.answer(c))) } }
+    for c in all { if c.again { out.push((c.clone(), b.answer(c))) } }
+    out
+}
+
+/// What `vein` gets for the yes.
+priv fn SyncBox.answers(b: SyncBox) -> sync.Answers {
+    let out = sync.Answers { act: .Write, folder: b.changes.any({ c => c.op == .Some(sync.Op.NameFolder) }) }
+    let .Some(s) = b.seen else { return out }
+    for i in 0..s.steps.len() {
+        let t = s.steps[i]
+        if t.what == .Known || t.what == .Cannot { out.answers.push(sync.Answer { step: t.clone(), stamp: s.facts[i].stamp.clone(), choice: .Share }) }
+    }
+    for (c, choice) in b.in_order() { if choice != .Skip { out.answers.push(sync.Answer { step: c.step.clone(), stamp: c.facts.stamp.clone(), choice, again: c.again }) } }
+    out
+}
+
+/// What these are called. An agent that is not there is not named.
+fn side_titles(s: sync.Shown, sides: Vec<sync.Side>) -> str {
+    let out = ""
+    for i in 0..sides.len() { out.push("${if i == 0 { "" } else if i + 1 == sides.len() { " and " } else { ", " }}${side_title(s, sides[i])}") }
+    out
+}
+
+fn side_title(s: sync.Shown, side: sync.Side) -> str {
+    if side != .Shared { return side.title() }
+    let some = [a.title() for a in s.agents if a != .Claude]
+    if some.len() == 1 { some[0].clone() } else { side.title() }
+}
+
+/// What `op` does for the answer to `c`.
+priv fn change_for(s: sync.Shown, c: Case, op: sync.Op) -> Change {
+    let t = c.step
+    let base = Change { key: c.key.clone(), name: t.name.clone(), kind: .Some(t.kind), op: .Some(op.clone()), turn: .Adds, text: "" }
+    match op {
+        .Write { from, to, .. } => {
+            let old = t.what == .Changed || (t.what == .Conflict && (t.from.contains(to) || t.kind == .Plugin))
+            let (a, b) = (side_title(s, from), side_title(s, to))
+            let text = if t.what == .Linked { "made a real copy in $b" } else if t.what == .Gone { "put back in $b" } else if old { "replaced in $b by the one from $a" } else { "added to $b, from $a" }
+            Change { turn: if old || t.what == .Linked { .Replaces } else { .Adds }, text, warn: warning(t), ..base }
+        }
+        .Remove { side, .. } => Change { turn: .Removes, text: "removed from ${side_title(s, side)}", ..base }
+        .Unlink { .. } => Change { turn: .Removes, text: "Antigravity’s own link removed", ..base }
+        .NameFolder => setting_change()
+    }
+}
+
+/// What a person should know before `t` is written.
+priv fn warning(t: sync.Step) -> str {
+    let out: Vec<str> = []
+    if t.kind == .Plugin {
+        if t.brings.contains("hooks") { out.push("Brings hooks that run by themselves.") }
+        out.push("Its marketplace is added too, and stays after an undo.")
+    }
+    if t.edited { out.push("The copy that is there was changed, or is not from Vein.") }
+    if !t.secrets.is_empty() { out.push("Copies the value of ${sync.listed(t.secrets)}.") }
+    std.text.join(out, " ")
+}
+
+/// What there is to say about a question, line by line.
+fn SyncBox.about(b: SyncBox, c: Case) -> Vec<str> {
+    let .Some(s) = b.seen else { return [] }
+    let t = c.step
+    let (from, to) = (side_titles(s, t.from), side_titles(s, t.to))
+    let out: Vec<str> = []
+    match t.what {
+        .New => out.push("From $from to $to.")
+        .Changed => out.push("Changed in $from, goes to $to.")
+        .Conflict => if t.kind == .Plugin { out.push("Older in $to than in $from.") } else { for d in c.facts.differs { out.push(if d.ends_with(".") { d.clone() } else { "$d." }) } }
+        .Gone => out.push("No longer in $to, still in $from.")
+        .Linked => { out.push("Only a link to a folder that belongs to something else. That folder stays as it is."); if !c.facts.links.is_empty() { out.push("Antigravity’s own link to it goes.") } }
+        .Known | .Cannot => {}
+    }
+    let told: Vec<sync.Side> = []
+    for n in t.notes {
+        if told.contains(n.to) || (n.from != t.from[0] && t.what != .Conflict) { continue }
+        told.push(n.to)
+        out.push("Not to ${side_title(s, n.to)}: ${n.why}.")
+    }
+    if t.what != .Gone {
+        if !t.brings.is_empty() { out.push("Brings ${sync.listed(t.brings)}${if t.brings.contains("hooks") { ". Hooks run by themselves" } else { "" }}.") }
+        if t.edited { out.push("The copy that is there was changed, or is not from Vein. It would be replaced.") }
+        if !t.secrets.is_empty() { out.push("Copies the value of ${sync.listed(t.secrets)}, which is written into it.") }
+        if !t.left.is_empty() { out.push("Not carried over: ${sync.listed(t.left)}.") }
+    }
+    if b.choices(c).len() < sync.choices(t).len() { out.push("Vein was started from inside Claude Code, which then takes no servers.") }
+    out
+}
+
+/// What an answer is called.
+fn SyncBox.choice_name(b: SyncBox, c: Case, o: sync.Choice) -> str {
+    let .Some(s) = b.seen else { return "" }
+    match o {
+        .Use(side) => {
+            if c.step.kind == .Plugin { return if c.step.from.len() == 1 { "Bring up to date" } else { "As in ${side_title(s, side)}" } }
+            let letter = match s.rows.find({ r => r.kind == c.step.kind && r.name == c.step.name }) { .Some(r) => letter_of(r.words[agent_at(side)]), .None => "" }
+            if letter.is_empty() { "From ${side_title(s, side)}" } else { "$letter from ${side_title(s, side).replace(" and ", ", ")}" }
+        }
+        .Share => match c.step.what { .Changed => "Pass on", .Linked => "Make real copies", _ => "Share" }
+        .OnlyHere => "Only here"
+        .RemoveAll => "Remove everywhere"
+        .PutBack => "Put back"
+        .Leave => "Only in ${side_titles(s, c.step.from)}"
+        .Skip => "Later"
+    }
+}
+
+/// The column of `side`.
+fn agent_at(side: sync.Side) -> u64 { match side { .Claude => 0, .Shared | .Codex => 1, .Agy => 2 } }
+
+/// Copies that differ are called A, B and C.
+fn letter_of(w: sync.Word) -> str { if w is .Copy { n } { ["A", "B", "C"][std.num.min(n, 2)].clone() } else { "" } }
+
+/// Changes to take back, or that are left to do.
+priv fn SyncBox.of_last(b: SyncBox, undoing: bool) -> Vec<Change> {
+    let .Some(s) = b.seen else { return [] }
+    let .Some(r) = s.last else { return [] }
+    let out: Vec<Change> = []
+    for j in r.jobs {
+        let c = if undoing { change_undone(s, j) } else { change_done(s, j) }
+        c.stand = if !j.problem.is_empty() { .Failed } else if j.done { .Done } else { .Waiting }
+        c.problem = j.problem.clone()
+        out.push(c)
+    }
+    if undoing { out.reverse() }
+    out
+}
+
+priv fn change_done(s: sync.Shown, j: sync.RanJob) -> Change {
+    match j.op {
+        .Write { kind, name, from, to } => Change { key: item_key(kind, name), name: name.clone(), kind: .Some(kind), op: .Some(j.op.clone()), turn: if j.was == .Nothing { .Adds } else { .Replaces }, text: "${if j.was == .Nothing { "added to" } else { "replaced in" }} ${side_title(s, to)}, from ${side_title(s, from)}" }
+        .Remove { kind, name, side } => Change { key: item_key(kind, name), name: name.clone(), kind: .Some(kind), op: .Some(j.op.clone()), turn: .Removes, text: "removed from ${side_title(s, side)}" }
+        .Unlink { name } => Change { key: item_key(.Skill, name), name: name.clone(), kind: .Some(.Skill), op: .Some(j.op.clone()), turn: .Removes, text: "Antigravity’s own link removed" }
+        .NameFolder => setting_change()
+    }
+}
+
+priv fn change_undone(s: sync.Shown, j: sync.RanJob) -> Change {
+    let c = change_done(s, j)
+    match j.op {
+        .Write { to, .. } => match j.was {
+            .Nothing => Change { turn: .Removes, text: "removed from ${side_title(s, to)}", ..c }
+            .Link => Change { turn: .Replaces, text: "a link again in ${side_title(s, to)}", ..c }
+            .Other => Change { turn: .Replaces, text: "back as it was in ${side_title(s, to)}", ..c }
+        }
+        .Remove { side, .. } => Change { turn: .Adds, text: "back in ${side_title(s, side)}", ..c }
+        .Unlink { .. } => Change { turn: .Adds, text: "Antigravity’s own link put back", ..c }
+        .NameFolder => c
+    }
+}
+
+/// How many of the changes are really made, and how many of them are.
+fn SyncBox.real(b: SyncBox) -> u64 { b.changes.count({ c => c.op is .Some(_) }) }
+fn SyncBox.made(b: SyncBox) -> u64 { b.changes.count({ c => (c.op is .Some(_)) && c.stand == .Done }) }
+fn SyncBox.failed(b: SyncBox) -> u64 { b.changes.count({ c => c.stand == .Failed }) }
+
+/// Shows a list of changes, which can only be said yes to after a while.
+priv fn SyncBox.show_changes(mut b: SyncBox, view: SyncView, now_ns: u64) { b.view = view; b.since_ns = now_ns; b.ready = false }
+
+/// Whether a sync is being written now, by this window or another program.
+fn App.is_syncing(a: App) -> bool { a.running.contains(.SyncWrite) || (a.box.seen is .Some(s) && s.last is .Some(r) && r.stage == .Running) }
+
+fn App.sync_msg(mut a: App, m: SyncMsg, now_ns: u64) {
+    let b = a.box.clone()
+    match m {
+        .Toggle => {
+            if a.dialog == .Sync { a.dialog = .None } else if a.dialog == .None && a.link == .Live {
+                a.dialog = .Sync
+                b.refocus = true
+                b.wants_look = true
+                b.since_ns = now_ns
+                b.ready = false
+                if b.view == .Ended { b.view = .Rest }
+            }
+        }
+        .Only { kind } => b.kind = kind
+        .Open { key } => b.open = if b.open == key { "" } else { key.clone() }
+        .AskAgain { key } => {
+            if !b.asked.contains(key) { b.asked.push(key.clone()) }
+            b.view = .Questions
+        }
+        .Questions => {
+            b.problem = ""
+            b.undoing = false
+            if b.differences() > 0 { b.view = .Questions } else if b.silent() > 0 { b.changes = b.plan(); b.from = .Rest; b.show_changes(.Sure, now_ns) }
+        }
+        .Choose { key, choice } => b.say(key, choice)
+        .ShareAll => for c in b.cases() { if c.step.kind == .Skill && c.step.what == .New && !c.again { b.say(c.key, .Share) } }
+        .Review => if b.view == .Questions {
+            b.changes = b.plan()
+            b.undoing = false
+            b.from = .Questions
+            b.problem = ""
+            if !b.changes.is_empty() { b.show_changes(.Sure, now_ns) }
+        }
+        .Back => b.view = if b.view == .Sure { b.from } else { .Rest }
+        .Undo => if b.can_undo() && (b.view == .Rest || b.view == .Ended) {
+            b.undoing = true
+            b.changes = b.of_last(true)
+            b.from = .Rest
+            b.problem = ""
+            b.show_changes(.Sure, now_ns)
+        } else if b.view == .Halfway && b.ready && !b.undoing { b.changes = b.of_last(true); b.undoing = true; a.write_sync(mut b, sync.Answers { act: .Undo, run: b.run_id() }) }
+        .Go => if b.view == .Sure && b.ready { let what = if b.undoing { sync.Answers { act: .Undo, run: b.run_id() } } else { b.answers() }; a.write_sync(mut b, what) }
+        .Finish => if b.view == .Halfway && b.ready { a.write_sync(mut b, sync.Answers { act: .Finish, run: b.run_id() }) }
+        .Leave => if b.view == .Halfway && b.ready && b.undoing { a.write_sync(mut b, sync.Answers { act: .Leave, run: b.run_id() }) }
+        .Retry => if b.view == .Ended { b.wants_look = true; b.view = if b.undoing { .Rest } else { .Questions } }
+        .End => { b.view = .Rest; b.changes.clear(); a.dialog = .None }
+        .Move(_) => {}
+    }
+    a.put_box(b)
+}
+
+/// The answer to a question, or to the setting.
+priv fn SyncBox.say(mut b: SyncBox, key: str, choice: sync.Choice) {
+    let stamp = if key == SETTING { "" } else { match b.cases().find({ c => c.key == key }) { .Some(c) => c.facts.stamp.clone(), .None => return } }
+    b.said.retain { s => s.key != key }
+    b.said.push(Said { key: key.clone(), stamp, choice })
+}
+
+fn SyncBox.can_undo(b: SyncBox) -> bool { !b.wants_look && b.seen is .Some(s) && s.last is .Some(r) && r.stage == .Written && !r.jobs.is_empty() }
+
+priv fn SyncBox.run_id(b: SyncBox) -> str { if b.seen is .Some(s) && s.last is .Some(r) { r.id.clone() } else { "" } }
+
+/// Hands `what` to `vein`, once.
+priv fn App.write_sync(mut a: App, mut b: SyncBox, what: sync.Answers) {
+    if a.running.contains(.SyncWrite) { return }
+    a.running.push(.SyncWrite)
+    b.view = .Writing
+    b.problem = ""
+    b.ready = false
+    a.effects.push(.Sync { answers: std.json.encode(what) })
+}
+
+/// Looks at what there is when it should, unless something is being written.
+fn App.look_for_sync(mut a: App, now_ns: u64) {
+    if a.box.seen is .Some(s) && s.last is .Some(r) && r.stage == .Running && now_ns >= a.box.looked_ns + POLL_NS { a.box.wants_look = true }
+    if a.box.wants_look && a.link == .Live && !a.running.contains(.SyncWrite) && !a.running.contains(.SyncLook) {
+        a.box.wants_look = false
+        a.box.looked_ns = now_ns
+        a.cli(.SyncLook, ["sync", "--show", "--json"])
+    }
+    if (a.box.view == .Sure || a.box.view == .Halfway) && !a.box.ready && now_ns >= a.box.since_ns + SURE_NS { a.box.ready = true; a.stale = true }
+}
+
+/// What came of looking.
+fn App.sync_looked(mut a: App, done: Done, now_ns: u64) {
+    let b = a.box.clone()
+    // It was started before what is being written now, or has been written since.
+    if a.running.contains(.SyncWrite) { b.wants_look = true; a.put_box(b); return }
+    let got = try std.json.decode<sync.Shown>(done.out)
+    let .Ok(s) = got else { b.problem = if done.code == 0 { "vein.exe gave an answer that this window does not understand" } else { failure(done) }; a.put_box(b); return }
+    let was = b.seen.clone()
+    b.seen = .Some(s.clone())
+    b.asked.retain { k => s.again.any({ g => item_key(g.step.kind, g.step.name) == k }) }
+    let all = b.cases()
+    b.said.retain { t => t.key == SETTING || all.any({ c => c.key == t.key && c.facts.stamp == t.stamp }) }
+    if s.last is .Some(r) && r.stage != .Written {
+        let undoing = r.stage == .Undoing || (r.stage == .Running && b.undoing)
+        let fresh = b.view != .Halfway || b.undoing != undoing || was != b.seen
+        b.undoing = undoing
+        b.changes = b.of_last(undoing)
+        if r.stage == .Running { b.view = .Writing } else if fresh { b.show_changes(.Halfway, now_ns) }
+    } else if b.view == .Halfway || b.view == .Writing { b.view = .Rest } else if b.view == .Sure && was != b.seen {
+        // The yes was for what stood there.
+        b.view = if b.undoing || b.differences() == 0 { .Rest } else { .Questions }
+        b.problem = "Something has changed since. Please look again."
+    } else if b.view == .Questions && b.differences() == 0 { b.view = .Rest }
+    a.put_box(b)
+}
+
+/// A line that `vein` wrote about a change.
+fn App.sync_told(mut a: App, line: str) {
+    let .Ok(m) = try std.json.decode<sync.Moment>(line) else { return }
+    let op: Option<sync.Op> = .Some(m.op.clone())
+    let .Some(at) = a.box.changes.find_index({ c => c.op == op }) else { return }
+    a.box.changes[at].stand = if !m.done { .Now } else if m.problem.is_empty() { .Done } else { .Failed }
+    a.box.changes[at].problem = m.problem.clone()
+    if !m.unused.is_empty() { a.box.changes[at].warn = "The agent does not use ${sync.listed(m.unused)}." }
+    a.stale = true
+}
+
+/// What came of writing.
+fn App.sync_wrote(mut a: App, done: Done) {
+    for l in done.out.lines() { a.sync_told(l) }
+    let b = a.box.clone()
+    b.wants_look = true
+    let begun = b.changes.any({ c => (c.op is .Some(_)) && c.stand != .Waiting })
+    let open = b.changes.any({ c => (c.op is .Some(_)) && (c.stand == .Waiting || c.stand == .Now) })
+    if done.code != 0 && (open || !begun) {
+        // Nothing was written, or it ended in the middle, which looking shows.
+        b.problem = sentence(failure(done))
+        b.view = if b.undoing || begun || b.differences() == 0 { .Rest } else { .Questions }
+    } else if b.changes.is_empty() || open { b.view = .Rest } else { b.view = .Ended; b.asked.clear() }
+    a.put_box(b)
+}
+
+/// Agents that are running and have to be started again to see what was written.
+fn App.to_restart(a: App) -> Vec<str> {
+    let sides: Vec<str> = []
+    for c in a.box.changes {
+        if c.stand != .Done { continue }
+        match c.op {
+            .Some(.Write { to: s, .. }) | .Some(.Remove { side: s, .. }) => match s { .Claude => sides.push("claude"), .Codex => sides.push("codex"), .Agy => sides.push("agy"), .Shared => { sides.push("codex"); sides.push("agy") } }
+            .Some(.Unlink { .. }) | .Some(.NameFolder) => sides.push("agy")
+            .None => {}
+        }
+    }
+    [t.name.clone() for t in a.threads if t.status != .Exited && sides.contains(proto.agent_name(t.agent))]
+}
+
+/// When the last sync was, as a person would say it.
+fn App.last_sync_at(a: App) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let ms = std.num.parse_u64(a.box.run_id()) ?? 0
+    if ms == 0 { return "" }
+    let now = std.sys.Clock.wall()
+    let day = std.time.Timestamp { ns: now.ns - 86_400_000_000_000 }
+    said_time(std.time.local(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 })?, std.time.local(now)?, std.time.local(day)?)
+}
+
+fn said_time(then: std.time.DateTime, now: std.time.DateTime, day_before: std.time.DateTime) -> str {
+    let date = std.time.format_civil(then, "%F")
+    let day = if date == std.time.format_civil(now, "%F") { "today" } else if date == std.time.format_civil(day_before, "%F") { "yesterday" } else { "on ${std.time.format_civil(then, if then.date.year == now.date.year { "%e %B" } else { "%e %B %Y" }).trim()}" }
+    "$day at ${std.time.format_civil(then, "%H:%M")}"
+}

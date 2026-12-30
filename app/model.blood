@@ -58,6 +58,7 @@ enum Msg {
     Tree(TreeMsg),
     Pr(PrMsg),
     Settings(SettingsMsg),
+    Sync(SyncMsg),
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
 }
@@ -87,12 +88,14 @@ enum Effect {
     Where { cwd: str },
     /// Run `vein` with these arguments in the background, and give `App.finished` the result.
     Cli { job: Job, args: Vec<str> },
+    /// Give `vein sync` what a person said yes to.
+    Sync { answers: str },
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what else can be done with a thread, below the header of its pane.
 /// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox) }
+@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -126,6 +129,8 @@ struct App {
     effects: Vec<Effect>,
     /// Dialogs that open once the one that is open has closed.
     later: Vec<Dialog>,
+    /// What is synced between the agents.
+    box: SyncBox = SyncBox {},
     /// What `vein` is running for at the moment.
     running: Vec<Job>,
     /// How many threads with a worktree this window has started.
@@ -268,6 +273,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Tree(sub) => a.tree_msg(sub)
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
+        .Sync(sub) => a.sync_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
@@ -322,6 +328,8 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
     a.running.retain { r => r != job }
     if a.reviewed(job, done) { return }
     match job {
+        .SyncLook => a.sync_looked(done, now_ns)
+        .SyncWrite => a.sync_wrote(done)
         .Start { n } => {
             // The form may be about another thread by now, or gone.
             let .New(old) = a.dialog else { a.notice(done); return }
@@ -396,6 +404,7 @@ fn App.lost(mut a: App, why: str) {
     a.put_away = .None
     a.drafts.clear()
     a.running.clear()
+    a.box = SyncBox {}
     a.focus = 0
     a.dialog = .None
     a.pressed = .None
@@ -431,6 +440,8 @@ fn sentence(problem: str) -> str {
 
 /// Puts a thread in the list, or replaces what was known about it.
 priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
+    // An agent can have changed what it has.
+    if info.status == .Exited { a.box.wants_look = true }
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.house(now_ns)
@@ -440,6 +451,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
 fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
     a.threads = move threads
     a.link = .Live
+    a.box.wants_look = true
     let known = [t.id.clone() for t in a.threads]
     a.homes.retain { h => known.contains(h.thread) }
     a.recall()
@@ -528,6 +540,7 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 /// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
     a.house(now_ns)
+    a.look_for_sync(now_ns)
     a.fade(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
@@ -590,6 +603,7 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     if kind == ui.engine.EV_DOWN {
         a.pressed = .Some(target)
         a.press_beside_settings(x, y)
+        a.press_beside_sync(x, y)
         // Its header counts too.
         if a.over is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
         if target is .Border { at } { a.grip = if borders[at].down { y - borders[at].rect.y } else { x - borders[at].rect.x } }
@@ -632,6 +646,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .Smaller => { a.resize_contents(stepped(a.settings.size, false, .Window)); return }
         .Standard => { a.resize_contents(100); return }
         .Settings => { a.update(.Settings(.Toggle), now_ns); return }
+        .Sync => { a.update(.Sync(.Toggle), now_ns); return }
         _ => {}
     }
     if a.dialog != .None { return }
@@ -667,7 +682,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
             a.panes[a.focus].term.dirty = true
         }
         .Paste => a.effects.push(.Paste)
-        .Larger | .Smaller | .Standard | .Settings => {}
+        .Larger | .Smaller | .Standard | .Settings | .Sync => {}
     }
 }
 

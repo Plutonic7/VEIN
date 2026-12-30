@@ -1,0 +1,293 @@
+namespace app
+
+fn new_step(kind: sync.Kind, name: str, from: Vec<sync.Side>, to: Vec<sync.Side>) -> sync.Step { sync.Step { kind, name: name.clone(), what: .New, from: from.clone(), to: to.clone() } }
+
+/// What `vein` would say about these steps, with a row for each.
+fn shown_of(steps: Vec<sync.Step>) -> sync.Shown {
+    let out = sync.Shown { problems: [], halfway: false, folder: false, folder_now: false, kept_apart: [], steps: [], facts: [], rows: [], again: [], agents: [.Claude, .Codex, .Agy], unread: [], twice: [], unnamed: false, inside: false }
+    for s in steps {
+        out.rows.push(sync.Row { kind: s.kind, name: s.name.clone(), words: [if s.from.contains(.Claude) { .There } else { .Missing }, if s.from.contains(.Codex) || s.from.contains(.Shared) { .There } else { .Missing }, if s.from.contains(.Agy) || s.from.contains(.Shared) { .There } else { .Missing }], step: .Some(out.steps.len()) })
+        out.facts.push(sync.Facts { stamp: "stamp of ${s.name}", differs: [], links: [] })
+        out.steps.push(s.clone())
+    }
+    out
+}
+
+/// Six differences of all kinds, and two items that only have to be remembered.
+fn six() -> sync.Shown {
+    let both: Vec<sync.Side> = [.Claude, .Shared]
+    let s = shown_of([
+        sync.Step { what: .Conflict, ..new_step(.Skill, "changelog", both, both) }
+        sync.Step { what: .Gone, ..new_step(.Skill, "old-lint", [.Claude], [.Shared]) }
+        new_step(.Skill, "release-notes", [.Claude], [.Shared])
+        sync.Step { what: .Changed, ..new_step(.Skill, "commit-style", [.Claude], [.Shared]) }
+        sync.Step { what: .Known, ..new_step(.Skill, "same", both, []) }
+        sync.Step { brings: ["skills", "hooks"], ..new_step(.Plugin, "night-shift", [.Claude, .Codex], [.Agy]) }
+        sync.Step { secrets: ["NOTES_KEY"], ..new_step(.Mcp, "notes", [.Codex], [.Claude, .Agy]) }
+        sync.Step { what: .Cannot, ..new_step(.Mcp, "paint", [.Claude], []) }
+    ])
+    s.facts[0].differs = ["SKILL.md"]
+    s.rows[0].words = [.Copy { n: 0 }, .Copy { n: 1 }, .Copy { n: 1 }]
+    s
+}
+
+fn sync_ended(s: sync.Shown) -> Done { Done { code: 0, out: std.json.encode(s), problem: "" } }
+
+/// The window with the box open and `s` in it.
+fn syncing(s: sync.Shown) -> App {
+    let a = three()
+    a.update(.Sync(.Toggle), 0)
+    a.tick(1)
+    a.finished(.SyncLook, sync_ended(s), 1)
+    let _ = done(mut a)
+    a
+}
+
+fn sync_do(mut a: App, m: SyncMsg, now_ns: u64) { a.update(.Sync(m.clone()), now_ns) }
+
+fn answer_sync(mut a: App, key: str, choice: sync.Choice) { sync_do(mut a, .Choose { key: key.clone(), choice }, 0) }
+
+fn change_texts(a: App) -> Vec<str> { ["${c.name}: ${c.text}" for c in a.box.changes] }
+
+fn moment(op: sync.Op, done: bool, problem: str) -> str { std.json.encode(sync.Moment { op: op.clone(), done, problem: problem.clone() }) }
+
+const HALF: u64 = 500_000_000
+
+test "it looks when it opens, when an agent ends and after a sync, but only once at a time" {
+    let a = three()
+    a.tick(0)
+    assert done(mut a).is_empty()
+    a.update(.Sync(.Toggle), 0)
+    a.tick(0)
+    a.tick(0)
+    assert a.dialog == .Sync && done(mut a) == ["Job.SyncLook: [sync, --show, --json]"]
+    a.receive(note("thread.changed", std.json.encode(info("t1", .Exited))), 0)
+    a.tick(0)
+    assert done(mut a).is_empty()
+    a.finished(.SyncLook, sync_ended(six()), 0)
+    a.tick(0)
+    assert done(mut a).len() == 1 && a.box.differences() == 6 && a.box.silent() == 2
+    a.update(.Sync(.Toggle), 0)
+    assert a.dialog == .None
+}
+
+test "nothing is chosen but to pass changes on, and that is the only change then" {
+    let a = syncing(six())
+    sync_do(mut a, .Questions, 0)
+    assert a.box.view == .Questions && [c.step.name.clone() for c in a.box.cases()] == ["commit-style", "changelog", "old-lint", "release-notes", "night-shift", "notes"]
+    sync_do(mut a, .Review, 0)
+    assert a.box.view == .Sure && change_texts(a) == ["commit-style: replaced in Codex and Antigravity by the one from Claude Code", "2 items: the same everywhere, or only for one agent. Vein remembers this"]
+    sync_do(mut a, .Back, 0)
+    assert a.box.view == .Questions
+}
+
+test "every answer leads to its changes, in the order in which they are made" {
+    let a = syncing(six())
+    sync_do(mut a, .Questions, 0)
+    answer_sync(mut a, "skill changelog", .Use(.Shared))
+    answer_sync(mut a, "skill old-lint", .RemoveAll)
+    answer_sync(mut a, "skill release-notes", .OnlyHere)
+    answer_sync(mut a, "skill commit-style", .Skip)
+    answer_sync(mut a, "plugin night-shift", .Share)
+    answer_sync(mut a, "mcp notes", .Share)
+    sync_do(mut a, .Review, 0)
+    assert change_texts(a) == [
+        "changelog: replaced in Claude Code by the one from Codex and Antigravity", "old-lint: removed from Claude Code", "night-shift: added to Antigravity, from Claude Code"
+        "notes: added to Claude Code, from Codex", "notes: added to Antigravity, from Codex", "release-notes: stays only in Claude Code. Vein remembers this"
+        "2 items: the same everywhere, or only for one agent. Vein remembers this"
+    ]
+    assert a.box.real() == 5 && a.box.changes[2].warn.starts_with("Brings hooks that run by themselves.") && a.box.changes[3].warn == "Copies the value of NOTES_KEY."
+}
+
+test "what an answer is called says what it does" {
+    let a = syncing(six())
+    let names: Vec<str> = []
+    for c in a.box.cases() { names.push(std.text.join([a.box.choice_name(c, o) for o in a.box.choices(c)], " | ")) }
+    assert names == ["Pass on | Later", "A from Claude Code | B from Codex, Antigravity | Later", "Remove everywhere | Put back | Only in Claude Code | Later", "Share | Only here | Later", "Share | Only here | Later", "Share | Only here | Later"]
+    assert a.box.about(a.box.cases()[5]) == ["From Codex to Claude Code and Antigravity.", "Copies the value of NOTES_KEY, which is written into it."]
+}
+
+test "nothing is written before the yes, nor by the second half of a double click" {
+    let a = syncing(six())
+    sync_do(mut a, .Go, S)
+    sync_do(mut a, .Questions, S)
+    sync_do(mut a, .Go, S)
+    sync_do(mut a, .Review, S)
+    a.tick(S + HALF - 1)
+    sync_do(mut a, .Go, S + HALF - 1)
+    assert done(mut a).is_empty() && a.box.view == .Sure
+    a.tick(S + HALF)
+    assert a.box.ready
+    sync_do(mut a, .Go, S + HALF)
+    sync_do(mut a, .Go, S + HALF)
+    let sent = done(mut a)
+    assert sent.len() == 1 && a.box.view == .Writing
+    let said = std.json.decode<sync.Answers>(sent[0][5..sent[0].len()])?
+    assert said.act == .Write && !said.folder && ["${x.step.name} ${x.choice} ${x.stamp}" for x in said.answers] == ["same Choice.Share stamp of same", "paint Choice.Share stamp of paint", "commit-style Choice.Share stamp of commit-style"]
+}
+
+/// The box while it writes what is passed on.
+priv fn writing() -> App {
+    let a = syncing(six())
+    sync_do(mut a, .Questions, 0)
+    sync_do(mut a, .Review, 0)
+    a.tick(HALF)
+    sync_do(mut a, .Go, HALF)
+    let _ = done(mut a)
+    a
+}
+
+test "it shows how far it is, goes on without the box, and looks again after it" {
+    let a = writing()
+    let op = sync.Op.Write { kind: .Skill, name: "commit-style", from: .Claude, to: .Shared }
+    a.sync_told(moment(op, false, ""))
+    assert a.box.changes[0].stand == .Now && a.stale
+    a.update(.CloseDialog, S)
+    a.tick(S)
+    // Looking now would find it half done.
+    assert a.dialog == .None && done(mut a).is_empty() && a.is_syncing()
+    a.finished(.SyncWrite, Done { code: 0, out: "${moment(op, true, "")}\n", problem: "" }, S)
+    assert a.box.view == .Ended && a.box.made() == 1 && a.box.failed() == 0 && !a.is_syncing()
+    a.tick(S)
+    assert done(mut a) == ["Job.SyncLook: [sync, --show, --json]"]
+}
+
+test "what did not work is said, and can be tried again only through the questions" {
+    let a = writing()
+    let op = sync.Op.Write { kind: .Skill, name: "commit-style", from: .Claude, to: .Shared }
+    a.finished(.SyncWrite, Done { code: 1, out: "${moment(op, false, "")}\n${moment(op, true, "no room")}\n", problem: "commit-style in Codex: no room" }, S)
+    assert a.box.view == .Ended && a.box.failed() == 1 && a.box.changes[0].problem == "no room"
+    sync_do(mut a, .Retry, S)
+    assert a.box.view == .Questions && done(mut a).is_empty()
+}
+
+test "if something has changed since, nothing is written and the person is asked again" {
+    let a = syncing(six())
+    sync_do(mut a, .Questions, 0)
+    answer_sync(mut a, "skill release-notes", .Share)
+    answer_sync(mut a, "skill old-lint", .RemoveAll)
+    sync_do(mut a, .Review, 0)
+    let other = six()
+    other.facts[2].stamp = "another one"
+    a.finished(.SyncLook, sync_ended(other), S)
+    assert a.box.view == .Questions && !a.box.problem.is_empty()
+    let answers = [a.box.answer(c) for c in a.box.cases()]
+    assert answers[3] == .Skip && answers[2] == .RemoveAll
+    // The same again changes nothing.
+    sync_do(mut a, .Review, S)
+    a.finished(.SyncLook, sync_ended(other), S)
+    assert a.box.view == .Sure
+    // It can also be vein that finds out.
+    a.tick(S + HALF)
+    sync_do(mut a, .Go, S + HALF)
+    a.finished(.SyncWrite, Done { code: 1, out: "", problem: "old-lint has changed since it was shown" }, S)
+    assert a.box.view == .Questions && a.box.problem == "Old-lint has changed since it was shown."
+}
+
+fn with_last(stage: sync.Stage) -> sync.Shown {
+    let s = six()
+    s.halfway = stage != .Written
+    s.last = .Some(sync.Ran { id: "1767102000000", stage, jobs: [
+        sync.RanJob { op: .Write { kind: .Skill, name: "one", from: .Claude, to: .Shared }, done: true, problem: "", was: .Nothing }
+        sync.RanJob { op: .Write { kind: .Mcp, name: "two", from: .Codex, to: .Agy }, done: stage == .Written, problem: "", was: .Other }
+    ] })
+    s
+}
+
+test "taking back the last sync shows what that does, and asks" {
+    let a = syncing(with_last(.Written))
+    sync_do(mut a, .Undo, 0)
+    assert a.box.view == .Sure && a.box.undoing && change_texts(a) == ["two: back as it was in Antigravity", "one: removed from Codex and Antigravity"]
+    a.tick(HALF)
+    a.box.changes[0].stand = .Waiting
+    sync_do(mut a, .Go, HALF)
+    assert done(mut a) == ["sync ${std.json.encode(sync.Answers { act: .Undo, run: "1767102000000" })}"]
+}
+
+test "a sync that was stopped has to be settled first" {
+    let a = syncing(with_last(.Halfway))
+    assert a.box.view == .Halfway && a.box.made() == 1 && a.box.real() == 2
+    sync_do(mut a, .Questions, 0)
+    // Neither way out is taken by a press that was meant for what was there before.
+    a.box.view = .Halfway
+    for m in [SyncMsg.Finish, .Undo, .Leave] { sync_do(mut a, m, 0) }
+    assert done(mut a).is_empty() && a.box.view == .Halfway && !a.box.undoing
+    a.tick(HALF + 1)
+    sync_do(mut a, .Finish, HALF + 1)
+    assert done(mut a) == ["sync ${std.json.encode(sync.Answers { act: .Finish, run: "1767102000000" })}"]
+}
+
+test "a sync that another window runs is watched until it is over" {
+    let a = syncing(with_last(.Running))
+    assert a.box.view == .Writing && a.is_syncing()
+    a.tick(S)
+    assert done(mut a).is_empty()
+    a.tick(3 * S)
+    assert done(mut a).len() == 1
+    a.finished(.SyncLook, sync_ended(with_last(.Written)), 3 * S)
+    assert a.box.view == .Rest && !a.is_syncing()
+}
+
+test "what is kept out is only asked about again if a person wants that" {
+    let s = shown_of([])
+    s.again = [sync.Again { step: new_step(.Skill, "mine", [.Claude], [.Shared]), facts: sync.Facts { stamp: "m", differs: [], links: [] } }]
+    let a = syncing(s)
+    assert a.box.differences() == 0
+    sync_do(mut a, .AskAgain { key: "skill mine" }, 0)
+    assert a.box.view == .Questions && a.box.differences() == 1
+    answer_sync(mut a, "skill mine", .Share)
+    sync_do(mut a, .Review, 0)
+    a.tick(HALF)
+    sync_do(mut a, .Go, HALF)
+    let sent = done(mut a)
+    assert std.json.decode<sync.Answers>(sent[0][5..sent[0].len()])?.answers[0].again
+}
+
+test "what is only to be remembered needs a yes, but no questions" {
+    let a = syncing(shown_of([sync.Step { what: .Known, ..new_step(.Skill, "same", [.Claude, .Shared], []) }]))
+    assert a.box.differences() == 0
+    sync_do(mut a, .Questions, 0)
+    assert a.box.view == .Sure && a.box.real() == 0 && a.box.changes.len() == 1
+    sync_do(mut a, .Back, 0)
+    assert a.box.view == .Rest
+}
+
+test "Antigravity's setting comes first when a skill goes to the shared folder, unless a person says no" {
+    let s = shown_of([new_step(.Skill, "one", [.Claude], [.Shared])])
+    s.unnamed = true
+    s.folder = true
+    let a = syncing(s)
+    assert a.box.differences() == 2 && a.box.plan().is_empty()
+    answer_sync(mut a, "skill one", .Share)
+    assert [c.name.clone() for c in a.box.plan()] == ["Setting", "one"]
+    answer_sync(mut a, SETTING, .Skip)
+    assert [c.name.clone() for c in a.box.plan()] == ["one"]
+}
+
+test "from inside Claude Code nothing is offered that it would refuse" {
+    let s = six()
+    s.inside = true
+    let a = syncing(s)
+    let c = a.box.cases()[5]
+    assert c.step.name == "notes" && a.box.choices(c) == [sync.Choice.OnlyHere, .Skip] && a.box.about(c).any({ l => l.contains("started from inside Claude Code") })
+}
+
+test "sharing all is only for new skills" {
+    let a = syncing(six())
+    sync_do(mut a, .ShareAll, 0)
+    assert [a.box.answer(c) for c in a.box.cases()] == [sync.Choice.Share, .Skip, .Skip, .Share, .Skip, .Skip]
+}
+
+test "an agent that is not installed is not named" {
+    let s = six()
+    s.agents = [.Claude, .Codex]
+    let a = syncing(s)
+    assert a.box.about(a.box.cases()[0]) == ["Changed in Claude Code, goes to Codex."]
+}
+
+test "agents that run have to be started again to see it" {
+    let a = writing()
+    a.threads = [proto.ThreadInfo { agent: "codex", ..info("c", .Idle) }, info("t1", .Working), proto.ThreadInfo { agent: "codex", ..info("old", .Exited) }]
+    a.sync_told(moment(.Write { kind: .Skill, name: "commit-style", from: .Claude, to: .Shared }, true, ""))
+    assert a.to_restart() == ["name-c"]
+}

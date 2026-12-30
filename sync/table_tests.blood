@@ -1,0 +1,96 @@
+namespace sync
+
+const ALL_THREE: [Side; 3] = [.Claude, .Codex, .Agy]
+
+/// The only row, as a word for each agent.
+priv fn cells(known: Vec<Entry>, found: Vec<Found>) -> str { cells_in(known, found, everywhere()) }
+
+priv fn everywhere() -> Around { Around { there: EVERY.to_vec() } }
+
+priv fn cells_in(known: Vec<Entry>, found: Vec<Found>, view: Around) -> str {
+    let all = table(known, found, decide(known, found, [s for s in view.there if !view.unread.any({ p => p.side == s })]), view)
+    if all.len() != 1 { return "${all.len()} rows" }
+    let out = ""
+    for w in all[0].words { out.push("${if out.is_empty() { "" } else { " " }}$w") }
+    out.replace("Word.", "")
+}
+
+test "a word for each agent, for every kind of difference" {
+    let all = ALL_THREE.to_vec()
+    let same: Vec<Found> = [srv(.Claude, "a"), srv(.Codex, "a"), srv(.Agy, "a")]
+    assert cells([], same) == "There There There"
+    assert cells([knew("a", all)], same) == "There There There"
+    assert cells([], [srv(.Codex, "a")]) == "Missing There Missing"
+    assert cells([], [srv(.Claude, "a"), srv(.Codex, "b")]) == "Copy { n: 0 } Copy { n: 1 } Missing"
+    assert cells([], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "a")]) == "Copy { n: 0 } Copy { n: 1 } Copy { n: 0 }"
+    assert cells([], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "c")]) == "Copy { n: 0 } Copy { n: 1 } Copy { n: 2 }"
+    assert cells([knew("a", all)], [srv(.Claude, "a"), srv(.Codex, "b"), srv(.Agy, "a")]) == "Unchanged Changed Unchanged"
+    assert cells([knew("a", all)], [srv(.Claude, "a"), srv(.Agy, "a")]) == "There Gone There"
+    assert cells([], [srv(.Claude, "a", [.Codex, .Agy])]) == "There Cannot Cannot"
+    assert cells([knew("a", [.Claude])], [srv(.Claude, "a", [.Codex, .Agy])]) == "There Cannot Cannot"
+}
+
+test "a skill is in one folder for two agents" {
+    assert cells([], [skl(.Claude, "a")]) == "There Missing Missing"
+    assert cells([], [skl(.Claude, "a"), skl(.Shared, "b")]) == "Copy { n: 0 } Copy { n: 1 } Copy { n: 1 }"
+    assert cells([], [skl(.Claude, "a", "C:\\far"), skl(.Shared, "a")]) == "Link There There"
+    // Antigravity does not look there yet.
+    assert cells_in([], [skl(.Claude, "a"), skl(.Shared, "a")], Around { there: EVERY.to_vec(), unnamed: true }) == "There There Missing"
+}
+
+test "what is kept out, unknown or not installed is not called missing" {
+    assert cells([knew("a", [.Claude], [.Codex, .Agy])], [srv(.Claude, "a")]) == "There KeptOut KeptOut"
+    // One that is kept apart and has the same name is not the same.
+    assert cells([knew("a", [.Claude], [.Codex, .Agy])], [srv(.Claude, "a"), srv(.Codex, "z")]) == "Copy { n: 0 } Copy { n: 1 } KeptOut"
+    let codex = Around { there: EVERY.to_vec(), unread: [Place { kind: .Mcp, side: .Codex }] }
+    assert cells_in([], [srv(.Claude, "a"), srv(.Agy, "a")], codex) == "There Unknown There"
+    assert cells_in([], [srv(.Claude, "a")], Around { there: [.Claude, .Shared, .Codex] }) == "There Missing Absent"
+    assert cells_in([], [skl(.Claude, "a")], Around { there: [.Claude, .Shared, .Codex] }) == "There Missing Absent"
+}
+
+priv fn plug(side: Side, version: str) -> Found { Found { kind: .Plugin, name: "x", side, sum: "$side-$version", same: "", brings: ["skills"], version: version.clone() } }
+
+test "an old copy of a plugin is called old, and versions are told" {
+    let found: Vec<Found> = [plug(.Claude, "2.0.0"), plug(.Codex, "2.0.0"), plug(.Agy, "1.0.0")]
+    assert cells([], found) == "There There Older"
+    let rows = table([], found, decide([], found, EVERY.to_vec()), everywhere())
+    assert ["${v.side} ${v.text}" for v in rows[0].versions] == ["Side.Claude 2.0.0", "Side.Codex 2.0.0", "Side.Agy 1.0.0"] && rows[0].brings == ["skills"]
+}
+
+test "a row knows its step, and what a person would be asked again" {
+    let other = Found { name: "y", ..srv(.Codex, "q") }
+    let known: Vec<Entry> = [knew("a", [.Claude], [.Codex, .Agy])]
+    let found: Vec<Found> = [srv(.Claude, "a"), other]
+    let all = decide(known, found, EVERY.to_vec())
+    let rows = table(known, found, all, everywhere())
+    assert rows.len() == 2 && rows[0].name == "x" && (rows[0].step is .None) && rows[0].apart && rows[1].step == .Some(0) && !rows[1].apart
+    let asked = again(known, found, EVERY.to_vec())
+    assert ["${s.name} ${s.what}" for s in asked] == ["x What.New"]
+}
+
+test "why an agent cannot have it is told" {
+    let found: Vec<Found> = [srv(.Claude, "a", [.Codex, .Agy])]
+    let rows = table([knew("a", [.Claude])], found, [], everywhere())
+    assert rows[0].why == [Note { from: .Claude, to: .Codex, why: "no" }, Note { from: .Claude, to: .Agy, why: "no" }]
+    // Not if it is there all the same.
+    let both: Vec<Found> = [srv(.Claude, "a", [.Codex]), srv(.Codex, "a"), srv(.Agy, "a")]
+    assert table([], both, [], everywhere())[0].why.is_empty()
+}
+
+test "a stamp changes with what an agent has" {
+    let found: Vec<Found> = [srv(.Claude, "a"), srv(.Codex, "b")]
+    let step = decide([], found, EVERY.to_vec())[0]
+    let first = stamp([], found, step)
+    assert first == stamp([], found, step) && first.len() == 64
+    assert first != stamp([], [srv(.Claude, "a"), srv(.Codex, "c")], step) && first != stamp([knew("a", [.Claude])], found, step)
+    // Another item does not count.
+    assert first == stamp([], [srv(.Claude, "a"), srv(.Codex, "b"), Found { name: "y", ..srv(.Codex, "q") }], step)
+}
+
+test "what can be answered to a step" {
+    let s = Step { kind: .Mcp, name: "x", what: .New, from: [.Claude, .Codex], to: [.Agy] }
+    assert choices(s) == [Choice.Share, .OnlyHere, .Skip]
+    assert choices(Step { what: .Conflict, ..s.clone() }) == [Choice.Use(.Claude), .Use(.Codex), .Skip]
+    assert choices(Step { what: .Gone, ..s.clone() }) == [Choice.RemoveAll, .PutBack, .Leave, .Skip]
+    for w in [What.Linked, What.Changed, What.Known, What.Cannot] { assert choices(Step { what: w, ..s.clone() }) == [Choice.Share, .Skip] }
+}
