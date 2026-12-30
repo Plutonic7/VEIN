@@ -70,8 +70,9 @@ it. If a chosen font is gone the next time, IBM Plex Mono stands in, and the cho
 
 - An icon between the tree and the plus in the header of the list opens it: a gear with the star of the logo, solid, and
   with a tooth at the top and at the bottom (`docs/design/settings/vein-settings.svg`). It goes into `fonts/Vein.ttf`.
-- The box is 584 pixels wide on a screen of 96 dpi and keeps its place and its size on the screen while everything behind it changes. Only its
-  text grows, up to 140%. Below 100% its text stays at 100%, so that there is always a way back.
+- The box is 584 pixels wide on a screen of 96 dpi, and keeps its place and its size on the screen while everything
+  behind it changes. Only its text grows, up to 140%. Below 100% its text stays at 100%, so that there is always a way
+  back.
 - From the top: the title, the preview, the four settings for reading, a line, new threads, a line, the footer.
 - The preview has a thread's name with its grey line, in the size of the window, and a line from a terminal.
 - It has Vein's own controls: the check box, the buttons and the title of the other dialogs. Focus has the bone ring.
