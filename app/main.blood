@@ -3,6 +3,10 @@ namespace app
 
 priv const START_W: f32 = 1240.0
 priv const START_H: f32 = 760.0
+priv const MIN_W: f32 = SIDE_W + MIN_PANE_W
+priv const MIN_H: f32 = 300.0
+/// What the library calls a size of one percent. The usual size is a tenth larger than the library's.
+priv const UI_SCALE: u64 = 11
 /// How long to wait for the person when there is nothing to draw. The server's messages wait too.
 priv const IDLE_MS: u64 = 5
 priv const EVENTS: u64 = 64
@@ -27,6 +31,11 @@ struct Win {
     /// Something other than a terminal has changed since the last frame.
     dirty: bool = true,
     quit: bool = false,
+    /// Where the settings are kept, and what is there. Empty when there is no such place.
+    home: str = "",
+    kept: Settings = Settings {},
+    /// The size that the window has now.
+    size: u64 = 0,
 }
 
 pub fn main() -> u8 {
@@ -34,14 +43,17 @@ pub fn main() -> u8 {
 }
 
 fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
-    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: SIDE_W + MIN_PANE_W, min_h_pt: 300.0 })
+    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
     dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
     let w = Win {
         sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(),
     }
+    w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
+    if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
     w.app.measure(metrics(w.sh), std.perf.now_ns())
+    w.apply()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
@@ -59,6 +71,7 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
         let again = false
         while !w.quit && !again {
             w.turn(IDLE_MS)
+            w.apply()
             for e in w.take_effects() { if e is .StartServer { again = true } }
         }
     }
@@ -115,6 +128,7 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
         if !events.is_empty() || !ended.is_empty() { w.dirty = true }
         if w.app.link == .Live { w.alert() }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
+        w.apply()
         if w.app.to_save() is .Some(kept) { kept.save(home) }
         for e in w.take_effects() {
             if e is .Run(p) {
@@ -150,6 +164,38 @@ priv fn load_fonts(mut sh: ui.Window) needs { std.sys.Process, ui.WindowHost } {
         if sh.font(f.slot, beside_me("fonts\\${f.file}"), f.weight) { continue }
         for name in f.others { if sh.font(f.slot, name, f.weight) { break } }
     }
+}
+
+/// Does what the settings say, and keeps them, if they have changed.
+priv fn Win.apply(mut w: Win) needs { std.sys.Fs, ui.WindowHost, Win32 } {
+    if w.app.settings.size != w.size { w.set_size(w.app.settings.size) }
+    if w.app.settings != w.kept {
+        w.kept = w.app.settings.clone()
+        if !w.home.is_empty() { let _ = w.kept.save(w.home) }
+    }
+}
+
+/// Makes everything in the window `size` percent of its usual size. The window itself stays as it is.
+priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
+    let host = w.sh.host_handle()
+    w.size = size
+    let old = w.sh.ui_scale()
+    let was = window_rect(host)
+    // The library resizes the window so that as much fits in as before. Its smallest size must not stop it from
+    // coming back. (Telling the library another size beforehand avoids the detour, but then the picture is not as
+    // large as a maximized window for a moment, at which AMD's driver has hung.)
+    let _ = w.sh.set_min_size(1.0, 1.0)
+    if !w.sh.set_ui_scale(size * UI_SCALE) { return }
+    if was is .Some(r) { place_window(host, r) }
+    let by = old / w.sh.ui_scale()
+    let (across, down) = (w.app.w * by, w.app.h * by)
+    let _ = w.sh.set_min_size(std.num.min<f32>(MIN_W, across - 1.0), std.num.min<f32>(MIN_H, down - 1.0))
+    w.x *= by
+    w.y *= by
+    if w.app.pressed is .Some(.Border { .. }) { w.app.pressed = .None }
+    // Windows sends the exact size too, but only after the next frame.
+    w.route(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (across * 16.0).to_i32(), b: (down * 16.0).to_i32(), t_ns: 0 })
+    w.dirty = true
 }
 
 /// Asks the server for what the window wants from it.

@@ -153,7 +153,7 @@ try {
     $h = $window.MainWindowHandle
     [void][VeinSmoke.Win]::GetClientRect($h, [ref]$r)
     $scale = [VeinSmoke.Win]::GetDpiForWindow($h) / 96
-    $border = [int]((240 * $scale + $r.Right) / 2)
+    $border = [int]((240 * 1.1 * $scale + $r.Right) / 2)
     Move-Mouse $border ($border + [int](100 * $scale)) ([int](300 * $scale))
     $wider = Get-ThreadWidth $id; $less = Get-ThreadWidth $second
     if ($wider -le $left -or $less -ge $right) { throw "dragging the border changed $left and $right columns to $wider and $less" }
