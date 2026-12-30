@@ -247,7 +247,7 @@ def in_place():
         line('List header', bar(tool('tree', 'Agent tree'), tool('settings', 'Settings'), tool('new-thread', 'New thread')), 'The tree is a vein with drops. The gear keeps a tooth at the top and at the bottom, and the star of the logo.'),
         line('Pane', bar(tool('review', 'Review', text='Review'), tool('split-right', 'Split right'), tool('split-down', 'Split down'), tool('more', 'More'), tool('close-pane', 'Close pane')), 'An eye looks over the changes. The full half of a split is the pane that you get.'),
         line('Thread states', named('working', 'Working', 's-working') + named('needs-you', 'Needs you', 's-needs-you') + named('idle', 'Idle', 's-idle') + named('ended', 'Ended', 's-ended') + named('new', 'New', '').replace('class="i "', 'class="i" style="color:var(--accent)"'), 'A pulse, a full drop, an empty drop, a coffin, and the star of the logo. They differ without colour.'),
-        line('Kinds of thread', kinds, 'A bubble with fangs for a chat, and a small bat for a subagent. In the list only for what is not a plain terminal.'),
+        line('Kinds of thread', kinds, 'A bubble with a fang for a chat, and a small bat for a subagent. In the list only for what is not a plain terminal.'),
         line('Agents', agents, 'Their own logos. A command of your own has a prompt.'),
         line('Chat', bar(tool('copy', 'Copy'), tool('interrupt', 'Interrupt')) + btn('Send', 'main', 'send') + named('switch-agent', 'Switch to Codex'), 'The signs of the tool calls are in section 5.'),
         line('Review and git', bar(tool('refresh', 'Refresh')) + named('branch', 'token-refresh') + btn('Commit 3 files', 'main', 'commit') + btn('Push', '', 'push') + btn('Open pull request…', '', 'pull-request'), 'In the bars above and below the changes.'),
@@ -300,7 +300,7 @@ def page():
 <body>{sprite}<main>
 <h1>Icons and panes for Vein, by Opus</h1>
 <h2 style="margin-top:0">The idea</h2>
-<p class="idea">The icons are cut like the logo: edges bend inwards and end in points, with a bat, a coffin, a cobweb and a quill among them, and each agent has its own logo. A thread shows how it is: a pulse works, a full drop needs you, an empty drop rests, and a coffin has ended. The name of each pane stands on a plate, and only the plate of the pane you type in is red, so the rest of the top row stays quiet beside the buttons of the window.</p>
+<p class="idea">The icons are cut like the logo: edges bend inwards and end in points, with a bat, a coffin, an eye and a quill among them, and each agent has its own logo. A thread shows how it is: a pulse works, a full drop needs you, an empty drop rests, and a coffin has ended. The name of each pane stands on a plate, and only the plate of the pane you type in is red, so the rest of the top row stays quiet beside the buttons of the window.</p>
 <h2>The icons</h2>
 <p>Each at 16 and at 32 points. They are shapes that get thick and thin like the letters of “Vein”, not lines of one width. The logos of the agents are theirs, in one colour, so that amber still only means “needs you”.</p>
 <section id="icons">{sets}</section>
