@@ -37,16 +37,26 @@ Start `vein-app.exe`. On the left you choose a space, and below it are the agent
 started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
 drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
 happened in it since you last looked. Below the name are its folder and, for a chat, a small bubble, and at
-the right the logo of its agent. Click a thread to open it, or the button that appears in place of the
-logo to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
+the right the logo of its agent. Click a thread to show it, or the button that appears in place of the
+logo to put it next to what is shown. Closing the window leaves the threads running; "Stop thread" in
 the "…" menu of a pane ends one.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
 space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
-says how many agents need you, or else how many are working. Each space has its own panes, which are there again when you
+says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
 come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
 of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
+
+Every agent has its own tab, with all the room beside the list, so there is no row of tabs: a click on an agent shows its
+tab. Agents that you put next to each other share one. A line at the left of the list holds them together, red for the
+tab that is shown, and a click on one of them shows all. When you close the pane of one of them, it has its own tab again.
+A subagent that you open goes next to its agent.
+
+If you would rather make the tabs yourself, choose "I make them" beside "Tabs" in the settings. The list then has a
+heading for each tab, with its agents below it, and those that are in no tab after them. "New tab" at the end makes an
+empty one. A new agent gets a new tab, unless an empty pane waits for one. Press twice on a heading, or F2 when it has the
+keyboard, to give it a name. Its cross closes the tab, and its agents run on in no tab.
 
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads,
 subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news or has the
@@ -59,7 +69,7 @@ Windows for it.
 The "…" menu of a pane has all that you can do with it, and the keys for that. The pane with the focus shows
 it, and the others when the pointer is over them, together with buttons to review the thread, to show only that pane and
 to close it. In a narrow pane at the top right, these are only in the menu. "Split to the right" and "Split downwards"
-make an empty pane, as long as there is room, which offers a new agent and the threads that are not open.
+make an empty pane, as long as there is room, which offers a new agent and the threads that are not beside it.
 "Show only this pane" lets one fill the window for a while. The others keep their places and sizes, and
 come back when you choose "Show all panes" or go to another one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their panes
 unless the server was restarted; the size of the window itself does not.
@@ -76,7 +86,7 @@ unless the server was restarted; the size of the window itself does not.
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+arrow | Go to the pane on that side |
-| Ctrl+Shift+W | Close the pane; its thread keeps running |
+| Ctrl+Shift+W | Close the pane; its thread keeps running. An agent that is alone in its own tab stays |
 | Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+comma | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
@@ -86,7 +96,7 @@ Everything else goes to the program in the focused pane. In a chat, Enter sends 
 Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
+of the text in terminals, brighter grey text, who makes the tabs, and what new threads start with. Click a size to type a
 number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
 the window only: the agents keep their own.
 
