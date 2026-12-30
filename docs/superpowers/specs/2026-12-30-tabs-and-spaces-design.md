@@ -95,7 +95,7 @@ The plus in the title row goes away. The button for the agent tree stays, and th
 - one line such as "2 done" for the finished subagents. A click on it lists them.
 
 A dropdown is closed at first, with the number of running ones beside the arrow, and Vein remembers which ones a person
-opened. An agent in a closed dropdown that needs a person is shown anyway.
+opened. An agent in a closed dropdown that needs a person, has news or has the focus is shown anyway.
 
 ## Spaces
 

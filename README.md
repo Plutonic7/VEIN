@@ -49,7 +49,8 @@ come back to it. The cross takes a space without agents off the list and does no
 of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
 
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads,
-subagents of Claude Code, and one line for the subagents that have finished. One that needs you is shown in any case.
+subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news or has the
+focus is shown in any case.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row
 is free you can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of
