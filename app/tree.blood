@@ -1,11 +1,23 @@
 /// The diagram of all agents: where its boxes and lines are, and what the window knows for it.
 namespace app
 
-priv const BOX_W: f32 = 230.0
+/// Three of them stand beside each other in a window of 1240 points.
+priv const BOX_W: f32 = 252.0
+/// In a narrow window they shrink down to this.
+priv const LEAST_BOX_W: f32 = 150.0
+/// A box with a name and what the agent does, and how much more each line and the row with buttons need.
 const BOX_H: f32 = 46.0
+const BOX_LINE: f32 = 17.0
+const BOX_FOOT: f32 = 29.0
 priv const BOX_GAP: f32 = 10.0
-/// How much further right an agent is than the one that started it.
+/// How much further right an agent is than the one that started it, and how often that adds up.
 const HANG: f32 = 24.0
+priv const MOST_HANG: u64 = 8
+/// Less wide than this, a diagram has one column, and boxes that hang less.
+priv const SLIM: f32 = 500.0
+priv const SLIM_HANG: u64 = 3
+/// What a box in a column alone leaves free at its right, for the lines there.
+priv const LINES_W: f32 = 36.0
 /// The room between two columns, where the lines between agents of one column also go.
 priv const COLUMN_GAP: f32 = 96.0
 /// Lines in one column go around the right in lanes: how far the first one bends out, how much further
@@ -23,7 +35,6 @@ const MOST_MESSAGES: u64 = 500
 priv const BRIGHT_NS: u64 = 1_500_000_000
 priv const FADED_NS: u64 = 6_000_000_000
 priv const FADE_STEPS: f32 = 10.0
-priv const MINUTE_NS: u64 = 60_000_000_000
 
 @derive(Eq, Show)
 enum TreeMsg {
@@ -52,18 +63,22 @@ struct TreeView { side: TreeSide = .Nothing, folded: Vec<str> = [] }
 /// A message, and when it was sent.
 struct Heard { message: proto.Message, at_ns: u64 }
 
-@derive(Eq)
 struct TreeBox {
     id: str,
+    kind: MemberKind,
     title: str,
-    detail: str,
-    word: str,
-    status: proto.Status,
+    said: BoxWords,
     rect: ui.Rect,
-    /// The box of the agent that started it.
+    /// The box of the one that it hangs below.
     parent: Option<u64>,
     /// Which of the agents at the top it belongs to.
     column: u64 = 0,
+    /// How all below it are doing, whether there are any, and whether they are hidden.
+    progress: Progress = Progress {},
+    leads: bool = false,
+    folded: bool = false,
+    /// Whether it has a plan.
+    plan: bool = false,
 }
 
 /// A line that starts and ends level.
@@ -75,7 +90,7 @@ struct TalkLine { a: str, b: str, from: u64, to: u64, to_a: bool, to_b: bool, co
 
 struct Diagram { boxes: Vec<TreeBox>, links: Vec<TalkLine>, h: f32, left_out: u64 }
 
-priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 
 fn Curve.at(c: Curve, t: f32) -> ui.canvas.Pt {
     let u = 1.0 - t
@@ -94,69 +109,74 @@ priv fn glow(age_ns: u64) -> f32 {
 /// The diagram, `w` points wide.
 fn App.diagram(a: App, w: f32) -> Diagram {
     let d = Diagram { boxes: [], links: [], h: 0.0, left_out: 0 }
-    let used: Vec<str> = []
+    let all = a.family()
+    // Which box stands for each of them.
+    let boxes: Vec<Option<u64>> = a.add_boxes(all.view_of(), w, mut d)
     let (x, y): (f32, f32) = (TREE_EDGE, TREE_EDGE)
     let row_h: f32 = 0.0
+    let from: u64 = 0
     let columns: u64 = 0
-    // Threads that name each other as parent have no top, and are left over from the first round.
-    for all in [false, true] {
-        for t in a.threads {
-            let known = match t.parent { .Some(p) => a.thread(p) is .Some(_), .None => false }
-            if used.contains(t.id) || (known && !all) { continue }
-            let from = d.boxes.len()
-            a.hang(t.id, .None, 0, mut used, mut d)
-            if d.boxes.len() == from { continue }
-            columns += 1
-            let depth: f32 = 0.0
-            for i in from..d.boxes.len() { depth = std.num.max<f32>(depth, d.boxes[i].rect.x) }
-            if x > TREE_EDGE && x + depth + BOX_W + TREE_EDGE > w {
-                x = TREE_EDGE
-                y += row_h + TREE_ROW_GAP
-                row_h = 0.0
-            }
-            for i in from..d.boxes.len() {
-                let r = d.boxes[i].rect
-                d.boxes[i].rect = ui.Rect { x: x + r.x, y: y + (i - from).to_f32() * (BOX_H + BOX_GAP), w: BOX_W, h: BOX_H }
-                d.boxes[i].column = columns
-            }
-            row_h = std.num.max<f32>(row_h, (d.boxes.len() - from).to_f32() * (BOX_H + BOX_GAP) - BOX_GAP)
-            x += depth + BOX_W + COLUMN_GAP
+    while from < d.boxes.len() {
+        let to = from + 1
+        while to < d.boxes.len() && d.boxes[to].parent is .Some(_) { to += 1 }
+        columns += 1
+        let depth: f32 = 0.0
+        for i in from..to { depth = std.num.max<f32>(depth, d.boxes[i].rect.x) }
+        if x > TREE_EDGE && x + depth + BOX_W + TREE_EDGE > w {
+            x = TREE_EDGE
+            y += row_h + TREE_ROW_GAP
+            row_h = 0.0
         }
+        let down = y
+        for i in from..to {
+            let r = d.boxes[i].rect
+            let room = if x > TREE_EDGE { BOX_W } else { std.num.max<f32>(std.num.min<f32>(BOX_W, w - TREE_EDGE - r.x - LINES_W), LEAST_BOX_W) }
+            d.boxes[i].rect = ui.Rect { x: x + r.x, y: down, w: room, h: r.h }
+            d.boxes[i].column = columns
+            down += r.h + BOX_GAP
+        }
+        row_h = std.num.max<f32>(row_h, down - y - BOX_GAP)
+        x += depth + BOX_W + COLUMN_GAP
+        from = to
     }
     d.h = y + row_h + TREE_EDGE
-    a.connect(mut d)
+    a.connect(all.view_of(), boxes.view_of(), mut d)
     d
 }
 
-/// Adds agent `id` and all that it started. For now `rect.x` only says how much further right it is.
-priv fn App.hang(a: App, id: str, parent: Option<u64>, depth: u64, mut used: Vec<str>, mut d: Diagram) {
-    if used.contains(id) { return }
-    used.push(id.clone())
-    let at = d.boxes.len()
-    if at >= MOST_BOXES { d.left_out += 1 } else {
-        let rect = ui.Rect { x: std.num.min(depth, 8).to_f32() * HANG, y: 0.0, w: 0.0, h: 0.0 }
-        if a.thread(id) is .Some(i) {
-            let t = a.threads[i]
-            let quiet = t.agent == "claude" && !t.subagents && t.status != .Exited
-            d.boxes.push(TreeBox { id: id.clone(), title: t.name.clone(), detail: if quiet { "${t.agent}, subagents not shown" } else { "${t.agent}, ${last_part(t.cwd)}" }, word: word_of(t), status: t.status, rect, parent })
-        } else if a.sub(id) is .Some(i) {
-            let s = a.subs[i]
-            d.boxes.push(TreeBox { id: id.clone(), title: a.name_of(id), detail: if s.kind.is_empty() { "subagent" } else { "${s.kind}, subagent" }, word: if s.done { "Finished" } else { "Working" }, status: if s.done { .Exited } else { .Working }, rect, parent })
-        }
+/// Adds a box for each of `all` that is not hidden, and says which one stands for each. For now `rect.x` only says
+/// how much further right it is.
+priv fn App.add_boxes(a: App, all: [Member], w: f32, mut d: Diagram) -> Vec<Option<u64>> {
+    let boxes: Vec<Option<u64>> = []
+    let progress = a.progress(all)
+    let most = if w < SLIM { SLIM_HANG } else { MOST_HANG }
+    for i in 0..all.len() {
+        let m = all[i]
+        if m.inside is .Some(top) { boxes.push(boxes[top]); continue }
+        if d.boxes.len() >= MOST_BOXES { d.left_out += 1; boxes.push(.None); continue }
+        let said = a.said_by(m)
+        let leads = i + 1 < all.len() && all[i + 1].parent == .Some(i)
+        let plan = !(m.kind is .Task { .. }) && a.plan_of(m.id) is .Some(_)
+        let title = match m.kind { .Task { plan: p, at } => title_of(a.plans[p].tasks[at]), _ => a.name_of(m.id) }
+        let h = BOX_H + (if said.line.is_empty() { 0.0 } else { BOX_LINE }) + (if said.more.is_empty() { 0.0 } else { BOX_LINE }) + if leads || plan || said.asks { BOX_FOOT } else { 0.0 }
+        let rect = ui.Rect { x: std.num.min(m.depth, most).to_f32() * HANG, y: 0.0, w: 0.0, h }
+        let parent: Option<u64> = match m.parent { .Some(p) => boxes[p], .None => .None }
+        boxes.push(.Some(d.boxes.len()))
+        d.boxes.push(TreeBox { id: m.id.clone(), kind: m.kind, title, said, rect, parent, progress: progress[i], leads, folded: leads && a.is_folded(m.id), plan })
     }
-    for s in a.subs { if s.parent == id || (s.thread == id && a.sub(s.parent) is .None) { a.hang(s.id, .Some(at), depth + 1, mut used, mut d) } }
-    // Those that name each other as parent.
-    if a.thread(id) is .Some(_) { for s in a.subs { if s.thread == id { a.hang(s.id, .Some(at), depth + 1, mut used, mut d) } } }
-    for t in a.threads { if t.parent == .Some(id.clone()) { a.hang(t.id, .Some(at), depth + 1, mut used, mut d) } }
+    boxes
 }
 
-/// Adds the lines for the messages, one for each two agents.
-priv fn App.connect(a: App, mut d: Diagram) {
+/// Adds the lines for the messages, one for each two boxes. What went on inside a folded one has none.
+priv fn App.connect(a: App, all: [Member], boxes: [Option<u64>], mut d: Diagram) {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..all.len() { if boxes[i] is .Some(at) { places.insert(all[i].id.clone(), at) } }
     for m in a.messages {
-        let .Some(from) = d.boxes.find_index({ b => b.id == m.message.from }) else { continue }
-        let .Some(to) = d.boxes.find_index({ b => b.id == m.message.to }) else { continue }
+        let .Some(from) = places.lookup(m.message.from) else { continue }
+        let .Some(to) = places.lookup(m.message.to) else { continue }
+        if from == to { continue }
         let (one, two): (u64, u64) = if from < to { (from, to) } else { (to, from) }
-        let at = d.links.find_index({ l => l.a == d.boxes[one].id && l.b == d.boxes[two].id }) ?? d.links.len()
+        let at = d.links.find_index({ l => l.from == one && l.to == two }) ?? d.links.len()
         if at == d.links.len() {
             d.links.push(TalkLine { a: d.boxes[one].id.clone(), b: d.boxes[two].id.clone(), from: one, to: two, to_a: false, to_b: false, count: 0, glow: 0.0, curve: Curve { p0: pt(0.0, 0.0), c0: pt(0.0, 0.0), c1: pt(0.0, 0.0), p1: pt(0.0, 0.0) } })
         }
@@ -230,6 +250,7 @@ fn App.sub(a: App, id: str) -> Option<u64> { a.subs.find_index { s => s.id == id
 /// What a person calls the agent `id`.
 fn App.name_of(a: App, id: str) -> str {
     if a.thread(id) is .Some(at) { return a.threads[at].name.clone() }
+    if a.guest(id) is .Some(at) { let name = in_a_line(a.guests[at].guest.name); return if name.is_empty() { id.clone() } else { name } }
     let .Some(at) = a.sub(id) else { return id.clone() }
     let s = a.subs[at]
     clean(if !s.task.is_empty() { s.task } else if !s.kind.is_empty() { s.kind } else { "Subagent" }).replace("\n", " ")
@@ -243,24 +264,29 @@ fn App.tree_msg(mut a: App, m: TreeMsg) {
         .Toggle => {
             let open = a.tree is .Some(_)
             a.uncover()
-            if !open { a.tree = .Some(TreeView {}) }
+            if !open { a.tree = .Some(a.last_tree()) }
         }
         .Between { a: one, b: two } => a.show_beside(.Between { a: one.clone(), b: two.clone() })
         .Asks => a.show_beside(.Asks)
         .Plan { id } => a.show_beside(.Plan { id: id.clone() })
         .Hide => if a.tree is .Some(_) { a.show_beside(.Nothing) }
         .Fold { id } => {
-            let t = a.tree.clone() ?? TreeView {}
+            let t = a.tree.clone() ?? a.last_tree()
             if t.folded.contains(id) { t.folded.retain { f => f != id } } else { t.folded.push(id.clone()) }
             a.tree = .Some(move t)
+            // Its messages were those of the ones that were hidden.
+            if a.tree is .Some(now) && now.side is .Between { .. } && a.between().is_empty() { a.show_beside(.Nothing) }
         }
         .Reply { id, ask, answer } => a.reply_from_tree(id, ask, answer.view_of())
     }
 }
 
+/// The diagram as it was when it was closed.
+priv fn App.last_tree(a: App) -> TreeView { TreeView { folded: a.folded.clone() } }
+
 /// Shows `side` beside the diagram, and opens that if it is not.
 priv fn App.show_beside(mut a: App, side: TreeSide) {
-    let t = a.tree.clone() ?? TreeView {}
+    let t = a.tree.clone() ?? a.last_tree()
     t.side = side.clone()
     a.tree = .Some(move t)
 }
@@ -268,23 +294,32 @@ priv fn App.show_beside(mut a: App, side: TreeSide) {
 /// Closes the review or the diagram.
 fn App.uncover(mut a: App) {
     a.end_review()
+    if a.tree is .Some(t) { a.folded = t.folded.clone() }
     a.tree = .None
 }
 
-/// The messages that are to be shown.
+/// The messages that are to be shown. A folded box stands for all that are hidden below it.
 fn App.between(a: App) -> Vec<Heard> {
     let out: Vec<Heard> = []
     let .Some(t) = a.tree else { return out }
     let .Between { a: one, b: two } = t.side else { return out }
-    for m in a.messages { if (m.message.from == one && m.message.to == two) || (m.message.from == two && m.message.to == one) { out.push(m.clone()) } }
+    let shown = (one.clone(), two.clone())
+    let folded: Map<str, str> = Map.new()
+    if !t.folded.is_empty() {
+        let all = a.family()
+        for m in all { if m.inside is .Some(top) { folded.insert(m.id.clone(), all[top].id.clone()) } }
+    }
+    for m in a.messages {
+        let (from, to): (str, str) = (m.message.from.clone(), m.message.to.clone())
+        if joins((from.clone(), to.clone()), shown) || joins((folded.lookup(from) ?? from.clone(), folded.lookup(to) ?? to.clone()), shown) { out.push(m.clone()) }
+    }
     out
 }
 
+priv fn joins(ends: (str, str), two: (str, str)) -> bool { ends == two || (ends.1.clone(), ends.0.clone()) == two }
+
 /// How long ago that was, in words.
-fn ago(m: Heard, now_ns: u64) -> str {
-    let minutes = (now_ns - std.num.min(m.at_ns, now_ns)) / MINUTE_NS
-    if minutes == 0 { "just now" } else if minutes < 60 { "$minutes min ago" } else { "${minutes / 60} h ago" }
-}
+fn ago(m: Heard, now_ns: u64) -> str { long_ago(now_ns - std.num.min(m.at_ns, now_ns)) }
 
 /// What the server knows when the window opens.
 fn App.set_agents(mut a: App, all: proto.Agents, now_ns: u64) {
@@ -316,11 +351,12 @@ fn App.forget_agents(mut a: App, id: str, now_ns: u64) {
     if a.tree is .Some(t) && (match t.side { .Between { a: one, b: two } => proto.is_part_of(one, id) || proto.is_part_of(two, id), .Plan { id: of } => of == id, _ => false }) { a.show_beside(.Nothing) }
 }
 
-/// Asks for another frame when a line has faded a step, or the age of a message on screen has changed.
+/// Asks for another frame when a line has faded a step, or a time on screen has changed.
 fn App.fade(mut a: App, now_ns: u64) {
     a.now_ns = now_ns
-    if a.tree is .None { return }
-    let all: u64 = if a.between().is_empty() { 0 } else { now_ns / MINUTE_NS * 100000 }
+    let .Some(t) = a.tree else { return }
+    if a.has_aged() { a.stale = true }
+    let all: u64 = if t.side is .Between { .. } { now_ns / MINUTE_NS * 100000 } else { 0 }
     for m in a.messages { all += (glow(now_ns - std.num.min(m.at_ns, now_ns)) * FADE_STEPS).to_u64() }
     if all != a.lit { a.lit = all; a.stale = true }
 }

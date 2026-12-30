@@ -1,0 +1,124 @@
+namespace app
+
+priv fn on_board(id: str) -> ui.Id { tree_id().child("middle").child("area").child("board").child("at $id").child("box") }
+
+priv fn foot_of(id: str) -> ui.Id { on_board(id).child("face").child("foot") }
+
+priv fn board_scene(a: App) -> ui.Scene<Msg> { ui.Scene.open<Msg>(4096, a.w, a.h) }
+
+/// `family` with a plan, a guest, and a thread that asks something.
+fn busy_family() -> App {
+    let a = later_family()
+    a.threads[1].status = .Blocked
+    a.know_ask(asking("t2"))
+    a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Working, "t1/a2"), step("b", .Waiting, "", ["a"])] })
+    a.know_guest(visitor("one", .Working, "t1"), a.now_ns)
+    a.update(.Tree(.Toggle), a.now_ns)
+    a
+}
+
+test "the small buttons of a box do what they say, and the rest of it opens the agent" {
+    let a = busy_family()
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    press(mut w, mut a, foot_of("t2").child("answer"))
+    assert a.tree is .Some(t) && t.side == .Asks && a.panes.is_empty()
+    redraw_all(mut a, mut w, mut sh)
+    press(mut w, mut a, foot_of("t1").child("plan"))
+    assert a.tree is .Some(t) && t.side == (TreeSide.Plan { id: "t1" })
+    a.update(.Tree(.Hide), 0)
+    redraw_all(mut a, mut w, mut sh)
+    // A task that nobody does opens the plan that it is in.
+    press(mut w, mut a, on_board("t1 task b"))
+    assert a.tree is .Some(t) && t.side == (TreeSide.Plan { id: "t1" })
+    a.update(.Tree(.Hide), 0)
+    redraw_all(mut a, mut w, mut sh)
+    // There is nothing to open of a guest.
+    press(mut w, mut a, on_board("x:one"))
+    assert a.tree is .Some(t) && t.side == .Nothing && a.panes.is_empty()
+    press(mut w, mut a, foot_of("t1").child("fold"))
+    redraw_all(mut a, mut w, mut sh)
+    assert w.rect_of(on_board("t1/a1")) is .None && rect_of(w, on_board("t2")).w > 0.0
+    press(mut w, mut a, foot_of("t1").child("fold"))
+    redraw_all(mut a, mut w, mut sh)
+    assert rect_of(w, on_board("t1/a1")).w > 0.0
+    press(mut w, mut a, on_board("t2").child("face").child("line"))
+    assert a.tree is .None && a.panes[0].id == "t2"
+}
+
+test "everything in a box can be reached with the keyboard" {
+    let a = busy_family()
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    let want: Vec<ui.Id> = []
+    for id in ["t1", "t1/a1", "t1/a2", "t1/a3", "t1 task b", "t2", "t3"] { want.push(on_board(id).child("open")) }
+    let foot = on_board("t1").child("face").child("foot")
+    want.push(foot.child("fold").child("press"))
+    want.push(foot.child("plan"))
+    want.push(on_board("t2").child("face").child("foot").child("answer"))
+    let seen: Vec<ui.Id> = []
+    for _ in 0..60 { w.input_with(mut a, .Key { key: .Tab }, draw, on); seen.push(w.focused()) }
+    for id in want { assert seen.contains(id) }
+}
+
+test "what a box says stays in it, also in the smallest window" {
+    for (width, height) in [(560.0f32, 300.0f32), (1240.0f32, 700.0f32)] {
+        let a = busy_family()
+        a.threads[0].status = .Blocked
+        a.threads[2].status = .Blocked
+        a.know_ask(asking("t1"))
+        a.know_plan(proto.Plan { id: "t1", tasks: [step("a", .Working, "t1/a2"), step("b", .Waiting, "", ["a", "c", "d", "e", "f"]), step("c", .Failed)] })
+        a.resized(width, height, a.now_ns)
+        let w = board_scene(a)
+        let sh = ui.Window.headless(.Dark)
+        redraw_all(mut a, mut w, mut sh)
+        for b in a.diagram(width - SIDE_W).boxes {
+            let all = rect_of(w, on_board(b.id))
+            assert all.x >= SIDE_W && all.x + all.w <= width && all.w == b.rect.w && all.h == b.rect.h
+            let face = on_board(b.id).child("face")
+            let top = face.child("top").child("text")
+            let foot = face.child("foot")
+            for id in [top.child("title"), top.child("detail").child("word"), top.child("detail").child("where"), face.child("line").child("text"), face.child("more").child("text"), foot.child("fold"), foot.child("plan"), foot.child("answer")] {
+                let .Some(r) = w.rect_of(id) else { continue }
+                assert r.x > all.x && r.x + r.w < all.x + all.w && r.y > all.y && r.y + r.h < all.y + all.h
+            }
+        }
+        // The buttons do not lie on the progress, and that says who waits for the person.
+        let foot = on_board("t1").child("face").child("foot")
+        let words = foot.child("fold").child("face")
+        let end: f32 = 0.0
+        for i in 0..4 { if w.rect_of(words.child("part $i")) is .Some(r) { end = std.num.max<f32>(end, r.x + r.w) } }
+        assert end > 0.0 && end <= rect_of(w, foot.child("plan")).x
+    }
+}
+
+test "the most important parts of the progress stay when there is little room" {
+    let a = App.new(1240.0, 700.0)
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    let all = (Progress { all: 12, done: 3, needs: 2, failed: 1, working: 4 }).parts()
+    let font = ui.Font.sized(12.0, SANS)
+    let got: Vec<str> = []
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}) { _, mut v =>
+        for room in [1000.0f32, 200.0, 130.0, 80.0, 1.0] { got.push(std.text.join([p.0.clone() for p in that_fit(mut v, all, font, room)], ", ")) }
+    }
+    assert got[0] == "3 of 12 done, 2 need you, 1 failed, 4 working" && got[4] == "2 need you"
+    for i in 0..5 { assert got[i].contains("2 need you") && (i == 0 || got[i].len() <= got[i - 1].len()) }
+}
+
+test "a board full of boxes that say all that they can is drawn whole" {
+    let a = later_family()
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", if i % 3 == 0 { "t1" } else { "t1/a${i - i % 3}" }, i % 3 == 1) for i in 0..400], messages: [said(i, "t1", "t1/a$i") for i in 1..150] }, a.now_ns)
+    for i in 0..400 { a.know_about(know("t1/a$i", "", "It is done", 90000), a.now_ns) }
+    a.update(.Tree(.Toggle), a.now_ns)
+    let w = board_scene(a)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    let d = a.diagram(1000.0)
+    let last = d.boxes[d.boxes.len() - 1].id
+    assert d.boxes.len() == MOST_BOXES && rect_of(w, on_board(last).child("face").child("top").child("agent")).w > 0.0
+    let l = d.links[d.links.len() - 1]
+    assert rect_of(w, tree_id().child("middle").child("area").child("board").child("line ${l.a} ${l.b}").child("badge")).w > 0.0
+}

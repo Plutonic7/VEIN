@@ -1,0 +1,273 @@
+/// Who hangs below whom in the tree, how a branch is doing, and what a box says.
+namespace app
+
+/// After so long without a word from its tool nobody knows whether a guest still does what it did.
+priv const UNHEARD_NS: u64 = 300_000_000_000
+const MINUTE_NS: u64 = 60_000_000_000
+/// No box has room for more of a text than this.
+priv const MOST_IN_BOX: u64 = 200
+/// Of a text that begins with a lot of space or signs, no more is looked at.
+priv const MOST_LOOKED_AT: u64 = 1000
+
+/// Where it is in the list of its kind. `Task` is one of a plan that nobody does yet.
+@derive(Copy, Eq) enum MemberKind { Thread { at: u64 }, Sub { at: u64 }, Guest { at: u64 }, Task { plan: u64, at: u64 } }
+
+/// One that has a box, unless it is `inside` a folded one.
+struct Member { id: str, kind: MemberKind, parent: Option<u64>, depth: u64, inside: Option<u64> }
+
+/// How those below an agent are doing.
+@derive(Copy, Eq) struct Progress { all: u64 = 0, done: u64 = 0, needs: u64 = 0, failed: u64 = 0, working: u64 = 0 }
+
+/// What a box says. `line` is the task, the result or the question, and `more` what the question is about.
+struct BoxWords { word: str, detail: str, line: str = "", more: str = "", status: proto.Status, quiet: bool = false, failed: bool = false, asks: bool = false }
+
+fn App.is_agent(a: App, id: str) -> bool { (a.thread(id) is .Some(_)) || (a.sub(id) is .Some(_)) || (a.guest(id) is .Some(_)) }
+
+/// All agents and open tasks, each one after the one that it hangs below.
+fn App.family(a: App) -> Vec<Member> {
+    let out: Vec<Member> = []
+    let used: Set<str> = Set.new()
+    // Those that name each other as parent have no top, and are left over from the first round.
+    for all in [false, true] {
+        for t in a.threads {
+            let known = match t.parent { .Some(p) => a.is_agent(p), .None => false }
+            if all || !known { a.hang(t.id, .None, 0, .None, mut used, mut out) }
+        }
+        for g in a.guests { if all || !a.is_agent(g.guest.parent) { a.hang(g.guest.id, .None, 0, .None, mut used, mut out) } }
+    }
+    out
+}
+
+/// Adds agent `id` and all that it started.
+priv fn App.hang(a: App, id: str, parent: Option<u64>, depth: u64, inside: Option<u64>, mut used: Set<str>, mut out: Vec<Member>) {
+    if !used.insert(id.clone()) { return }
+    let kind: MemberKind = if a.thread(id) is .Some(at) { .Thread { at } } else if a.sub(id) is .Some(at) { .Sub { at } } else if a.guest(id) is .Some(at) { .Guest { at } } else { return }
+    let me = out.len()
+    out.push(Member { id: id.clone(), kind, parent, depth, inside })
+    let within: Option<u64> = if inside is .None && a.is_folded(id) { .Some(me) } else { inside }
+    for s in a.subs { if s.parent == id || (s.thread == id && a.sub(s.parent) is .None) { a.hang(s.id, .Some(me), depth + 1, within, mut used, mut out) } }
+    // Those that name each other as parent.
+    if a.thread(id) is .Some(_) { for s in a.subs { if s.thread == id { a.hang(s.id, .Some(me), depth + 1, within, mut used, mut out) } } }
+    for t in a.threads { if t.parent == .Some(id.clone()) { a.hang(t.id, .Some(me), depth + 1, within, mut used, mut out) } }
+    for g in a.guests { if g.guest.parent == id { a.hang(g.guest.id, .Some(me), depth + 1, within, mut used, mut out) } }
+    let .Some(plan) = a.plan_of(id) else { return }
+    for at in 0..a.plans[plan].tasks.len() {
+        let t = a.plans[plan].tasks[at]
+        if t.state != .Done && !a.is_agent(t.by) { out.push(Member { id: "$id task ${t.id}", kind: .Task { plan, at }, parent: .Some(me), depth: depth + 1, inside: within }) }
+    }
+}
+
+fn App.is_folded(a: App, id: str) -> bool { if a.tree is .Some(t) { t.folded.contains(id) } else { a.folded.contains(id) } }
+
+/// The task of a plan that agent `id` does: what it works on, or else the last one that it was given.
+priv fn App.job_of(a: App, id: str) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let most: u64 = 0
+    for p in 0..a.plans.len() {
+        for i in 0..a.plans[p].tasks.len() {
+            let t = a.plans[p].tasks[i]
+            if t.by != id { continue }
+            let rank: u64 = match t.state { .Working => 3, .Done => 1, _ => 2 }
+            if rank >= most { most = rank; best = .Some((p, i)) }
+        }
+    }
+    best
+}
+
+priv fn is_above(all: [Member], top: u64, at: u64) -> bool {
+    let up: Option<u64> = .Some(at)
+    while up is .Some(i) {
+        if i == top { return true }
+        up = all[i].parent
+    }
+    false
+}
+
+/// How those below each of `all` are doing. An agent that does a task there counts as that task.
+fn App.progress(a: App, all: [Member]) -> Vec<Progress> {
+    let out: Vec<Progress> = Vec.filled(all.len(), Progress {})
+    let places: Map<str, u64> = Map.new()
+    for i in 0..all.len() { places.insert(all[i].id.clone(), i) }
+    // Who does a task, and who leads the plan that has it.
+    let jobs: Vec<(u64, u64)> = []
+    for p in a.plans {
+        let .Some(lead) = places.lookup(p.id) else { continue }
+        for t in p.tasks {
+            let by = places.lookup(t.by)
+            if by is .Some(who) { jobs.push((who, lead)) }
+            let up: Option<u64> = .Some(lead)
+            while up is .Some(i) {
+                out[i].all += 1
+                match t.state {
+                    .Done => out[i].done += 1
+                    .Failed => out[i].failed += 1
+                    .Working => if by is .None { out[i].working += 1 }
+                    _ => {}
+                }
+                up = all[i].parent
+            }
+        }
+    }
+    for i in 0..all.len() {
+        if all[i].kind is .Task { .. } { continue }
+        let (status, known) = a.standing(all[i])
+        let up = all[i].parent
+        while up is .Some(top) {
+            if !jobs.any({ j => j.0 == i && is_above(all, top, j.1) }) {
+                out[top].all += 1
+                if status == .Exited { out[top].done += 1 }
+            }
+            if known && status == .Blocked { out[top].needs += 1 }
+            if known && status == .Working { out[top].working += 1 }
+            up = all[top].parent
+        }
+    }
+    out
+}
+
+/// What an agent does, and whether anybody knows that.
+priv fn App.standing(a: App, m: Member) -> (proto.Status, bool) {
+    match m.kind {
+        .Thread { at } => (a.threads[at].status, true)
+        .Sub { at } => (if a.subs[at].done { proto.Status.Exited } else { proto.Status.Working }, true)
+        .Guest { at } => (a.guests[at].guest.status, !a.is_unheard(a.guests[at]))
+        .Task { .. } => (proto.Status.Idle, true)
+    }
+}
+
+priv fn App.since(a: App, then_ns: u64) -> u64 { a.now_ns - std.num.min(then_ns, a.now_ns) }
+
+/// Whether nothing was heard of a guest for so long that it may have stopped.
+fn App.is_unheard(a: App, g: KnownGuest) -> bool { (g.guest.status == .Working || g.guest.status == .Blocked) && a.since(g.heard_ns) >= UNHEARD_NS }
+
+/// How many agents work, as far as anybody knows. Subagents are not among them.
+fn App.at_work(a: App) -> u64 { a.threads.count({ t => t.status == .Working }) + a.guests.count({ g => g.guest.status == .Working && !a.is_unheard(g) }) }
+
+/// Changes whenever the words for that time do.
+priv fn step_of(ns: u64) -> u64 { let minutes = ns / MINUTE_NS; if minutes < 60 { minutes } else { 59 + minutes / 60 } }
+
+/// A time in words.
+fn lasted(ns: u64) -> str {
+    let minutes = ns / MINUTE_NS
+    if minutes == 0 { "just now" } else if minutes < 60 { "$minutes min" } else { "${minutes / 60} h" }
+}
+
+fn long_ago(ns: u64) -> str { if ns < MINUTE_NS { "just now" } else { "${lasted(ns)} ago" } }
+
+/// The start of `text` in one line, without the signs that make letters bold.
+fn in_a_line(text: str) -> str {
+    let some = if text.len() <= MOST_LOOKED_AT { text.clone() } else { text[0..std.text.floor_char_boundary(text, MOST_LOOKED_AT)].clone() }
+    let out = ""
+    for part in clean(some).replace("**", "").replace("`", "").replace("\n", " ").split(" ") {
+        if part.is_empty() || (out.is_empty() && part.replace("#", "").is_empty()) { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(part)
+        if out.len() > MOST_IN_BOX { return "${out[0..std.text.floor_char_boundary(out, MOST_IN_BOX)]}…" }
+    }
+    out
+}
+
+/// What the box of `m` says.
+fn App.said_by(a: App, m: Member) -> BoxWords {
+    if m.kind is .Task { plan, at } { return waits_for(a.plans[plan], a.plans[plan].tasks[at]) }
+    let (status, known) = a.standing(m)
+    let over = status == .Exited
+    let (word, detail, short): (str, str, str) = match m.kind {
+        .Thread { at } => {
+            let t = a.threads[at]
+            let quiet = if t.agent == "claude" && !t.subagents && !over { "subagents not shown" } else { "" }
+            (word_of(t), "${t.agent}, ${if quiet.is_empty() { last_part(t.cwd) } else { quiet.clone() }}", quiet.clone())
+        }
+        .Sub { at } => (if over { "Finished" } else { "Working" }, if a.subs[at].kind.is_empty() { "subagent" } else { "${a.subs[at].kind}, subagent" }, "")
+        _ => (match status { .Working => "Working", .Blocked => "Needs you", .Idle => "Idle", .Exited => "Finished" }, "from another tool", "from another tool")
+    }
+    if a.about(m.id) is .Some(k) {
+        let time = a.since(a.abouts[k].since_ns)
+        word = "$word ${if over { long_ago(time) } else { lasted(time) }}"
+    }
+    if !known && m.kind is .Guest { at } { word = "Last heard ${long_ago(a.since(a.guests[at].heard_ns))}" }
+    let out = BoxWords { word, detail, status, quiet: over || !known }
+    if status == .Blocked && known && a.ask_of(m.id) is .Some(i) && a.asks[i].ask is .Some(ask) {
+        out.asks = true
+        out.line = in_a_line(ask.title)
+        out.more = in_a_line(match ask.card { .Some(c) => c.what, .None => ask.text })
+        if out.more == out.line { out.more = "" }
+        // One of the two is enough to see that it is a question.
+        if out.line.is_empty() { out.line = out.more.clone(); out.more = "" }
+    } else {
+        let job = a.job_of(m.id)
+        let (task, result): (str, str) = match a.about(m.id) { .Some(k) => (a.abouts[k].about.task.clone(), a.abouts[k].about.result.clone()), .None => ("", "") }
+        if job is .Some((p, i)) {
+            let t = a.plans[p].tasks[i]
+            task = title_of(t)
+            if result.is_empty() { result = t.result.clone() }
+            out.failed = t.state == .Failed
+        }
+        let rests = over || status == .Idle
+        out.line = in_a_line(if out.failed { "Failed: $task" } else if rests && !result.is_empty() { result } else { task })
+        // A subagent is called by its task.
+        if out.line == in_a_line(a.name_of(m.id)) { out.line = "" }
+    }
+    if !out.line.is_empty() { out.detail = short }
+    out
+}
+
+/// What a person calls a task.
+fn title_of(t: proto.PlanTask) -> str { in_a_line(if t.title.is_empty() { t.id } else { t.title }) }
+
+/// What the box of a task says that nobody does yet.
+priv fn waits_for(p: proto.Plan, t: proto.PlanTask) -> BoxWords {
+    let open: Vec<str> = []
+    let lost = ""
+    for id in t.after {
+        let .Some(i) = p.tasks.find_index({ o => o.id == id }) else { continue }
+        if p.tasks[i].state == .Failed { lost = in_a_line(id) }
+        if p.tasks[i].state != .Done { open.push(in_a_line(id)) }
+    }
+    let word = match t.state {
+        .Ready => "Ready"
+        .Working => "Working"
+        .Done => "Done"
+        .Failed => "Failed"
+        .Waiting => if !lost.is_empty() { "Waits for $lost, which failed" } else if open.is_empty() { "Waiting" } else { "Waits for ${listed(open)}" }
+    }
+    BoxWords { word, detail: "", line: if t.state == .Failed { in_a_line(t.result) } else { "" }, status: if t.state == .Working { .Working } else { .Idle }, quiet: true, failed: t.state == .Failed }
+}
+
+/// `a, b and c`, or `a, b and 3 more`.
+priv fn listed(all: Vec<str>) -> str {
+    let n = all.len()
+    if n <= 1 { return if n == 1 { all[0].clone() } else { "" } }
+    let shown = if n <= 3 { n - 1 } else { 2 }
+    "${std.text.join(all.slice(0, shown), ", ")} and ${if n <= 3 { all[n - 1].clone() } else { "${n - shown} more" }}"
+}
+
+/// The words for progress, and the colour of each.
+fn Progress.parts(p: Progress) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    out.push(("${p.done} of ${p.all} done", GREY))
+    if p.needs > 0 { out.push(("${p.needs} ${if p.needs == 1 { "needs" } else { "need" }} you", AMBER)) }
+    if p.failed > 0 { out.push(("${p.failed} failed", RED)) }
+    if p.working > 0 { out.push(("${p.working} working", GREY)) }
+    out
+}
+
+/// Changes when any time on the board could have. Finding that out exactly takes the whole board.
+priv fn App.ages_now(a: App) -> u64 {
+    let all: u64 = 0
+    for k in a.abouts { all += step_of(a.since(k.since_ns)) }
+    for g in a.guests { all += step_of(a.since(g.heard_ns)) }
+    all
+}
+
+/// Whether the board says something else than when this was last asked, because time has passed.
+fn App.has_aged(mut a: App) -> bool {
+    let ages = a.ages_now()
+    if ages == a.ages { return false }
+    a.ages = ages
+    let told = ""
+    for b in a.diagram(0.0).boxes { told.push("${b.said.word}\n${b.progress.needs} ${b.progress.working}\n") }
+    if told == a.told { return false }
+    a.told = told
+    true
+}

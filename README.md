@@ -94,6 +94,17 @@ Limits:
 The tree button above the threads shows every agent, with the ones that it started hanging below it. Click one to
 open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
 
+A box says what its agent does and since when, and then what it was asked, what came of it once it rests or has
+finished, or what it wants to know from you. One with others below it counts them: "3 of 5 done, 1 needs you".
+A press on that line hides what is below, and the box then stands for all of it, also for its messages. An idle
+thread is not counted as done, because it can go on.
+
+- Agents that another tool started say "from another tool", and have nothing to open. When Vein has not heard
+  of one for five minutes while it worked or waited, its box says how long ago it did, and it no longer counts
+  as working.
+- Tasks of a plan that nobody does yet have a dashed edge and say what they wait for. An agent that does one
+  shows it as its task.
+
 A curved line joins two agents that have sent each other something, with an arrow at each end that has
 received something and the number of messages in the middle. It lights up when a message is sent. Click
 the number to read the messages. They come from `vein send` inside a thread, and from Claude Code's own
