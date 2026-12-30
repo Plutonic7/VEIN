@@ -141,6 +141,25 @@ priv fn Chat.end(mut c: Chat, why: str) needs { std.sys.Process, HubSys } {
     c.out = std.bytes.Bytes.new()
 }
 
+/// Goes on with the program of `next`, which is ready for a message. The old program ends, and the conversation
+/// stays.
+fn Chat.go_on_with(mut c: Chat, move next: Chat) needs { std.sys.Process, HubSys } {
+    let Chat { info, talk, running, out, sent, part, err } = move next
+    let old = std.mem.replace(mut c.running, move running)
+    Vec.drain_with(move old) { move r => Running.close(move r) }
+    talk.take_over(c.talk, c.info.id)
+    c.talk = move talk
+    c.out = move out
+    c.sent = sent
+    c.part = move part
+    c.err = move err
+    // Unless a person has named it, it is called after its agent.
+    if c.info.name == c.info.agent { c.info.name = info.agent.clone() }
+    c.info.agent = info.agent.clone()
+    c.info.subagents = info.subagents
+    c.info.status = c.talk.status()
+}
+
 fn Chat.kill(mut c: Chat) needs { std.sys.Process, HubSys } { if !c.running.is_empty() { c.end("") } }
 
 fn Chat.close(move c: Chat) needs { std.sys.Process, HubSys } {
@@ -182,6 +201,9 @@ fn Hub.tell_followers(mut h: Hub, now_ns: u64) {
     }
 }
 
+/// The chat has a question, which comes before anything else.
+fn asking(id: str, ask: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread $id is asking something; see vein read $id, then answer with vein answer $id $ask") }
+
 /// Answers the methods that only chats have, and the common ones for chats.
 fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u64) -> str needs { std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     let id = h.chats[at].info.id.clone()
@@ -196,14 +218,16 @@ fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u
                 fail jsonrpc.RpcError.new(proto.ERR_STALE, "question ${p.ask} is not open, or does not allow that answer; see vein read $id")
             }
         }
-        "chat.interrupt" => { if over { fail exited(id) }; h.chats[at].talk.interrupt() }
+        "chat.interrupt" => {
+            if over { fail exited(id) }
+            h.chats[at].talk.interrupt()
+            h.stop_switch(id)
+        }
         "thread.read" => return result_line(r.id, proto.TextResult { text: h.chats[at].talk.text(std.num.min(r.decode_params<proto.ReadParams>()?.lines, MAX_READ_LINES)) })
         "thread.send" => {
             let p = r.decode_params<proto.SendParams>()?
             if over { fail exited(id) }
-            if h.chats[at].talk.ask() is .Some(a) {
-                fail jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread $id is asking something; see vein read $id, then answer with vein answer $id ${a.id}")
-            }
+            if h.chats[at].talk.ask() is .Some(a) { fail asking(id, a.id) }
             if p.text.trim().is_empty() { fail jsonrpc.RpcError.invalid_params("the message is empty") }
             h.chats[at].talk.say(p.text)
             h.heard_between(p.from, id, p.text, now_ns)

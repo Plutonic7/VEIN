@@ -1,0 +1,99 @@
+/// A chat that goes on with another agent. The new one starts beside the old one, which only ends once the
+/// new one is ready.
+namespace hub
+
+/// How long a new agent may take until it is ready.
+priv const READY_MS: u64 = 60_000
+
+linear struct Switch {
+    thread: str,
+    /// The new agent. Nobody sees it yet.
+    next: Chat,
+    /// Who asked for it, and waits for an answer.
+    conn: u64,
+    request: jsonrpc.Id,
+    until_ns: u64,
+}
+
+/// What is to become of a switch. `No` says why it does not happen.
+priv enum Verdict { Wait, Go, No(jsonrpc.RpcError) }
+
+/// Starts the agent that chat `at` is to go on with. The answer to `r` comes when that is over.
+fn Hub.start_switch(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u64)
+needs { std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let program = r.decode_params<proto.SwitchParams>()?.program.clone()
+    let info = h.chats[at].info.clone()
+    let id = info.id.clone()
+    if info.status == .Exited { fail exited(id) }
+    if h.switches.find_index({ s => s.thread == id }) is .Some(_) { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $id is changing its agent already") }
+    let .Some(agent) = chat.agent_of(proto.agent_name(program)) else { fail not_a_chat() }
+    let now = h.chats[at].talk.program()
+    if agent.label() == now { fail jsonrpc.RpcError.invalid_params("thread $id is with $now already") }
+    if h.chats[at].talk.ask() is .Some(a) { fail asking(id, a.id) }
+    if !h.chats[at].talk.at_rest() { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $id is working; wait until it is done, or stop it with vein interrupt $id") }
+    // What the thread was started with was meant for the old agent.
+    let p = proto.RunParams { program, args: [], cwd: info.cwd.clone(), chat: true }
+    let next = try { Chat.spawn(id, p, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
+    h.chats[at].talk.leave()
+    h.chats[at].info.status = h.chats[at].talk.status()
+    h.switches.push_linear(Switch { thread: id, next: move next, conn, request: r.id.clone(), until_ns: now_ns + READY_MS * NS_PER_MS })
+}
+
+/// Goes on with every switch. Returns the bytes read.
+fn Hub.step_switches(mut h: Hub, now_ns: u64) -> u64 needs { std.sys.Process, HubSys } {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < h.switches.len() {
+        total += h.switches[i].next.pump()
+        let v = h.verdict(i, now_ns)
+        if v is .Wait { i += 1 } else { h.end_switch(i, v) }
+    }
+    total
+}
+
+priv fn Hub.verdict(h: Hub, i: u64, now_ns: u64) -> Verdict {
+    let id = h.switches[i].thread
+    let .Some(at) = h.find_chat(id) else { return .No(no_thread(id)) }
+    if h.chats[at].info.status == .Exited { return .No(exited(id)) }
+    let program = h.switches[i].next.talk.program()
+    if h.switches[i].next.info.status == .Exited {
+        let why = ""
+        for e in h.switches[i].next.talk.since(0).2 { why.push(if why.is_empty() { e.text.clone() } else { "\n${e.text}" }) }
+        return .No(failed(program, if why.is_empty() { "it has ended" } else { why }))
+    }
+    if !h.switches[i].next.talk.is_ready() || !h.switches[i].next.talk.at_rest() {
+        return if now_ns < h.switches[i].until_ns { .Wait } else { .No(failed(program, "$program was not ready after ${READY_MS / 1000} seconds")) }
+    }
+    // The old agent can have gone on by itself, and may even ask something.
+    if h.chats[at].talk.at_rest() { .Go } else { .Wait }
+}
+
+priv fn failed(program: str, why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_SPAWN, "Could not switch to $program: $why") }
+
+/// Ends the switch of thread `id`, if there is one, because a person wants that.
+fn Hub.stop_switch(mut h: Hub, id: str) needs { std.sys.Process, HubSys } {
+    let .Some(i) = h.switches.find_index({ s => s.thread == id }) else { return }
+    let .Some(at) = h.find_chat(id) else { return }
+    let why = "Stopped before ${h.switches[i].next.talk.program()} was ready. ${h.chats[at].talk.program()} stays."
+    h.end_switch(i, .No(jsonrpc.RpcError.new(proto.ERR_SPAWN, why)))
+}
+
+priv fn Hub.end_switch(mut h: Hub, i: u64, v: Verdict) needs { std.sys.Process, HubSys } {
+    let .Some(s) = h.switches.try_remove(i) else { return }
+    let Switch { thread, next, conn, request, .. } = move s
+    let at = h.find_chat(thread)
+    if v is .No(e) {
+        Chat.close(move next)
+        if at is .Some(n) && h.chats[n].info.status != .Exited {
+            h.chats[n].talk.stay(e.message)
+            h.chats[n].info.status = h.chats[n].talk.status()
+        }
+        h.waiting.push(Notice { conn, thread, output: false, line: error_line(request, e) })
+        return
+    }
+    let .Some(n) = at else { Chat.close(move next); return }
+    h.chats[n].go_on_with(move next)
+    h.end_subs_of(thread)
+    let info = h.chats[n].info.clone()
+    h.waiting.push(Notice { conn, thread, output: false, line: result_line(request, info) })
+}

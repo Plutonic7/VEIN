@@ -123,6 +123,21 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
+
+### Going on with another agent
+
+The button with the agent's name beside the message lets a chat go on with another agent, and so does
+`vein switch t1 codex`. The thread, its folder, its worktree and the conversation stay. It works while the agent is
+idle, and only in chats: a terminal has no conversation that could go along.
+
+- The new agent starts first. The old one only ends once the new one is ready, and stays if that does
+  not happen within a minute. The conversation then says why.
+- The new agent gets the conversation with your next message, so what was said before goes to its provider then.
+  That is what everyone said, and for each tool its title and how it ended, but not what it printed. Of
+  more than 60,000 bytes it gets your first message and the newest part, and is told that the rest is missing.
+- What you allowed one agent does not count for the next one, which asks for itself.
+- Going back starts a new session, which gets the conversation too. The arguments that you started the
+  thread with were for the first agent and are not used again.
 - The text is plain: no bold, no links to click, and no selecting with the mouse. "Copy" copies a whole
   message.
 - A conversation is kept as long as the server runs and its thread is there.
@@ -213,6 +228,7 @@ vein send <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
+vein switch <id> <agent>
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
 vein diff <id> [--json | --stat | FILE...]
 vein sync [--show [--json] | --again | --yes | --undo]

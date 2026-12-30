@@ -42,7 +42,10 @@ priv fn Hub.token_matches(h: Hub, r: jsonrpc.Request) -> bool {
 priv fn Hub.answer(mut h: Hub, c: Conn, r: jsonrpc.Request, now_ns: u64) -> Reply
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     let done = line_of(jsonrpc.Response.ok_null(r.id.clone()))
-    if h.chat_in(r) is .Some(at) { return .Now(h.chat_answer(c.key, at, r, now_ns)?) }
+    if h.chat_in(r) is .Some(at) {
+        if r.method == "thread.switch" { h.start_switch(c.key, at, r, now_ns)?; return .Later }
+        return .Now(h.chat_answer(c.key, at, r, now_ns)?)
+    }
     match r.method {
         "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid() }))
         "thread.run" => .Now(result_line(r.id, h.run(r.decode_params<proto.RunParams>()?, now_ns)?))
@@ -148,6 +151,11 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             let _ = h.index(id)?
             fail jsonrpc.RpcError.invalid_params("thread $id is a terminal; use vein send and vein keys")
         }
+        "thread.switch" => {
+            let id = r.decode_params<proto.IdParams>()?.id.clone()
+            let _ = h.index(id)?
+            fail jsonrpc.RpcError.invalid_params("thread $id is a terminal; only a chat can go on with another agent")
+        }
         _ => fail jsonrpc.RpcError.method_not_found_name(r.method)
     }
 }
@@ -163,7 +171,7 @@ priv fn Hub.chat_in(h: Hub, r: jsonrpc.Request) -> Option<u64> {
 priv fn Hub.run(mut h: Hub, p: proto.RunParams, now_ns: u64) -> proto.ThreadInfo
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     if p.chat {
-        if chat.agent_of(proto.agent_name(p.program)) is .None { fail jsonrpc.RpcError.new(proto.ERR_SPAWN, "only claude, codex, agy, grok, cursor-agent and opencode can run as a chat") }
+        if chat.agent_of(proto.agent_name(p.program)) is .None { fail not_a_chat() }
         let c = try { Chat.spawn("t${h.next_id}", p, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
         let info = c.info.clone()
         h.next_id += 1
@@ -178,6 +186,8 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     info
 }
 
+fn not_a_chat() -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_SPAWN, "only claude, codex, agy, grok, cursor-agent and opencode can run as a chat") }
+
 priv fn check_size(rows: u16, cols: u16) fails { jsonrpc.RpcError } {
     if rows == 0 || cols == 0 || rows > MAX_SIDE || cols > MAX_SIDE {
         fail jsonrpc.RpcError.invalid_params("rows and cols must be from 1 to $MAX_SIDE")
@@ -185,7 +195,7 @@ priv fn check_size(rows: u16, cols: u16) fails { jsonrpc.RpcError } {
 }
 
 /// Says why a program did not start, and what to change.
-priv fn why_not(p: proto.RunParams, e: std.sys.IoError) -> str {
+fn why_not(p: proto.RunParams, e: std.sys.IoError) -> str {
     if e.kind == .NotDir { return "there is no folder ${p.cwd}" }
     if e.kind == .NotFound { return "there is no program called ${p.program}" }
     if e.kind == .Invalid && unsafe_in(p.args) is .Some(c) {
@@ -196,7 +206,7 @@ priv fn why_not(p: proto.RunParams, e: std.sys.IoError) -> str {
 
 fn still_running(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $id is still running") }
 
-priv fn exited(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id has exited") }
+fn exited(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id has exited") }
 
 priv fn Hub.index(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
     let .Some(at) = h.find(id) else { fail no_thread(id) }

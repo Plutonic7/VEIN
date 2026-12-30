@@ -55,6 +55,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
   elseif ($m.method -eq 'session/cancel') { Over 'cancelled' }
   elseif ($m.method -eq 'session/prompt') {
     $turn = $m.id
+    Add-Content -Encoding utf8 "$PSScriptRoot\heard.txt" $m.params.prompt[0].text
     $asked++
     $call = @{ toolCallId = "c$asked"; title = 'del old.txt'; kind = 'execute'; status = 'pending'; rawInput = @{ command = 'del old.txt' } }
     Say @{ jsonrpc = '2.0'; method = 'session/update'; params = @{ sessionId = 's1'; update = $call + @{ sessionUpdate = 'tool_call' } } }
@@ -133,7 +134,33 @@ try {
     Check ($seen -match 'Outcome 1: selected reject' -and $seen -match 'Outcome 2: selected once' -and $seen -match 'Outcome 3: cancelled' -and $seen -match 'Stopped') "the answers did not arrive: $seen"
     Vein 0 "kill $t" | Out-Null
     Vein 0 "wait $t --for exited --timeout 15" | Out-Null
-    Write-Output 'ok: run --chat, send, ask, answer, interrupt, kill and rm, with both kinds of agent'
+
+    # The same chat with one agent and then the other. The first one is there until the second is ready.
+    Set-Content -Encoding ascii (Join-Path $root 'codex.cmd') "@echo Log in first 1>&2`r`n@exit /b 1"
+    $t = Vein 0 "run --chat --cwd `"$root`" `"$root\claude.cmd`""
+    Check ((Vein 4 "ask $t `"delete the old file`" --timeout 30") -match '^Question q1') 'the first agent did not ask'
+    Check ((Vein 1 "switch $t `"$root\opencode.cmd`"") -match 'vein answer') 'an agent was switched while it asked'
+    Vein 0 "answer $t q1 decline" | Out-Null
+    Vein 0 "wait $t --for idle --timeout 30" | Out-Null
+    $agentId = [int](Get-Content (Join-Path $root 'pid.txt'))
+    Check ((Vein 1 "switch $t `"$root\codex.cmd`"") -match 'Could not switch to Codex: [\s\S]*Log in first') 'a failed switch did not say why'
+    Check ([bool](Get-Process -Id $agentId -ErrorAction SilentlyContinue)) 'the agent is gone although the new one did not start'
+    Remove-Item (Join-Path $root 'heard.txt')
+    Check ((Vein 0 "switch $t `"$root\opencode.cmd`"") -eq "$t goes on with opencode") 'the switch was not reported'
+    for ($i = 0; $i -lt 50 -and (Get-Process -Id $agentId -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+    Check (-not (Get-Process -Id $agentId -ErrorAction SilentlyContinue)) 'the old agent is still running'
+    Check (-not (Test-Path (Join-Path $root 'heard.txt'))) 'switching alone sent something'
+    Check ((Vein 4 "ask $t `"and now`" --timeout 30") -match '^Question q2') 'the new agent did not ask, or with an id that was used'
+    $heard = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'heard.txt')
+    Check ($heard -match '"person":"delete the old file"' -and $heard -match 'Answer: deny' -and $heard.TrimEnd().EndsWith('and now')) "the history did not arrive: $heard"
+    Vein 1 "answer $t q1 allow" | Out-Null
+    Vein 0 "answer $t q2 decline" | Out-Null
+    Vein 0 "wait $t --for idle --timeout 30" | Out-Null
+    $seen = Vein 0 "read $t"
+    Check ($seen -match 'Switched from Claude Code to OpenCode' -and $seen -match 'Claude Code:' -and $seen -match 'OpenCode:') "the conversation does not say who is who: $seen"
+    Vein 0 "kill $t" | Out-Null
+    Vein 0 "wait $t --for exited --timeout 15" | Out-Null
+    Write-Output 'ok: run --chat, send, ask, answer, interrupt, switch, kill and rm, with both kinds of agent'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
