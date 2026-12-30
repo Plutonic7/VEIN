@@ -11,7 +11,7 @@ $key = 'planted-' + [Guid]::NewGuid().ToString('N')
 $said = New-Object Text.StringBuilder
 
 # Runs vein with the made-up homes, inside what looks like a session of Claude Code, and checks its exit code.
-function Vein([int]$Code, [string]$Line) {
+function Vein([int]$Code, [string]$Line, [string]$Typed = "", [switch]$Leave) {
     $start = New-Object Diagnostics.ProcessStartInfo $Vein, $Line
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -24,9 +24,10 @@ function Vein([int]$Code, [string]$Line) {
     }
     foreach ($name in $set.Keys) { $start.EnvironmentVariables[$name] = $set[$name] }
     $p = [Diagnostics.Process]::Start($start)
+    if ($Typed) { $p.StandardInput.Write($Typed) }
     $p.StandardInput.Close()
     $problems = $p.StandardError.ReadToEndAsync()
-    $out = $p.StandardOutput.ReadToEnd()
+    $out = if ($Leave) { $p.StandardOutput.ReadLine(); $p.StandardOutput.Close() } else { $p.StandardOutput.ReadToEnd() }
     if (-not $p.WaitForExit(20000)) { $p.Kill(); throw "vein $Line does not end" }
     $text = ($out + $problems.Result).Trim()
     [void]$said.AppendLine($text)
@@ -79,6 +80,31 @@ try {
     Check ((Vein 0 'sync --undo') -match 'Took back 1 change\.') 'sync --undo did not say what it did'
     Check ((Get-State) -eq $before) 'undo did not bring back what was there'
     Check ((Vein 1 'sync --undo') -match 'no sync to undo') 'a second undo found something'
+
+    # The way of the window: what a person answered to what was shown, and only while that is still so.
+    $now = (Vein 0 'sync --show --json') | ConvertFrom-Json
+    $at = [array]::IndexOf(@($now.steps | ForEach-Object { $_.name }), 'fresh')
+    $yes = @{ act = 'Write'; answers = @(@{ step = $now.steps[$at]; stamp = $now.facts[$at].stamp; choice = 'Share' }) } | ConvertTo-Json -Depth 9 -Compress
+    Put "$user\.claude\skills\fresh\SKILL.md" 'newer'
+    Check ((Vein 1 'sync --answers' $yes) -match 'fresh has changed since it was shown') 'an answer to something else was taken'
+    Check (-not (Test-Path "$user\.agents\skills\fresh")) 'an old answer wrote something'
+    Put "$user\.claude\skills\fresh\SKILL.md" 'new'
+    $lines = @((Vein 0 'sync --answers' $yes) -split "`n" | ForEach-Object { $_ | ConvertFrom-Json })
+    Check ($lines.Count -eq 2 -and -not $lines[0].done -and $lines[1].done -and -not $lines[1].problem) 'sync --answers does not tell what it does'
+    Check ([IO.File]::ReadAllText("$user\.agents\skills\fresh\SKILL.md") -eq 'new') 'sync --answers did not write'
+    $run = ((Vein 0 'sync --show --json') | ConvertFrom-Json).last.id
+    Vein 0 'sync --answers' (@{ act = 'Undo'; run = $run } | ConvertTo-Json -Compress) | Out-Null
+    Check (-not (Test-Path "$user\.agents\skills\fresh")) 'sync --answers did not take it back'
+    Check ((Vein 1 'sync --answers' 'x') -match 'cannot be read') 'answers that make no sense were taken'
+    # When the window closes, nobody reads what it says any more. It goes on all the same.
+    1..12 | ForEach-Object { Put "$user\.claude\skills\many$_\SKILL.md" 'one of many' }
+    $now = (Vein 0 'sync --show --json') | ConvertFrom-Json
+    $many = @(0..($now.steps.Count - 1) | Where-Object { $now.steps[$_].name -like 'many*' } | ForEach-Object { @{ step = $now.steps[$_]; stamp = $now.facts[$_].stamp; choice = 'Share' } })
+    Vein 0 'sync --answers' (@{ act = 'Write'; answers = $many } | ConvertTo-Json -Depth 9 -Compress) -Leave | Out-Null
+    Check (@(Get-ChildItem "$user\.agents\skills" -Filter 'many*').Count -eq 12) 'a sync that nobody listens to any more did not finish'
+    $run = ((Vein 0 'sync --show --json') | ConvertFrom-Json).last.id
+    Vein 0 'sync --answers' (@{ act = 'Undo'; run = $run } | ConvertTo-Json -Compress) | Out-Null
+    1..12 | ForEach-Object { Remove-Item -Recurse "$user\.claude\skills\many$_" }
 
     # A file that is not valid stays, and is named.
     Put "$user\.codex\config.toml" "[mcp_servers.box`r`nenv = `"$key`""

@@ -16,6 +16,27 @@ priv fn ended(mut j: Jobs) -> Vec<(Job, Done)> needs { std.sys.Process, std.sys.
     []
 }
 
+/// Waits until `file` is there, for at most 15 seconds.
+priv fn appears(file: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    while ms_since(from) < 15000 {
+        if std.sys.Fs.exists(file) ?? false { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// What a sync says until it says `word`, for at most 15 seconds.
+priv fn said_until(mut j: Jobs, word: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let from = std.perf.now_ns()
+    let said: Vec<str> = []
+    while ms_since(from) < 15000 && !said.contains(word) && j.step().is_empty() {
+        for l in j.sync_lines() { said.push(l.trim().clone()) }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    said
+}
+
 test "a command's output, code and problem arrive" {
     provide { std.sys.Host } {
         let j = Jobs.new()
@@ -84,4 +105,51 @@ test "a program that is not there is an error" {
 
 test "commands do not take this window for the thread it was started from" {
     assert own_env([("PATH", "x"), ("Vein_Thread", "t1"), ("VEIN_HOME", "h"), ("=C:", "C:\\")]) == ["PATH=x", "VEIN_HOME=h"]
+}
+
+// cmd.exe stands in for vein.exe: it does not mind the arguments, and does what stands in its input.
+
+test "what a sync says arrives line by line, while it is still running" {
+    provide { std.sys.Host } {
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        j.write_sync(CMD, "@echo off\r\necho one\r\nping -n 3 127.0.0.1 >nul\r\necho two\r\nexit 3\r\n")?
+        let said = said_until(mut j, "one")
+        assert said.contains("one") && !said.contains("two") && j.sync_lines().is_empty()
+        let got = ended(mut j)
+        // The window takes the last lines from the output that comes with the end.
+        assert got.len() == 1 && got[0].0 == .SyncWrite && got[0].1.code == 3 && got[0].1.out.contains("two") && !got[0].1.out.contains("one")
+    }
+}
+
+test "a sync goes on when the window closes, and a look at what differs does not hold it up" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-task")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("done.txt")?
+        let j = Jobs.new()
+        let look = try j.start(.SyncLook, PING, ["-n", "30", "127.0.0.1"])
+        // The inner one does the work, because cmd.exe itself gives up when it can no longer write.
+        let sync = try j.write_sync(CMD, "cmd /d /c \"echo begun& ping -n 3 127.0.0.1 >nul& echo yes>$file\"\r\n")
+        let said = said_until(mut j, "begun")
+        let from = std.perf.now_ns()
+        Jobs.finish(move j, 3_000_000_000)
+        assert said.contains("begun") && look is .Ok(_) && sync is .Ok(_) && ms_since(from) < 1000 && !std.sys.Fs.exists(file)?
+        assert appears(file)
+    }
+}
+
+test "a line of a sync that arrives in two halves is one line" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-task")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("half.txt")?
+        let j = Jobs.new()
+        defer Jobs.finish(move j, 0)
+        j.write_sync(CMD, "cmd /d /c \"echo begun& (<nul set /p=half)& echo yes>$file& ping -n 3 127.0.0.1 >nul& echo  and half\"\r\n")?
+        // The first half is there together with the line before it.
+        assert appears(file)
+        let said = said_until(mut j, "half and half")
+        assert said.contains("begun") && said.contains("half and half")
+    }
 }

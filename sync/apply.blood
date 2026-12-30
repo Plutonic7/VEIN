@@ -9,6 +9,7 @@ pub bundle Needs = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
 /// Why nothing of Claude Code is changed from inside one of its sessions.
 pub const SESSION: str = "Claude Code only takes servers outside its own sessions; run vein sync in a terminal of its own"
 const CHANGED: str = "it changed meanwhile"
+priv const NOT_LAST: str = "it is not the last sync any more"
 priv const KEPT_RUNS: u64 = 20
 priv const RUN_VERSION: u64 = 1
 priv const NEVER: u64 = 1_000_000_000
@@ -61,10 +62,18 @@ pub fn apply(h: Homes, seen: Seen, chosen: Vec<(Step, Choice)>, folder: bool = f
 
 /// The same, but as if Vein was stopped after so many changes.
 fn run_until(h: Homes, seen: Seen, chosen: Vec<(Step, Choice)>, folder: bool, stop_after: u64) -> Vec<Done> needs { Needs } fails { Problem } {
+    run_told(h, seen, Agreed { chosen: chosen.clone(), folder, stop_after }) { _ => }?
+}
+
+/// What a person wants for the steps, and for the shared folder.
+struct Agreed { chosen: Vec<(Step, Choice)>, folder: bool, stop_after: u64 = NEVER }
+
+fn run_told(h: Homes, seen: Seen, want: Agreed, tell: |Moment| -> ()) -> Vec<Done> needs { Needs } fails { Problem } {
     alone(h, { () -> Vec<Done> =>
+        let chosen = want.chosen.clone()
         if left_over(h)? is .Halfway { .. } { fail Problem { message: "a sync was stopped halfway; it has to be finished or undone first" } }
         let asked: Vec<Asked> = [Asked { step: c.0.clone(), choice: c.1 } for c in chosen if c.1 != .Skip]
-        let name_it = folder && wants_folder(seen, chosen)
+        let name_it = want.folder && wants_folder(seen, chosen)
         if asked.is_empty() && !name_it { return [] }
         let known: Vec<Entry> = [e.clone() for e in load(h)? if asked.any({ a => a.is_for(e) })]
         let run = Run { version: RUN_VERSION, state: .Started, asked, known, jobs: [] }
@@ -80,7 +89,7 @@ fn run_until(h: Homes, seen: Seen, chosen: Vec<(Step, Choice)>, folder: bool, st
             run.jobs[i] = job
         }
         write_run(dir, run)?
-        do_all(h, dir, mut run, stop_after)?
+        do_all(h, dir, mut run, want.stop_after, tell)?
     })?
 }
 
@@ -198,43 +207,49 @@ priv fn state_of(h: Homes, job: Job) -> str needs { std.sys.Fs } fails { Problem
 }
 
 /// Does the changes that are still to do, and then remembers what is there.
-priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64) -> Vec<Done> needs { Needs } fails { Problem } {
+priv fn do_all(h: Homes, dir: str, mut run: Run, stop_after: u64, tell: |Moment| -> ()) -> Vec<Done> needs { Needs } fails { Problem } {
     for i in 0..run.jobs.len() {
         if i == stop_after { return [] }
-        if run.jobs[i].skipped { continue }
-        try {
-            right_skill(h, run.jobs[i])?
-            let job = run.jobs[i].clone()
-            let now = state_of(h, job)?
-            if now != job.after {
-                // One that was stopped in the middle can have left nothing at all.
-                if now != job.before && !(job.begun && !job.finished && (now.is_empty() || job.is_loose())) {
-                    run.jobs[i].problem = CHANGED
-                    run.jobs[i].skipped = true
-                    continue
-                }
-                run.jobs[i].begun = true
-                write_run(dir, run)?
-                run.jobs[i].unused = change(h, "$dir\\$i", job, now)?
-                let made = state_of(h, job)?
-                if job.is_copy() && !made.is_empty() {
-                    // Only now it is known what Antigravity made of the files.
-                    run.jobs[i].after = made.clone()
-                    run.jobs[i].finished = true
-                    made = if made.starts_with("${job.after} ") { job.after.clone() } else { "" }
-                }
-                if made != job.after { fail Problem { message: "it is not there as it should be" } }
-            }
-            run.jobs[i].begun = true
-            run.jobs[i].finished = true
-            run.jobs[i].problem = ""
-        } catch { Problem { message } => run.jobs[i].problem = message.clone() }
+        if !run.jobs[i].skipped {
+            tell(Moment { op: run.jobs[i].op.clone(), done: false })
+            try { do_one(h, dir, mut run, i)? } catch { Problem { message } => run.jobs[i].problem = message.clone() }
+        }
+        tell(Moment { op: run.jobs[i].op.clone(), done: true, problem: run.jobs[i].problem.clone(), unused: run.jobs[i].unused.clone() })
     }
     if stop_after <= run.jobs.len() { return [] }
     remember_all(h, run)?
     run.state = .Done
     write_run(dir, run)?
     [Done { op: j.op.clone(), problem: j.problem.clone(), unused: j.unused.clone() } for j in run.jobs]
+}
+
+/// Does change `i`, unless it is done already.
+priv fn do_one(h: Homes, dir: str, mut run: Run, i: u64) needs { Needs } fails { Problem } {
+    right_skill(h, run.jobs[i])?
+    let job = run.jobs[i].clone()
+    let now = state_of(h, job)?
+    if now != job.after {
+        // One that was stopped in the middle can have left nothing at all.
+        if now != job.before && !(job.begun && !job.finished && (now.is_empty() || job.is_loose())) {
+            run.jobs[i].problem = CHANGED
+            run.jobs[i].skipped = true
+            return
+        }
+        run.jobs[i].begun = true
+        write_run(dir, run)?
+        run.jobs[i].unused = change(h, "$dir\\$i", job, now)?
+        let made = state_of(h, job)?
+        if job.is_copy() && !made.is_empty() {
+            // Only now it is known what Antigravity made of the files.
+            run.jobs[i].after = made.clone()
+            run.jobs[i].finished = true
+            made = if made.starts_with("${job.after} ") { job.after.clone() } else { "" }
+        }
+        if made != job.after { fail Problem { message: "it is not there as it should be" } }
+    }
+    run.jobs[i].begun = true
+    run.jobs[i].finished = true
+    run.jobs[i].problem = ""
 }
 
 /// Whether it puts a plugin into Antigravity.
@@ -313,13 +328,17 @@ pub fn left_over(h: Homes) -> Left needs { std.sys.Fs } fails { Problem } {
 }
 
 /// Finishes what was stopped halfway, a sync or taking one back.
-pub fn finish(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } {
+pub fn finish(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } { finish_told(h, "") { _ => }? }
+
+/// The same for the sync `id`, or any if that is empty.
+fn finish_told(h: Homes, id: str, tell: |Moment| -> ()) -> Vec<Done> needs { Needs } fails { Problem } {
     alone(h, { () -> Vec<Done> =>
         let .Halfway { at, undoing } = left_over(h)? else { return [] }
+        if !id.is_empty() && last_part(at) != id { fail Problem { message: NOT_LAST } }
         let run = read_run(at)?
-        if undoing { undo_run(h, at, mut run)? } else {
+        if undoing { undo_run(h, at, mut run, tell)? } else {
             outside_session(h, run, false)?
-            do_all(h, at, mut run, NEVER)?
+            do_all(h, at, mut run, NEVER, tell)?
         }
     })?
 }
@@ -333,19 +352,52 @@ pub fn leave(h: Homes) needs { Needs } fails { Problem } {
 }
 
 /// Takes back the last sync that changed something and was not taken back yet, whether it was finished or not.
-pub fn undo(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } {
+pub fn undo(h: Homes) -> Vec<Done> needs { Needs } fails { Problem } { undo_told(h, "") { _ => }? }
+
+/// The same, but only if it is the sync `id`, unless that is empty.
+fn undo_told(h: Homes, id: str, tell: |Moment| -> ()) -> Vec<Done> needs { Needs } fails { Problem } {
     alone(h, { () -> Vec<Done> =>
-        let at = ""
-        if left_over(h)? is .Halfway { at: stopped, .. } { at = stopped } else {
-            for dir in all_runs(h)? {
-                let run = read_run(dir)?
-                if run.state == .Done && run.jobs.any({ j => !j.skipped && j.op != .NameFolder }) { at = dir.clone() }
-            }
-        }
+        let at = last_dir(h)?
         if at.is_empty() { fail Problem { message: "there is no sync to undo" } }
+        if !id.is_empty() && last_part(at) != id { fail Problem { message: NOT_LAST } }
         let run = read_run(at)?
-        undo_run(h, at, mut run)?
+        undo_run(h, at, mut run, tell)?
     })?
+}
+
+/// The folder of the sync that an undo takes back, or nothing.
+priv fn last_dir(h: Homes) -> str needs { std.sys.Fs } fails { Problem } {
+    if left_over(h)? is .Halfway { at, .. } { return at }
+    let out = ""
+    for dir in all_runs(h)? {
+        let run = read_run(dir)?
+        if run.state == .Done && run.jobs.any({ j => !j.skipped && j.op != .NameFolder }) { out = dir.clone() }
+    }
+    out
+}
+
+/// That sync, with what it changed and how far it came.
+fn last_run(h: Homes) -> Option<Ran> needs { std.sys.Fs } fails { Problem } {
+    let at = last_dir(h)?
+    if at.is_empty() { return .None }
+    let run = read_run(at)?
+    let stage: Stage = match run.state { .Done | .Undone => .Written, .Started => .Halfway, .Undoing => .Undoing }
+    if stage != .Written && is_running(h) { stage = .Running }
+    let jobs: Vec<RanJob> = []
+    for j in run.jobs {
+        // Neither is taken back.
+        if stage != .Halfway && stage != .Running && (j.skipped || j.op == .NameFolder) { continue }
+        // The last change before a stop is not noted as finished any more.
+        let done = if run.state == .Undoing { (state_of(h, j) ?? "?") == j.before } else { j.finished || (j.begun && (state_of(h, j) ?? "?") == j.after) }
+        jobs.push(RanJob { op: j.op.clone(), done, problem: j.problem.clone(), was: if j.before.is_empty() { .Nothing } else if j.before.starts_with(LINK) { .Link } else { .Other } })
+    }
+    .Some(Ran { id: last_part(at), stage, jobs })
+}
+
+/// Whether another program is syncing now.
+priv fn is_running(h: Homes) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.with_lock(under(h.own(), "lock"), .SharedNonBlocking, { () -> bool => true })
+    r is .Err(std.sys.IoError { kind: .WouldBlock, .. })
 }
 
 /// Refuses inside a session of Claude Code if one of its servers is still to be changed, or to be changed
@@ -358,7 +410,7 @@ priv fn outside_session(h: Homes, run: Run, back: bool) needs { Needs } fails { 
     }
 }
 
-priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } fails { Problem } {
+priv fn undo_run(h: Homes, at: str, mut run: Run, tell: |Moment| -> ()) -> Vec<Done> needs { Needs } fails { Problem } {
     outside_session(h, run, true)?
     run.state = .Undoing
     write_run(at, run)?
@@ -372,6 +424,7 @@ priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } f
         i -= 1
         // Other skills in the shared folder may need its name by now.
         if run.jobs[i].skipped || run.jobs[i].op == .NameFolder { continue }
+        tell(Moment { op: run.jobs[i].op.clone(), done: false })
         let problem = try {
             right_skill(h, run.jobs[i])?
             let job = run.jobs[i].clone()
@@ -386,6 +439,7 @@ priv fn undo_run(h: Homes, at: str, mut run: Run) -> Vec<Done> needs { Needs } f
             }
         } catch { Problem { message } => { again = true; message.clone() } }
         if problem.is_empty() { returned.push(i) } else { left.push(run.jobs[i].step) }
+        tell(Moment { op: run.jobs[i].op.clone(), done: true, problem: problem.clone() })
         out.push(Done { op: run.jobs[i].op.clone(), problem })
     }
     let known = load(h)?

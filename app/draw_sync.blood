@@ -1,0 +1,665 @@
+/// Draws the box for `vein sync`, and moves the keyboard in it.
+namespace app
+
+/// Where the box is, and whether it has little room.
+@derive(Copy) struct SyncPlace { box: ui.Rect, tight: bool }
+
+/// It has the same place in all of its views, below the buttons of the window.
+fn sync_place(w: f32, h: f32) -> SyncPlace {
+    let tight = w < 700.0 || h < 440.0
+    let wide = std.num.min<f32>(760.0, w - 32.0)
+    let high = std.num.min<f32>(620.0, h - 36.0 - if tight { 8.0 } else { 36.0 })
+    SyncPlace { box: ui.Rect { x: ((w - wide) / 2.0).floor(), y: std.num.max<f32>(((h - high) / 2.0).floor(), 36.0), w: wide, h: high }, tight }
+}
+
+priv fn SyncPlace.edge(p: SyncPlace) -> f32 { if p.tight { 14.0 } else { 20.0 } }
+priv fn SyncPlace.column(p: SyncPlace) -> f32 { if p.tight { 88.0 } else { 112.0 } }
+/// How wide the words in a list can be.
+priv fn SyncPlace.inner(p: SyncPlace) -> f32 { p.box.w - 2.0 - 2.0 * p.edge() }
+
+fn sync_panel() -> ui.Id { ui.key("all").child("sync").child("place").child("panel") }
+priv fn sync_list() -> ui.Id { sync_panel().child("list") }
+
+/// Closes the box when (`x`, `y`), where the pointer was pressed, is beside it.
+fn App.press_beside_sync(mut a: App, x: f32, y: f32) { if a.dialog == .Sync && !holds(sync_place(a.w, a.h).box, x, y) { a.dialog = .None; a.stale = true } }
+
+fn draw_sync(a: App, mut v: ui.View<Msg>) {
+    let p = sync_place(a.w, a.h)
+    let b = a.box
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56)) })
+    v.stack("sync", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.box.x, top: p.box.y } }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: 1.0, border: .Some(color(EDGE)), radius: 5.0, pad: ui.Insets.all(1.0), clip_children: true })
+            v.col("panel", ui.Box { style: look, w: .Fixed { pt: p.box.w }, h: .Fixed { pt: p.box.h } }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.CloseDialog)
+                for back in [false, true] {
+                    v.key(.Tab, ui.Mods { shift: back }, Msg.Sync(.Move(.Part { back })))
+                    v.key(if back { .Up } else { .Down }, ui.Mods {}, Msg.Sync(.Move(.Step { back })))
+                    v.key(if back { .Left } else { .Right }, ui.Mods {}, Msg.Sync(.Move(.Side { back })))
+                }
+                draw_sync_top(a, b, p, mut v)
+                if !b.problem.is_empty() { draw_sync_note(mut v, p, "problem", true, b.problem, "") }
+                if b.seen is .None { v.spacer("none", .Fill, .Fill); return }
+                match b.view {
+                    .Rest => draw_sync_rest(a, b, p, mut v)
+                    .Questions => draw_sync_questions(a, b, p, mut v)
+                    _ => draw_sync_changes(a, b, p, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// What the box is called now, and what stands beside that.
+fn SyncBox.title(b: SyncBox) -> (str, str) {
+    let (n, made) = (b.real(), b.made())
+    let kept = b.changes.len() - n
+    match b.view {
+        .Rest => {
+            let .Some(s) = b.seen else { return ("Sync", if b.problem.is_empty() { "Looking…" } else { "" }) }
+            if s.agents.len() < 2 { return ("Sync", "There are not two agents here") }
+            if b.differences() > 0 && s.last is .None { return ("Sync", "Nothing has been synced yet") }
+            ("Sync", b.told())
+        }
+        .Questions => {
+            let all = [c.clone() for c in b.cases() if c.step.what != .Changed]
+            let done = all.count({ c => b.answer(c) != .Skip })
+            ("What should happen?", if all.is_empty() { "" } else { "$done of ${counted(all.len(), "question")} answered" })
+        }
+        .Sure => {
+            if b.undoing { return ("Take back the last sync?", if b.last_at.is_empty() { "" } else { "From ${b.last_at}" }) }
+            if n == 0 { return ("Remember this?", "Nothing is written into an agent") }
+            let later = b.cases().count({ c => b.answer(c) == .Skip })
+            ("Write this?", "${counted(n, "change")}${if later > 0 { ", $later left for later" } else { "" }}")
+        }
+        .Writing => (if b.undoing { "Taking back" } else { "Writing" }, if n == 0 { "" } else { "${std.num.min(made + b.failed() + 1, n)} of $n" })
+        .Ended => {
+            let bad = b.failed()
+            if bad > 0 { return (if bad == 1 { "One change did not work" } else { "$bad changes did not work" }, "$made of $n ${if b.undoing { "taken back" } else { "written" }}") }
+            if b.undoing { return ("Taken back", counted(n, "change")) }
+            ("Done", if n > 0 { "${counted(n, "change")} written" } else { "${counted(kept, "answer")} remembered" })
+        }
+        .Halfway => (if b.undoing { "Taking back was stopped halfway" } else { "The last sync was stopped halfway" }, "$made of $n ${if b.undoing { "taken back" } else { "written" }}")
+    }
+}
+
+/// How much differs of what is listed.
+priv fn SyncBox.told(b: SyncBox) -> str {
+    let all = b.differences()
+    if all == 0 { return "Up to date" }
+    let here = b.cases().count({ c => b.kind == .None || b.kind == .Some(c.step.kind) }) + if b.asks_setting() && b.kind != .Some(sync.Kind.Mcp) && b.kind != .Some(sync.Kind.Plugin) { 1 } else { 0 }
+    if here == 0 { "No differences here" } else { counted(here, "difference") }
+}
+
+priv fn draw_sync_top(a: App, b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    let (title, beside) = b.title()
+    let rest = b.view == .Rest && (b.seen is .Some(_))
+    let h: f32 = if p.tight { 40.0 } else { 52.0 }
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 12.0, align: .Center, pad: ui.Insets { left: p.edge(), right: if p.tight { 5.0 } else { 11.0 } } }) { mut v =>
+        let font = ui.Font.sized(if p.tight { 16.0 } else { 18.0 }, SERIF)
+        v.text("title", title, v.style(ui.Style { font, color: .Some(color(TEXT)) }))
+        v.describe_heading()
+        if rest && p.tight { draw_sync_kinds(b, p, mut v) } else {
+            let small = ui.Font.sized(13.0, SANS)
+            let room = p.box.w - 2.0 * p.edge() - 60.0 - v.measure_text(title, font)
+            let told = shortened(mut v, beside, small, room, false)
+            v.text("told", told, words(mut v, 13.0, a.grey()))
+            v.describe_live_polite()
+        }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        tool(mut v, "close", Sign { label: "Close", sign: SIGN_CLOSE, w: 32.0, h: 32.0 }, Msg.CloseDialog)
+    }
+    if rest && !p.tight { v.col("under", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, pad: ui.Insets { left: 14.0 } }) { mut v => draw_sync_kinds(b, p, mut v) } }
+}
+
+/// The kinds that can be listed alone.
+priv fn kinds_of() -> Vec<(str, Option<sync.Kind>)> { [("all", .None), ("skills", .Some(sync.Kind.Skill)), ("servers", .Some(sync.Kind.Mcp)), ("plugins", .Some(sync.Kind.Plugin))] }
+
+priv fn kinds_id(tight: bool) -> ui.Id { (if tight { sync_panel().child("top") } else { sync_panel().child("under") }).child("kinds") }
+
+priv fn draw_sync_kinds(b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    let .Some(s) = b.seen else { return }
+    v.row("kinds", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: if p.tight { 2.0 } else { 4.0 } }) { mut v =>
+        for (key, kind) in kinds_of() {
+            let label = match key { "all" => "All", "skills" => "Skills", "servers" => if p.tight { "MCP" } else { "MCP servers" }, _ => "Plugins" }
+            let n = "${s.rows.count({ r => kind == .None || kind == .Some(r.kind) })}"
+            let on = b.kind == kind
+            let font = ui.Font.sized(13.0, if on { SANS_MEDIUM } else { SANS })
+            let pad: f32 = if p.tight { 7.0 } else { 11.0 }
+            let w = (2.0 * pad + 5.0 + v.measure_text(label, font) + v.measure_text(n, ui.Font.sized(12.0, SANS))).ceil()
+            v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+                let id = v.scope_id().child("press")
+                let bg = if on { color(ACTIVE_BG) } else { ui.Color.clear() }
+                v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { bg } else { color(FOCUS_BG) }), border_w: if on { 1.0 } else { 0.0 }, border: .Some(color(ACCENT)), radius: 4.0, focus_for: id }), Msg.Sync(.Only { kind }))
+                v.describe_label("$label, $n")
+                v.describe_radio(on)
+                v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    v.text("label", label, v.style(ui.Style { font, color: .Some(color(if on { TEXT } else { GREY })) }))
+                    v.text("n", n, words(mut v, 12.0, GREY))
+                }
+            }
+        }
+    }
+}
+
+/// What has to be read before the list: `head`, and `text` after it.
+priv fn draw_sync_note(mut v: ui.View<Msg>, p: SyncPlace, key: str, bad: bool, head: str, text: str) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: p.edge(), right: p.edge(), top: 2.0, bottom: if p.tight { 6.0 } else { 10.0 } } }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), border_w: 1.0, border: .Some(color(EDGE)), radius: 4.0, pad: if p.tight { ui.Insets.xy(10.0, 6.0) } else { ui.Insets.xy(12.0, 9.0) } })
+        v.row("note", ui.Box { style: look, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            if bad { draw_letter(mut v, "sign", SIGN_BAD, 16.0, RED) }
+            v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text_box("head", head, .Fill, .Hug, written(mut v, 13.0, SANS_MEDIUM, TEXT))
+                if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, words(mut v, 13.0, GREY)) }
+            }
+        }
+    }
+}
+
+/// The line at the bottom, with a line above it.
+priv fn draw_sync_foot(mut v: ui.View<Msg>, p: SyncPlace, body: |mut ui.View<Msg>| -> ()) {
+    draw_rule(mut v, "above")
+    v.row("foot", ui.Box { w: .Fill, h: .Fixed { pt: if p.tight { 44.0 } else { 56.0 } }, gap: 8.0, align: .Center, pad: ui.Insets.xy(p.edge(), 0.0) }) { mut v => body(mut v) }
+}
+
+priv fn foot_text(mut v: ui.View<Msg>, a: App, key: str, text: str) { v.text(key, text, words(mut v, 13.0, a.grey())) }
+
+/// A title in a list.
+priv fn draw_part_title(mut v: ui.View<Msg>, p: SyncPlace, key: str, text: str, share: u64) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: if p.tight { 28.0 } else { 38.0 } }, align: .End, pad: ui.Insets { left: p.edge(), right: p.edge(), bottom: 4.0 } }) { mut v =>
+        v.text("title", text, written(mut v, 13.0, SANS_MEDIUM, GREY))
+        v.describe_heading()
+        if share > 0 { v.spacer("space", .Fill, .Fixed { pt: 1.0 }); button(mut v, "share", "Share all $share skills", .Quiet, true, Msg.Sync(.ShareAll)) }
+    }
+}
+
+// ---- what each agent has
+
+/// The rows in the order in which they are listed, under their titles.
+fn SyncBox.parts(b: SyncBox) -> Vec<(str, Vec<sync.Row>)> {
+    let .Some(s) = b.seen else { return [] }
+    let all = b.cases()
+    let shown = [r.clone() for r in s.rows if b.kind == .None || b.kind == .Some(r.kind)]
+    let differs: Vec<sync.Row> = []
+    for c in all { if shown.find({ r => item_key(r.kind, r.name) == c.key }) is .Some(r) { differs.push(r.clone()) } }
+    let odd: Vec<sync.Row> = []
+    let out: Vec<(str, Vec<sync.Row>)> = [("Different", differs.clone())]
+    let rest: Vec<(str, Vec<sync.Row>)> = []
+    let every = if s.agents.len() == 3 { "in all three" } else { "in both" }
+    for (kind, name) in [(sync.Kind.Skill, "Skills"), (sync.Kind.Mcp, "MCP servers"), (sync.Kind.Plugin, "Plugins")] {
+        let (same, unsure): (Vec<sync.Row>, Vec<sync.Row>) = ([], [])
+        for r in shown {
+            if r.kind != kind || differs.contains(r) { continue }
+            if r.words.contains(.Unknown) { unsure.push(r.clone()) } else if r.words.all({ w => w == .There || w == .Absent }) { same.push(r.clone()) } else { odd.push(r.clone()) }
+        }
+        rest.push(("$name $every", same))
+        rest.push(("$name, as far as Vein can see", unsure))
+    }
+    // Skills that Antigravity does not see yet are one difference, and not one each.
+    out.push(("Not for every agent", odd))
+    for r in rest { out.push((r.0.clone(), r.1.clone())) }
+    [(x.0.clone(), x.1.clone()) for x in out if !x.1.is_empty()]
+}
+
+/// What a row says below it when it is open.
+fn SyncBox.more(b: SyncBox, r: sync.Row) -> Vec<str> {
+    let .Some(s) = b.seen else { return [] }
+    let key = item_key(r.kind, r.name)
+    if b.cases().find({ c => c.key == key }) is .Some(c) { return b.about(c) }
+    let out: Vec<str> = []
+    if r.apart { out.push("You wanted it only in some agents, so the others do not get it.") }
+    for n in r.why { out.push("Not to ${side_title(s, n.to)}: ${n.why}.") }
+    if !r.brings.is_empty() { out.push("Brings ${sync.listed(r.brings)}.") }
+    for x in r.versions { out.push("Version ${x.text} in ${side_title(s, x.side)}.") }
+    if !r.secrets.is_empty() { out.push("The value of ${sync.listed(r.secrets)} is written into it.") }
+    out
+}
+
+/// The word for how an agent has it, its colour, and whether it is only a sign.
+fn cell_of(w: sync.Word) -> (str, u32, str) {
+    match w {
+        .There => ("there", DIM, SIGN_CHECK)
+        .Missing => ("not there", DIM, SIGN_DASH)
+        .Copy { n } => ("copy ${letter_of(.Copy { n })}", TEXT, "")
+        .Changed => ("changed", TEXT, "")
+        .Unchanged => ("unchanged", GREY, "")
+        .Older => ("older", TEXT, "")
+        .Gone => ("gone", TEXT, "")
+        .Link => ("link", TEXT, "")
+        .KeptOut => ("kept out", GREY, "")
+        .Cannot => ("cannot", GREY, "")
+        .Unknown => ("unknown", GREY, "")
+        .Absent => ("", GREY, "")
+    }
+}
+
+/// What makes an item different, in a word.
+priv fn what_word(w: sync.What) -> str { match w { .New => "new", .Changed => "changed", .Conflict => "differs", .Gone => "gone", .Linked => "only a link", .Known | .Cannot => "" } }
+
+priv fn draw_sync_rest(a: App, b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    let .Some(s) = b.seen else { return }
+    let differs = b.differences()
+    if s.inside { draw_sync_note(mut v, p, "inside", true, "Vein was started from inside Claude Code, which then takes no servers.", "Start Vein from Windows to change those. The rest can be synced.") }
+    for i in 0..s.problems.len() { draw_sync_note(mut v, p, "unread$i", true, sentence(s.problems[i]), "What stands there is unknown, and Vein leaves it alone until it can be read.") }
+    if s.last is .None && differs > 0 && !p.tight { draw_sync_note(mut v, p, "first", false, "This is what each agent has now.", "Sync goes through it with you and offers the rest to the others. It writes nothing before you say yes.") }
+    draw_sync_heads(s, b, p, mut v)
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { bottom: if p.tight { 6.0 } else { 10.0 } } }) { mut v =>
+            if b.asks_setting() && b.kind != .Some(sync.Kind.Mcp) && b.kind != .Some(sync.Kind.Plugin) {
+                v.col("setting", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: p.edge(), right: p.edge(), top: 10.0 } }) { mut v => v.text_box("text", "Antigravity does not look in the skills folder that Codex uses yet. That is a setting, which Sync asks about too.", .Fill, .Hug, words(mut v, 13.0, a.grey())) }
+            }
+            let parts = b.parts()
+            for i in 0..parts.len() {
+                draw_part_title(mut v, p, "part$i", parts[i].0, 0)
+                for r in parts[i].1 { draw_sync_row(b, p, r, mut v) }
+            }
+            if !s.twice.is_empty() && b.kind == .None {
+                draw_part_title(mut v, p, "twice title", "There twice", 0)
+                for i in 0..s.twice.len() { v.col("twice$i", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(p.edge(), 3.0) }) { mut v => v.text_box("text", chat.visible(sentence(s.twice[i])), .Fill, .Hug, words(mut v, 13.0, a.grey())) } }
+            }
+            if s.rows.is_empty() { v.col("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(p.edge()) }) { mut v => v.text_box("text", "No agent has a skill, an MCP server or a plugin of its own yet.", .Fill, .Hug, words(mut v, 13.0, a.grey())) } }
+        }
+    }
+    draw_sync_foot(mut v, p) { mut v =>
+        let silent = b.silent()
+        if s.last is .Some(_) {
+            foot_text(mut v, a, "last", if p.tight { sentence(b.last_at).replace(".", "") } else { "Last sync ${b.last_at}" })
+            if b.can_undo() { button(mut v, "undo", "Undo it", .Quiet, true, Msg.Sync(.Undo)) }
+        }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        if !p.tight { foot_text(mut v, a, "hint", if differs > 0 { if b.kind == .None { "You see the plan first" } else { "You see the plan first, for all kinds" } } else if silent > 0 { "${counted(silent, "item")} to remember" } else { "" }) }
+        button(mut v, "sync", "Sync", .Main, s.agents.len() > 1 && differs + silent > 0, Msg.Sync(.Questions))
+    }
+}
+
+priv fn draw_sync_heads(s: sync.Shown, b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    let shown = [r.clone() for r in s.rows if b.kind == .None || b.kind == .Some(r.kind)]
+    draw_rule(mut v, "over")
+    v.row("heads", ui.Box { w: .Fill, h: .Fixed { pt: if p.tight { 38.0 } else { 42.0 } }, align: .Center, pad: ui.Insets.xy(p.edge(), 0.0), style: v.style(ui.Style { bg: .Some(color(SIDE_BG)) }) }) { mut v =>
+        v.row("sum", ui.Box { w: .Fill, h: .Hug }) { mut v => if p.tight { v.text("told", b.told(), words(mut v, 12.0, GREY)) } }
+        let names: [str; 3] = ["Claude Code", "Codex", "Antigravity"]
+        let sides: [sync.Side; 3] = [.Claude, .Codex, .Agy]
+        for i in 0..3 {
+            let away = !s.agents.contains(sides[i])
+            let unread = shown.any({ r => r.words[i] == .Unknown })
+            let has = shown.count({ r => match r.words[i] { .There | .Copy { .. } | .Changed | .Unchanged | .Older | .Link => true, _ => false } })
+            v.col("a$i", ui.Box { w: .Fixed { pt: p.column() }, h: .Hug }) { mut v =>
+                v.text("name", names[i], written(mut v, 13.0, SANS_MEDIUM, if away { GREY } else { TEXT }))
+                v.text("n", if away { "not installed" } else if unread { "unreadable" } else { "$has of ${shown.len()}" }, words(mut v, 12.0, if unread { RED } else { GREY }))
+            }
+        }
+        v.spacer("turn", .Fixed { pt: 28.0 }, .Fixed { pt: 1.0 })
+    }
+    draw_rule(mut v, "below")
+}
+
+fn row_id(key: str) -> ui.Id { sync_list().child("rows").child(key).child("press") }
+
+priv fn draw_sync_row(b: SyncBox, p: SyncPlace, r: sync.Row, mut v: ui.View<Msg>) {
+    let key = item_key(r.kind, r.name)
+    let more = b.more(r)
+    let on = b.open == key && !more.is_empty()
+    let what = match b.cases().find({ c => c.key == key }) { .Some(c) => what_word(c.step.what), .None => "" }
+    let said: Vec<str> = []
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: if p.tight { 28.0 } else { 30.0 } } }) { mut v =>
+        let id = v.scope_id().child("press")
+        for i in 0..r.words.len() { said.push("${["Claude Code", "Codex", "Antigravity"][i]}: ${cell_of(r.words[i]).0}") }
+        if !more.is_empty() {
+            v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(FOCUS_BG)), focus_for: id }), Msg.Sync(.Open { key: key.clone() }))
+            v.describe_label("${r.name}, ${kind_name(r.kind)}${if what.is_empty() { "" } else { ", $what" }}. ${std.text.join(said, ", ")}")
+        }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(p.edge(), 0.0) }) { mut v =>
+            if !more.is_empty() { v.decorative() } else { v.describe_label("${r.name}. ${std.text.join(said, ", ")}") }
+            v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let room = p.inner() - 3.0 * p.column() - 34.0
+                let font = ui.Font.sized(14.0, SANS_MEDIUM)
+                let name = shortened(mut v, chat.visible(r.name), font, room, false)
+                v.text("name", name, v.style(ui.Style { font, color: .Some(color(TEXT)) }))
+                let kind = if what.is_empty() { if r.words.all({ w => w == .There }) { "" } else { kind_name(r.kind) } } else if p.tight { kind_name(r.kind) } else { "${kind_name(r.kind)}, $what" }
+                let left = room - v.measure_text(name, font) - 10.0
+                if !kind.is_empty() && v.measure_text(kind, ui.Font.sized(12.0, SANS)) <= left { v.text("kind", kind, words(mut v, 12.0, GREY)) }
+            }
+            for i in 0..r.words.len() {
+                let (word, ink, sign) = cell_of(r.words[i])
+                v.row("c$i", ui.Box { w: .Fixed { pt: p.column() }, h: .Hug, align: .Center }) { mut v =>
+                    if !sign.is_empty() { draw_letter(mut v, "sign", sign, 14.0, if !what.is_empty() && r.words[i] == .There { TEXT } else { ink }) } else { v.text("word", word, words(mut v, 12.0, ink)) }
+                }
+            }
+            v.row("turn", ui.Box { w: .Fixed { pt: 28.0 }, h: .Hug, justify: .End }) { mut v => if !more.is_empty() { draw_letter(mut v, "sign", if on { SIGN_OPEN } else { SIGN_CLOSED }, 12.0, DIM) } }
+        }
+    }
+    if !on { return }
+    v.col("more $key", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: p.edge(), right: p.edge(), bottom: 8.0 } }) { mut v =>
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: v.style(ui.Style { bg: .Some(color(MAIN_BG)), radius: 4.0, pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
+            for i in 0..more.len() { v.text_box("l$i", chat.visible(more[i]), .Fill, .Hug, words(mut v, 13.0, GREY)) }
+            if r.apart && what.is_empty() && b.can_ask_again(key) { button(mut v, "again", "Ask me again", .Quiet, true, Msg.Sync(.AskAgain { key: key.clone() })) }
+        }
+    }
+}
+
+priv fn SyncBox.can_ask_again(b: SyncBox, key: str) -> bool { b.seen is .Some(s) && s.again.any({ g => item_key(g.step.kind, g.step.name) == key }) }
+
+// ---- the questions
+
+priv fn draw_sync_questions(a: App, b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    let all = b.cases()
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+        if b.asks_setting() {
+            draw_part_title(mut v, p, "setting title", "A setting of Antigravity", 0)
+            let does = if b.seen is .Some(s) && !s.folder_now { "Goes along if a skill is shared." } else { "Without it, Antigravity does not see the skills there." }
+            draw_question(mut v, p, Question { key: SETTING, name: "Skills folder", kind: "", lines: ["Antigravity also looks in the folder that Codex uses. $does"], picks: [("Set it", .Share), ("Later", .Skip)], now: if b.takes_setting() { .Share } else { .Skip } })
+        }
+        for (what, title) in [(sync.What.Changed, "Goes along: changed in one agent"), (.Conflict, "Which copy counts?"), (.Gone, "Gone from an agent"), (.Linked, "Only links"), (.New, "New")] {
+            let part = [c.clone() for c in all if c.step.what == what]
+            if part.is_empty() { continue }
+            let skills = part.count({ c => c.step.kind == .Skill && !c.again })
+            draw_part_title(mut v, p, "$what", title, if what == .New && skills > 2 { skills } else { 0 })
+            for i in 0..part.len() {
+                let c = part[i]
+                if i > 0 { draw_rule(mut v, "before ${c.key}") }
+                draw_question(mut v, p, Question { key: c.key.clone(), name: c.step.name.clone(), kind: kind_name(c.step.kind), lines: b.about(c), picks: [(b.choice_name(c, o), o) for o in b.choices(c)], now: b.answer(c) })
+            }
+        }
+    } }
+    draw_sync_foot(mut v, p) { mut v =>
+        if !p.tight { foot_text(mut v, a, "told", "Nothing is written yet. Later asks again next time.") }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        button(mut v, "back", "Back", .Plain, true, Msg.Sync(.Back))
+        let plan = b.plan()
+        let n = plan.count({ c => c.op is .Some(_) })
+        button(mut v, "review", if n > 0 { "Review ${counted(n, "change")}" } else if plan.is_empty() { "No changes" } else { "Review ${counted(plan.len(), "answer")}" }, .Main, !plan.is_empty(), Msg.Sync(.Review))
+    }
+}
+
+priv struct Question { key: str, name: str, kind: str, lines: Vec<str>, picks: Vec<(str, sync.Choice)>, now: sync.Choice }
+
+fn pick_id(key: str, at: u64) -> ui.Id { sync_list().child("rows").child(key).child("picks").child("p$at").child("press") }
+
+priv fn pick_w(mut v: ui.View<Msg>, label: str) -> f32 { v.measure_text(label, ui.Font.sized(13.0, SANS_MEDIUM)).ceil() + 38.0 }
+
+/// The answers stand beside what they are about, or below it if there is no room.
+priv fn draw_question(mut v: ui.View<Msg>, p: SyncPlace, q: Question) {
+    let wide = 0.0f32
+    for x in q.picks { wide += pick_w(mut v, x.0) }
+    let beside = !p.tight && p.inner() - wide >= 260.0
+    let look = ui.Box { w: .Fill, h: .Hug, gap: if beside { 16.0 } else { 4.0 }, pad: ui.Insets { left: if beside { p.edge() } else { p.edge() - 8.0 }, right: p.edge() - 8.0, top: 9.0, bottom: 9.0 } }
+    if beside { v.row(q.key, look) { mut v => draw_asked(p, q, wide, mut v) } } else { v.col(q.key, look) { mut v => draw_asked(p, q, 0.0, mut v) } }
+}
+
+/// The question and its answers, which take `taken` of the room beside it.
+priv fn draw_asked(p: SyncPlace, q: Question, taken: f32, mut v: ui.View<Msg>) {
+    // The rings of answers that are below start where the words do.
+    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: if taken > 0.0 { 0.0 } else { 8.0 } } }) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let font = ui.Font.sized(14.0, SANS_MEDIUM)
+            let name = shortened(mut v, chat.visible(q.name), font, p.inner() - taken - 90.0, false)
+            v.text("name", name, v.style(ui.Style { font, color: .Some(color(TEXT)) }))
+            v.text("kind", q.kind, words(mut v, 12.0, GREY))
+        }
+        for i in 0..q.lines.len() { v.text_box("l$i", chat.visible(q.lines[i]), .Fill, .Hug, words(mut v, 13.0, GREY)) }
+    }
+    v.row("picks", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }) { mut v => for i in 0..q.picks.len() { draw_pick(mut v, "p$i", q.picks[i].0, q.picks[i].1 == q.now, q.picks[i].1 == .Skip, Msg.Sync(.Choose { key: q.key.clone(), choice: q.picks[i].1 })) } }
+}
+
+priv fn draw_pick(mut v: ui.View<Msg>, key: str, label: str, on: bool, quiet: bool, move m: Msg) {
+    let w = pick_w(mut v, label)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+        let id = v.scope_id().child("press")
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(FOCUS_BG)), radius: 4.0, focus_for: id }), move m)
+        v.describe_label(label)
+        v.describe_radio(on)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            let ink = if on { if quiet { GREY } else { ACCENT } } else { DIM }
+            v.rect("ring", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { border_w: if on { 4.5 } else { 1.5 }, border: .Some(color(ink)), radius: 7.0 }) })
+            v.text("label", label, written(mut v, 13.0, if on && !quiet { SANS_MEDIUM } else { SANS }, if on && !quiet { TEXT } else { GREY }))
+        }
+    }
+}
+
+// ---- the changes
+
+priv fn turn_sign(t: Turn) -> str { match t { .Adds => SIGN_NEW_THREAD, .Removes | .Keeps => SIGN_DASH, .Replaces => SIGN_SWAP } }
+
+/// The word at the end of a change.
+fn SyncBox.stand_word(b: SyncBox, c: Change) -> str {
+    match c.stand {
+        .Done => if b.undoing { "taken back" } else { "written" }
+        .Failed => if b.undoing { "not taken back" } else { "not written" }
+        .Now => if b.undoing { "taking back" } else { "writing" }
+        .Waiting => match b.view { .Writing => "waiting", .Halfway | .Ended => "not yet", _ => "" }
+        .Kept => if b.view == .Ended { "remembered" } else { "" }
+    }
+}
+
+priv fn draw_sync_changes(a: App, b: SyncBox, p: SyncPlace, mut v: ui.View<Msg>) {
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v => v.col("rows", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { top: 2.0, bottom: 10.0 } }) { mut v =>
+        if b.view == .Sure && !b.undoing && b.changes.any({ c => c.warn.contains("Copies the value") }) { draw_sync_note(mut v, p, "keys", false, "Keys are copied with their server.", "For the undo, Vein also keeps a copy of the last 20 syncs in its own folder, with the keys in it.") }
+        if b.view == .Ended && b.made() > 0 {
+            let names = a.to_restart()
+            if !names.is_empty() { draw_sync_note(mut v, p, "restart", false, "Restart the agents that are running, so that they see it: ${sync.listed(names)}.", "") }
+        }
+        // What went wrong comes first.
+        for bad in [true, false] { for i in 0..b.changes.len() { if (b.changes[i].stand == .Failed) == bad { draw_change(b, p, i, mut v) } } }
+    } }
+    draw_sync_foot(mut v, p) { mut v =>
+        let later = b.cases().count({ c => b.answer(c) == .Skip })
+        let told = match b.view {
+            .Sure => if b.undoing { "What has changed since is left alone" } else { "" }
+            .Writing => if b.changes.any({ c => c.kind == .Some(sync.Kind.Plugin) && c.stand == .Now }) { "The agent installs the plugin itself, which can take minutes" } else { "It goes on if you close this box" }
+            .Halfway => "Until then nothing else can be synced"
+            .Ended => if later > 0 && !b.undoing { "$later left for later" } else { "" }
+            _ => ""
+        }
+        if !p.tight { foot_text(mut v, a, "told", told) }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        for x in b.buttons() { button(mut v, x.key, x.label, x.kind, x.on, Msg.Sync(x.does.clone())) }
+    }
+}
+
+/// A button at the bottom of a list of changes.
+struct SyncButton { key: str, label: str, kind: Kind, on: bool, does: SyncMsg }
+
+priv fn plain(key: str, label: str, on: bool, does: SyncMsg) -> SyncButton { SyncButton { key: key.clone(), label: label.clone(), kind: .Plain, on, does: does.clone() } }
+
+priv fn main_one(key: str, label: str, on: bool, does: SyncMsg) -> SyncButton { SyncButton { kind: .Main, ..plain(key, label, on, does) } }
+
+fn SyncBox.buttons(b: SyncBox) -> Vec<SyncButton> {
+    let (n, made) = (b.real(), b.made())
+    match b.view {
+        .Sure => [plain("back", "Back", true, .Back), main_one("go", if b.undoing { "Take back ${counted(n, "change")}" } else if n > 0 { "Write ${counted(n, "change")}" } else { "Remember ${counted(b.changes.len(), "answer")}" }, b.ready, .Go)]
+        .Writing => [plain("hide", "Close", true, .Toggle)]
+        .Halfway => if b.undoing { [plain("leave", "Leave as it is", b.ready, .Leave), main_one("finish", "Take back the other ${n - made}", b.ready, .Finish)] } else { [plain("undo", "Undo the $made", b.ready, .Undo), main_one("finish", "Write the other ${n - made}", b.ready, .Finish)] }
+        .Ended => {
+            let out: Vec<SyncButton> = []
+            if !b.undoing && made > 0 { out.push(plain("undo", "Undo", b.can_undo(), .Undo)) }
+            if b.failed() > 0 { out.push(plain("retry", "Try again", !b.wants_look, .Retry)) }
+            out.push(main_one("end", "Done", true, .End))
+            out
+        }
+        _ => []
+    }
+}
+
+priv fn draw_change(b: SyncBox, p: SyncPlace, at: u64, mut v: ui.View<Msg>) {
+    let c = b.changes[at]
+    v.row("change$at", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.xy(p.edge(), 6.0) }) { mut v =>
+        let (sign, ink) = match c.stand { .Failed => (SIGN_BAD, RED), .Done => (SIGN_CHECK, DIM), .Now => (SIGN_SYNC, TEXT), .Waiting | .Kept => (turn_sign(c.turn), GREY) }
+        v.col("sign", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 20.0 }, justify: .Center }) { mut v => if c.stand == .Now { ui.kit.spinner(mut v, "ring", 14.0, color(TEXT)) } else { draw_letter(mut v, "sign", sign, 14.0, ink) } }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let font = ui.Font.sized(14.0, SANS_MEDIUM)
+            let name = shortened(mut v, chat.visible(c.name), font, p.inner() - 190.0, false)
+            v.row("name", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("name", name, v.style(ui.Style { font, color: .Some(color(TEXT)) }))
+                if c.kind is .Some(k) { v.text("kind", kind_name(k), words(mut v, 12.0, GREY)) }
+            }
+            v.text_box("text", sentence(c.text), .Fill, .Hug, words(mut v, 13.0, if c.turn == .Removes { TEXT } else { GREY }))
+            if !c.warn.is_empty() && (b.view == .Sure || c.stand == .Done && c.op != .Some(sync.Op.NameFolder)) { v.text_box("warn", chat.visible(c.warn), .Fill, .Hug, words(mut v, 13.0, TEXT)) }
+            if !c.problem.is_empty() { v.text_box("why", chat.visible(sentence(c.problem)), .Fill, .Hug, words(mut v, 13.0, RED)) }
+        }
+        v.text("stand", b.stand_word(c), words(mut v, 12.0, if c.stand == .Failed { RED } else { GREY }))
+    }
+}
+
+// ---- the sign in the header of the list
+
+fn draw_sync_sign(a: App, mut v: ui.View<Msg>) {
+    let n = a.box.differences()
+    let busy = a.is_syncing()
+    let stopped = a.box.view == .Halfway
+    let text = if busy || stopped || n == 0 { "" } else if n > 99 { "99" } else { "$n" }
+    let label = if busy { "Sync: writing" } else if stopped { "Sync: stopped halfway" } else if n == 0 { "Sync skills, MCP servers and plugins" } else { "Sync skills, MCP servers and plugins: ${counted(n, "difference")}" }
+    let w = if text.is_empty() { 28.0 } else { v.measure_text(text, ui.Font.sized(12.0, SANS)).ceil() + 30.0 }
+    v.stack("sync", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: SMALL_H } }) { mut v =>
+        let id = v.scope_id().child("press")
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LINE)), radius: 3.0, focus_for: id }), Msg.Sync(.Toggle))
+        v.describe_label(label)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if busy { ui.kit.spinner(mut v, "ring", 14.0, color(TEXT)); return }
+            draw_letter(mut v, "sign", if stopped { SIGN_BAD } else { SIGN_SYNC }, 16.0, if stopped { RED } else { TEXT })
+            if !text.is_empty() { v.text("text", text, words(mut v, 12.0, TEXT)) }
+        }
+    }
+}
+
+// ---- the keyboard
+
+/// What Tab stops at, in order. The arrows go through the parts of one stop.
+fn App.sync_stops(a: App) -> Vec<Vec<ui.Id>> {
+    let b = a.box
+    let p = sync_place(a.w, a.h)
+    let (panel, foot) = (sync_panel(), sync_panel().child("foot"))
+    let out: Vec<Vec<ui.Id>> = []
+    match b.view {
+        .Rest => if b.seen is .Some(s) {
+            out.push([kinds_id(p.tight).child(k.0).child("press") for k in kinds_of()])
+            let rows: Vec<ui.Id> = []
+            for x in b.parts() { for r in x.1 { if !b.more(r).is_empty() { rows.push(row_id(item_key(r.kind, r.name))) } } }
+            if !rows.is_empty() { out.push(rows) }
+            if s.rows.find({ r => item_key(r.kind, r.name) == b.open }) is .Some(r) && r.apart && b.can_ask_again(b.open) && !b.asked.contains(b.open) { out.push([sync_list().child("rows").child("more ${b.open}").child("body").child("again")]) }
+            if b.can_undo() { out.push([foot.child("undo")]) }
+            if s.agents.len() > 1 && b.differences() + b.silent() > 0 { out.push([foot.child("sync")]) }
+        }
+        .Questions => {
+            if b.cases().count({ c => c.step.what == .New && c.step.kind == .Skill && !c.again }) > 2 { out.push([sync_list().child("rows").child("What.New").child("share")]) }
+            out.push([pick_id(q.0, q.1) for q in b.picked()])
+            out.push([foot.child("back")])
+            if !b.plan().is_empty() { out.push([foot.child("review")]) }
+        }
+        _ => for x in b.buttons() { if x.on { out.push([foot.child(x.key)]) } }
+    }
+    out.push([panel.child("top").child("close").child("press")])
+    [x.clone() for x in out if !x.is_empty()]
+}
+
+/// The questions from the top, with the place of the answer that each has now, and how many it can have.
+fn SyncBox.picked(b: SyncBox) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = if b.asks_setting() { [(SETTING, if b.takes_setting() { 0 } else { 1 }, 2)] } else { [] }
+    for c in b.cases() { let all = b.choices(c); let now = b.answer(c); out.push((c.key.clone(), all.find_index({ o => o == now }) ?? 0, all.len())) }
+    out
+}
+
+/// Where the keyboard begins in each view: never on what writes.
+fn App.sync_start(a: App) -> ui.Id {
+    let foot = sync_panel().child("foot")
+    let close = sync_panel().child("top").child("close").child("press")
+    let b = a.box
+    match b.view {
+        .Rest => if b.seen is .Some(s) && s.agents.len() > 1 && b.differences() + b.silent() > 0 { foot.child("sync") } else { close }
+        .Questions => {
+            let all = b.picked()
+            // The first that has no answer yet.
+            let open = b.cases().find({ c => b.answer(c) == .Skip })
+            let at = match open { .Some(c) => all.find_index({ q => q.0 == c.key }) ?? 0, .None => 0 }
+            if all.is_empty() { close } else { pick_id(all[at].0, all[at].1) }
+        }
+        .Sure => foot.child("back")
+        .Writing => foot.child("hide")
+        .Ended => foot.child("end")
+        .Halfway => close
+    }
+}
+
+/// Where the keyboard goes from where it is. Sideways in a question also answers it.
+fn App.sync_move(mut a: App, to: SyncMove) -> Option<ui.Id> {
+    let stops = a.sync_stops()
+    let at = stops.find_index({ s => s.contains(a.box.at) })
+    let q: Option<(u64, u64)> = if a.box.view == .Questions { a.box.question_at(a.box.at) } else { .None }
+    match to {
+        .Part { back } => {
+            let n = stops.len()
+            let here = if at is .Some(i) { i } else if q is .Some(_) { stops.find_index({ s => s.contains(a.sync_start()) }) ?? 0 } else { return .Some(if back { stops[n - 1][0] } else { a.sync_start() }) }
+            let next = stops[(here + if back { n - 1 } else { 1 }) % n]
+            // A part is entered where something is chosen in it.
+            if a.box.view == .Rest && next.len() == 4 && next[0] == kinds_id(sync_place(a.w, a.h).tight).child("all").child("press") { return .Some(next[kinds_of().find_index({ k => k.1 == a.box.kind }) ?? 0]) }
+            if a.box.view == .Questions && next.len() > 1 { return .Some(a.sync_start()) }
+            if a.box.view == .Rest && next.contains(row_id(a.box.open)) { return .Some(row_id(a.box.open)) }
+            .Some(next[0])
+        }
+        .Step { back } => {
+            if q is .Some((i, _)) {
+                let all = a.box.picked()
+                let next = if back { std.num.max(i, 1) - 1 } else { std.num.min(i + 1, all.len() - 1) }
+                return .Some(pick_id(all[next].0, all[next].1))
+            }
+            let .Some(i) = at else { return .None }
+            if stops[i].len() < 2 || a.box.view != .Rest { return .None }
+            let now = stops[i].find_index({ s => s == a.box.at }) ?? 0
+            .Some(stops[i][if back { std.num.max(now, 1) - 1 } else { std.num.min(now + 1, stops[i].len() - 1) }])
+        }
+        .Side { back } => {
+            if q is .Some((i, now)) {
+                let (key, _, n) = a.box.picked()[i]
+                let next = (now + if back { n - 1 } else { 1 }) % n
+                let choice: sync.Choice = if key == SETTING { if next == 0 { .Share } else { .Skip } } else { match a.box.cases().find({ c => c.key == key }) { .Some(c) => a.box.choices(c)[next], .None => return .None } }
+                a.sync_msg(.Choose { key: key.clone(), choice }, 0)
+                return .Some(pick_id(key, next))
+            }
+            let kinds = kinds_of()
+            let kids = [kinds_id(sync_place(a.w, a.h).tight).child(k.0).child("press") for k in kinds]
+            let now: Option<u64> = kids.find_index({ k => k == a.box.at })
+            let .Some(i) = now else { return .None }
+            let next = (i + if back { 3 } else { 1 }) % 4
+            a.sync_msg(.Only { kind: kinds[next].1 }, 0)
+            .Some(kids[next])
+        }
+    }
+}
+
+/// The question that `id` is an answer to, and which answer.
+priv fn SyncBox.question_at(b: SyncBox, id: ui.Id) -> Option<(u64, u64)> {
+    let all = b.picked()
+    for i in 0..all.len() { for k in 0..all[i].2 { if pick_id(all[i].0, k) == id { return .Some((i, k)) } } }
+    .None
+}
+
+/// Whether `id` is in the list, and scrolls with it.
+priv fn App.is_listed(a: App, id: ui.Id) -> bool {
+    let rows = sync_list().child("rows")
+    if a.box.view == .Questions { return id == rows.child("What.New").child("share") || (a.box.question_at(id) is .Some(_)) }
+    if a.box.view != .Rest { return false }
+    a.box.parts().any({ x => x.1.any({ r => id == row_id(item_key(r.kind, r.name)) }) }) || id == rows.child("more ${a.box.open}").child("body").child("again")
+}
+
+/// Brings the keyboard one step nearer to where it should be: scrolls the list, or gives it the keyboard. Says whether
+/// there is something to draw.
+fn App.sync_goes(mut a: App, mut w: ui.Scene<Msg>) -> bool {
+    if a.dialog != .Sync { a.box.goal = .None; return false }
+    if a.box.refocus { a.box.refocus = false; a.box.goal = .Some(a.sync_start()) }
+    let .Some(id) = a.box.goal else { return false }
+    let (at, list) = (w.rect_of(id), w.rect_of(sync_list()))
+    if at is .Some(r) && list is .Some(l) && a.is_listed(id) {
+        let (above, below) = (l.y - r.y, r.y + r.h - l.y - l.h)
+        if above > 0.5 || below > 0.5 {
+            let was = w.scroll_of(sync_list())
+            w.input_with(mut a, .Wheel { x: l.x + l.w / 2.0, y: l.y + l.h / 2.0, dy: if above > 0.5 { -above - 4.0 } else { below + 4.0 }, precise: true }, draw, on_msg)
+            if w.scroll_of(sync_list()) != was { return true }
+        }
+    }
+    a.box.goal = .None
+    w.input_with(mut a, .Focus { id }, draw, on_msg)
+    true
+}
