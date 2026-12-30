@@ -43,6 +43,8 @@ enum Msg {
     Move { id: str, to: Option<u64> },
     /// Opens or closes a dropdown of the list.
     Fold { id: str },
+    /// Opens or closes a folder of the list.
+    FoldFolder { folder: str },
     /// Shows only pane `at` for a while, or all of them again.
     Alone { at: u64 },
     /// Shows what else can be done with thread `id`, or stops showing it.
@@ -54,6 +56,8 @@ enum Msg {
     /// The answer to `Dialog.Discard`: delete the worktree with the work in it, or keep the folder.
     Discard { keep: bool },
     NewThread,
+    /// The same form, for a new agent in this folder.
+    NewIn { folder: str },
     Program(str),
     Command(str),
     Folder(str),
@@ -143,7 +147,7 @@ struct App {
     reveal: bool = false,
     /// The key that is held down, and where it was pressed.
     held: Option<Held> = .None,
-    /// The control that has the keyboard.
+    /// The control that has the keyboard, if a key led to it.
     keys_at: ui.Id = ui.NO_KEY,
     /// How many empty panes there have been.
     empties: u64 = 0,
@@ -254,9 +258,11 @@ struct App {
     sought: Vec<str>,
     /// The dropdowns of the list that are open, by the id of the thread they belong to.
     unfolded: Vec<str>,
+    /// The folders of the list that are closed, by `folder_key`.
+    shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], sought: [], unfolded: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], sought: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -285,6 +291,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .LeaveName => a.renaming = .None
         .Space { at } => a.show_space(at, now_ns)
         .Fold { id } => a.toggle_fold(id)
+        .FoldFolder { folder } => a.toggle_folder(folder)
         .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
         .DropSpace { at } => a.drop_space(at, now_ns)
         .MoveMenu { id } => if a.dialog == .None && (a.pane_of(id) is .Some(_)) { a.dialog = .MoveMenu { id: id.clone() } }
@@ -306,11 +313,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.dialog = .None
         }
         .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else { a.dialog = .None }
-        .NewThread => {
-            if a.link != .Live || a.dialog != .None { return }
-            let folder = a.new_folder()
-            a.dialog = .New(Form { folder, program: a.settings.program.clone(), chat: a.settings.chat })
-        }
+        .NewThread => a.ask_new(a.new_folder())
+        .NewIn { folder } => a.ask_new(folder)
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
         .Folder(t) => a.fill({ mut f => f.folder = t.clone() })
@@ -331,6 +335,12 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Sync(sub) => a.sync_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
+}
+
+/// Opens the form for a new agent in `folder`.
+priv fn App.ask_new(mut a: App, folder: str) {
+    if a.link != .Live || a.dialog != .None { return }
+    a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat })
 }
 
 /// Changes the form, if it is open.
@@ -518,6 +528,7 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
     a.homes.retain { h => known.contains(h.thread) }
     a.recall(now_ns)
     a.house(now_ns)
+    a.forget_folders()
 }
 
 /// Takes a notification from the server. One that makes no sense, or that a newer server sends, is
@@ -534,6 +545,8 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.threads.retain { t => t.id != id }
             a.homes.retain { h => h.thread != id }
             if a.to_open is .Some(o) && o == id { a.to_open = .None }
+            a.sought.retain { s => s != id }
+            a.forget_folders()
             a.unseen.retain { u => u != id }
             a.unfolded.retain { u => u.split("/")[0] != id }
             if a.review is .Some(r) && r.id == id { a.end_review() }

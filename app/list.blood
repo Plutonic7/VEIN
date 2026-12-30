@@ -1,35 +1,62 @@
 /// What the list on the left has: the spaces, and the agents of the one that is shown with what they started.
 namespace app
 
-/// `Done` is the one line for the subagents that have finished.
-@derive(Copy, Eq, Show) enum Entity { Agent, Sub, Done { count: u64 } }
+/// `Done` is the one line for the subagents that have finished, and `Folder` the one above the agents that work there.
+@derive(Copy, Eq, Show) enum Entity { Agent, Sub, Done { count: u64 }, Folder { main: bool } }
 
 /// Whether a row has something below it that can be shown.
 @derive(Copy, Eq, Show) enum Fold { Nothing, Closed, Open }
 
-/// A line of the list. `depth` is 1 or more for what another agent started. `inside` is how many run in its closed
-/// dropdown, without those that are listed all the same.
+/// A line of the list. `depth` is how many rows it hangs below: a folder, and those that started it. `open` is whether
+/// it is in a tab, and `shown` whether in the one that is shown. `path` is the folder of an agent, or the one that the
+/// row is for, and `branch` what Vein called the branch there. `inside` is how many run in a closed dropdown, without
+/// those that are listed all the same. For a folder it is how many agents it has, and if it is closed, how many of them
+/// are not listed.
 struct Row {
-    id: str, title: str, detail: str, word: str, status: proto.Status, agent: str, chat: bool, depth: u64, open: bool, focus: bool, unseen: bool,
-    kind: Entity = .Agent, fold: Fold = .Nothing, inside: u64 = 0,
+    id: str, title: str, word: str = "", status: proto.Status = .Exited, agent: str = "", chat: bool = false, depth: u64 = 0,
+    open: bool = false, shown: bool = false, focus: bool = false, unseen: bool = false,
+    kind: Entity = .Agent, fold: Fold = .Nothing, inside: u64 = 0, path: str = "", branch: str = "",
 }
 
 /// What a space says about its threads.
 @derive(Copy, Eq, Show) struct Tally { waiting: u64, working: u64, news: bool }
 
-/// The list for the space that is shown, with every thread below the one that started it.
+/// The list for the space that is shown, with every thread below its folder and the one there that started it.
 fn App.rows(a: App) -> Vec<Row> {
     let out: Vec<Row> = []
     let .Some(space) = a.chosen else { return out }
-    let own = [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)]
+    let all = a.checkouts(space)
     let used: Vec<str> = []
-    for t in own { if !own.any({ o => t.parent == .Some(o.id.clone()) }) { a.add_rows(own.view_of(), t, 0, mut used, mut out) } }
-    // Threads that name each other as parent have no top.
-    for t in own { a.add_rows(own.view_of(), t, 0, mut used, mut out) }
+    // With all of them in the main folder there is nothing to tell apart, and nothing that could be opened again.
+    let plain = all.len() == 1 && all[0].main
+    let names = if plain { [] } else { a.folder_names(space) }
+    for i in 0..all.len() {
+        let own = all[i].threads.view_of()
+        // Threads that name each other as parent have no top, so each of them is tried.
+        if plain { for t in own { a.add_rows(own, t, 0, mut used, mut out) }; continue }
+        let shut = a.shut.contains(folder_key(all[i].folder))
+        let at = out.len()
+        out.push(Row {
+            id: "folder ${folder_key(all[i].folder)}", title: names[i].1.clone(), kind: .Folder { main: all[i].main }, fold: if shut { .Closed } else { .Open }, inside: own.len
+            path: all[i].folder.clone(), branch: branch_at(own, all[i].folder)
+        })
+        if !shut { for t in own { a.add_rows(own, t, 1, mut used, mut out) }; continue }
+        let hidden: Vec<str> = []
+        for t in own { a.add_noticed(own, t, 1, mut used, mut out, mut hidden) }
+        out[at].inside = hidden.len()
+    }
+    let tabs = a.with_shown(space)
+    for i in 0..out.len() { out[i].open = tabs.tab_of(out[i].id) is .Some(_) }
     out
 }
 
-/// The threads of the space that is shown, in the order of the list, also those in closed dropdowns.
+/// The branch of the worktree `folder`, if Vein made it for one of these threads.
+priv fn branch_at(own: [proto.ThreadInfo], folder: str) -> str {
+    for t in own { if t.tree is .Some(tree) && folder_key(tree.path) == folder_key(folder) { return tree.branch.clone() } }
+    ""
+}
+
+/// The threads of the space that is shown, in the order of the list, also those in closed folders and dropdowns.
 fn App.order(a: App) -> Vec<str> { match a.chosen { .Some(at) => a.agents_in(at), .None => [] } }
 
 /// Adds thread `t` and what its dropdown shows. `used` has the threads that are listed or counted already.
@@ -40,50 +67,72 @@ priv fn App.add_rows(a: App, own: [proto.ThreadInfo], t: proto.ThreadInfo, depth
     let has = !subs.is_empty() || own.any({ o => o.parent == .Some(t.id.clone()) && !used.contains(o.id) })
     let fold: Fold = if !has { .Nothing } else if a.unfolded.contains(t.id) { .Open } else { .Closed }
     let at = out.len()
+    let pane = a.pane_of(t.id)
     out.push(Row {
-        id: t.id.clone(), title: t.name.clone(), detail: match t.tree { .Some(tree) => tree.branch.clone(), .None => last_part(t.cwd) }, word: word_of(t),
-        status: t.status, agent: t.agent.clone(), chat: t.chat, depth, open: a.pane_of(t.id) is .Some(_), focus: a.pane_of(t.id) == .Some(a.focus), unseen: a.unseen.contains(t.id), fold,
+        id: t.id.clone(), title: t.name.clone(), word: word_of(t), status: t.status, agent: t.agent.clone(), chat: t.chat, depth
+        shown: pane is .Some(_), focus: pane == .Some(a.focus), unseen: a.unseen.contains(t.id), fold, path: t.cwd.clone()
     })
-    if fold == .Closed { out[at].inside = a.add_waiting(own, t.id, depth + 1, mut used, mut out) }
+    if fold == .Closed {
+        let hidden: Vec<str> = []
+        for o in own { if o.parent == .Some(t.id.clone()) { a.add_noticed(own, o, depth + 1, mut used, mut out, mut hidden) } }
+        out[at].inside = a.threads.count({ o => o.status != .Exited && hidden.contains(o.id) }) + a.subs.count({ s => !s.done && (s.thread == t.id || hidden.contains(s.thread)) })
+    }
     if fold != .Open { return }
     for o in own { if o.parent == .Some(t.id.clone()) { a.add_rows(own, o, depth + 1, mut used, mut out) } }
     for s in subs { if !s.done { out.push(a.sub_row(s, depth + 1)) } }
     let count = subs.count { s => s.done }
     if count == 0 { return }
     let id = "${t.id}/done"
-    let shown = a.unfolded.contains(id)
-    out.push(Row {
-        id, title: t.name.clone(), detail: "", word: "$count done", status: .Exited, agent: "", chat: false, depth: depth + 1, open: false, focus: false, unseen: false,
-        kind: .Done { count }, fold: if shown { .Open } else { .Closed },
-    })
-    if shown { for s in subs { if s.done { out.push(a.sub_row(s, depth + 2)) } } }
+    let more = a.unfolded.contains(id)
+    out.push(Row { id, title: t.name.clone(), word: "$count done", depth: depth + 1, kind: .Done { count }, fold: if more { .Open } else { .Closed } })
+    if more { for s in subs { if s.done { out.push(a.sub_row(s, depth + 2)) } } }
 }
 
-/// Adds only those below thread `id` that need a person, have news or have the focus, and returns how many of the others run.
-priv fn App.add_waiting(a: App, own: [proto.ThreadInfo], id: str, depth: u64, mut used: Vec<str>, mut out: Vec<Row>) -> u64 {
-    let n = a.subs.count { s => s.thread == id && !s.done }
-    for o in own {
-        if o.parent != .Some(id.clone()) || used.contains(o.id) { continue }
-        if o.status == .Blocked || a.unseen.contains(o.id) || a.pane_of(o.id) == .Some(a.focus) { a.add_rows(own, o, depth, mut used, mut out); continue }
-        used.push(o.id.clone())
-        if o.status != .Exited { n += 1 }
-        n += a.add_waiting(own, o.id, depth, mut used, mut out)
-    }
-    n
+/// Of thread `t` and those below it, adds only the ones that need a person, have news or have the focus. The others
+/// are in `hidden` then.
+priv fn App.add_noticed(a: App, own: [proto.ThreadInfo], t: proto.ThreadInfo, depth: u64, mut used: Vec<str>, mut out: Vec<Row>, mut hidden: Vec<str>) {
+    if used.contains(t.id) { return }
+    if t.status == .Blocked || a.unseen.contains(t.id) || a.pane_of(t.id) == .Some(a.focus) { a.add_rows(own, t, depth, mut used, mut out); return }
+    used.push(t.id.clone())
+    hidden.push(t.id.clone())
+    for o in own { if o.parent == .Some(t.id.clone()) { a.add_noticed(own, o, depth, mut used, mut out, mut hidden) } }
 }
 
 priv fn App.sub_row(a: App, s: proto.SubInfo, depth: u64) -> Row {
-    let at = a.pane_of(s.id)
+    let pane = a.pane_of(s.id)
     Row {
-        id: s.id.clone(), title: a.name_of(s.id), detail: s.kind.clone(), word: if s.done { "Finished" } else { "Working" }, status: if s.done { .Exited } else { .Working },
-        agent: "", chat: false, depth, open: at is .Some(_), focus: at == .Some(a.focus), unseen: false, kind: .Sub,
+        id: s.id.clone(), title: a.name_of(s.id), word: if s.done { "Finished" } else { "Working" }, status: if s.done { .Exited } else { .Working },
+        depth, shown: pane is .Some(_), focus: pane == .Some(a.focus), kind: .Sub,
     }
 }
+
+/// What a row is called.
+fn Row.label(r: Row) -> str {
+    match r.kind {
+        .Agent => "${r.title}, ${r.word}${if r.chat { ", chat" } else { "" }}${if r.open { ", open" } else { "" }}${if r.unseen { ", new" } else { "" }}"
+        .Sub => "${r.title}, subagent, ${r.word}"
+        .Done { .. } | .Folder { .. } => r.fold_label()
+    }
+}
+
+/// What a row says once the pointer rests on it, or nothing.
+fn Row.tip(r: Row) -> str {
+    match r.kind {
+        .Agent => "${r.path} · ${if r.chat { "Chat" } else { "Terminal" }} · ${r.word}"
+        .Folder { .. } => if r.branch.is_empty() { r.path.clone() } else { "${r.path} · branch ${r.branch}" }
+        .Sub | .Done { .. } => ""
+    }
+}
+
+/// A folder in the middle of a sentence.
+fn Row.place(r: Row) -> str { if r.kind == (Entity.Folder { main: true }) { "the ${r.title}" } else { r.title.clone() } }
 
 /// What the arrow of a row does.
 fn Row.fold_label(r: Row) -> str {
     let verb = if r.fold == .Open { "Hide" } else { "Show" }
     if r.kind is .Done { count } { return "$verb ${counted(count, "finished subagent")} of ${r.title}" }
+    // With nobody left to show there is no number.
+    if r.kind is .Folder { .. } { return "$verb the ${if r.inside == 0 { "agents" } else { counted(r.inside, "agent") }} in ${r.place()}" }
     if r.fold == .Closed && r.inside > 0 { "$verb what ${r.title} started, ${r.inside} running" } else { "$verb what ${r.title} started" }
 }
 

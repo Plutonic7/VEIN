@@ -4,6 +4,7 @@ namespace app
 /// Asks git, once for each thread, about a folder whose checkout is not known. `found_repo` forgets a failure, so
 /// only a thread that comes later asks again.
 fn App.find_checkouts(mut a: App, now_ns: u64) {
+    if a.threads.all({ t => a.sought.contains(t.id) }) { return }
     for t in a.threads.clone() {
         if a.sought.contains(t.id) { continue }
         a.sought.push(t.id.clone())
@@ -47,18 +48,55 @@ priv fn App.tree_of(a: App, t: proto.ThreadInfo) -> Option<str> {
 /// Whether `folder` is the main folder of space `space`.
 fn App.is_main(a: App, space: u64, folder: str) -> bool { space < a.spaces.len() && folder_key(a.spaces[space].folder) == folder_key(folder) }
 
-/// The folders of space `space` that have agents, with their names: the main one first, then as their agents came.
-fn App.folder_names(a: App, space: u64) -> Vec<(str, str)> {
-    let main = false
-    let others: Vec<str> = []
+/// A folder of a space with the agents that stand below it: first those that no other of them has started.
+struct Checkout { folder: str, main: bool, threads: Vec<proto.ThreadInfo> }
+
+/// The folders of space `space` that have agents: the main one first, then as their agents came.
+fn App.checkouts(a: App, space: u64) -> Vec<Checkout> {
+    let all: Vec<Checkout> = []
     for t in a.threads {
         if a.space_of(t.id) != .Some(space) { continue }
         let folder = a.checkout_of(t.id)
-        if a.is_main(space, folder) { main = true } else if !others.any({ o => folder_key(o) == folder_key(folder) }) { others.push(folder) }
+        if all.find_index({ c => folder_key(c.folder) == folder_key(folder) }) is .Some(at) { all[at].threads.push(t.clone()) }
+        else { all.push(Checkout { folder: folder.clone(), main: a.is_main(space, folder), threads: [t.clone()] }) }
     }
-    let out: Vec<(str, str)> = []
-    if main { out.push((a.spaces[space].folder.clone(), "main folder")) }
+    let out: Vec<Checkout> = []
+    for main in [true, false] {
+        for c in all {
+            if c.main != main { continue }
+            let own = c.threads.view_of()
+            let sorted = [t.clone() for t in own if !is_helper(own, t)]
+            for t in own { if is_helper(own, t) { sorted.push(t.clone()) } }
+            out.push(Checkout { folder: c.folder.clone(), main, threads: sorted })
+        }
+    }
+    out
+}
+
+/// Whether one of `own` has started `t`.
+priv fn is_helper(own: [proto.ThreadInfo], t: proto.ThreadInfo) -> bool { own.any({ o => t.parent == .Some(o.id.clone()) }) }
+
+/// The same folders with their names.
+fn App.folder_names(a: App, space: u64) -> Vec<(str, str)> {
+    let all = a.checkouts(space)
+    let others = [c.folder.clone() for c in all if !c.main]
+    let out: Vec<(str, str)> = [(c.folder.clone(), "main folder") for c in all if c.main]
     let names = short_names(others.view_of(), a.home)
     for i in 0..others.len() { out.push((others[i].clone(), names[i].clone())) }
     out
+}
+
+/// Opens or closes a folder of the list.
+fn App.toggle_folder(mut a: App, folder: str) {
+    let key = folder_key(folder)
+    if a.shut.contains(key) { a.shut.retain { s => s != key } } else { a.shut.push(key) }
+    a.moved = true
+}
+
+/// Forgets that folders were closed in which no agent works any more. As long as git is being asked, one can still
+/// turn out to work there.
+fn App.forget_folders(mut a: App) {
+    if a.shut.is_empty() || !a.asked.is_empty() { return }
+    let live = [folder_key(a.checkout_of(t.id)) for t in a.threads]
+    a.shut.retain { s => live.contains(s) }
 }
