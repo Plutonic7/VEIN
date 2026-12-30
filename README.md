@@ -34,7 +34,7 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 ## The window
 
 Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
-window or with `vein run`. Amber means that a thread needs you, and a blue dot that something has
+window or with `vein run`. Amber means that a thread needs you, and a red star that something has
 happened in it since you last looked. Click a thread to open it, or the button that appears at its
 right to put it next to the one that is open. Closing the window leaves the threads running; "Stop" in
 the "…" menu of a pane ends one.
@@ -248,5 +248,6 @@ powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vei
 The rules that recognise an agent's status were adapted from herdr; see `NOTICE`. Vein is not
 affiliated with or endorsed by herdr, T3 Code, Anthropic or OpenAI.
 
-The window uses IBM Plex Sans and IBM Plex Mono, copyright IBM Corp., under the SIL Open Font License
-1.1. The files in `fonts` are unchanged and come with their licences.
+The window uses IBM Plex Sans, Mono and Serif, copyright IBM Corp., under the SIL Open Font License 1.1.
+Their files in `fonts` are unchanged and come with their licences. `Vein.ttf` and `vein.ico` there are
+Vein's own logo, made by `docs/design/logos/chosen/make.py`.
