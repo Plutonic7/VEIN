@@ -47,6 +47,7 @@ size of the window itself does not.
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread |
 | Ctrl+Shift+J | Next thread that needs you |
 | Ctrl+Shift+R | Review what the thread changed |
+| Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Alt+arrow | Go to the pane on that side |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
@@ -66,6 +67,30 @@ Limits:
 - Programs cannot write to the clipboard through the terminal.
 - A thread shown in two windows takes the size of the last one resized.
 - A new agent whose first task takes less than ten seconds finishes without a notification.
+
+## The agent tree
+
+"Tree" above the list shows every agent, with the ones that it started hanging below it. Click one to
+open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
+
+A curved line joins two agents that have sent each other something, with an arrow at each end that has
+received something and the number of messages in the middle. It lights up when a message is sent. Click
+the number to read the messages. They come from `vein send` inside a thread, and from Claude Code's own
+`SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
+writes none to disk.
+
+To hear of subagents, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own
+folder. They run `vein hook` in the background, so that Claude Code does not wait for them, and add
+nothing to what the model reads. Your own settings and hooks keep working, and Vein changes none of
+them.
+
+- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
+  The same goes for threads from before this version, and where an administrator has forbidden hooks
+  none appear either.
+- Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
+  web pages, because it does not announce itself.
+- Agents that talk through files or other programs have no line.
+- If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
 
 ## Chats
 

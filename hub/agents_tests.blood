@@ -1,0 +1,194 @@
+namespace hub
+
+/// Reports `what` for thread `t1`, with more fields as JSON.
+priv fn tell(mut h: Hub, what: str, more: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"$what\",\"running\":[]${if more.is_empty() { "" } else { ",$more" }}}", 0)
+}
+
+priv fn seen(mut h: Hub, now_ns: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "agents.watch", "{}", now_ns) }
+
+/// A line of a subagent's file.
+priv fn said(text: str) -> str { "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}\n" }
+
+priv fn count_of(text: str, needle: str) -> u64 { text.split(needle).len() - 1 }
+
+test "a message between threads is kept and told" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t2", "ready")
+        assert seen(mut h, 0).contains("\"messages\":[]")
+        assert ask(mut h, "thread.send", "{\"id\":\"t2\",\"text\":\"rem hello\",\"from\":\"t1\"}", 5_000 * MS).contains("null")
+        let got = notices_until(mut h, "agents.message", 1000)
+        assert got[got.len() - 1].line.contains("\"from\":\"t1\",\"to\":\"t2\",\"text\":\"rem hello\"")
+        assert seen(mut h, 7_000 * MS).contains("\"ago_ms\":2000")
+        // A person, someone who is not here, and a thread that talks to itself.
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t2\",\"text\":\"rem a\"}", 0)
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t2\",\"text\":\"rem b\",\"from\":\"t9\"}", 0)
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t2\",\"text\":\"rem c\",\"from\":\"t2\"}", 0)
+        assert count_of(seen(mut h, 0), "\"from\"") == 1
+    }
+}
+
+test "a message that was refused is no message" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        start(mut h, CMD, ["/d", "/c", "echo done"])
+        assert step_until(mut h, "thread.list", "t2", "Exited")
+        assert ask(mut h, "thread.send", "{\"id\":\"t2\",\"text\":\"hi\",\"from\":\"t1\"}", 0).contains("has exited")
+        assert seen(mut h, 0).contains("\"messages\":[]")
+    }
+}
+
+test "only the last messages are kept, and only the start of long ones" {
+    let h = Hub.new("s", "0.5.0")
+    h.heard("t1", "t2", "x".repeat(5000), 0)
+    assert h.said[0].message.text.len() < 4100
+    for i in 0..MAX_SAID { h.heard("t1", "t2", "m$i", 0) }
+    assert h.said.len() == MAX_SAID && h.said[0].message.text == "m0" && h.said[0].message.n == 2
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { Hub.close(move h) }
+}
+
+test "a subagent starts, ends more than once and starts again" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = seen(mut h, 0)
+        assert tell(mut h, "Started", "\"agent\":\"a1\",\"kind\":\"Explore\",\"task\":\"Look\"").contains("null")
+        assert seen(mut h, 0).contains("{\"id\":\"t1/a1\",\"thread\":\"t1\",\"parent\":\"t1\",\"kind\":\"Explore\",\"task\":\"Look\",\"done\":false}")
+        let _ = h.notices()
+        let _ = tell(mut h, "Stopped", "\"agent\":\"a1\"")
+        let told = h.notices()
+        assert told.len() == 1 && told[0].line.contains("agents.sub") && told[0].line.contains("\"done\":true")
+        let _ = tell(mut h, "Stopped", "\"agent\":\"a1\"")
+        assert h.notices().is_empty()
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\",\"kind\":\"Explore\"")
+        assert seen(mut h, 0).contains("\"task\":\"Look\",\"done\":false")
+    }
+}
+
+test "what comes in another order gives the same" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = tell(mut h, "Named", "\"agent\":\"a2\",\"by\":\"a1\",\"name\":\"helper\",\"task\":\"Read\"")
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\",\"kind\":\"Plan\"")
+        let _ = tell(mut h, "Started", "\"agent\":\"a2\",\"kind\":\"Explore\"")
+        assert seen(mut h, 0).contains("\"id\":\"t1/a2\",\"thread\":\"t1\",\"parent\":\"t1/a1\",\"kind\":\"Explore\",\"task\":\"Read\",\"done\":false")
+        // It had ended before its name was known.
+        let _ = tell(mut h, "Stopped", "\"agent\":\"a3\",\"kind\":\"Plan\"")
+        let _ = tell(mut h, "Named", "\"agent\":\"a3\",\"task\":\"Quick\",\"done\":true")
+        assert seen(mut h, 0).contains("\"id\":\"t1/a3\",\"thread\":\"t1\",\"parent\":\"t1\",\"kind\":\"Plan\",\"task\":\"Quick\",\"done\":true")
+    }
+}
+
+test "the end of a turn ends the subagents that it does not name" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        for a in ["a1", "a2"] { let _ = tell(mut h, "Started", "\"agent\":\"$a\"") }
+        let _ = tell(mut h, "Named", "\"agent\":\"a3\",\"by\":\"a2\"")
+        let _ = ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Resting\",\"running\":[\"a2\"]}", 0)
+        let now = seen(mut h, 0)
+        assert now.contains("\"id\":\"t1/a1\"") && count_of(now, "\"done\":true") == 1
+        // One that a subagent started may be missing from the list although it runs.
+        assert count_of(now, "\"done\":false") == 2
+    }
+}
+
+test "subagents are found by their id and by their name" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = tell(mut h, "Named", "\"agent\":\"a1\",\"name\":\"alpha\"")
+        let _ = tell(mut h, "Named", "\"agent\":\"a2\",\"name\":\"beta\"")
+        let _ = tell(mut h, "Said", "\"to\":\"a1\",\"text\":\"one\"")
+        let _ = tell(mut h, "Said", "\"by\":\"a1\",\"to\":\"beta\",\"text\":\"two\"")
+        let _ = tell(mut h, "Said", "\"by\":\"a2\",\"to\":\"main\",\"text\":\"three\"")
+        let _ = tell(mut h, "Said", "\"to\":\"nobody\",\"text\":\"four\"")
+        let now = seen(mut h, 0)
+        assert now.contains("\"from\":\"t1\",\"to\":\"t1/a1\",\"text\":\"one\"")
+        assert now.contains("\"from\":\"t1/a1\",\"to\":\"t1/a2\",\"text\":\"two\"")
+        assert now.contains("\"from\":\"t1/a2\",\"to\":\"t1\",\"text\":\"three\"")
+        assert !now.contains("four")
+    }
+}
+
+test "the end of something that never started is not shown" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        // Claude Code has helpers of its own, which have no kind.
+        assert tell(mut h, "Stopped", "\"agent\":\"a1\"").contains("null")
+        assert seen(mut h, 0).contains("\"subs\":[]")
+    }
+}
+
+test "a report has to make sense" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        assert tell(mut h, "Started", "\"agent\":\"a1\"").contains("there is no thread t1")
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        for bad in ["", "../x", "a/b", "a b"] { assert tell(mut h, "Started", "\"agent\":\"$bad\"").contains("error") }
+        assert seen(mut h, 0).contains("\"subs\":[]")
+    }
+}
+
+test "subagents end with their thread and go with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let _ = seen(mut h, 0)
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\"")
+        let _ = tell(mut h, "Said", "\"to\":\"a1\",\"text\":\"one\"")
+        let _ = ask(mut h, "thread.kill", "{\"id\":\"t1\"}", 0)
+        let got = notices_until(mut h, "\"done\":true", 10000)
+        assert got[got.len() - 1].line.contains("\"id\":\"t1/a1\"") && got[got.len() - 1].line.contains("\"done\":true")
+        // An end that is told late does not bring it back.
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\"")
+        assert seen(mut h, 0).contains("\"done\":true")
+        assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", 0).contains("null")
+        assert seen(mut h, 0).contains("\"subs\":[],\"messages\":[]")
+    }
+}
+
+test "a subagent's conversation is read while someone follows it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein sub")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}\\agent-a1.jsonl"
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0).contains("there is no thread t1/a1")
+        let _ = tell(mut h, "Started", "\"agent\":\"a1\",\"path\":${std.json.encode(file)}")
+        // The file can come later than the subagent.
+        assert ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0).contains("null")
+        assert notices_until(mut h, "chat.news", 2000).any({ n => n.line.contains("\"id\":\"t1/a1\"") })
+        std.sys.write_text(file, "${said("uno")}{\"type\":\"assis")?
+        assert notices_until(mut h, "uno", 2000).any({ n => n.line.contains("uno") })
+        std.sys.write_text(file, "${said("uno")}${said("due")}")?
+        assert notices_until(mut h, "due", 2000).any({ n => n.line.contains("due") && !n.line.contains("uno") })
+        let _ = ask(mut h, "thread.detach", "{\"id\":\"t1/a1\"}", 0)
+        std.sys.write_text(file, "${said("uno")}${said("due")}${said("tre")}")?
+        assert notices_until(mut h, "tre", 400).is_empty()
+        assert h.subs[0].file is .None
+        // Someone who comes later gets all of it.
+        let _ = ask(mut h, "chat.follow", "{\"id\":\"t1/a1\"}", 0)
+        assert notices_until(mut h, "tre", 2000).any({ n => n.line.contains("uno") })
+    }
+}

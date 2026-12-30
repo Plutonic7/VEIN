@@ -1,0 +1,55 @@
+namespace vein
+
+priv const FOLDER: str = "C:\\\\Users\\\\q\\\\.claude\\\\projects\\\\p"
+
+/// The report for an event with these fields besides those that all have.
+priv fn reported(event: str, more: str) -> Option<proto.Report> {
+    report_of("t3", "{\"session_id\":\"s-1\",\"transcript_path\":\"$FOLDER\\\\s-1.jsonl\",\"cwd\":\"C:\\\\x\",\"hook_event_name\":\"$event\"${if more.is_empty() { "" } else { ",$more" }}}")
+}
+
+test "a subagent's start and end" {
+    let .Some(p) = reported("SubagentStart", "\"agent_id\":\"a47\",\"agent_type\":\"Explore\"") else { assert false; return }
+    assert p.what == .Started && p.thread == "t3" && p.agent == "a47" && p.kind == "Explore"
+    assert p.path == "C:\\Users\\q\\.claude\\projects\\p\\s-1\\subagents\\agent-a47.jsonl"
+    let .Some(q) = reported("SubagentStop", "\"agent_id\":\"a47\",\"agent_type\":\"Explore\",\"agent_transcript_path\":\"C:\\\\other\\\\agent-a47.jsonl\",\"last_assistant_message\":\"ok\",\"background_tasks\":[{\"id\":\"a47\",\"type\":\"subagent\"}]") else { assert false; return }
+    assert q.what == .Stopped && q.agent == "a47" && q.path == "C:\\other\\agent-a47.jsonl" && q.running.is_empty()
+}
+
+test "who started a subagent, and what it is called" {
+    let input = "\"tool_name\":\"Agent\",\"tool_input\":{\"description\":\"Look around\",\"prompt\":\"p\",\"subagent_type\":\"Explore\",\"name\":\"alpha\"}"
+    let .Some(p) = reported("PostToolUse", "$input,\"tool_response\":{\"isAsync\":true,\"status\":\"async_launched\",\"agentId\":\"a1\"}") else { assert false; return }
+    assert p.what == .Named && p.agent == "a1" && p.by == "" && p.name == "alpha" && p.task == "Look around" && p.kind == "Explore" && !p.done
+    let .Some(q) = reported("PostToolUse", "\"agent_id\":\"a9\",$input,\"tool_response\":{\"status\":\"completed\",\"agentId\":\"a1\"}") else { assert false; return }
+    assert q.by == "a9" && q.done
+}
+
+test "a message from one agent to another" {
+    let .Some(p) = reported("PostToolUse", "\"tool_name\":\"SendMessage\",\"tool_input\":{\"to\":\"alpha\",\"summary\":\"s\",\"message\":\"ping\"},\"tool_response\":{\"success\":true,\"resumedAgentId\":\"a1\"}") else { assert false; return }
+    assert p.what == .Said && p.by == "" && p.to == "a1" && p.text == "ping"
+    let .Some(q) = reported("PostToolUse", "\"agent_id\":\"a2\",\"tool_name\":\"SendMessage\",\"tool_input\":{\"to\":\"main\",\"summary\":\"Asks to stop\",\"message\":{\"type\":\"x\"}},\"tool_response\":{\"success\":true}") else { assert false; return }
+    assert q.by == "a2" && q.to == "main" && q.text == "Asks to stop"
+    assert reported("PostToolUse", "\"tool_name\":\"SendMessage\",\"tool_input\":{\"to\":\"alpha\",\"message\":\"ping\"},\"tool_response\":{\"success\":false}") is .None
+}
+
+test "the end of a turn names the subagents that still run" {
+    let .Some(p) = reported("Stop", "\"background_tasks\":[{\"id\":\"b1\",\"type\":\"shell\"},{\"id\":\"a1\",\"type\":\"subagent\"}]") else { assert false; return }
+    assert p.what == .Resting && p.running == ["a1"]
+    // Without the list nothing is known.
+    assert reported("Stop", "") is .None
+}
+
+test "what makes no sense gives no report" {
+    for text in ["", "{", "[]", "{\"hook_event_name\":3}"] { assert report_of("t3", text) is .None }
+    assert reported("SubagentStart", "") is .None && reported("PreCompact", "") is .None
+    assert reported("PostToolUse", "\"tool_name\":\"Agent\",\"tool_input\":{},\"tool_response\":\"failed\"") is .None
+}
+
+test "what a subagent is for is beside its conversation" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein meta")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}\\agent-a1.meta.json", "{\"agentType\":\"Explore\",\"description\":\"Look around\"}")?
+        assert task_beside("${dir.path()}\\agent-a1.jsonl") == "Look around"
+        assert task_beside("${dir.path()}\\agent-a2.jsonl") == "" && task_beside("") == ""
+    }
+}

@@ -1,0 +1,55 @@
+namespace hub
+
+test "only Claude Code gets hooks, and only if it was given no settings" {
+    assert takes_hooks("C:\\bin\\Claude.EXE", ["--model", "opus"]) && takes_hooks("claude", [])
+    assert !takes_hooks("codex", [])
+    assert !takes_hooks("claude", ["--settings", "my.json"]) && !takes_hooks("claude", ["--settings={}"])
+    // After this, everything is a message.
+    assert takes_hooks("claude", ["--", "--settings"])
+}
+
+test "the hooks run vein in the background, for the events that it understands" {
+    let c = std.json.Cursor.new(std.bytes.of_str(hooks_text("C:\\my folder\\vein.exe")))
+    let hooks = c.field("hooks")?
+    for event in ["SubagentStart", "SubagentStop", "Stop", "PostToolUse"] {
+        let entry = hooks.field(event)?.index(0)?
+        assert entry.str_or("matcher", "")? == (if event == "PostToolUse" { "Agent|SendMessage" } else { "" })
+        let run = entry.field("hooks")?.index(0)?
+        assert run.field("command")?.as_str()? == "C:\\my folder\\vein.exe" && run.field("args")?.index(0)?.as_str()? == "hook"
+        assert run.field("async")?.as_bool()? && run.field("type")?.as_str()? == "command"
+    }
+}
+
+test "the hooks are a file in Vein's own folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein hooks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let args = hook_args("claude", ["-c"], dir.path())
+        assert args.len() == 2 && args[0] == "--settings" && args[1].starts_with(dir.path())
+        assert std.sys.Fs.read_text(args[1])?.contains("SubagentStart")
+        assert hook_args("claude", ["-c"], "").is_empty() && hook_args("codex", [], dir.path()).is_empty()
+        // It cannot be written there, and cmd.exe could not pass on the other name.
+        assert hook_args("claude", [], "${dir.path()}\\none").is_empty()
+        std.sys.Fs.make_dir_all("${dir.path()}\\a&b")?
+        assert hook_args("claude", [], "${dir.path()}\\a&b").is_empty()
+    }
+}
+
+test "a thread says whether it tells about its subagents" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-hooked")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let shim = "${tmp.path()}\\claude.cmd"
+        std.sys.write_text(shim, "@echo got %*\r\n")?
+        let h = Hub.new("s", "0.5.0", tmp.path())
+        defer Hub.close(move h)
+        start(mut h, shim, ["-c"])
+        assert step_until(mut h, "thread.read", "t1", "got ")
+        let text = ask(mut h, "thread.read", "{\"id\":\"t1\"}", 0)
+        assert text.contains("--settings") && text.contains("claude-hooks.json") && text.contains("-c")
+        start(mut h, shim, ["--settings", "mine.json"])
+        assert step_until(mut h, "thread.read", "t2", "got ")
+        assert !ask(mut h, "thread.read", "{\"id\":\"t2\"}", 0).contains("claude-hooks")
+        assert h.threads[0].info.subagents && !h.threads[1].info.subagents
+    }
+}
