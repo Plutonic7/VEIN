@@ -151,10 +151,15 @@ try {
     if ([Math]::Abs($left - $right) -gt 1 -or $left -ge $wide) { throw "two equal panes have $left and $right columns, and one alone had $wide" }
 
     $h = $window.MainWindowHandle
+    # Below every screen, so that a real mouse that crosses the window has no part in this.
+    [void][VeinSmoke.Win]::GetWindowRect($h, [ref]$r); $x = $r.Left; $y = $r.Top
+    [void][VeinSmoke.Win]::SetWindowPos($h, [IntPtr]0, $x, 20000, 0, 0, 0x15)
+    Start-Sleep -Milliseconds 300
     [void][VeinSmoke.Win]::GetClientRect($h, [ref]$r)
     $scale = [VeinSmoke.Win]::GetDpiForWindow($h) / 96
     $border = [int]((240 * 1.1 * $scale + $r.Right) / 2)
     Move-Mouse $border ($border + [int](100 * $scale)) ([int](300 * $scale))
+    [void][VeinSmoke.Win]::SetWindowPos($h, [IntPtr]0, $x, $y, 0, 0, 0x15)
     $wider = Get-ThreadWidth $id; $less = Get-ThreadWidth $second
     if ($wider -le $left -or $less -ge $right) { throw "dragging the border changed $left and $right columns to $wider and $less" }
     Close-Window

@@ -78,6 +78,14 @@ pub struct Talk {
     patches: Vec<(str, str)>,
     /// Whether the agent cannot go on.
     priv over: bool = false,
+    /// Whether another agent is about to go on with the conversation. Messages wait for that one.
+    priv leaving: bool = false,
+    /// Whether the agent has not seen what others said before it, and the message with which it was last
+    /// told, or 0.
+    priv owes: bool = false,
+    priv told_n: u64 = 0,
+    /// The thread's id, once the agent has taken over from another one.
+    vein_id: str = "",
     /// The last lines that were not for Vein, such as an error before the program ends.
     plain: Vec<str>,
 }
@@ -201,10 +209,52 @@ fn Talk.finish(mut t: Talk, why: str) {
     t.ended("")
 }
 
+/// Another agent is to go on with this. From now on messages only wait.
+pub fn Talk.leave(mut t: Talk) { t.leaving = true }
+
+/// The agent stays after all, and `why` says why. It does not get what was meant for the other one.
+pub fn Talk.stay(mut t: Talk, why: str) {
+    t.drop_queue()
+    t.leaving = false
+    t.note(why)
+}
+
+/// Whether the agent has said that it can take a message.
+pub fn Talk.is_ready(t: Talk) -> bool { t.phase != .Starting && !t.over }
+
+/// Whether nothing is going on: no turn, and no question.
+pub fn Talk.at_rest(t: Talk) -> bool { t.phase == .Ready && t.opens.is_empty() }
+
+/// Goes on with the conversation of `old`, which is at rest, in thread `id`. The agent of `t` has just become
+/// ready. It hears what was said before with the next message.
+pub fn Talk.take_over(mut t: Talk, old: Talk, id: str) {
+    let own = std.mem.replace(mut t.entries, old.entries.clone())
+    t.revs = old.revs.clone()
+    t.rev = old.rev
+    t.next_n = old.next_n
+    // The ids of questions go on too, so that no answer to an old one fits a new one.
+    t.asked = old.asked
+    t.tools = []
+    t.writing = .None
+    t.last = .None
+    t.owes = true
+    t.vein_id = id.clone()
+    t.note("Switched from ${old.program()} to ${t.program()}.")
+    for e in own { t.note(e.text) }
+    for text in old.queue { t.say(text) }
+}
+
+/// The names of the agents that have said or done something, in the order in which they came.
+fn Talk.agents(t: Talk) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in t.entries { if !e.by.is_empty() && !out.contains(e.by) { out.push(e.by.clone()) } }
+    out
+}
+
 /// Takes the lines that are ready to be sent.
 pub fn Talk.sending(mut t: Talk) -> Vec<str> { std.mem.replace(mut t.out, []) }
 
-pub fn Talk.status(t: Talk) -> proto.Status { if !t.opens.is_empty() { .Blocked } else if t.phase == .Ready { .Idle } else { .Working } }
+pub fn Talk.status(t: Talk) -> proto.Status { if !t.opens.is_empty() { .Blocked } else if t.phase == .Ready && !t.leaving { .Idle } else { .Working } }
 
 /// The question that is open. Others wait behind it.
 pub fn Talk.ask(t: Talk) -> Option<proto.Ask> { if t.opens.is_empty() { .None } else { .Some(t.opens[0].asks[t.opens[0].given.len()].clone()) } }
@@ -277,7 +327,7 @@ fn Talk.add(mut t: Talk, kind: proto.EntryKind, title: str, text: str) -> u64 {
     let n = t.next_n
     t.next_n += 1
     t.rev += 1
-    t.entries.push(proto.Entry { n, kind, title: title.clone(), text: cut(text, MAX_TEXT) })
+    t.entries.push(proto.Entry { n, kind, title: title.clone(), text: cut(text, MAX_TEXT), by: if kind == .Agent || kind == .Tool { t.program() } else { "" } })
     t.revs.push(t.rev)
     let size: u64 = 0
     for e in t.entries { size += e.title.len() + e.text.len() }
@@ -407,13 +457,18 @@ fn Talk.turn_over(mut t: Talk, problem: str) {
     if t.stopping { t.note("Stopped.") } else { t.trouble(problem) }
     t.stopping = false
     t.phase = .Ready
+    // An agent that did nothing may have kept nothing either, as when it is not signed in.
+    if t.told_n > 0 && t.entries.any({ e => e.n > t.told_n && !e.by.is_empty() }) { t.owes = false }
     t.next_turn()
 }
 
 priv fn Talk.next_turn(mut t: Talk) {
-    if t.queue.is_empty() { return }
+    if t.queue.is_empty() || t.leaving { return }
     let text = t.queue.try_remove(0) ?? ""
-    let _ = t.add(.Person, "", text)
+    let before = if t.owes { t.history() } else { "" }
+    let n = t.add(.Person, "", text)
+    if t.owes { t.told_n = n }
+    text = "$before$text"
     t.phase = .Busy
     t.spoke = false
     match t.agent { .Claude => t.claude_say(text), .Codex => t.codex_say(text), _ => t.acp_say(text) }

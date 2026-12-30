@@ -14,6 +14,8 @@ priv const MOST_LINES: u64 = 12
 /// How much of the height goes to what a question says, and how much to its choices if they are a list.
 priv const TEXT_SHARE: f32 = 0.45
 priv const CHOICE_SHARE: f32 = 0.3
+/// In a pane that is narrower than this, there is not room for everything in one row.
+priv const NARROW: f32 = 520.0
 
 /// Draws the conversation of pane `at`, which is `h` points high.
 fn draw_talk(a: App, at: u64, t: TalkView, h: f32, mut v: ui.View<Msg>) {
@@ -35,7 +37,7 @@ fn draw_talk(a: App, at: u64, t: TalkView, h: f32, mut v: ui.View<Msg>) {
             v.col("foot", ui.Box { style: bar, w: .Fill, h: .Hug }) { mut v => v.text_box("whose", "A subagent of ${a.name_of(a.subs[s].parent)}. Only other agents can write to it.", .Fill, .Hug, words(mut v, 12.0, a.grey())) }
         } else if t.ask is .Some(q) { draw_ask(a, id, t, q, h, mut v) } else {
             draw_rule(mut v, "rule")
-            draw_message(a, id, t, status, match a.thread(id) { .Some(n) => agent_label(a.threads[n]), .None => "" }, mut v)
+            draw_message(a, id, t, status, match a.thread(id) { .Some(n) => agent_label(a.threads[n]), .None => "" }, h, mut v)
         }
     }
 }
@@ -71,7 +73,10 @@ priv fn draw_talk_row(a: App, id: str, t: TalkView, at: u64, mut v: ui.View<Msg>
         if r.kind == .Allowed || r.kind == .Declined { draw_decided(a, r, mut v); return }
         if !r.mark.is_empty() { v.text_box("mark", r.mark, .Fixed { pt: 20.0 }, .Hug, prose(mut v, a.grey())) }
         else if r.depth > 0 { v.spacer("mark", .Fixed { pt: 20.0 }, .Fixed { pt: 1.0 }) }
-        v.col("body", ui.Box { style: look_of(r.kind, mut v), w: .Fill, h: .Hug }) { mut v => v.text_box("text", r.text, .Fill, .Hug, font_of(a, r.kind, mut v)) }
+        v.col("body", ui.Box { style: look_of(r.kind, mut v), w: .Fill, h: .Hug }) { mut v =>
+            if t.several && !r.by.is_empty() { v.text("by", r.by, words(mut v, 11.0, a.grey())) }
+            v.text_box("text", r.text, .Fill, .Hug, font_of(a, r.kind, mut v))
+        }
         // The room is always there, so that nothing moves when the pointer comes.
         v.stack("beside", ui.Box { w: .Fixed { pt: BESIDE }, h: .Fixed { pt: 20.0 } }) { mut v =>
             if t.over != .Some((r.n, r.part)) || r.kind == .Person || r.kind == .Note || r.kind == .Output { return }
@@ -223,15 +228,46 @@ priv fn draw_choice(a: App, id: str, t: TalkView, q: proto.Ask, c: proto.Choice,
     }
 }
 
+/// The agent of a thread, if it is one that can have a chat.
+priv fn App.agent_in(a: App, id: str) -> Option<chat.Agent> { match a.thread(id) { .Some(n) => chat.agent_of(proto.agent_name(a.threads[n].agent)), .None => .None } }
+
+/// The other agents that the chat can go on with, and what a person should know before it does.
+priv fn draw_agent_menu(a: App, id: str, now: chat.Agent, t: TalkView, h: f32, mut v: ui.View<Msg>) {
+    let chosen = t.menu ?? ""
+    let others: Vec<(str, str)> = [c.clone() for c in CHOICES if (chat.agent_of(c.1) is .Some(other)) && other != now]
+    let in_row: u64 = if t.w < NARROW { 2 } else { others.len() }
+    // What is below it has to stay in view.
+    v.scroll("menu", ui.Box { w: .Fill, h: .Hug, gap: 6.0, max_h: std.num.max<f32>(h - 90.0, 40.0) }) { mut v =>
+        v.col("agents", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for r in 0..(others.len() + in_row - 1) / in_row {
+                v.row("row $r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    for i in r * in_row..std.num.min((r + 1) * in_row, others.len()) {
+                        let c = others[i]
+                        choice(mut v, c.1, c.0, c.1 == chosen, about(id, .Choose { agent: c.1.clone() }))
+                    }
+                }
+            }
+        }
+        let .Some(next) = chat.agent_of(chosen) else { v.text_box("about", "Choose who goes on with this conversation.", .Fill, .Hug, words(mut v, 12.0, a.grey())); return }
+        let warning = agent_warning(.Some(next))
+        v.text_box("about", "${next.label()} gets this conversation with your next message, so it goes to the provider of ${next.label()}. What you allowed ${now.label()} does not count for it.${if warning.is_empty() { "" } else { " $warning" }}", .Fill, .Hug, words(mut v, 12.0, AMBER))
+        v.row("do", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            button(mut v, "switch", "Switch to ${next.label()}", .Main, true, about(id, .Switch))
+            button(mut v, "cancel", "Cancel", .Quiet, true, about(id, .Menu))
+        }
+    }
+}
+
 /// Where a message to `who` is written.
-priv fn draw_message(a: App, id: str, t: TalkView, status: proto.Status, who: str, mut v: ui.View<Msg>) {
+priv fn draw_message(a: App, id: str, t: TalkView, status: proto.Status, who: str, h: f32, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(color(SIDE_BG)), pad: ui.Insets.all(10.0) })
     v.col("foot", ui.Box { style: bar, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
         if !t.queued.is_empty() {
             let first = clean(t.queued[0]).split("\n")[0].clone()
             v.text_box("queued", if t.queued.len() == 1 { "Waits until the agent is done: $first" } else { "${t.queued.len()} messages wait until the agent is done. The next one: $first" }, .Fill, .Hug, words(mut v, 12.0, a.grey()))
         }
-        if !t.problem.is_empty() { v.text_box("problem", sentence(t.problem), .Fill, .Hug, words(mut v, 12.0, RED)) }
+        let problem = t.problem_to_show()
+        if !problem.is_empty() { v.text_box("problem", sentence(problem), .Fill, .Hug, words(mut v, 12.0, RED)) }
         if status == .Exited { v.text("ended", "This conversation has ended.", words(mut v, 12.0, a.grey())) }
         if !t.lines.is_empty() {
             let from = t.lines.len() - std.num.min(t.lines.len(), MOST_LINES)
@@ -242,7 +278,13 @@ priv fn draw_message(a: App, id: str, t: TalkView, status: proto.Status, who: st
             }
             v.text_box("lines", above, .Fill, .Hug, words(mut v, 13.0, TEXT))
         }
+        let agent = a.agent_in(id)
+        if a.can_switch(id) && (t.menu is .Some(_)) && agent is .Some(now) { draw_agent_menu(a, id, now, t, h, mut v) }
         v.row("message", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if agent is .Some(now) && proto.has_switch(a.server) && (a.can_switch(id) || t.w >= NARROW) {
+                button(mut v, "agent", "${now.label()} ▾", .Quiet, a.can_switch(id), about(id, .Menu))
+                v.describe_label("Go on with another agent")
+            }
             v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: BUTTON_H } }) { mut v =>
                 v.field("field", "", t.line, field_look(mut v)) { move s => about(id, .Line(s)) }
                 v.on_key(.Enter, ui.Mods {}, about(id, .Send))

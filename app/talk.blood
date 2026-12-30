@@ -41,6 +41,10 @@ struct TalkView {
     answering: bool = false,
     /// Why the server did not take the last message or answer.
     problem: str = "",
+    /// Set while the menu with the other agents is open: the program of the chosen one, or empty.
+    menu: Option<str> = .None,
+    /// Whether more than one agent has written here, so that each message needs a name.
+    several: bool = false,
     /// The row that the pointer is over.
     over: Option<(u64, u64)> = .None,
 }
@@ -56,6 +60,12 @@ fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
         if at < t.entries.len() && t.entries[at].n == e.n { t.entries[at] = e.clone() } else { t.entries.insert(at, e.clone()) ?? () }
     }
     t.entries.retain { e => e.n >= n.first }
+    let by = ""
+    for e in t.entries {
+        if e.by.is_empty() || e.by == by { continue }
+        t.several = t.several || !by.is_empty()
+        by = e.by.clone()
+    }
     if !changed.is_empty() || (!t.rows.is_empty() && t.rows[0].n < n.first) { t.lay_rows(changed.view_of()) }
     if !n.whole { return }
     t.queued = n.queued.clone()
@@ -192,10 +202,14 @@ enum TalkMsg {
     Own(str),
     SendPicked { ask: str },
     Interrupt,
+    /// Open or close the menu with the other agents, choose one there, and go on with that one.
+    Menu,
+    Choose { agent: str },
+    Switch,
 }
 
 /// What went to the server, of which it says whether it was taken.
-@derive(Eq, Show) enum Sent { Message { text: str }, Answer, Interrupt }
+@derive(Eq, Show) enum Sent { Message { text: str }, Answer, Interrupt, Switch }
 
 /// A message that was not finished when its conversation was closed.
 struct Draft { id: str, lines: Vec<str>, line: str }
@@ -203,6 +217,7 @@ struct Draft { id: str, lines: Vec<str>, line: str }
 fn App.talk_msg(mut a: App, id: str, m: TalkMsg, now_ns: u64) {
     let working = match a.thread(id) { .Some(at) => a.threads[at].status == .Working || a.threads[at].status == .Blocked, .None => false }
     if m == .Interrupt { if working { a.effects.push(.Interrupt { id: id.clone() }) }; return }
+    if m == .Switch && !a.can_switch(id) { return }
     let out: Vec<Effect> = []
     a.talk_with(id) { mut t => if t.take(id, m, now_ns) is .Some(e) { out.push(move e) } }
     for e in move out { a.effects.push(move e) }
@@ -238,8 +253,26 @@ priv fn TalkView.take(mut t: TalkView, id: str, m: TalkMsg, now_ns: u64) -> Opti
             return t.reply(id, ask, answer.view_of(), now_ns)
         }
         .Interrupt => {}
+        .Menu => t.menu = if t.menu is .None { .Some("") } else { .None }
+        .Choose { agent } => t.menu = .Some(agent.clone())
+        .Switch => {
+            let program = (t.menu ?? "").clone()
+            if program.is_empty() { return .None }
+            t.menu = .None
+            t.problem = ""
+            return .Some(.Switch { id: id.clone(), program })
+        }
     }
     .None
+}
+
+/// Whether the chat `id` can go on with another agent now.
+fn App.can_switch(a: App, id: str) -> bool { match a.thread(id) { .Some(at) => a.threads[at].chat && a.threads[at].status == .Idle && proto.has_switch(a.server), .None => false } }
+
+/// The problem, unless the conversation ends with a note that says the same.
+fn TalkView.problem_to_show(t: TalkView) -> str {
+    let last = t.entries.len()
+    if last > 0 && t.entries[last - 1].kind == .Note && t.entries[last - 1].text == t.problem { "" } else { t.problem.clone() }
 }
 
 /// Whether the open question has been there long enough that a click can be meant for it.
