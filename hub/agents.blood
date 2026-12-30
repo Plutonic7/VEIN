@@ -35,6 +35,12 @@ struct Tail { talk: chat.Talk, at: u64 = 0, part: std.bytes.Bytes }
 struct Said { message: proto.Message, at_ns: u64 }
 
 /// Tells `conn` about subagents and messages from now on, and answers what there is now.
+///
+/// The answer is one line, and a window gives up on a server that sends a longer one than `proto.MAX_LINE`.
+/// So when there is too much, the window has to do without the oldest messages first, then the results and
+/// the tasks of subagents that have ended, and then those subagents themselves. It always hears of threads,
+/// of guests, of subagents that still work, of questions and of plans. The line can only be too long if
+/// these alone are, such as with very many guests and tasks in letters that take several bytes.
 fn Hub.watch_agents(mut h: Hub, conn: u64, now_ns: u64) -> proto.Agents {
     if !h.agent_watchers.contains(conn) { h.agent_watchers.push(conn) }
     let all = proto.Agents {
@@ -42,13 +48,47 @@ fn Hub.watch_agents(mut h: Hub, conn: u64, now_ns: u64) -> proto.Agents {
         about: h.about_now(now_ns), guests: h.guests_now(now_ns), asks: h.asks_now(), plans: h.plans_now()
     }
     let used = std.json.encode(all).len() + ENVELOPE
-    all.messages = h.newest_said(proto.MAX_LINE - std.num.min(used, proto.MAX_LINE), now_ns)
+    if used > proto.MAX_LINE { leave_out(mut all, used - proto.MAX_LINE) } else { all.messages = h.newest_said(proto.MAX_LINE - used, now_ns) }
     all
 }
 
-/// The newest messages that take at most `room` bytes as JSON. The whole answer is one line, and a window
-/// gives up on a server that sends a longer one than `proto.MAX_LINE`. It can do without old messages, but
-/// not without an agent, a question or a plan.
+/// Makes `all` at least `over` bytes shorter as JSON, if what it says of subagents that have ended is as much.
+/// The oldest ones go first. What hangs below one that is left out is shown without it.
+priv fn leave_out(mut all: proto.Agents, over: u64) {
+    let left = over
+    let places: Map<str, u64> = Map.new()
+    for i in 0..all.about.len() { places.insert(all.about[i].id.clone(), i) }
+    let ended = [i for i in 0..all.subs.len() if all.subs[i].done]
+    for i in ended {
+        if left == 0 { return }
+        if places.get_cloned(all.subs[i].id) is .Some(at) { left -= std.num.min(left, without(mut all.about[at].result)) }
+    }
+    for i in ended {
+        if left == 0 { return }
+        left -= std.num.min(left, without(mut all.subs[i].task))
+        if places.get_cloned(all.subs[i].id) is .Some(at) { left -= std.num.min(left, without(mut all.about[at].task)) }
+    }
+    let gone: Set<str> = Set.new()
+    for i in ended {
+        if left == 0 { break }
+        // Each with its comma.
+        let size = std.json.encode(all.subs[i]).len() + 1
+        if places.get_cloned(all.subs[i].id) is .Some(at) { size += std.json.encode(all.about[at]).len() + 1 }
+        left -= std.num.min(left, size)
+        let _ = gone.insert(all.subs[i].id.clone())
+    }
+    all.subs.retain { s => !gone.contains(s.id) }
+    all.about.retain { a => !gone.contains(a.id) }
+}
+
+/// Empties `text`, and returns how many bytes of JSON that saves.
+priv fn without(mut text: str) -> u64 {
+    let size = std.json.encode(text).len() - 2
+    text = ""
+    size
+}
+
+/// The newest messages that take at most `room` bytes as JSON.
 priv fn Hub.newest_said(h: Hub, room: u64, now_ns: u64) -> Vec<proto.Message> {
     let left = room
     let newest: Vec<proto.Message> = []
@@ -101,9 +141,10 @@ fn Hub.report(mut h: Hub, p: proto.Report, now_ns: u64) fails { jsonrpc.RpcError
         }
         .Resting | .Answered => {
             h.replied(p.thread, p.text, now_ns)
+            h.has_answered(p.thread, p.text, now_ns)
             if p.what == .Resting { h.rest(p.thread, p.running.view_of()) }
         }
-        .Asked => h.was_asked(p.thread, p.text)
+        .Asked => h.was_asked(p.thread, p.text, now_ns)
         .Started | .Stopped | .Named => {
             if !is_agent_id(p.agent) || (!p.by.is_empty() && !is_agent_id(p.by)) { fail jsonrpc.RpcError.invalid_params("the subagent has no usable id") }
             let id = "${p.thread}/${p.agent}"
