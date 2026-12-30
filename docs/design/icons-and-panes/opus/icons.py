@@ -75,9 +75,10 @@ def fang(x, y, a, size=3.6):
 
 
 def logo(key, scale=.62):
-    d = (pathlib.Path(__file__).resolve().parent / 'agents' / f'{key}.txt').read_text(encoding='utf-8').strip()
+    """The logo of an agent in its own colours."""
+    text = (pathlib.Path(__file__).resolve().parent / 'agents' / f'{key}.svg').read_text(encoding='utf-8')
     m = 8 - 12 * scale
-    return f'<path transform="translate({n(m)} {n(m)}) scale({scale})" d="{d}"/>'
+    return f'<g transform="translate({n(m)} {n(m)}) scale({scale})">{text[text.index(">") + 1:text.rindex("</svg>")]}</g>'
 
 
 GEAR = ('M6.7 .5Q8 1.5 9.3 .5L10 2.7Q11.3 3.7 13.4 3L14.8 5.2Q13.3 6.6 13.3 8T14.8 10.8L13.4 13Q11.3 12.3 10 13.3L9.3 15.5Q8 14.5 6.7 15.5L6 13.3Q4.7 12.3 2.6 13L1.2 10.8Q2.7 9.4 2.7 8T1.2 5.2L2.6 3Q4.7 3.7 6 2.7Z'

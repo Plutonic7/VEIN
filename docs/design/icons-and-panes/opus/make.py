@@ -248,7 +248,7 @@ def in_place():
         line('Pane', bar(tool('review', 'Review', text='Review'), tool('split-right', 'Split right'), tool('split-down', 'Split down'), tool('more', 'More'), tool('close-pane', 'Close pane')), 'An eye looks over the changes. The full half of a split is the pane that you get.'),
         line('Thread states', named('working', 'Working', 's-working') + named('needs-you', 'Needs you', 's-needs-you') + named('idle', 'Idle', 's-idle') + named('ended', 'Ended', 's-ended') + named('new', 'New', '').replace('class="i "', 'class="i" style="color:var(--accent)"'), 'A pulse, a full drop, an empty drop, a coffin, and the star of the logo. They differ without colour.'),
         line('Kinds of thread', kinds, 'A bubble with a fang for a chat, and a small bat for a subagent. In the list only for what is not a plain terminal.'),
-        line('Agents', agents, 'Their own logos. A command of your own has a prompt.'),
+        line('Agents', agents, 'Their own logos, in their own colours. A command of your own has a prompt.'),
         line('Chat', bar(tool('copy', 'Copy'), tool('interrupt', 'Interrupt')) + btn('Send', 'main', 'send') + named('switch-agent', 'Switch to Codex'), 'The signs of the tool calls are in section 5.'),
         line('Review and git', bar(tool('refresh', 'Refresh')) + named('branch', 'token-refresh') + btn('Commit 3 files', 'main', 'commit') + btn('Push', '', 'push') + btn('Open pull request…', '', 'pull-request'), 'In the bars above and below the changes.'),
         line('Dialogs', btn('Browse…', '', 'folder') + bar(tool('reset', 'Usual size')) + f'<span style="display:flex;gap:9px;align-items:center"><span style="display:grid;place-items:center;width:18px;height:18px;border-radius:3px;background:var(--button);color:#fff">{i("check").replace("class=", "style=width:12px;height:12px class=")}</span>In its own git worktree</span>' + f'<button class="btn">Codex{i("chevron-down").replace("class=", "style=width:12px;height:12px class=")}</button>', 'In the forms and the settings.'),
@@ -256,7 +256,7 @@ def in_place():
 
 
 CHANGES = [
- ('Every sign comes from one drawn family, not from the icons of Windows.', 'One font file made from the SVG files, by the script that already makes the logo’s font. <code>draw_sign</code> writes a letter instead of a system symbol. All of them are filled shapes already, as a font needs them.'),
+ ('Every sign comes from one drawn family, not from the icons of Windows.', 'One font file made from the SVG files, by the script that already makes the logo’s font. <code>draw_sign</code> writes a letter instead of a system symbol. All but the logos of the agents are filled shapes of one colour, as a font needs them.'),
  ('The name of a pane stands on a plate with a slanted end. Only the plate is red, not the whole header.', 'A box and one <code>tri_solid</code> on a canvas. If the edge of that triangle is not smooth enough, the slant becomes a letter of the icon font.'),
  ('One line below each header says how it is: red has the focus, amber waits for you, grey is the rest.', 'The rule that is there today, 2 points high and in another colour. The frame around the focused pane stays, without its top edge.'),
  ('The state stands first in the header, with the same sign as in the list.', '<code>draw_mark</code> with a letter of the icon font, in both places.'),
@@ -265,7 +265,7 @@ CHANGES = [
  ('With little room, things leave the header in this order: the word for the state, the word “Review”, both splits, the review, close. “More” always stays and has all of them.', 'A few widths beside <code>shows_tools</code>, and more entries in <code>draw_menu</code>, with signs and keys.'),
  ('A border shows a line under the pointer, and while it is dragged the number of columns on each side.', 'The columns are known from the terminals. The pointer already changes over a border.'),
  ('An ended thread says so at its bottom, with “Remove from the list” beside it.', 'A row below the terminal, which gets that much lower.'),
- ('In the list, the amber bar at the side is gone. A row ends with the logo of its agent. A chat or a subagent has a small sign before its folder.', 'Two more signs in <code>draw_row</code>. The agent is known for every thread.'),
+ ('In the list, the amber bar at the side is gone. A row ends with the logo of its agent. A chat or a subagent has a small sign before its folder.', 'Two more signs in <code>draw_row</code>. The agent is known for every thread. A letter has only one colour, so the logos are pictures: <code>upload_image</code>, made in the size that the window needs.'),
  ('Agent, message and send share one box, with Interrupt as a sign inside it. “Send” is red once there is something to send.', 'A bordered row with a field that has no border of its own.'),
  ('Tool calls show what kind they are.', 'The server has to pass on the kind: a new last field in the protocol, with “other” as its default. Codex, Claude Code and the others name it in different ways.'),
  ('One pane can be shown alone for a while.', 'New: a value for which pane it is, and one shortcut. The other panes keep their places and sizes.'),
@@ -302,7 +302,7 @@ def page():
 <h2 style="margin-top:0">The idea</h2>
 <p class="idea">The icons are cut like the logo: edges bend inwards and end in points, with a bat, a coffin, an eye and a quill among them, and each agent has its own logo. A thread shows how it is: a pulse works, a full drop needs you, an empty drop rests, and a coffin has ended. The name of each pane stands on a plate, and only the plate of the pane you type in is red, so the rest of the top row stays quiet beside the buttons of the window.</p>
 <h2>The icons</h2>
-<p>Each at 16 and at 32 points. They are shapes that get thick and thin like the letters of “Vein”, not lines of one width. The logos of the agents are theirs, in one colour, so that amber still only means “needs you”.</p>
+<p>Each at 16 and at 32 points. They are shapes that get thick and thin like the letters of “Vein”, not lines of one width. The logos of the agents have their own colours. Those of Grok Build, Cursor and OpenCode are white on a dark background.</p>
 <section id="icons">{sets}</section>
 <h3 style="margin-top:44px">Each in its place</h3>{in_place()}
 <h2>The window with one pane</h2>
