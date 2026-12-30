@@ -53,7 +53,9 @@ try {
     $before = Get-State
     $shown = Vein 0 'sync --show'
     Check ($shown -match 'new\s+fresh \(skill\)' -and $shown -match 'BOX_KEY' -and $shown -match '1 more are the same') "sync --show does not say what differs: $shown"
+    Check ($shown -match 'skills\.json') "sync --show does not say that Antigravity has to hear of the shared folder: $shown"
     $json = (Vein 0 'sync --show --json') | ConvertFrom-Json
+    Check ($json.folder -eq $true) 'sync --show --json does not say that Antigravity has to hear of the shared folder'
     Check (@($json.steps | Where-Object { $_.name -eq 'box' }).Count -eq 1) 'sync --show --json does not have the server'
     # Without a person there is nobody to ask.
     Vein 0 'sync' | Out-Null
@@ -69,6 +71,7 @@ try {
     Check ([IO.File]::ReadAllText("$user\.claude\skills\tidy\SKILL.md") -eq 'second') 'the change did not arrive'
     Check ((Vein 0 'sync --undo') -match 'Took back 1 change\.') 'sync --undo did not say what it did'
     Check ((Get-State) -eq $before) 'undo did not bring back what was there'
+    Check ((Vein 1 'sync --undo') -match 'no sync to undo') 'a second undo found something'
 
     # A file that is not valid stays, and is named.
     Put "$user\.codex\config.toml" "[mcp_servers.box`r`nenv = `"$key`""

@@ -8,10 +8,12 @@ pub struct Seen {
     pub problems: Vec<str>,
     /// What could not be read. Nothing counts as gone from there.
     pub unread: Vec<Place>,
+    /// Antigravity does not look for skills in the shared folder yet.
+    pub unnamed: bool = false,
 }
 
 pub fn look(h: Homes) -> Seen needs { std.sys.Fs } {
-    let out = Seen { found: [], problems: [], unread: [] }
+    let out = Seen { found: [], problems: [], unread: [], unnamed: !h.gemini.is_empty() && !names_shared_folder(h) }
     match try skills(h) {
         .Ok(all) => out.found = all.clone()
         .Err(p) => { out.problems.push(p.message.clone()); for side in Kind.Skill.sides() { out.unread.push(Place { kind: .Skill, side }) } }
@@ -30,19 +32,23 @@ pub fn look(h: Homes) -> Seen needs { std.sys.Fs } {
 priv fn found_server(name: str, s: Server, side: Side) -> Found {
     let cannot: Vec<Refusal> = []
     for to in Kind.Mcp.sides() { if s.cannot(name, to) is .Some(why) { cannot.push(Refusal { side: to, why }) } }
-    Found { kind: .Mcp, name: name.clone(), side, sum: s.sum(), same: s.sum(), cannot, secrets: s.secrets() }
+    Found { kind: .Mcp, name: name.clone(), side, sum: s.sum(), same: s.sum(), cannot, secrets: s.secrets(), left: s.left.clone() }
 }
 
-/// What there is to do, from what was `seen` and what is known.
-pub fn steps(h: Homes, seen: Seen) -> Vec<Step> needs { std.sys.Fs } fails { Problem } {
+/// What there is to do, from what was `seen` and what is known. With `again`, also what a person did not want
+/// before.
+pub fn steps(h: Homes, seen: Seen, again: bool = false) -> Vec<Step> needs { std.sys.Fs } fails { Problem } {
     let known = load(h)?
+    if again { for i in 0..known.len() { known[i].without = [] } }
     let out: Vec<Step> = []
     for kind in [Kind.Skill, Kind.Mcp] {
-        let there: Vec<Side> = [s for s in h.there() if !seen.unread.contains(Place { kind, side: s })]
-        for s in decide(known, [f.clone() for f in seen.found if f.kind == kind], there) { out.push(s.clone()) }
+        for s in decide(known, [f.clone() for f in seen.found if f.kind == kind], readable(h, seen, kind)) { out.push(s.clone()) }
     }
     out
 }
+
+/// The sides that are there and could be read.
+fn readable(h: Homes, seen: Seen, kind: Kind) -> Vec<Side> { [s for s in h.there() if !seen.unread.contains(Place { kind, side: s })] }
 
 priv fn servers_file(h: Homes, side: Side) -> str {
     match side { .Codex => under(h.codex, "config.toml"), .Agy => under(under(h.gemini, "config"), "mcp_config.json"), .Claude | .Shared => h.claude_file.clone() }
@@ -61,8 +67,21 @@ fn server_raw(h: Homes, side: Side, name: str) -> str needs { std.sys.Fs } fails
     in_file(file, if side == .Codex { try codex_section(text, name) } else { try claude_raw(text, name) })?
 }
 
+/// A server from what `server_raw` gave.
+fn server_in(side: Side, raw: str) -> Server fails { Problem } {
+    match side {
+        .Codex => { let all = codex_servers(raw)?; if all.len() == 1 { all[0].1.clone() } else { Server { kind: "", odd: UNREADABLE } } }
+        .Agy => server_from_json(raw, false)
+        .Claude | .Shared => server_from_json(raw, true)
+    }
+}
+
+/// Whether Vein can write a server like this one. Others can only be put back as they were.
+fn Server.is_plain(s: Server) -> bool { s.odd.is_empty() && (s.kind == "stdio" || s.kind == "http") }
+
 /// Makes `s` the server `name`. What Vein does not know of the one before stays.
 fn put_server(h: Homes, side: Side, name: str, s: Server) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
     let file = servers_file(h, side)
     let text = text_in_file(file)?
     match side {
@@ -77,6 +96,7 @@ fn put_server(h: Homes, side: Side, name: str, s: Server) needs { std.sys.Fs, st
 
 /// Puts a server back that is gone, as `raw` from `server_raw`.
 fn put_back(h: Homes, side: Side, name: str, raw: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
     let file = servers_file(h, side)
     let text = text_in_file(file)?
     match side {
@@ -87,6 +107,7 @@ fn put_back(h: Homes, side: Side, name: str, raw: str) needs { std.sys.Fs, std.s
 }
 
 fn drop_server(h: Homes, side: Side, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    if side == .Claude && in_claude_session() { fail Problem { message: SESSION } }
     let file = servers_file(h, side)
     let text = text_in_file(file)?
     match side {
@@ -94,4 +115,21 @@ fn drop_server(h: Homes, side: Side, name: str) needs { std.sys.Fs, std.sys.Env,
         .Agy => save(file, in_file(file, try agy_without(text, name))?)?
         .Claude | .Shared => claude_drop(h.claude_program, name)?
     }
+}
+
+/// The names of items that a person does not want in every agent.
+pub fn kept_apart(h: Homes, seen: Seen) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    let known = load(h)?
+    for kind in [Kind.Skill, Kind.Mcp] {
+        for e in still_known([e.clone() for e in known if e.kind == kind], seen.found, readable(h, seen, kind)) { if !e.without.is_empty() { out.push(e.name.clone()) } }
+    }
+    out
+}
+
+/// Antigravity's own links that go when the links of `step` become real copies.
+pub fn own_links(h: Homes, seen: Seen, step: Step) -> Vec<str> needs { std.sys.Fs } {
+    if step.kind != .Skill || step.what != .Linked { return [] }
+    for f in seen.found { if f.kind == .Skill && f.name == step.name && !f.link.is_empty() { return extra_links(h, step.name, f.link) } }
+    []
 }

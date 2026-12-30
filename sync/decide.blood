@@ -44,6 +44,8 @@ pub struct Step {
     pub to: Vec<Side>,
     pub notes: Vec<Note> = [],
     pub secrets: Vec<str> = [],
+    /// Settings that stay behind, because only the agent that has them knows them.
+    pub left: Vec<str> = [],
 }
 
 @derive(Copy, Eq, Show, std.Json) pub enum Choice { Share, OnlyHere, Use(Side), RemoveAll, Leave, PutBack, Skip }
@@ -53,11 +55,14 @@ pub struct Step {
     Remove { kind: Kind, name: str, side: Side },
     /// Removes Antigravity's own links to a skill, which it now has from the shared folder.
     Unlink { name: str },
+    /// Tells Antigravity to look for skills in the shared folder.
+    NameFolder,
 }
 
 /// The steps for everything that is `found` or `known`, on the sides that are `there`.
-pub fn decide(known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Step> {
+pub fn decide(all_known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Step> {
     let out: Vec<Step> = []
+    let known = still_known(all_known, found, there)
     for kind in [Kind.Skill, Kind.Mcp] {
         let names: Vec<str> = []
         for f in found { if f.kind == kind && !names.contains(f.name) { names.push(f.name.clone()) } }
@@ -70,7 +75,9 @@ pub fn decide(known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Ste
             let have: Vec<Found> = []
             for s in sides { if found.find({ f => f.kind == kind && f.name == name && f.side == s }) is .Some(f) { have.push(f.clone()) } }
             if have.is_empty() { continue }
-            if step_for(entry, have, sides) is .Some(s) { out.push(s) }
+            let .Some(step) = step_for(entry, have, sides) else { continue }
+            for f in have { if f.side == step.from[0] || step.what == .Conflict { for n in f.left { if !step.left.contains(n) { step.left.push(n.clone()) } } } }
+            out.push(step)
         }
     }
     out
@@ -89,7 +96,9 @@ priv fn step_for(entry: Option<Entry>, have: Vec<Found>, sides: Vec<Side>) -> Op
     let missing: Vec<Side> = [s for s in sides if !have.any({ f => f.side == s })]
     // One that turned up by itself counts as much as those that are known.
     let stranger = have.any({ f => !is_held(held, f.side) && have.any({ g => g.same != f.same }) })
-    if stranger || changed.any({ f => f.same != changed[0].same }) {
+    let differ = have.any({ f => f.same != first.same })
+    // They can differ without a change when one of them was away for a while. Nobody knows which one counts.
+    if stranger || changed.any({ f => f.same != changed[0].same }) || (differ && changed.is_empty()) {
         step.what = .Conflict
         step.to = sides.clone()
         return .Some(step)
@@ -108,13 +117,11 @@ priv fn step_for(entry: Option<Entry>, have: Vec<Found>, sides: Vec<Side>) -> Op
         step.to = [s for s in sides if missing.contains(s) || have.any({ f => f.side == s && !f.link.is_empty() })]
         return .Some(step)
     }
-    let behind: Vec<Side> = []
-    if !changed.is_empty() { for f in have { if f.same != source.same { behind.push(f.side) } } }
-    for s in missing { behind.push(s) }
+    // Those that never had it are not told of a change. They get a question of their own once it is passed on.
+    let behind: Vec<Side> = if differ { [f.side for f in have if f.same != source.same] } else { missing.clone() }
     let blocked = behind.any({ s => step.refused(source.side, s) })
     step.to = [s for s in sides if behind.contains(s) && !step.refused(source.side, s)]
-    let differ = have.any({ f => f.same != source.same })
-    if !changed.is_empty() && differ {
+    if differ {
         step.what = if step.to.is_empty() { .Cannot } else { .Changed }
         step.from = [f.side for f in changed]
         return .Some(step)
@@ -152,8 +159,9 @@ pub fn remember(known: Option<Entry>, step: Step, choice: Choice, now: Vec<Found
     if choice == .Skip { return known.clone() }
     if now.is_empty() { return .None }
     let e = match known { .Some(k) => k.clone(), .None => Entry { kind: step.kind, name: step.name.clone(), held: [] } }
-    if choice == .OnlyHere { for s in step.kind.sides() { if !now.any({ f => f.side == s }) && !e.without.contains(s) { e.without.push(s) } } }
-    if choice == .Leave { for s in step.to { if !e.without.contains(s) { e.without.push(s) } } }
+    // An answer counts for those that it was given for, and takes the place of the one before.
+    e.without = [s for s in e.without if !step.to.contains(s) && !step.from.contains(s)]
+    if choice == .OnlyHere || choice == .Leave { for s in step.to { e.without.push(s) } }
     let have: Vec<Found> = [f.clone() for f in now if !e.without.contains(f.side)]
     // As long as they differ, the side that has changed must still look changed.
     let agree = have.all({ f => f.same == have[0].same })
@@ -167,7 +175,9 @@ pub fn remember(known: Option<Entry>, step: Step, choice: Choice, now: Vec<Found
             .None => if old is .Some(h) { held.push(h.clone()) }
         }
     }
-    e.held = held
+    // An agent that is away still has the version before. That must not look like the same one when it is back.
+    let moved = held.any({ n => e.held.any({ o => o.side == n.side && o.sum != n.sum }) })
+    e.held = [h.clone() for h in held if !moved || now.any({ f => f.side == h.side })]
     .Some(e)
 }
 
@@ -175,4 +185,10 @@ priv fn targets(all: Vec<Op>) -> Vec<Side> {
     let out: Vec<Side> = []
     for o in all { if o is .Write { to, .. } { out.push(to) } }
     out
+}
+
+/// The entries of `known` without those whose item is gone from every agent that had it. If one of the same
+/// name turns up again, it is another one.
+fn still_known(known: Vec<Entry>, found: Vec<Found>, there: Vec<Side>) -> Vec<Entry> {
+    [e.clone() for e in known if e.held.is_empty() || e.held.any({ h => !there.contains(h.side) || found.any({ f => f.kind == e.kind && f.name == e.name && f.side == h.side }) })]
 }

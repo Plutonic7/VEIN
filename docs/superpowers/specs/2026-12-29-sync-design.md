@@ -154,3 +154,18 @@ Still to try, before the subagents and hooks:
 ## Left to the builder
 
 Names inside the package, the format of the record, how differences are shown in a conflict, and the wording.
+
+## Changes after the review of the first part
+
+- Sides that differ always give a question or have an answer. If none of them changed, or one was away while
+  the others changed, it is a conflict. A change is only passed on to those that have the item; one that
+  never had it is asked about by itself.
+- "Only here" and "leave it so" count for the agents that were asked about, end when the item is gone, and
+  can be asked about again with `vein sync --again`.
+- Each change is written down before it begins, so one that was stopped in its middle can be finished or
+  undone. An undo that was stopped, or that a file in use held up, is settled before the next sync.
+- A skill with a `.git` folder is a source only. Vein neither replaces nor removes it.
+- The entry in Antigravity's `skills.json` is a change of its own that needs a yes. Antigravity's own links
+  only go once it is there, and the plan names them.
+- The plan names settings that are not carried over, such as `enabled = false`.
+- What could not be put back as it was is not removed.

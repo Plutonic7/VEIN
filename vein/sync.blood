@@ -1,42 +1,58 @@
 /// `vein sync`: shows what differs between the agents, asks, and writes.
 namespace vein
 
-@derive(std.Json) priv struct Shown { problems: Vec<str>, halfway: bool, steps: Vec<sync.Step> }
+const SKILLS_SETTING: str = "  setting   Antigravity's skills.json      looks in ~/.agents/skills too, so that it sees the skills there\n"
+
+@derive(std.Json) priv struct Shown { problems: Vec<str>, halfway: bool, folder: bool, kept_apart: Vec<str>, steps: Vec<sync.Step> }
 
 fn sync_agents(h: sync.Homes, form: SyncForm) -> u8 needs { Needs } fails { sync.Problem, std.sys.IoError } {
     if form == .Undo { return report(sync.undo(h)?, "Took back")? }
-    let halfway = sync.left_over(h)? != .Nothing
+    let left = sync.left_over(h)?
     let seen = sync.look(h)
-    let steps = sync.steps(h, seen)?
-    if form == .ShowJson { say("${std.json.encode(Shown { problems: seen.problems, halfway, steps })}\n")?; return 0 }
+    let steps = sync.steps(h, seen, form == .Again)?
+    let kept_apart: Vec<str> = if form == .Again { [] } else { sync.kept_apart(h, seen)? }
+    let folder = sync.wants_folder(seen, [(s.clone(), sync.Choice.Share) for s in steps])
+    if form == .ShowJson { say("${std.json.encode(Shown { problems: seen.problems, halfway: left != .Nothing, folder, kept_apart, steps })}\n")?; return 0 }
     for p in seen.problems { complain(shown(p)) }
     let code = if seen.problems.is_empty() { 0u8 } else { FAILED }
     if h.there().len() < 2 { say("There are not two agents here whose skills and servers could be the same.\n")?; return code }
-    let person = form == .Ask && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
-    if halfway {
-        say("The last sync was stopped halfway.\n")?
-        if person { return settle(h)? }
+    let person = (form == .Ask || form == .Again) && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if left is .Halfway { undoing, .. } {
+        say("${if undoing { "Taking back the last sync" } else { "The last sync" }} was stopped halfway.\n")?
+        if person { return settle(h, undoing)? }
     }
-    for s in steps { say(step_text(s))? }
+    for s in steps { say_step(h, seen, s)? }
+    if folder { say(SKILLS_SETTING)? }
     let same = steps.fold(0u64, { n, s => if s.what == .Known { n + 1 } else { n } })
     if same > 0 { say("  $same more are the same everywhere already\n")? }
-    if steps.is_empty() { say("Everything is the same everywhere.\n")? }
+    if !kept_apart.is_empty() { say("  kept out of some agents, as you said: ${shown(sync.listed(kept_apart))} (vein sync --again asks again)\n")? }
+    if steps.is_empty() && !folder { say("${if kept_apart.is_empty() { "Everything" } else { "Everything else" }} is the same everywhere.\n")? }
     if sync.in_claude_session() && steps.any({ s => s.kind == .Mcp && s.to.contains(.Claude) }) { say("${sync.SESSION}.\n")? }
-    if steps.is_empty() || !(person || form == .Yes) { return code }
-    let chosen = if form == .Yes { without_asking(steps) } else { ask_all(h, steps)? }
+    if (steps.is_empty() && !folder) || !(person || form == .Yes) { return code }
+    let chosen = if form == .Yes { without_asking(steps) } else { ask_all(h, seen, steps)? }
     let later: Vec<str> = [shown(s.name) for s in steps if !chosen.any({ c => c.0 == s && c.1 != .Skip })]
     if !later.is_empty() { say("Left for later: ${sync.listed(later)}\n")? }
-    if person && chosen.any({ c => !sync.ops(c.0, c.1).is_empty() }) && answer_to("Write this? [y/N]")?.lower() != "y" { say("Nothing was written.\n")?; return code }
-    let wrote = report(sync.apply(h, seen, chosen)?, "Wrote")?
+    // Only a person can say yes to the folder.
+    let name_it = person && sync.wants_folder(seen, chosen)
+    if name_it { say(SKILLS_SETTING)? }
+    if person && (name_it || chosen.any({ c => !sync.ops(c.0, c.1).is_empty() })) && answer_to("Write this? [y/N]")?.lower() != "y" { say("Nothing was written.\n")?; return code }
+    let wrote = report(sync.apply(h, seen, chosen, name_it)?, "Wrote")?
     if wrote == 0 { code } else { wrote }
 }
 
-/// Asks what is to become of a sync that was stopped halfway.
-priv fn settle(h: sync.Homes) -> u8 needs { Needs } fails { sync.Problem, std.sys.IoError } {
+/// What a person is asked about a sync, or taking one back, that was stopped halfway, and what finishing it does.
+fn halves(undoing: bool) -> (str, str) {
+    if undoing { ("[f]inish it, [l]eave everything as it is now, [Enter] later", "Took back") } else { ("[f]inish it, [u]ndo it, [Enter] later", "Wrote") }
+}
+
+/// Asks what is to become of a sync, or taking one back, that was stopped halfway.
+priv fn settle(h: sync.Homes, undoing: bool) -> u8 needs { Needs } fails { sync.Problem, std.sys.IoError } {
+    let (ask, verb) = halves(undoing)
     while true {
-        match answer_to("[f]inish it, [u]ndo it, [Enter] later")?.lower() {
-            "f" => return report(sync.finish(h)?, "Wrote")?
-            "u" => return report(sync.undo(h)?, "Took back")?
+        match answer_to(ask)?.lower() {
+            "f" => return report(sync.finish(h)?, verb)?
+            "u" => if !undoing { return report(sync.undo(h)?, "Took back")? }
+            "l" => if undoing { sync.leave(h)?; say("Left as it is. vein sync asks about what differs now.\n")?; return 0 }
             "" => return FAILED
             _ => {}
         }
@@ -44,13 +60,19 @@ priv fn settle(h: sync.Homes) -> u8 needs { Needs } fails { sync.Problem, std.sy
     FAILED
 }
 
-priv fn ask_all(h: sync.Homes, steps: Vec<sync.Step>) -> Vec<(sync.Step, sync.Choice)> needs { Needs } fails { sync.Problem, std.sys.IoError } {
+/// Says what the plan has on a step, also what else goes with it.
+priv fn say_step(h: sync.Homes, seen: sync.Seen, s: sync.Step) needs { Needs } fails { std.sys.IoError } {
+    say(step_text(s))?
+    for l in sync.own_links(h, seen, s) { say("            removes Antigravity's own link ${shown(l)}\n")? }
+}
+
+priv fn ask_all(h: sync.Homes, seen: sync.Seen, steps: Vec<sync.Step>) -> Vec<(sync.Step, sync.Choice)> needs { Needs } fails { sync.Problem, std.sys.IoError } {
     let out: Vec<(sync.Step, sync.Choice)> = []
     say("\n")?
     for s in steps {
         let q = question(s)
         if q.is_empty() { out.push((s.clone(), .Share)); continue }
-        say(step_text(s))?
+        say_step(h, seen, s)?
         for d in sync.differences(h, s)? { say("            ${shown(d)}\n")? }
         let choice: Option<sync.Choice> = .None
         while choice is .None { choice = choice_of(s, answer_to("            $q")?) }
@@ -73,6 +95,7 @@ priv fn report(done: Vec<sync.Done>, verb: str) -> u8 needs { std.sys.Stdio } fa
     for d in bad { complain(shown("${place(d.op)}: ${d.problem}")) }
     let good = done.len() - bad.len()
     if good > 0 { say("$verb $good ${if good == 1 { "change" } else { "changes" }}. Restart agents that are running, so that they see it.\n")? }
+    if done.is_empty() { say("Nothing had to be changed.\n")? }
     if bad.is_empty() { 0 } else { FAILED }
 }
 
@@ -80,6 +103,7 @@ priv fn place(op: sync.Op) -> str {
     match op {
         .Write { name, to, .. } => "$name in ${to.title()}"
         .Remove { name, side, .. } => "$name in ${side.title()}"
+        .NameFolder => "the folder for skills in Antigravity"
         .Unlink { name } => "the links to $name in Antigravity"
     }
 }
@@ -105,6 +129,7 @@ fn step_text(s: sync.Step) -> str {
         told.push(n.to)
         out.push("            not to ${n.to.title()}: ${shown(n.why)}\n")
     }
+    if !s.left.is_empty() && s.what != .Cannot { out.push("            not carried over: ${shown(sync.listed(s.left))}\n") }
     if !s.secrets.is_empty() && s.what != .Cannot { out.push("            copies the values of ${shown(sync.listed(s.secrets))}\n") }
     out
 }

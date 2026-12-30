@@ -141,19 +141,29 @@ in one of them, run it, and it offers the rest:
 
 It asks about everything that is new, gone or different on both sides, then once more before it writes.
 `vein sync --show` only shows this, `--yes` only passes on changes to what is shared already, and
-`--undo` takes back the last sync, except for what has changed since. It needs no server, and only looks
+`--undo` takes back the last sync, except for what has changed since. `--again` also asks about what you
+kept out of some agents before. It needs no server, and only looks
 at your own setup, not at that of a project.
 
 - Skills are copied to `~/.claude/skills` and to `~/.agents/skills`, which Codex and Antigravity read.
-  Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A skill that is a
-  link to another folder can become a real copy. What the link points to stays as it is.
+  Once you say yes, Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A
+  skill that is a link to another folder can become a real copy. What the link points to stays as it is.
+- A skill that is a git clone is shared without its history, and Vein never replaces or removes the clone
+  itself. Bring that up to date with git.
 - Servers of Claude Code are changed with its own command, which does not work inside one of its
   sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
   to sign in to a remote server again.
 - A server that an agent cannot take as it is, for example because it fills in no variables, is left out
   there, and the plan says why.
 - If a key is written into a server, it is copied with it. The plan shows its name and never its value.
-- What only one agent knows, such as a timeout, stays as it is there.
+- What only one agent knows, such as a timeout or that a server is off, stays as it is there. The plan
+  names it, because the server is on and without that setting in the others.
+- An agent that was away, or whose settings could not be read, is asked about when it is back if it still
+  has another version.
+- Only `~/.claude/skills` and `~/.agents/skills` are compared. A skill that is only in `~/.codex/skills`, or
+  a real folder in Antigravity's own folder, is not noticed.
+- Claude Code's command drops settings that it does not know, so they do not come back with `--undo` either.
+- If a sync or an undo is stopped halfway, the next `vein sync` asks what to do about it before anything else.
 - The old and the new version of everything are kept for the last 20 syncs in `sync` in Vein's own
   folder. With servers, that includes the keys written into them.
 
@@ -195,7 +205,7 @@ vein answer <id> <question> <answer>...
 vein interrupt <id>
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
 vein diff <id> [--json | --stat | FILE...]
-vein sync [--show [--json] | --yes | --undo]
+vein sync [--show [--json] | --again | --yes | --undo]
 vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
