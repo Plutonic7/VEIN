@@ -128,7 +128,8 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 
 The button with the agent's name beside the message lets a chat go on with another agent, and so does
 `vein switch t1 codex`. The thread, its folder, its worktree and the conversation stay. It works while the agent is
-idle, and only in chats: a terminal has no conversation that could go along.
+idle, and only in chats: a terminal has no conversation that could go along. The menu offers Grok Build and
+not Cursor, for which there is `vein switch t1 cursor-agent`.
 
 - The new agent starts first. The old one only ends once the new one is ready, and stays if that does
   not happen within a minute. The conversation then says why.

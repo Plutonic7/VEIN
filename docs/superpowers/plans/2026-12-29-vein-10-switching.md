@@ -47,9 +47,9 @@
 
 **Interfaces:** Produces `proto.Entry.by: str = ""`, the label of the agent for entries of kind `Agent` and `Tool`; `fn Talk.agents(t: Talk) -> Vec<str>`, the labels that occur, in order.
 
-- [ ] Failing test `"entries say which agent they are from"`: entries of kinds `Agent` and `Tool` have `by == "Claude Code"`, `Person` and `Note` have `""`; `text` has no name in a chat with one agent.
-- [ ] Implement in `Talk.add`. `Talk.text` puts `Codex:` on a line of its own before a message once `agents().len() > 1`.
-- [ ] Tests pass. Commit.
+- [x] Failing test `"entries say which agent they are from"`: entries of kinds `Agent` and `Tool` have `by == "Claude Code"`, `Person` and `Note` have `""`; `text` has no name in a chat with one agent.
+- [x] Implement in `Talk.add`. `Talk.text` puts `Codex:` on a line of its own before a message once `agents().len() > 1`.
+- [x] Tests pass. Commit.
 
 ### Task 2: A conversation changes hands
 
@@ -61,7 +61,7 @@
 - `pub fn Talk.take_over(mut t: Talk, old: Talk, id: str)`: `t`, which is ready, goes on with the conversation of `old` in thread `id`.
 - `fn Talk.history(t: Talk) -> str`, empty when nobody has said anything.
 
-- [ ] Failing tests:
+- [x] Failing tests:
   - `"another agent goes on with the conversation"`: numbers, revisions and entries go on; the note reads `Switched from Claude Code to Codex.`; nothing is sent; a follower gets only what is new; the next message has the history and the text, the entry only the text; the message after that has no history.
   - `"an answer to the old agent is none to the new one"`: the old question's id is refused, and the new question has an id that has not been used.
   - `"the history is given again until the agent has done something"`.
@@ -69,7 +69,7 @@
   - `"a long conversation is given in part"`: at most 60,000 bytes; the first message, the newest, and how many are missing with `vein read t1 --lines 1000`; the new message is whole.
   - `"a first message that is too long is cut"`, `"what Vein has forgotten is said"`.
   - `"messages wait while the agent changes"`: with `leave`, `say` sends nothing even when a turn ends; `take_over` sends them to the new agent; `stay` notes `Not sent: …`.
-- [ ] Implement. Commit.
+- [x] Implement. Commit.
 
 ### Task 3: The server switches
 
@@ -77,15 +77,15 @@
 
 **Interfaces:** Produces the method `thread.switch` with `proto.SwitchParams { id, program }`, answered with the thread's `ThreadInfo` once the new agent has taken over, or with `ERR_SPAWN`.
 
-- [ ] Failing tests, with stand-ins for Claude Code and an agent of the Agent Client Protocol: it switches and the old program is gone; it switches back; the new agent ends at once, does not exist, is the same one, or never gets ready (time is passed in); a busy or asking agent, a terminal, and an unknown agent are refused; a message sent meanwhile goes to the new agent; `chat.interrupt` and `thread.kill` call it off; a question that the old agent asks meanwhile can be answered, and the switch goes on after it.
-- [ ] Implement. `ThreadInfo.agent` changes, and `name` too if it was the agent's. Subagents of the old agent are done. Commit.
+- [x] Failing tests, with stand-ins for Claude Code and an agent of the Agent Client Protocol: it switches and the old program is gone; it switches back; the new agent ends at once, does not exist, is the same one, or never gets ready (time is passed in); a busy or asking agent, a terminal, and an unknown agent are refused; a message sent meanwhile goes to the new agent; `chat.interrupt` and `thread.kill` call it off; a question that the old agent asks meanwhile can be answered, and the switch goes on after it.
+- [x] Implement. `ThreadInfo.agent` changes, and `name` too if it was the agent's. Subagents of the old agent are done. Commit.
 
 ### Task 4: `vein switch <id> <agent>`
 
 **Files:** Modify `vein/args.blood`, `vein/main.blood`, `proto/client.blood`. Test `vein/args_tests.blood`, `proto/client_tests.blood`, `scripts/chat-smoke.ps1`.
 
-- [ ] `proto.has_switch(version: str) -> bool`, false before 0.9.0. The command waits and prints `t1 goes on with Codex.`
-- [ ] The smoke script switches a chat from one stand-in to the other, sends a message, sees that the history has arrived, and that a failed switch keeps the agent. Commit.
+- [x] `proto.has_switch(version: str) -> bool`, false before 0.9.0. The command waits and prints `t1 goes on with Codex.`
+- [x] The smoke script switches a chat from one stand-in to the other, sends a message, sees that the history has arrived, and that a failed switch keeps the agent. Commit.
 
 ### Task 5: The menu in the window
 
@@ -93,11 +93,11 @@
 
 **Interfaces:** `TalkMsg.Menu`, `TalkMsg.Choose { agent: str }`, `TalkMsg.Switch`; `Effect.Switch { id: str, program: str }`; `Sent.Switch`; `TalkView.menu: Option<str>`, which is empty while no agent has been chosen.
 
-- [ ] Failing tests: the button has the agent's name and works only while it is idle and the server knows switching; choosing shows the warning; switching sends `Effect.Switch`; a refusal is shown; names stand at the messages once there are two agents.
-- [ ] Implement with small changes, because the new look changes the same files. Commit.
+- [x] Failing tests: the button has the agent's name and works only while it is idle and the server knows switching; choosing shows the warning; switching sends `Effect.Switch`; a refusal is shown; names stand at the messages once there are two agents.
+- [x] Implement with small changes, because the new look changes the same files. Commit.
 
 ### Task 6: README, version, gate, real agents
 
-- [ ] README: "Chats", the command list, how it works. `VERSION`, `vein/package.blood` and `app/package.blood` are `0.9.0`.
-- [ ] Check, lint, all tests, builds, the five smoke scripts. A real conversation between two real agents, in a home and a folder of its own.
-- [ ] Push and open the pull request.
+- [x] README: "Chats", the command list, how it works. `VERSION`, `vein/package.blood` and `app/package.blood` are `0.9.0`.
+- [x] Check, lint, all tests, builds, the five smoke scripts. A real conversation between two real agents, in a home and a folder of its own.
+- [x] Push and open the pull request.
