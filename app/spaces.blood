@@ -50,3 +50,97 @@ fn space_names(spaces: [Space], home: str) -> Vec<str> {
     }
     out
 }
+
+/// How long git has to say which repository a folder is in. The folder may be on a drive that does not answer.
+priv const ASK_NS: u64 = 2_000_000_000
+
+/// Which space a thread is in, by the folder of the space.
+@derive(Eq, Show, std.Json) struct Home { thread: str, folder: str }
+
+priv fn App.home_of(a: App, id: str) -> Option<str> {
+    for h in a.homes { if h.thread == id { return .Some(h.folder.clone()) } }
+    .None
+}
+
+/// The space with this folder.
+priv fn App.space_at(a: App, folder: str) -> Option<u64> { a.spaces.find_index { s => folder_key(s.folder) == folder_key(folder) } }
+
+/// The space that thread `id` is in. It has none only until git has answered.
+fn App.space_of(a: App, id: str) -> Option<u64> { match a.home_of(id) { .Some(folder) => a.space_at(folder), .None => .None } }
+
+/// The space with this folder, which is made if there is none.
+fn App.space_for(mut a: App, folder: str) -> u64 {
+    if a.space_at(folder) is .Some(at) { return at }
+    a.spaces.push(Space { folder: folder.replace("/", "\\"), tabs: [] })
+    a.moved = true
+    a.spaces.len() - 1
+}
+
+/// Puts every thread that has no space yet into one, as far as it is known where it belongs. It stays there.
+fn App.house(mut a: App, now_ns: u64) {
+    if !a.threads.any({ t => a.home_of(t.id) is .None }) { return }
+    // The agent that started another can come after it in the list. Those that name each other as parent wait
+    // for nobody.
+    for wait in [true, false] {
+        let again = true
+        while again {
+            again = false
+            for t in a.threads.clone() {
+                if a.home_of(t.id) is .Some(_) { continue }
+                let .Some(folder) = a.folder_for(t, wait, now_ns) else { continue }
+                let at = a.space_for(folder)
+                a.homes.push(Home { thread: t.id.clone(), folder: a.spaces[at].folder.clone() })
+                a.moved = true
+                a.stale = true
+                again = true
+            }
+        }
+    }
+}
+
+/// The folder of the space for thread `t`, if it is known by now.
+priv fn App.folder_for(mut a: App, t: proto.ThreadInfo, wait: bool, now_ns: u64) -> Option<str> {
+    if t.parent is .Some(p) && a.thread(p) is .Some(i) && folder_key(a.threads[i].cwd) == folder_key(t.cwd) {
+        if a.home_of(p) is .Some(folder) { return .Some(folder) }
+        if wait { return .None }
+    }
+    if t.tree is .Some(tree) { return .Some(tree.repo.clone()) }
+    let .Some(repo) = a.repo_at(t.cwd, now_ns) else { return .None }
+    .Some(a.place_for(t.cwd, repo))
+}
+
+/// The folder of the space for `cwd`, which is in `repo`.
+priv fn App.place_for(a: App, cwd: str, repo: Option<str>) -> str {
+    let home = folder_key(a.home)
+    // Whoever keeps the home folder in git still has other projects in it.
+    if repo is .Some(folder) && (folder_key(folder) != home || folder_key(cwd) == home) { return folder.clone() }
+    match around(a.spaces.view_of(), cwd, a.home) { .Some(at) => a.spaces[at].folder.clone(), .None => cwd.clone() }
+}
+
+/// The repository that `cwd` is in, or `.None` as long as that is not known. Asks git the first time.
+priv fn App.repo_at(mut a: App, cwd: str, now_ns: u64) -> Option<Option<str>> {
+    let key = folder_key(cwd)
+    for r in a.roots { if r.0 == key { return .Some(r.1.clone()) } }
+    for q in a.asked { if q.0 == key { return if now_ns >= q.1 + ASK_NS { .Some(.None) } else { .None } } }
+    a.asked.push((key, now_ns))
+    a.effects.push(.Where { cwd: cwd.clone() })
+    .None
+}
+
+/// What git said about `cwd`.
+fn App.found_repo(mut a: App, cwd: str, done: Done, now_ns: u64) {
+    let key = folder_key(cwd)
+    a.asked.retain { q => q.0 != key }
+    a.roots.retain { r => r.0 != key }
+    a.roots.push((key, if done.code == 0 { repo_of(done.out) } else { .None }))
+    a.house(now_ns)
+    // One can be made there before the next agent starts.
+    a.roots.retain { r => r.1 is .Some(_) }
+}
+
+/// The threads are gone, and with them what the spaces had of them.
+fn App.empty_spaces(mut a: App) {
+    for i in 0..a.spaces.len() { a.spaces[i].tabs.clear(); a.spaces[i].shown = 0 }
+    a.homes.clear()
+    a.asked.clear()
+}

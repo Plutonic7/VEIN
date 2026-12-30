@@ -71,6 +71,8 @@ enum Effect {
     Run(proto.RunParams),
     PickFolder,
     StartServer,
+    /// Ask git which repository a folder is in, and give `App.finished` the answer.
+    Where { cwd: str },
     /// Run `vein` with these arguments in the background, and give `App.finished` the result.
     Cli { job: Job, args: Vec<str> },
 }
@@ -171,12 +173,18 @@ struct App {
     /// Which server this is, to tell its threads from those of another.
     server_id: str = "",
     settings: Settings = Settings {},
+    spaces: Vec<Space>,
+    /// The space of each thread.
+    homes: Vec<Home>,
+    /// What git has said about folders, by `folder_key`, and what it is being asked since when.
+    roots: Vec<(str, Option<str>)>,
+    asked: Vec<(str, u64)>,
 }
 
 /// A line of the list. `depth` is 1 or more for a thread that another thread started.
 struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, agent: str, chat: bool, depth: u64, open: bool, focus: bool, unseen: bool }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], fonts: [], logos: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -307,6 +315,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
                 a.later.push(.Discard { id: id.clone(), why })
             } else { a.notice(done) }
         }
+        .Where { cwd } => a.found_repo(cwd, done, now_ns)
         // Nobody waits for this any more.
         .Look { .. } => {}
         .Commit { .. } | .Push { .. } | .Pr { .. } => a.notice(done)
@@ -322,7 +331,7 @@ fn failure(done: Done) -> str { if done.problem.is_empty() { "vein failed and di
 fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
     match r {
         .Ok(info) => {
-            a.know(info)
+            a.know(info, now_ns)
             if a.dialog is .New(f) && f.waits_for_server() {
                 a.dialog = .None
                 a.open(info.id, false, now_ns)
@@ -342,6 +351,7 @@ fn App.lost(mut a: App, why: str) {
     a.alone = .None
     a.moved = false
     a.threads.clear()
+    a.empty_spaces()
     a.unseen.clear()
     a.later.clear()
     a.review = .None
@@ -386,15 +396,19 @@ fn sentence(problem: str) -> str {
 }
 
 /// Puts a thread in the list, or replaces what was known about it.
-priv fn App.know(mut a: App, info: proto.ThreadInfo) {
+priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
+    a.house(now_ns)
 }
 
 /// Shows the threads that a server has, and at first opens the one that most needs a person.
 fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
     a.threads = move threads
     a.link = .Live
+    let known = [t.id.clone() for t in a.threads]
+    a.homes.retain { h => known.contains(h.thread) }
+    a.house(now_ns)
     if a.panes.is_empty() { a.restore(now_ns) }
     if !a.panes.is_empty() { return }
     let pick: Option<str> = .None
@@ -411,10 +425,11 @@ fn App.receive(mut a: App, n: jsonrpc.Notification, now_ns: u64) {
 
 priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonrpc.RpcError } {
     match n.method {
-        "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?)
+        "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
             a.threads.retain { t => t.id != id }
+            a.homes.retain { h => h.thread != id }
             a.unseen.retain { u => u != id }
             if a.review is .Some(r) && r.id == id { a.end_review() }
             a.forget_agents(id, now_ns)
@@ -481,6 +496,7 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 
 /// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
+    a.house(now_ns)
     a.fade(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
