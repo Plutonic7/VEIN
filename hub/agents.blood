@@ -4,7 +4,7 @@ namespace hub
 
 /// How many messages are kept, and how much of each.
 const MAX_SAID: u64 = 500
-priv const MAX_SAID_TEXT: u64 = 4000
+const MAX_SAID_TEXT: u64 = 4000
 /// More subagents than this in one thread are not shown.
 priv const MAX_SUBS: u64 = 500
 /// How much of what a subagent is for is kept.
@@ -13,6 +13,8 @@ priv const MAX_AGENT_ID: u64 = 64
 /// How often the files of subagents are looked at, and how much of one is read at once.
 priv const LOOK_NS: u64 = 250_000_000
 priv const MAX_LOOK: u64 = 1048576
+/// What the line with the answer to `agents.watch` has besides that answer, at most.
+priv const ENVELOPE: u64 = 1000
 /// A longer line is left out.
 priv const MAX_KEPT_LINE: u64 = 67108864
 
@@ -33,15 +35,77 @@ struct Tail { talk: chat.Talk, at: u64 = 0, part: std.bytes.Bytes }
 struct Said { message: proto.Message, at_ns: u64 }
 
 /// Tells `conn` about subagents and messages from now on, and answers what there is now.
+///
+/// The answer is one line, and a window gives up on a server that sends a longer one than `proto.MAX_LINE`.
+/// So when there is too much, the window has to do without the oldest messages first, then the results and
+/// the tasks of subagents that have ended, and then those subagents themselves. It always hears of threads,
+/// of guests, of subagents that still work, of questions and of plans. The line can only be too long if
+/// these alone are, such as with very many guests and tasks in letters that take several bytes.
 fn Hub.watch_agents(mut h: Hub, conn: u64, now_ns: u64) -> proto.Agents {
     if !h.agent_watchers.contains(conn) { h.agent_watchers.push(conn) }
-    proto.Agents {
-        subs: [s.info.clone() for s in h.subs]
-        messages: [proto.Message { ago_ms: ms_between(m.at_ns, now_ns), ..m.message.clone() } for m in h.said]
+    let all = proto.Agents {
+        subs: [s.info.clone() for s in h.subs], messages: []
+        about: h.about_now(now_ns), guests: h.guests_now(now_ns), asks: h.asks_now(), plans: h.plans_now()
     }
+    let used = std.json.encode(all).len() + ENVELOPE
+    if used > proto.MAX_LINE { leave_out(mut all, used - proto.MAX_LINE) } else { all.messages = h.newest_said(proto.MAX_LINE - used, now_ns) }
+    all
 }
 
-priv fn Hub.tell_agents<P: std.Json>(mut h: Hub, thread: str, method: str, params: P) {
+/// Makes `all` at least `over` bytes shorter as JSON, if what it says of subagents that have ended is as much.
+/// The oldest ones go first. What hangs below one that is left out is shown without it.
+priv fn leave_out(mut all: proto.Agents, over: u64) {
+    let left = over
+    let places: Map<str, u64> = Map.new()
+    for i in 0..all.about.len() { places.insert(all.about[i].id.clone(), i) }
+    let ended = [i for i in 0..all.subs.len() if all.subs[i].done]
+    for i in ended {
+        if left == 0 { return }
+        if places.get_cloned(all.subs[i].id) is .Some(at) { left -= std.num.min(left, without(mut all.about[at].result)) }
+    }
+    for i in ended {
+        if left == 0 { return }
+        left -= std.num.min(left, without(mut all.subs[i].task))
+        if places.get_cloned(all.subs[i].id) is .Some(at) { left -= std.num.min(left, without(mut all.about[at].task)) }
+    }
+    let gone: Set<str> = Set.new()
+    for i in ended {
+        if left == 0 { break }
+        // Each with its comma.
+        let size = std.json.encode(all.subs[i]).len() + 1
+        if places.get_cloned(all.subs[i].id) is .Some(at) { size += std.json.encode(all.about[at]).len() + 1 }
+        left -= std.num.min(left, size)
+        let _ = gone.insert(all.subs[i].id.clone())
+    }
+    all.subs.retain { s => !gone.contains(s.id) }
+    all.about.retain { a => !gone.contains(a.id) }
+}
+
+/// Empties `text`, and returns how many bytes of JSON that saves.
+priv fn without(mut text: str) -> u64 {
+    let size = std.json.encode(text).len() - 2
+    text = ""
+    size
+}
+
+/// The newest messages that take at most `room` bytes as JSON.
+priv fn Hub.newest_said(h: Hub, room: u64, now_ns: u64) -> Vec<proto.Message> {
+    let left = room
+    let newest: Vec<proto.Message> = []
+    for i in 0..h.said.len() {
+        let s = h.said[h.said.len() - 1 - i]
+        let m = proto.Message { ago_ms: ms_between(s.at_ns, now_ns), ..s.message.clone() }
+        // And a comma.
+        let size = std.json.encode(m).len() + 1
+        if size > left { break }
+        left -= size
+        newest.push(move m)
+    }
+    [newest[newest.len() - 1 - i].clone() for i in 0..newest.len()]
+}
+
+/// Tells everyone who follows the agents. `thread` is only for keeping the order.
+fn Hub.tell_agents<P: std.Json>(mut h: Hub, thread: str, method: str, params: P) {
     if h.agent_watchers.is_empty() { return }
     let line = note_line(method, params)
     for conn in h.agent_watchers { h.waiting.push(Notice { conn, thread: thread.clone(), output: false, line: line.clone() }) }
@@ -62,7 +126,7 @@ fn Hub.heard(mut h: Hub, from: str, to: str, text: str, now_ns: u64) {
 
 fn start_of(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..std.text.floor_char_boundary(text, most)]}…" } }
 
-priv fn Hub.is_agent(h: Hub, id: str) -> bool { (h.info_of(id) is .Some(_)) || (h.sub(id) is .Some(_)) }
+fn Hub.is_agent(h: Hub, id: str) -> bool { (h.info_of(id) is .Some(_)) || (h.sub(id) is .Some(_)) || (h.guest(id) is .Some(_)) }
 
 fn Hub.sub(h: Hub, id: str) -> Option<u64> { h.subs.find_index { s => s.info.id == id } }
 
@@ -77,8 +141,10 @@ fn Hub.report(mut h: Hub, p: proto.Report, now_ns: u64) fails { jsonrpc.RpcError
         }
         .Resting | .Answered => {
             h.replied(p.thread, p.text, now_ns)
+            h.has_answered(p.thread, p.text, now_ns)
             if p.what == .Resting { h.rest(p.thread, p.running.view_of()) }
         }
+        .Asked => h.was_asked(p.thread, p.text, now_ns)
         .Started | .Stopped | .Named => {
             if !is_agent_id(p.agent) || (!p.by.is_empty() && !is_agent_id(p.by)) { fail jsonrpc.RpcError.invalid_params("the subagent has no usable id") }
             let id = "${p.thread}/${p.agent}"
@@ -98,6 +164,7 @@ fn Hub.report(mut h: Hub, p: proto.Report, now_ns: u64) fails { jsonrpc.RpcError
             if p.what == .Named && !p.by.is_empty() && p.by != p.agent { h.subs[at].info.parent = "${p.thread}/${p.by}" }
             if p.what == .Started { h.subs[at].info.done = false }
             if p.what == .Stopped || info.status == .Exited { h.subs[at].info.done = true }
+            h.about_sub(h.subs[at].info.id.clone(), p)
             if !known || h.subs[at].info != was { let now = h.subs[at].info.clone(); h.tell_agents(p.thread, "agents.sub", now) }
         }
     }
@@ -153,6 +220,9 @@ fn Hub.forget_agents(mut h: Hub, id: str) {
     h.subs.retain { s => s.info.thread != id }
     h.followers.retain { f => !proto.is_part_of(f.thread, id) }
     h.said.retain { m => !proto.is_part_of(m.message.from, id) && !proto.is_part_of(m.message.to, id) }
+    h.forget_about(id)
+    h.forget_ask(id)
+    h.forget_plan(id)
 }
 
 /// Reads on in the conversations that someone follows, and lets go of the others. Returns the bytes read.

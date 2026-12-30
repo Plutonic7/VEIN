@@ -137,17 +137,34 @@ struct App {
     starts: u64 = 0,
     /// What covers the panes, if anything does.
     review: Option<Review> = .None,
-    /// The diagram of all agents, which covers them too. Only one of the two is open.
+    /// The tree of all agents in the sidebar at the right, and how it was when it was closed.
     tree: Option<TreeView> = .None,
+    tree_kept: TreeView = TreeView {},
+    /// How wide the person has made it.
+    tree_w: f32 = TREE_W,
+    /// Whether the pointer is on it, on which box and since when, and what had the keyboard when that was last looked at.
+    on_tree: bool = false,
+    rests_on: str = "",
+    rests_since_ns: u64 = 0,
+    key_at: ui.Id = ui.Id.none(),
     subs: Vec<proto.SubInfo>,
     messages: Vec<Heard>,
+    /// What else is known of agents, see `known.blood`.
+    abouts: Vec<KnownAbout>,
+    guests: Vec<KnownGuest>,
+    asks: Vec<proto.Asking>,
+    plans: Vec<proto.Plan>,
+    asking: AskList = AskList {},
     /// Why the server says nothing about subagents and messages.
     tree_problem: str = "",
-    /// The time of the last `tick`, what of the diagram was bright then, and whether that has changed since
+    /// The time of the last `tick`, what the tree said about messages then, and whether that has changed since
     /// the last frame.
     now_ns: u64 = 0,
     lit: u64 = 0,
     stale: bool = false,
+    /// What the tree said about times when that was last looked at, see `App.has_aged`.
+    ages: u64 = 0,
+    told: str = "",
     /// What the pointer rests on, if that is only a sign.
     tip: Option<Tip> = .None,
     /// Whether the keyboard is in the form's folder.
@@ -183,6 +200,10 @@ struct App {
     pressed: Option<Under> = .None,
     /// How far from the start of a border it was caught.
     grip: f32 = 0.0,
+    /// Where the pointer was last while it moved the tree, and whether it is over the edge of that.
+    pan_x: f32 = 0.0,
+    pan_y: f32 = 0.0,
+    on_edge: bool = false,
     /// Whether the panes or the focus have changed since `to_save`.
     moved: bool = false,
     /// What the last window kept, until the threads are known.
@@ -208,7 +229,7 @@ struct App {
     unfolded: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], unfolded: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], unfolded: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -221,8 +242,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // Whatever is chosen, the menu has done its work.
     if a.has_menu() { a.dialog = .None }
     match m {
-        .Open { id } => a.open(id, false, now_ns)
-        .OpenBeside { id } => a.open(id, true, now_ns)
+        .Open { id } => { a.open(id, false, now_ns); a.show_opened(id, now_ns) }
+        .OpenBeside { id } => { a.open(id, true, now_ns); a.show_opened(id, now_ns) }
         .ClosePane { at } => {
             if at >= a.panes.len() { return }
             a.leave(at)
@@ -270,7 +291,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .NextBlocked => a.step_blocked(now_ns)
         .Review(sub) => a.review_msg(sub, now_ns)
-        .Tree(sub) => a.tree_msg(sub)
+        .Tree(sub) => a.tree_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
         .Sync(sub) => a.sync_msg(sub, now_ns)
@@ -398,8 +419,11 @@ fn App.lost(mut a: App, why: str) {
     a.later.clear()
     a.review = .None
     a.tree = .None
+    a.tree_kept = TreeView {}
     a.subs.clear()
     a.messages.clear()
+    a.forget_known()
+    a.asking = AskList {}
     a.tree_problem = ""
     a.put_away = .None
     a.drafts.clear()
@@ -454,7 +478,7 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
     a.box.wants_look = true
     let known = [t.id.clone() for t in a.threads]
     a.homes.retain { h => known.contains(h.thread) }
-    a.recall()
+    a.recall(now_ns)
     a.house(now_ns)
 }
 
@@ -480,6 +504,11 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.drafts.retain { d => d.id != id }
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
+        "agents.about" => a.know_about(n.decode_params<proto.About>()?, now_ns)
+        "agents.guest" => a.know_guest(n.decode_params<proto.Guest>()?, now_ns)
+        "agents.gone" => a.forget_known_of(n.decode_params<proto.IdParams>()?.id)
+        "agents.ask" => a.know_ask(n.decode_params<proto.Asking>()?)
+        "agents.plan" => a.know_plan(n.decode_params<proto.Plan>()?)
         "agents.message" => a.hear(n.decode_params<proto.Message>()?, now_ns)
         "chat.news" => {
             let news = n.decode_params<proto.ChatNews>()?
@@ -542,6 +571,8 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.house(now_ns)
     a.look_for_sync(now_ns)
     a.fade(now_ns)
+    a.follow_focus(now_ns)
+    a.step_asking(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
         let id = a.panes[i].id.clone()
@@ -597,9 +628,9 @@ fn web_link(target: ui.terminal.LinkTarget) -> Option<str> {
 /// to the part it began in.
 fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     let borders = a.borders()
-    let here = if a.dialog != .None || a.is_covered() { Under.Controls } else { under(x, y, a.screens().view_of(), borders.view_of()) }
+    let here = if a.dialog != .None { Under.Controls } else if a.tree_under(x, y, kind == ui.engine.EV_DOWN) is .Some(u) { u } else if a.is_covered() { Under.Controls } else { under(x, y, a.screens().view_of(), borders.view_of()) }
     let target = a.pressed ?? here
-    if kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN { a.point_at(x, y) }
+    if kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN { a.point_at(x, y); a.point_in_tree(x, y, now_ns) }
     if kind == ui.engine.EV_DOWN {
         a.pressed = .Some(target)
         a.press_beside_settings(x, y)
@@ -607,13 +638,18 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
         // Its header counts too.
         if a.over is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
         if target is .Border { at } { a.grip = if borders[at].down { y - borders[at].rect.y } else { x - borders[at].rect.x } }
+        if target == .Edge && a.tree_rect() is .Some(r) { a.grip = x - r.x }
+        if target == .Board { a.pan_x = x; a.pan_y = y }
     }
     if kind == ui.engine.EV_MOVE && a.pressed is .Some(.Border { at }) && at < borders.len() && a.layout is .Some(l) {
         a.layout = .Some(l.slide(borders[at], (if borders[at].down { y } else { x }) - a.grip, a.main_area()))
         a.moved = true
         a.fit(now_ns)
     }
+    if kind == ui.engine.EV_MOVE && a.pressed == .Some(.Edge) { a.drag_tree(x - a.grip, now_ns) }
+    if kind == ui.engine.EV_MOVE && a.pressed == .Some(.Board) { a.scroll_tree(a.pan_x - x, a.pan_y - y); a.pan_x = x; a.pan_y = y }
     if kind == ui.engine.EV_UP { a.pressed = .None }
+    if (target == .Edge) != a.on_edge { a.on_edge = target == .Edge; a.stale = true }
     let line: Option<u64> = if target is .Border { at } { .Some(at) } else { .None }
     if line != a.line { a.line = line; a.stale = true }
     // A conversation is made of controls, and so is an empty pane.
@@ -624,7 +660,8 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
 /// Remembers which pane the pointer is over, header and all. Outside the window it is over none.
 priv fn App.point_at(mut a: App, x: f32, y: f32) {
     let over: Option<str> = .None
-    if a.dialog == .None && !a.is_covered() {
+    a.on_tree = a.dialog == .None && a.tree_rect() is .Some(r) && holds(r, x, y)
+    if a.dialog == .None && !a.is_covered() && !a.on_tree {
         let all = a.areas()
         for i in 0..all.len() { if x >= all[i].x && x < all[i].x + all[i].w && y >= all[i].y && y < all[i].y + all[i].h { over = .Some(a.panes[i].id.clone()) } }
     }
@@ -632,7 +669,7 @@ priv fn App.point_at(mut a: App, x: f32, y: f32) {
 }
 
 /// The pane that gets what is typed, unless something covers it.
-fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.is_covered() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.keys_elsewhere() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
 
 /// Whether pane `at` shows a terminal, or will once more is known about its thread.
 priv fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
@@ -658,7 +695,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     }
     match s {
         .Review => if a.focus < a.panes.len() && (a.thread(a.panes[a.focus].id) is .Some(_)) { a.start_review(a.panes[a.focus].id.clone()) }
-        .Tree => a.tree_msg(.Toggle)
+        .Tree => a.tree_msg(.Toggle, now_ns)
         .NewThread => a.update(.NewThread, now_ns)
         .NextThread => a.step_to(false, now_ns)
         .PrevThread => a.step_to(true, now_ns)
@@ -670,9 +707,10 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .SplitDown => a.split(a.focus, true, now_ns)
         .Alone => a.show_alone(a.focus, now_ns)
         .Go(way) => {
-            if a.focus >= a.panes.len() { return }
+            if a.tree_has_keys() { a.give_tree_keys(false); return }
+            if a.focus >= a.panes.len() { a.give_tree_keys(true); return }
             let .Some(l) = a.layout else { return }
-            if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
+            if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) } else if way == .Right { a.give_tree_keys(true) }
         }
         .Copy => {
             if !a.has_selection() { return }
@@ -692,7 +730,9 @@ priv fn App.step_to(mut a: App, back: bool, now_ns: u64) {
     let ids = a.agents_in(space)
     if ids.is_empty() { return }
     let from = a.place_in(ids.view_of())
-    a.open(ids[(from + if back { ids.len() - 1 } else { 1 }) % ids.len()], false, now_ns)
+    let id = ids[(from + if back { ids.len() - 1 } else { 1 }) % ids.len()].clone()
+    a.open(id, false, now_ns)
+    a.show_opened(id, now_ns)
 }
 
 /// Opens the next thread that needs a person: first in this space, then in those after it. From one that needs
@@ -708,7 +748,7 @@ priv fn App.step_blocked(mut a: App, now_ns: u64) {
     if !on { for id in before { order.push(id.clone()) } }
     for n in 1..a.spaces.len() { for id in a.agents_in((here + n) % a.spaces.len()) { order.push(id.clone()) } }
     if on { for id in before { order.push(id.clone()) } }
-    for id in order { if waits.contains(id) { a.open(id, false, now_ns); return } }
+    for id in order { if waits.contains(id) { a.open(id, false, now_ns); a.show_opened(id, now_ns); return } }
 }
 
 /// Where the thread with the focus is among `ids`, else the last place.
@@ -740,13 +780,13 @@ fn App.pane_of(a: App, id: str) -> Option<u64> { a.panes.find_index { p => p.id 
 fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id == id } }
 
 /// The part of the window that has the panes.
-priv fn App.main_area(a: App) -> ui.Rect { ui.Rect { x: SIDE_W, y: 0.0, w: std.num.max<f32>(a.w - SIDE_W, 0.0), h: std.num.max<f32>(a.h, 0.0) } }
+fn App.main_area(a: App) -> ui.Rect { ui.Rect { x: SIDE_W, y: 0.0, w: std.num.max<f32>(a.w - SIDE_W - a.taken_by_tree(), 0.0), h: std.num.max<f32>(a.h, 0.0) } }
 
 /// Whether pane `at` has a place in the window at the moment.
 fn App.is_shown(a: App, at: u64) -> bool { match a.alone { .Some(id) => a.panes[at].id == id, .None => true } }
 
 /// The threads that a person can see.
-fn App.in_view(a: App) -> Vec<str> { [a.panes[i].id.clone() for i in 0..a.panes.len() if a.is_shown(i)] }
+fn App.in_view(a: App) -> Vec<str> { [a.panes[i].id.clone() for i in 0..a.panes.len() if a.is_shown(i) && !a.is_large() && !a.tree_hides(i)] }
 
 /// Shows only pane `at`, or all of them again. The others keep their terminals as they are.
 priv fn App.show_alone(mut a: App, at: u64, now_ns: u64) {
@@ -793,7 +833,11 @@ fn App.borders(a: App) -> Vec<Border> {
 priv fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
     if at >= a.panes.len() { return .None }
     let .Some(l) = a.layout else { return .None }
-    l.split(a.panes[at].id, new, down, a.main_area())
+    let id = a.panes[at].id
+    let all = ui.Rect { w: std.num.max<f32>(a.w - SIDE_W, 0.0), ..a.main_area() }
+    // The tree gets narrower before a pane is refused, and then lies over them.
+    if a.tree is .Some(_) && l.split(id, new, down, ui.Rect { w: all.w - LEAST_TREE_W - GAP, ..all }) is .Some(p) { return .Some(p.clone()) }
+    l.split(id, new, down, all)
 }
 
 fn App.can_split(a: App, at: u64, down: bool) -> bool { a.with_split(at, "", down) is .Some(_) }
@@ -853,7 +897,9 @@ priv fn App.size_up(mut a: App, at: u64, now_ns: u64) {
 /// Shows thread `id`: where it is already open, else in the empty pane that has the focus, else in a
 /// new pane if `beside` and there is room, else in place of the focused one.
 fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
-    a.uncover()
+    // Another tool has it.
+    if a.guest(id) is .Some(_) { return }
+    a.end_review()
     if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
     // A subagent is where its thread is.
     let thread = id.split("/")[0].clone()
@@ -941,6 +987,7 @@ fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
 
 priv fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
     if at >= a.panes.len() { return }
+    a.give_tree_keys(false)
     if a.focus != at { a.input(a.focus, .Focus(false), now_ns) }
     a.focus = at
     a.moved = true
@@ -949,7 +996,7 @@ priv fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
 }
 
 /// Tells each terminal whose place has another size now. One that is not shown keeps the size that it had.
-priv fn App.fit(mut a: App, now_ns: u64) {
+fn App.fit(mut a: App, now_ns: u64) {
     let rects = a.screens()
     for i in 0..rects.len() {
         if !a.is_shown(i) { continue }

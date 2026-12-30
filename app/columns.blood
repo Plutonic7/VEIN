@@ -1,0 +1,118 @@
+/// Where the boxes of the tree are: a column for each level, read from left to right. Nothing here knows what a box
+/// says, so nothing that an agent does can move one.
+namespace app
+
+/// All boxes have one size. It is wide enough for a short name, and no wider than it takes to read one.
+const LEAST_COLUMN: f32 = 88.0
+priv const MOST_COLUMN: f32 = 200.0
+/// From this width on a box has a third line.
+priv const THREE_LINES_W: f32 = 160.0
+priv const LOW_BOX: f32 = 44.0
+priv const HIGH_BOX: f32 = 61.0
+priv const COLUMN_GAP: f32 = 20.0
+priv const ROW_GAP: f32 = 8.0
+/// Between two teams, with a faint line in the middle.
+priv const TEAM_GAP: f32 = 22.0
+priv const BOARD_EDGE: f32 = 12.0
+/// A line for messages is so far from the box that it goes around, and so not on one that says who leads whom.
+priv const TALK_LANE: f32 = 5.0
+/// More boxes than this are only counted.
+const MOST_BOXES: u64 = 200
+
+/// The box of member `who`. `leads` is one that others hang below, whether they are hidden or not.
+@derive(Copy, Eq) struct Spot { who: u64, rect: ui.Rect, level: u64, leads: bool }
+
+/// A straight line, across or down.
+@derive(Copy, Eq, Show) struct Stretch { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// `rules` are the heights of the faint lines between teams. The columns begin at `heads`.
+struct Board { boxes: Vec<Spot>, heads: Vec<f32>, lines: Vec<Stretch>, rules: Vec<f32>, box_w: f32, box_h: f32, w: f32, h: f32, left_out: u64 }
+
+priv fn across(x0: f32, x1: f32, y: f32) -> Stretch { Stretch { x0, y0: y, x1, y1: y } }
+priv fn down(x: f32, y0: f32, y1: f32) -> Stretch { Stretch { x0: x, y0, x1: x, y1 } }
+fn middle(r: ui.Rect) -> f32 { r.y + (r.h / 2.0).floor() }
+
+/// Places the boxes of `all` in a board that is `w` points wide, or wider if they do not fit.
+fn board_of(all: [Member], w: f32) -> Board {
+    let helpers: Vec<Vec<u64>> = [[] for _ in 0..all.len()]
+    let leads: Vec<bool> = Vec.filled(all.len(), false)
+    let levels: u64 = 0
+    for i in 0..all.len() {
+        if all[i].parent is .Some(p) { leads[p] = true }
+        // A hidden one counts too. Else hiding a branch would make all boxes wider, and move the sign that shows it again.
+        levels = std.num.max(levels, all[i].depth + 1)
+        if all[i].inside is .Some(_) { continue }
+        if all[i].parent is .Some(p) { helpers[p].push(i) }
+    }
+    let n = std.num.max(levels, 1).to_f32()
+    let box_w = std.num.clamp<f32>(((w - 2.0 * BOARD_EDGE - (n - 1.0) * COLUMN_GAP) / n).floor(), LEAST_COLUMN, MOST_COLUMN)
+    let b = Board { boxes: [], heads: [BOARD_EDGE + i.to_f32() * (box_w + COLUMN_GAP) for i in 0..levels], lines: [], rules: [], box_w, box_h: if box_w >= THREE_LINES_W { HIGH_BOX } else { LOW_BOX }, w: 2.0 * BOARD_EDGE + n * box_w + (n - 1.0) * COLUMN_GAP, h: 0.0, left_out: 0 }
+    let y: f32 = 0.0
+    let teams: u64 = 0
+    let singles: u64 = 0
+    // Those on their own come after the teams.
+    for team in [true, false] {
+        for i in 0..all.len() {
+            if (all[i].parent is .Some(_)) || leads[i] != team { continue }
+            if b.boxes.len() >= MOST_BOXES { b.left_out += b.count_below(helpers, i); continue }
+            if teams > 0 && (team || singles == 0) { b.rules.push(y - ROW_GAP + TEAM_GAP / 2.0); y += TEAM_GAP - ROW_GAP }
+            if team { teams += 1 } else { singles += 1 }
+            y = b.add_team(helpers, leads, i, 0, y)
+        }
+    }
+    b.h = std.num.max<f32>(y - ROW_GAP, 0.0) + BOARD_EDGE
+    move b
+}
+
+priv fn Board.count_below(b: Board, helpers: Vec<Vec<u64>>, i: u64) -> u64 {
+    let n: u64 = 1
+    for h in helpers[i] { n += b.count_below(helpers, h) }
+    n
+}
+
+/// Adds member `i` and those below it, and gives where the next one can begin.
+priv fn Board.add_team(mut b: Board, helpers: Vec<Vec<u64>>, leads: Vec<bool>, i: u64, level: u64, y: f32) -> f32 {
+    let rect = ui.Rect { x: b.heads[level], y, w: b.box_w, h: b.box_h }
+    b.boxes.push(Spot { who: i, rect, level, leads: leads[i] })
+    let next = y
+    let last: Option<f32> = .None
+    for h in helpers[i] {
+        if b.boxes.len() >= MOST_BOXES { b.left_out += b.count_below(helpers, h); continue }
+        let at = next + (b.box_h / 2.0).floor()
+        b.lines.push(across(rect.x + rect.w + COLUMN_GAP / 2.0, b.heads[level + 1], at))
+        last = .Some(at)
+        next = b.add_team(helpers, leads, h, level + 1, next)
+    }
+    if last is .Some(to) {
+        let mid = rect.x + rect.w + COLUMN_GAP / 2.0
+        b.lines.push(across(rect.x + rect.w, mid, middle(rect)))
+        if to > middle(rect) { b.lines.push(down(mid, middle(rect), to)) }
+    }
+    std.num.max<f32>(next, y + b.box_h + ROW_GAP)
+}
+
+/// The way that messages go between boxes `one` and `two`: along the line from a lead to its helper, and otherwise
+/// through the gaps, so that it crosses no box.
+fn Board.way(b: Board, all: [Member], one: u64, two: u64) -> Vec<Stretch> {
+    let (p, q) = if b.boxes[one].level <= b.boxes[two].level { (b.boxes[one], b.boxes[two]) } else { (b.boxes[two], b.boxes[one]) }
+    let (from, to) = (middle(p.rect), middle(q.rect))
+    let right = p.rect.x + p.rect.w
+    if all[q.who].parent == .Some(p.who) {
+        let mid = right + COLUMN_GAP / 2.0
+        return [across(right, mid, from), down(mid, from, to), across(mid, q.rect.x, to)]
+    }
+    let lane = right + TALK_LANE
+    if p.level == q.level { return [across(right, lane, from), down(lane, from, to), across(lane, right, to)] }
+    if q.level == p.level + 1 { return [across(right, lane, from), down(lane, from, to), across(lane, q.rect.x, to)] }
+    // Between two rows, which are free in every column.
+    let row = q.rect.y - ROW_GAP / 2.0
+    let beside = q.rect.x - TALK_LANE
+    [across(right, lane, from), down(lane, from, row), across(lane, beside, row), down(beside, row, to), across(beside, q.rect.x, to)]
+}
+
+/// What a column is called.
+fn level_name(level: u64, levels: u64) -> str {
+    // The head of the sidebar says already what they are.
+    if levels == 1 { return "" }
+    match level { 0 => "Lead", 1 => "Helpers", 2 => "Their helpers", _ => "Level ${level + 1}" }
+}

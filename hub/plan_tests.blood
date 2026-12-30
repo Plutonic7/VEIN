@@ -1,0 +1,318 @@
+namespace hub
+
+/// A server without programs, in which `t1/lead` leads and has started `t1/a` and `t1/b`.
+priv fn planning() -> Hub {
+    let h = Hub.new("s", "0.5.0")
+    for x in [("lead", "t1"), ("a", "t1/lead"), ("b", "t1/lead")] {
+        h.subs.push(Sub { info: proto.SubInfo { id: "t1/${x.0}", thread: "t1", parent: x.1.clone(), kind: "", task: "", done: false } })
+    }
+    h
+}
+
+priv fn a_task(id: str, after: Vec<str> = [], title: str = "", by: str = "") -> proto.PlanTask { proto.PlanTask { id: id.clone(), title: title.clone(), after: after.clone(), by: by.clone() } }
+
+priv fn plan_as(mut h: Hub, lead: str, tasks: Vec<proto.PlanTask>) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    ask(mut h, "plan.set", std.json.encode(proto.Plan { id: lead.clone(), tasks: tasks.clone() }), 0)
+}
+
+/// Login and tests, and a review after both.
+priv fn three(mut h: Hub) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let _ = plan_as(mut h, "t1/lead", [a_task("login", [], "Fix the login"), a_task("tests"), a_task("review", ["login", "tests"])])
+}
+
+priv fn change_task(mut h: Hub, who: str, task: str, more: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    ask(mut h, "plan.change", "{\"id\":\"$who\",\"task\":\"$task\"${if more.is_empty() { "" } else { ",$more" }}}", 0)
+}
+
+/// The states of the plan of the lead, one letter each.
+priv fn states(h: Hub) -> str {
+    let out = ""
+    for p in h.plans_now() { if p.id == "t1/lead" { for t in p.tasks { out.push(match t.state { .Waiting => "w", .Ready => "r", .Working => "W", .Done => "D", .Failed => "F" }) } } }
+    out
+}
+
+priv fn wait_on(mut h: Hub, conn: u64, more: str, now_ns: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let c = Conn { key: conn, authed: true }
+    shown(h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"plan.wait\",\"params\":{\"id\":\"t1/lead\",$more}}", now_ns))
+}
+
+test "a plan that cannot be is refused, and the message says which task is wrong" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        assert plan_as(mut h, "t1/lead", [a_task("a"), a_task("b"), a_task("a")]).contains("there are two tasks called a")
+        assert plan_as(mut h, "t1/lead", [a_task("a", ["nope"])]).contains("a waits for nope, but there is no such task")
+        assert plan_as(mut h, "t1/lead", [a_task("a", ["a"])]).contains("in a circle: a, a")
+        // Neither the one before the circle nor the one after it is to blame.
+        let round = plan_as(mut h, "t1/lead", [a_task("first"), a_task("a", ["first", "c"]), a_task("b", ["a"]), a_task("c", ["b"]), a_task("last", ["c"])])
+        assert round.contains("in a circle: a, c, b, a")
+        for bad in ["", "a b", "a.b", "x".repeat(41), "é"] { assert plan_as(mut h, "t1/lead", [a_task(bad)]).contains("a task cannot be called") }
+        assert plan_as(mut h, "t1/lead", [a_task("a", [], "", "t9")]).contains("there is no agent t9")
+        assert plan_as(mut h, "t9", [a_task("a")]).contains("there is no agent t9")
+        assert plan_as(mut h, "t1/lead", [a_task("t$i") for i in 0..201]).contains("at most 200 tasks")
+        assert h.plans_now().is_empty()
+        assert plan_as(mut h, "t1/lead", [a_task("t$i") for i in 0..200]).contains("t199")
+        // So many that a window could not take them in one line.
+        let every = ["t$i" for i in 0..190]
+        let long: Vec<proto.PlanTask> = [a_task("t$i") for i in 0..190]
+        for i in 0..6 { long.push(a_task("x$i", every)) }
+        assert plan_as(mut h, "t1/lead", long).contains("more than 1000 others")
+    }
+}
+
+test "what a task waits for decides when it can be begun" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        three(mut h)
+        assert states(h) == "rrw"
+        assert change_task(mut h, "t1/lead", "review", "\"state\":\"Working\"").contains("review waits for login, tests")
+        assert change_task(mut h, "t1/lead", "review", "\"state\":\"Done\"").contains("review waits for login, tests")
+        assert change_task(mut h, "t1/lead", "login", "\"state\":\"Done\",\"result\":\"All  green\\nnow\"").contains("\"result\":\"All green now\"")
+        assert change_task(mut h, "t1/lead", "review", "\"state\":\"Working\"").contains("review waits for tests")
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Done\"")
+        assert states(h) == "DDr"
+        let _ = change_task(mut h, "t1/lead", "review", "\"state\":\"Working\"")
+        assert states(h) == "DDW"
+        // These two are for the server to say.
+        assert change_task(mut h, "t1/lead", "login", "\"state\":\"Ready\"").contains("begun, done or failed")
+        assert change_task(mut h, "t1/lead", "nope", "\"state\":\"Done\"").contains("there is no task nope in the plan of t1/lead")
+    }
+}
+
+test "nothing after a failed task begins until that is begun again or taken out" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        let tasks: Vec<proto.PlanTask> = [a_task("a"), a_task("b", ["a"]), a_task("c", ["b"])]
+        let _ = plan_as(mut h, "t1/lead", tasks)
+        let _ = change_task(mut h, "t1/lead", "a", "\"state\":\"Failed\",\"result\":\"No key\"")
+        assert states(h) == "Fww"
+        assert change_task(mut h, "t1/lead", "b", "\"state\":\"Working\"").contains("b can never begin, because a failed")
+        assert change_task(mut h, "t1/lead", "a", "\"state\":\"Working\"").contains("\"result\":\"\"")
+        let _ = change_task(mut h, "t1/lead", "a", "\"state\":\"Done\"")
+        assert states(h) == "Drw"
+        let _ = change_task(mut h, "t1/lead", "b", "\"state\":\"Failed\"")
+        let _ = plan_as(mut h, "t1/lead", [a_task("a"), a_task("c", ["a"])])
+        assert states(h) == "Dr"
+    }
+}
+
+test "a plan that is set again keeps how far its tasks are" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        three(mut h)
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Done\",\"result\":\"Fine\",\"by\":\"t1/a\"")
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Working\",\"by\":\"t1/b\"")
+        let got = plan_as(mut h, "t1/lead", [a_task("more", ["login"], "x".repeat(300)), a_task("login", [], "Another title"), a_task("tests")])
+        assert states(h) == "rDW"
+        assert got.contains("\"title\":\"Another title\",\"after\":[],\"by\":\"t1/a\",\"state\":\"Done\",\"result\":\"Fine\"")
+        assert got.contains("\"by\":\"t1/b\",\"state\":\"Working\"")
+        assert got.contains("\"${"x".repeat(199)}…\"")
+        // What a new task says about itself does not count: nobody has begun it here.
+        let new = a_task("new")
+        new.state = .Done
+        let _ = plan_as(mut h, "t1/lead", [new.clone()])
+        assert states(h) == "r"
+        assert plan_as(mut h, "t1/lead", []).contains("\"tasks\":[]") && h.plans_now().is_empty()
+    }
+}
+
+test "an agent without a plan speaks of the nearest one above it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        assert ask(mut h, "plan.show", "{\"id\":\"t1/a\"}", 0).contains("t1/a has no plan, and nor has an agent above it")
+        assert ask(mut h, "plan.show", "{\"id\":\"t9\"}", 0).contains("there is no agent t9")
+        three(mut h)
+        assert ask(mut h, "plan.show", "{\"id\":\"t1/a\"}", 0).contains("{\"id\":\"t1/lead\",\"tasks\":[{\"id\":\"login\"")
+        assert change_task(mut h, "t1/a", "login", "\"state\":\"Working\",\"by\":\"t1/a\"").contains("\"by\":\"t1/a\",\"state\":\"Working\"")
+        // Its own plan comes first, and setting one never changes that of the lead.
+        let _ = plan_as(mut h, "t1/a", [a_task("mine")])
+        assert states(h) == "Wrw" && h.plans_now().len() == 2
+        assert change_task(mut h, "t1/a", "login", "\"state\":\"Done\"").contains("there is no task login in the plan of t1/a; t1/lead has one")
+        let _ = plan_as(mut h, "t1/b", [])
+        assert h.plans_now().len() == 2
+        // Agents that name each other as parent.
+        h.plans = Plans.new()
+        h.subs[0].info.parent = "t1/a"
+        assert ask(mut h, "plan.show", "{\"id\":\"t1/a\"}", 0).contains("has no plan")
+    }
+}
+
+test "a task whose agent ends has failed, and the end of a turn means nothing" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        three(mut h)
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Working\",\"by\":\"t1/a\"")
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Working\"")
+        h.step_plans(0)
+        assert states(h) == "WWw"
+        h.subs[1].info.done = true
+        h.step_plans(0)
+        assert states(h) == "FWw" && h.plans_now()[0].tasks[0].result == ENDED_EARLY
+        // It cannot begin again with an agent that is over, but without a word about one it can.
+        assert change_task(mut h, "t1/lead", "login", "\"state\":\"Working\",\"by\":\"t1/a\"").contains("t1/a has ended")
+        assert change_task(mut h, "t1/lead", "login", "\"state\":\"Working\"").contains("\"by\":\"\",\"state\":\"Working\"")
+        // One that is gone, and one that had already finished its task.
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Working\",\"by\":\"t1/b\"")
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Done\",\"by\":\"t1/b\"")
+        let _ = h.subs.try_remove(2)
+        h.step_plans(0)
+        assert states(h) == "FDw"
+    }
+}
+
+test "a thread that is idle still works on its task, and one that has exited does not" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = plan_as(mut h, "t1", [a_task("a")])
+        let _ = change_task(mut h, "t1", "a", "\"state\":\"Working\",\"by\":\"t2\"")
+        assert step_until(mut h, "thread.list", "t2", "\"status\":\"Idle\"")
+        assert h.plans_now()[0].tasks[0].state == .Working
+        let _ = ask(mut h, "thread.kill", "{\"id\":\"t2\"}", 0)
+        assert step_until(mut h, "plan.show", "t1", "Failed")
+        // The plan goes with the agent that leads.
+        let _ = ask(mut h, "thread.kill", "{\"id\":\"t1\"}", 0)
+        assert step_until(mut h, "thread.remove", "t1", "null")
+        assert h.plans_now().is_empty()
+    }
+}
+
+test "a wait ends once, when all of its tasks are over" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        three(mut h)
+        assert wait_on(mut h, 1, "\"tasks\":[\"login\",\"tests\"]", 0) == "later"
+        assert wait_on(mut h, 2, "\"tasks\":[\"login\",\"tests\"],\"any\":true", 0) == "later"
+        assert wait_on(mut h, 3, "\"tasks\":[]", 0) == "later"
+        assert wait_on(mut h, 4, "\"tasks\":[\"nope\"]", 0).contains("there is no task nope")
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Done\",\"result\":\"Fine\"")
+        let first = h.due(0)
+        assert first.len() == 1 && first[0].0 == 2 && first[0].1.contains("\"id\":5") && first[0].1.contains("Fine")
+        // It was over for a moment, which is enough.
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Done\"")
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Working\"")
+        let second = h.due(0)
+        assert second.len() == 1 && second[0].0 == 1
+        assert h.due(0).is_empty()
+        let _ = change_task(mut h, "t1/lead", "tests", "\"state\":\"Failed\"")
+        // The review can never begin, so there is nothing more to wait for.
+        let third = h.due(0)
+        assert third.len() == 1 && third[0].0 == 3 && third[0].1.contains("\"timed_out\":false")
+        assert wait_on(mut h, 1, "\"tasks\":[\"review\"]", 0).starts_with("now ")
+    }
+}
+
+test "a wait ends with its time, its connection and its plan" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        three(mut h)
+        assert wait_on(mut h, 1, "\"tasks\":[],\"timeout_ms\":1000", 0) == "later"
+        assert h.due(999 * MS).is_empty()
+        let late = h.due(1000 * MS)
+        assert late.len() == 1 && late[0].1.contains("\"timed_out\":true")
+        assert wait_on(mut h, 1, "\"tasks\":[],\"timeout_ms\":18446744073709551615", 5) == "later"
+        h.forget(1)
+        assert wait_on(mut h, 2, "\"tasks\":[\"review\"]", 0) == "later"
+        // Taken out, there is nothing left to wait for.
+        let _ = plan_as(mut h, "t1/lead", [a_task("login")])
+        let out = h.due(0)
+        assert out.len() == 1 && out[0].0 == 2 && !out[0].1.contains("review")
+        assert wait_on(mut h, 3, "\"tasks\":[]", 0) == "later"
+        let _ = plan_as(mut h, "t1/lead", [])
+        let gone = h.due(0)
+        assert gone.len() == 1 && gone[0].0 == 3 && gone[0].1.contains("the plan of t1/lead was dropped")
+    }
+}
+
+test "windows hear of a plan when it has changed, and only then" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        let _ = ask(mut h, "agents.watch", "{}", 0)
+        three(mut h)
+        let told = h.notices()
+        assert told.len() == 1 && told[0].line.contains("\"method\":\"agents.plan\"") && told[0].line.contains("\"id\":\"t1/lead\"")
+        three(mut h)
+        h.step_plans(0)
+        assert h.notices().is_empty()
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Working\",\"by\":\"t1/a\"")
+        assert h.notices().len() == 1
+        let _ = change_task(mut h, "t1/lead", "login", "\"state\":\"Working\"")
+        assert h.notices().is_empty()
+        h.subs[1].info.done = true
+        h.step_plans(0)
+        assert h.notices().len() == 1
+        assert ask(mut h, "agents.watch", "{}", 0).contains(ENDED_EARLY)
+        // The lead is gone, and with it the plan.
+        let _ = h.subs.try_remove(0)
+        h.step_plans(0)
+        let last = h.notices()
+        assert last.len() == 1 && last[0].line.contains("\"tasks\":[]")
+        let _ = plan_as(mut h, "t1/b", [])
+        assert h.notices().is_empty()
+    }
+}
+
+/// How long a step takes for plans, in microseconds. The shortest of a few, because the computer does other things too.
+priv fn step_us(mut h: Hub) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..7 {
+        let from = std.perf.now_ns()
+        h.step_plans(0)
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    best / 1000
+}
+
+test "many tasks that many guests work on do not hold up the terminals" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        for i in 0..500 {
+            let guest = proto.Guest { id: "x:session-$i-of-the-other-tool", name: "A worker with a name of its own, number $i", agent: "claude", parent: "t1/lead", status: .Working }
+            h.guests.all.push(Visitor { guest, parent: "t1/lead", heard_ns: 0 })
+        }
+        for lead in ["lead", "a", "b"] {
+            let _ = plan_as(mut h, "t1/$lead", [a_task("n$i") for i in 0..200])
+            for at in 0..h.plans.all.len() { for i in 0..h.plans.all[at].tasks.len() { h.plans.all[at].tasks[i].state = .Working; h.plans.all[at].tasks[i].by = "x:session-${(at * 200 + i) % 500}-of-the-other-tool" } }
+        }
+        let us = step_us(mut h)
+        assert us < 3000
+        // It still sees which one has ended, and who is above a guest.
+        h.guests.all[7].guest.status = .Exited
+        h.step_plans(0)
+        assert [p.tasks.count({ t => t.state == .Failed }) for p in h.plans_now()] == [1, 0, 1]
+        assert ask(mut h, "plan.show", "{\"id\":\"x:session-9-of-the-other-tool\"}", 0).contains("{\"id\":\"t1/lead\"")
+        let _ = h.guests.all.try_remove(9)
+        h.step_plans(0)
+        assert h.plans_now()[0].tasks[9].state == .Failed && h.plans_now()[0].tasks[10].state == .Working
+    }
+}
+
+test "a chain in the worst order is taken quickly" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        let tasks: Vec<proto.PlanTask> = [a_task("n$i", if i == 199 { [] } else { ["n${i + 1}"] }) for i in 0..200]
+        let best = std.u64.MAX
+        for _ in 0..5 {
+            let from = std.perf.now_ns()
+            let _ = plan_as(mut h, "t1/lead", tasks)
+            best = std.num.min(best, std.perf.now_ns() - from)
+        }
+        assert h.plans_now()[0].tasks[199].state == .Ready
+        assert best / 1000 < 15000
+    }
+}

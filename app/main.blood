@@ -265,7 +265,7 @@ priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
     let _ = w.sh.set_min_size(std.num.min<f32>(MIN_W, across - 1.0), std.num.min<f32>(MIN_H, down - 1.0))
     w.x *= by
     w.y *= by
-    if w.app.pressed is .Some(.Border { .. }) { w.app.pressed = .None }
+    if w.app.pressed is .Some(.Border { .. } | .Edge) { w.app.pressed = .None }
     // Windows sends the exact size too, but only after the next frame.
     w.route(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (across * 16.0).to_i32(), b: (down * 16.0).to_i32(), t_ns: 0 })
 }
@@ -330,6 +330,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
+    w.app.watch_tree(w.scene.focused(), w.scene.focus_visible())
     if w.app.watch_sizes(size_at(w.scene.focused())) { w.app.stale = true }
     // Before anything is drawn, because the box is drawn for the size that is set.
     w.apply()
@@ -348,6 +349,11 @@ priv fn Win.keep_field(mut w: Win) {
         // It has to have been drawn before.
         if w.scene.rect_of(id) is .None { return }
         w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+        w.dirty = true
+    }
+    // Only what a key led to has a ring. What the pointer presses must keep the press.
+    if want is .None && w.scene.focus_visible() && w.app.leaves_tree(w.scene.focused()) {
+        w.scene.input_with(mut w.app, .Focus { id: ui.Id.none() }, draw, on_msg)
         w.dirty = true
     }
     w.field = want
@@ -382,7 +388,11 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
     if ev.kind == ui.engine.EV_SCROLL {
-        if w.sh.event_input(ev, w.x, w.y) is .Some(.Wheel { dy, .. }) { w.app.wheel(w.x, w.y, dy) }
+        if w.sh.event_input(ev, w.x, w.y) is .Some(.Wheel { dy, dx, .. }) {
+            // With Shift the wheel goes sideways, where that is of use.
+            let across = ui.terminal.mods_from_host(ev.mods).shift && dx == 0.0 && w.app.on_tree
+            if across { w.app.wheel(w.x, w.y, 0.0, dy) } else { w.app.wheel(w.x, w.y, dy, dx) }
+        }
     }
     if target is .Pane { at } { w.to_pane(ev, at, now_ns) }
     w.app.point_at_rows(w.scene, w.x, w.y)
@@ -393,7 +403,8 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     let cursor: ui.PointerCursor = match target {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
         .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
-        .Controls => .Default
+        .Edge => .ResizeEW
+        .Controls | .Board => .Default
     }
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
 }
@@ -418,7 +429,7 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 }
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
-    let panes = w.app.panes.len() > 1
+    let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let .Some(at) = w.app.typing_in() else {
         // The arrows would also move the caret in a field, and the others scroll.
@@ -455,7 +466,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let goes: Option<SyncMove> = if m is .Sync(.Move(to)) { .Some(to) } else { .None }
     let opens_menu = (m is .Menu { .. }) || (m is .MoveMenu { .. })
     // After a button of a conversation, what is typed is the message again.
-    let types = match m { .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     let list = a.open_list()
     a.update(move m, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.

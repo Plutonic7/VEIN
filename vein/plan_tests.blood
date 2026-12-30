@@ -1,0 +1,102 @@
+namespace vein
+
+priv fn planned(args: [str], self_id: str) -> PlanForm {
+    match move try plan_form(args, self_id) { .Ok(f) => f.clone(), .Err(e) => PlanForm.Drop { id: "refused: ${e.message}" } }
+}
+
+priv fn plan_refusal(args: [str], self_id: str) -> str { match planned(args, self_id) { .Drop { id } => id.clone(), _ => "taken" } }
+
+/// The tasks of `text` as `id<after,after title`, or what is wrong with it.
+priv fn read_as(text: str) -> str {
+    let tasks = try { tasks_in(text)? } catch { Usage { message } => return message.clone() }
+    std.text.join([ "${t.id}<${std.text.join(t.after, ",")} ${t.title}" for t in tasks], "|")
+}
+
+priv fn step(id: str, after: Vec<str>, state: proto.TaskState, result: str) -> proto.PlanTask { proto.PlanTask { id: id.clone(), title: "Do $id", after: after.clone(), state, result: result.clone() } }
+
+priv fn sample() -> proto.Plan {
+    let p = proto.Plan { id: "t1", tasks: [step("login", [], .Done, "All green"), step("tests", ["login"], .Failed, "No key"), step("review", ["login", "tests"], .Waiting, ""), step("notes", ["login"], .Ready, "")] }
+    p.tasks[0].by = "t2"
+    p
+}
+
+test "a plan command is about the thread it runs in unless told otherwise" {
+    assert planned([], "t1") is .Show { id: "t1", json: false }
+    assert planned(["--json", "--lead", "t4"], "t1") is .Show { id: "t4", json: true }
+    assert planned(["set"], "t1") is .Set { id: "t1", file: "" }
+    assert planned(["set", "plan.txt", "--lead", "t4"], "") is .Set { id: "t4", file: "plan.txt" }
+    assert planned(["start", "login"], "t2") is .Start { id: "t2", task: "login", by: "", me: "t2" }
+    assert planned(["start", "login", "--by", "t3", "--lead", "t1"], "t2") is .Start { id: "t1", task: "login", by: "t3", me: "t2" }
+    assert planned(["drop"], "t1") is .Drop { id: "t1" }
+    assert plan_refusal(["set"], "").contains("--lead ID") && plan_refusal(["go"], "t1").contains("plan has no command go")
+    assert plan_refusal(["start"], "t1").contains("start needs a task") && plan_refusal(["show", "x"], "t1").contains("unexpected x")
+    assert plan_refusal(["set", "a", "b"], "t1").contains("unexpected b") && plan_refusal(["start", "a", "--lead"], "t1").contains("--lead needs a value")
+}
+
+test "a result can be any text" {
+    assert planned(["done", "login", "- fixed --by hand"], "t2") is .Over { id: "t2", task: "login", result: "- fixed --by hand", failed: false }
+    assert planned(["fail", "login"], "t2") is .Over { id: "t2", task: "login", result: "", failed: true }
+    assert plan_refusal(["done", "login", "all", "green"], "t2").contains("put it in quotes") && plan_refusal(["done"], "t2").contains("done needs a task")
+}
+
+test "a wait for all, for some and for the first" {
+    assert planned(["wait"], "t1") is .Wait { any: false, timeout_ms: 0, .. }
+    let .Wait { id, tasks, any, timeout_ms } = planned(["wait", "login", "--any", "tests", "--timeout", "5"], "t1") else { assert false; return }
+    assert id == "t1" && tasks == ["login", "tests"] && any && timeout_ms == 5000
+    assert plan_refusal(["wait", "--timeout", "x"], "t1").contains("--timeout needs a number")
+}
+
+test "a plan is read line by line" {
+    assert read_as("\u{feff}login: Fix the login: now\r\n\r\n# later\n  tests : Write tests\nreview after login, tests: Review both\n") == "login< Fix the login: now|tests< Write tests|review<login,tests Review both"
+    assert read_as("a:") == "a< "
+}
+
+test "what is wrong with a plan names the line" {
+    assert read_as("a: x\n\nb y").starts_with("line 3: ") && read_as("a: x\n\nb y").contains("login: Fix the login")
+    assert read_as("a: x\nb before a: y").starts_with("line 2: ") && read_as("a: x\nb after: y").starts_with("line 2: ")
+    assert read_as("# n\na: x\n: y") .starts_with("line 3: ")
+    assert read_as("a: x\n\na: y") == "line 3: there are two tasks called a"
+    assert read_as("a: x\nb after c: y") == "line 2: b waits for c, but there is no such task"
+    assert read_as("a: x\nb after c: y\nc after b: z").starts_with("line 2: these tasks wait for each other")
+    assert read_as("a.b: x").starts_with("line 1: a task cannot be called")
+    assert read_as("\n# nothing\n").contains("vein plan drop")
+}
+
+test "what can be begun is all that is printed after a change" {
+    assert ready_lines(sample()) == "notes: Do notes\n"
+    let p = sample()
+    p.tasks[3].title = "a\u{1b}[2Jb"
+    assert ready_lines(p) == "notes: a␛[2Jb\n"
+    p.tasks[3].state = .Working
+    assert ready_lines(p) == ""
+}
+
+test "a wait tells what is over, with the results, and whether all went well" {
+    let p = sample()
+    assert told_of(p, [], false) == ("login: done. All green\ntests: failed. No key\nreview: can never begin, because tests failed\n", FAILED)
+    assert told_of(p, ["login", "notes"], true) == ("login: done. All green\n", 0)
+    assert told_of(p, ["login", "gone"], false) == ("login: done. All green\ngone: taken out of the plan\n", FAILED)
+}
+
+test "the whole plan, a line for each task" {
+    let lines = plan_text(sample()).lines()
+    assert lines[0] == "t1 leads, 1 of 4 done"
+    assert lines[1] == "login   done     Do login (t2): All green"
+    assert lines[2] == "tests   failed   Do tests: No key"
+    assert lines[3] == "review  stuck    Do review, because tests failed"
+    assert lines[4] == "notes   ready    Do notes"
+    let p = sample()
+    p.tasks[1].state = .Working
+    assert plan_text(p).contains("review  waiting  Do review, after tests\n")
+}
+
+test "the guide is short and names only commands that there are" {
+    assert GUIDE.lines().len() <= 25 && GUIDE.lines().len() > 5
+    let real: Vec<str> = ["run", "wait", "send", "ask", "plan", "diff", "kill", "rm"]
+    for l in GUIDE.lines() {
+        assert l.len() <= 110
+        let parts = l.split("vein ")
+        for i in 1..parts.len() { assert real.contains(parts[i].split(" ")[0]) }
+    }
+    assert HELP.contains("vein guide") && HELP.contains("vein plan wait [TASK...] [--any]")
+}
