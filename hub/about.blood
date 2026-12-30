@@ -1,15 +1,163 @@
 /// What each agent is for, what came of it, and since when it does what it does.
 namespace hub
 
-struct Abouts { all: Vec<proto.About> }
+/// How many characters of a task and of a result are told.
+priv const TASK_CHARS: u64 = 200
+priv const RESULT_CHARS: u64 = 300
+/// How much of a text is looked at for its start.
+priv const MAX_START: u64 = 16_000
 
-fn Abouts.new() -> Abouts { Abouts { all: [] } }
+/// What is known about one agent.
+struct Purpose {
+    task: str = "",
+    /// What it said at the end of a turn. It is only told while the agent has nothing to do, because the
+    /// end of a turn can be told before the screen shows it.
+    said: str = "",
+    /// What it does as far as the windows know, or `.None` while they do not know of it.
+    status: Option<proto.Status> = .None,
+    since_ns: u64 = 0,
+    /// Whether there is something that the windows have not been told.
+    fresh: bool = false,
+    /// How much of a chat has been looked at.
+    rev: u64 = 0,
+}
+
+struct Abouts { all: Map<str, Purpose> }
+
+fn Abouts.new() -> Abouts { Abouts { all: Map.new() } }
 
 /// What is known now, for a window that opens.
-fn Hub.about_now(h: Hub, now_ns: u64) -> Vec<proto.About> { [] }
+fn Hub.about_now(h: Hub, now_ns: u64) -> Vec<proto.About> {
+    let out: Vec<proto.About> = []
+    h.abouts.all.for_each { id, p => if p.status is .Some(_) { out.push(p.about(id, now_ns)) } }
+    out
+}
 
 /// Tells `agents.about` for every agent of which something has changed.
-fn Hub.step_abouts(mut h: Hub, now_ns: u64) {}
+fn Hub.step_abouts(mut h: Hub, now_ns: u64) {
+    let news: Vec<proto.About> = []
+    for t in h.threads { h.abouts.look(t.info.id, t.info.status, now_ns, mut news) }
+    for i in 0..h.chats.len() {
+        h.read_chat(i)
+        h.abouts.look(h.chats[i].info.id, h.chats[i].info.status, now_ns, mut news)
+    }
+    for s in h.subs { h.abouts.look(s.info.id, if s.info.done { .Idle } else { .Working }, now_ns, mut news) }
+    for g in h.guests.all { h.abouts.look(g.guest.id, g.guest.status, now_ns, mut news) }
+    if news.is_empty() { return }
+    // One of them may be new, and what guests say can be about it.
+    h.guests.stale = true
+    for a in news { h.tell_agents(a.id, "agents.about", a) }
+}
+
+/// Adds agent `id` to `news` if something about it has changed.
+priv fn Abouts.look(mut a: Abouts, id: str, status: proto.Status, now_ns: u64, mut news: Vec<proto.About>) {
+    if a.all.get_view(id) is .Some(p) && p.status == .Some(status) && !p.fresh { return }
+    let p = a.all.remove(id) ?? Purpose {}
+    if p.status != .Some(status) { p.status = .Some(status); p.since_ns = now_ns }
+    p.fresh = false
+    news.push(p.about(id, now_ns))
+    a.all.insert(id.clone(), move p)
+}
+
+/// Takes the task and the result of chat `at` from its conversation, where a message only stands once the
+/// agent has got it.
+priv fn Hub.read_chat(mut h: Hub, at: u64) {
+    let id = h.chats[at].info.id.clone()
+    let rest = is_at_rest(h.chats[at].info.status)
+    let rev: u64 = 0
+    let was: Option<proto.Status> = .None
+    if h.abouts.all.get_view(id) is .Some(p) { rev = p.rev; was = p.status }
+    let (now_rev, _, new) = h.chats[at].talk.since(rev)
+    if now_rev == rev && was is .Some(s) && is_at_rest(s) == rest { return }
+    let task: Option<str> = .None
+    for e in new { if e.kind == .Person { task = .Some(e.text.clone()) } }
+    let turned = task is .Some(_)
+    h.abouts.change(id, task, .Some(if rest { h.chats[at].talk.latest() } else { "" }))
+    let p = h.abouts.all.remove(id) ?? Purpose {}
+    p.rev = now_rev
+    // A whole turn can be over before anyone looks.
+    if turned && rest { p.status = .None }
+    h.abouts.all.insert(id, move p)
+}
+
+/// Keeps what agent `id` is to do, and what it said at the end of its turn. What is `.None` stays as it was.
+fn Abouts.change(mut a: Abouts, id: str, task: Option<str>, said: Option<str>) {
+    let p = a.all.remove(id) ?? Purpose {}
+    let (old_task, old_result) = (p.task.clone(), p.result())
+    if task is .Some(t) { p.task = gist(t, TASK_CHARS) }
+    if said is .Some(t) { p.said = gist(t, RESULT_CHARS) }
+    p.fresh = p.fresh || p.task != old_task || p.result() != old_result
+    a.all.insert(id.clone(), move p)
+}
+
+/// Whether `task` is something else than what agent `id` had to do until now.
+fn Abouts.is_other_task(a: Abouts, id: str, task: Option<str>) -> bool {
+    let .Some(new) = task else { return false }
+    a.all.get_view(id) is .Some(p) && p.task != gist(new, TASK_CHARS)
+}
+
+/// Agent `id`, which is not a chat, has been told to do `task`, which begins a turn.
+fn Hub.was_asked(mut h: Hub, id: str, task: str) {
+    if h.find(id) is .Some(_) && !task.trim().is_empty() { h.abouts.change(id, .Some(task.clone()), .Some("")) }
+}
+
+/// Takes what the program of a thread tells about subagent `id`.
+fn Hub.about_sub(mut h: Hub, id: str, p: proto.Report) {
+    let task: Option<str> = if p.task.is_empty() { .None } else { .Some(p.task.clone()) }
+    let said: Option<str> = if p.what == .Started { .Some("") } else if p.what == .Stopped && !p.text.is_empty() { .Some(p.text.clone()) } else { .None }
+    if task is .Some(_) || said is .Some(_) { h.abouts.change(id, task, said) }
+}
 
 /// Forgets thread or guest `id`, and its subagents.
-fn Hub.forget_about(mut h: Hub, id: str) {}
+fn Hub.forget_about(mut h: Hub, id: str) {
+    for k in h.abouts.all.keys() { if proto.is_part_of(k, id) { let _ = h.abouts.all.remove(k) } }
+    h.guests.stale = true
+}
+
+priv fn Purpose.about(p: Purpose, id: str, now_ns: u64) -> proto.About {
+    proto.About { id: id.clone(), task: p.task.clone(), result: p.result(), since_ms: ms_between(p.since_ns, now_ns) }
+}
+
+priv fn Purpose.result(p: Purpose) -> str { if p.status is .Some(s) && is_at_rest(s) { p.said.clone() } else { "" } }
+
+/// Whether an agent with this status has nothing to do.
+fn is_at_rest(s: proto.Status) -> bool { s == .Idle || s == .Exited }
+
+/// The start of `text` in one line of at most `most` characters: its first lines that have a word in them.
+fn gist(text: str, most: u64) -> str {
+    let all = text.trim()
+    let start = all[0..std.text.floor_char_boundary(all, std.num.min(all.len(), MAX_START))].clone().replace("\r", "\n")
+    let some = [l.clone() for l in start.split("\n") if has_word(l)]
+    let line = one_line(if some.is_empty() { start } else { std.text.join(some, " ") })
+    shortened_to(chat.visible(line), most)
+}
+
+priv fn has_word(line: str) -> bool {
+    for c in line.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// `text` with one space wherever it has white space of any kind, and none at its ends.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { gap = !out.is_empty(); continue }
+        if gap { out.push(" ") }
+        gap = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+priv fn shortened_to(text: str, most: u64) -> str {
+    if std.text.char_count(text) <= most { return text.clone() }
+    let out = ""
+    let n: u64 = 1
+    for c in text.chars() {
+        if n == most { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    "${out.trim_end()}…"
+}
