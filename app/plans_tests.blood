@@ -1,0 +1,110 @@
+namespace app
+
+priv fn chore(id: str, after: Vec<str>, state: proto.TaskState, by: str = "", result: str = "") -> proto.PlanTask {
+    proto.PlanTask { id: id.clone(), title: "Do $id", after: after.clone(), state, by: by.clone(), result: result.clone() }
+}
+
+/// The plan of `t1`: the review was written down first, but has to be done last.
+priv fn led() -> App {
+    let a = family()
+    a.know_plan(proto.Plan { id: "t1", tasks: [
+        chore("review", ["login", "tests"], .Waiting)
+        chore("tests", ["login"], .Working, "t1/a1")
+        chore("login", [], .Done, "t2", "All\ngreen")
+        chore("key", [], .Failed, "t9", "No key")
+        chore("publish", ["review", "key"], .Waiting)
+        chore("notes", [], .Ready)
+    ] })
+    a
+}
+
+/// Only the panel, because this is not about where it stands.
+priv fn draw_alone(a: App, mut v: ui.View<Msg>) { v.row("side", ui.Box.fill()) { mut v => draw_plan(a, "t1", mut v) } }
+
+priv fn task_id_at(id: str) -> ui.Id { ui.key("side").child("plan").child("list").child("task $id") }
+
+test "tasks are in an order in which they can be done" {
+    let a = led()
+    let p = a.plans[0]
+    assert [p.tasks[i].id.clone() for i in plan_order(p)] == ["login", "tests", "review", "key", "publish", "notes"]
+    // The server refuses circles, but another one might not.
+    let round = proto.Plan { id: "t1", tasks: [chore("a", ["b"], .Waiting), chore("b", ["a"], .Waiting), chore("c", [], .Ready)] }
+    assert plan_order(round) == [2, 0, 1]
+}
+
+test "of a very long plan the tasks that are done are left out first" {
+    let p = proto.Plan { id: "t1", tasks: [chore("n$i", [], if i % 2 == 0 { .Done } else { .Ready }) for i in 0..100] }
+    let (rows, done, more) = plan_rows(p)
+    assert rows.len() == 60 && done == 40 && more == 0 && rows[0] == 1 && rows[59] == 99
+    let (all, _, rest) = plan_rows(proto.Plan { id: "t1", tasks: [chore("n$i", [], .Ready) for i in 0..70] })
+    assert all.len() == 60 && all[59] == 59 && rest == 10
+}
+
+test "each task says how it is going and what it waits for" {
+    let a = led()
+    let p = a.plans[0]
+    assert [task_word(p, i) for i in 0..6] == ["Waits for Do tests", "Working", "Done", "Failed", "Cannot begin, because Do key failed", "Ready"]
+    let many = proto.Plan { id: "t1", tasks: [chore("a", [], .Ready), chore("b", [], .Ready), chore("c", [], .Ready), chore("d", [], .Ready), chore("last", ["a", "b", "c", "d"], .Waiting)] }
+    assert task_word(many, 4) == "Waits for Do a, Do b and 2 more"
+    many.tasks[2].state = .Done
+    many.tasks[3].state = .Done
+    many.tasks[0].title = "\u{202e}a\nb"
+    many.tasks[1].title = ""
+    assert task_word(many, 4) == "Waits for \u{fffd}a b and b"
+}
+
+test "the panel is as wide as it should be, and a press on an agent opens it" {
+    let a = led()
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_alone)
+    assert rect_of(w, ui.key("side").child("plan")).w == 320.0
+    let (first, last) = (rect_of(w, task_id_at("login")), rect_of(w, task_id_at("notes")))
+    assert first.w > 200.0 && first.y < last.y
+    // An agent that is not there any more cannot be opened.
+    assert rect_of(w, task_id_at("key").child("text").child("line").child("who").child("press")).w == 0.0
+    let who = rect_of(w, task_id_at("tests").child("text").child("line").child("who"))
+    assert who.w > 0.0 && who.x + who.w <= 320.0
+    w.input_with(mut a, .Down { x: who.x + 5.0, y: who.y + 5.0 }, draw_alone, on)
+    w.input_with(mut a, .Up { x: who.x + 5.0, y: who.y + 5.0 }, draw_alone, on)
+    assert a.panes[0].id == "t1/a1"
+}
+
+test "long texts and names stay inside the panel" {
+    let a = led()
+    let long = "a title that does not end where one would think that it does, ".repeat(3)
+    a.plans[0].tasks[1].title = long.clone()
+    a.plans[0].tasks[2].result = "x".repeat(300)
+    a.plans[0].tasks[0].title = "y".repeat(200)
+    a.threads[0].name = long.clone()
+    a.subs[0].task = long
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw_alone)
+    for id in ["login", "tests", "review"] {
+        let text = rect_of(w, task_id_at(id).child("text"))
+        assert text.w > 200.0 && text.x + text.w <= 320.0
+        let line = rect_of(w, task_id_at(id).child("text").child("line"))
+        assert line.x + line.w <= 320.0
+    }
+    assert rect_of(w, task_id_at("login").child("text").child("result")).h > 60.0
+    let hide = rect_of(w, ui.key("side").child("plan").child("title").child("hide"))
+    assert hide.w > 0.0 && hide.x + hide.w <= 320.0
+}
+
+test "the largest plan beside the largest diagram has room, and a plan that is gone says so" {
+    let a = three()
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1") for i in 0..400], messages: [said(i, "t1", "t1/a$i") for i in 1..150] }, 0)
+    a.know_plan(proto.Plan { id: "t1", tasks: [chore("n$i", if i == 0 { [] } else { ["n${i - 1}"] }, if i < 150 { .Done } else { .Working }, "t1/a$i", "Fine") for i in 0..200] })
+    a.update(.Tree(.Plan { id: "t1" }), 0)
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let panel = ui.key("all").child("window").child("panes").child("tree").child("middle").child("plan")
+    assert rect_of(w, panel.child("list").child("task n199").child("text").child("line").child("who")).w > 0.0
+    assert rect_of(w, panel.child("list").child("done")).w > 0.0
+    a.know_plan(proto.Plan { id: "t1", tasks: [] })
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    assert rect_of(w, panel.child("list").child("none")).w > 0.0
+}

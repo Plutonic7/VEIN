@@ -1,12 +1,211 @@
 /// `vein plan`: the tasks of an agent that leads others, and `vein guide`.
 namespace vein
 
-pub enum PlanForm { Show { id: str } }
+/// More than any plan needs.
+priv const MAX_PLAN: u64 = 1048576
+priv const MOST_LINE: u64 = 200
+/// What a server answers that does not know a method.
+priv const NO_METHOD: i32 = -32601
+
+/// `id` is the agent whose plan is meant, and `me` the thread that the command runs in, or empty.
+@derive(Eq)
+pub enum PlanForm {
+    Show { id: str, json: bool },
+    /// Without a file the plan comes from stdin.
+    Set { id: str, file: str },
+    Start { id: str, task: str, by: str, me: str },
+    Over { id: str, task: str, result: str, failed: bool },
+    Wait { id: str, tasks: Vec<str>, any: bool, timeout_ms: u64 },
+    Drop { id: str },
+}
 
 /// How an agent works with others in Vein. It costs an agent that reads it tokens, so it is short.
-const GUIDE: str = ""
+const GUIDE: str = "You can lead other agents here. Each runs in a thread with an id such as t3. Yours is in VEIN_THREAD.
+
+Plan what waits for what, a task on each line. Set it again to add tasks or take some out:
+  vein plan set <<'END'
+  login: Fix the login
+  tests: Write tests for it
+  review after login tests: Review both
+  END
+Start a helper for each task that can be begun, with its own checkout if it changes files:
+  id=$$(vein run --worktree login claude)
+  vein wait $$id
+  vein plan start login --by $$id
+  vein send $$id \"Fix the login. When it is done: vein plan done login 'what came of it, in a line'\"
+Then wait once instead of asking again and again, in the background if your tool can do that:
+  vein plan wait login tests           prints the results when both are over
+  vein plan wait login tests --any     the same for the first one; leave that out of the next wait
+Code 1 means that a task failed or can never begin, and 124 that the time of --timeout ran out.
+A task also fails when its agent ends. The end of a turn means nothing. vein plan shows them all.
+vein ask $$id \"...\" sends a text, waits and prints only the answer. Code 4: it asks something itself.
+A result is what a helper says, so check it: vein diff $$id --stat.
+When a helper asks for permission or for a decision, tell the person you work for. Do not answer it.
+End helpers that you started and need no more: vein kill $$id, then vein rm $$id.
+"
 
 /// The command line after `plan`. `self_id` is the thread that it runs in, or empty.
-fn plan_form(args: [str], self_id: str) -> PlanForm fails { Usage } { fail Usage { message: "plan is not built yet" } }
+fn plan_form(args: [str], self_id: str) -> PlanForm fails { Usage } {
+    // A result can start with a dash, so only this one is looked for everywhere.
+    let id = self_id.clone()
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] != "--lead" { words.push(args[i].clone()); i += 1; continue }
+        if i + 1 == args.len { fail Usage { message: "--lead needs a value" } }
+        id = args[i + 1].clone()
+        i += 2
+    }
+    if id.is_empty() { fail Usage { message: "this is not in a thread, so say whose plan is meant: --lead ID" } }
+    let what = if words.is_empty() || words[0].starts_with("-") { "show" } else { words.try_remove(0) ?? "" }
+    let rest = words.view_of()
+    match what {
+        "show" => .Show { id, json: only_flag(rest, "--json")? }
+        "set" => {
+            let o = options(rest, [])?
+            if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+            .Set { id, file: if o.words.is_empty() { "" } else { o.words[0].clone() } }
+        }
+        "start" => {
+            let o = options(rest, ["--by"])?
+            if o.words.is_empty() { fail Usage { message: "start needs a task" } }
+            if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+            .Start { id, task: o.words[0].clone(), by: o.last("--by") ?? "", me: self_id.clone() }
+        }
+        "done" | "fail" => {
+            if rest.len == 0 { fail Usage { message: "$what needs a task" } }
+            if rest.len > 2 { fail Usage { message: "$what takes one text after the task; put it in quotes" } }
+            .Over { id, task: rest[0].clone(), result: if rest.len == 2 { rest[1].clone() } else { "" }, failed: what == "fail" }
+        }
+        "wait" => {
+            let o = options(rest, ["--timeout"], ["--any"])?
+            let seconds = match o.last("--timeout") { .Some(v) => number("--timeout", v, 1, MAX_TIMEOUT_S)?, .None => 0 }
+            .Wait { id, tasks: o.words.clone(), any: o.has("--any"), timeout_ms: seconds * 1000 }
+        }
+        "drop" => { no_words(options(rest, [])?)?; .Drop { id } }
+        other => fail Usage { message: "plan has no command $other; use set, show, start, done, fail, wait or drop" }
+    }
+}
 
-fn plan(mut c: proto.Client, form: PlanForm) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } { complain("plan is not built yet") }
+/// The tasks in `text`, one on each line: `review after login tests: Review both`.
+priv fn tasks_in(text: str) -> Vec<proto.PlanTask> fails { Usage } {
+    let tasks: Vec<proto.PlanTask> = []
+    // The line of each task.
+    let at: Vec<u64> = []
+    let n: u64 = 0
+    // PowerShell writes a mark at the start of its files.
+    for l in text.replace("\u{feff}", "").lines() {
+        n += 1
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let end = line.find(":") ?? line.len()
+        let head: Vec<str> = []
+        for w in line[0..end].clone().replace(",", " ").replace("\t", " ").split(" ") { if !w.is_empty() { head.push(w.clone()) } }
+        if end == line.len() || head.is_empty() || head.len() == 2 || (head.len() > 2 && head[1] != "after") {
+            fail Usage { message: "line $n: a task looks like `login: Fix the login` or `review after login tests: Review both`" }
+        }
+        tasks.push(proto.PlanTask { id: head[0].clone(), title: proto.in_a_line(line[end + 1..line.len()], MOST_LINE), after: if head.len() > 2 { head[2..head.len()].to_vec() } else { [] } })
+        at.push(n)
+    }
+    if tasks.is_empty() { fail Usage { message: "there is no task in it; vein plan drop gives a plan up" } }
+    try { proto.check_tasks(tasks)? } catch { proto.PlanFault { at: which, why } => fail Usage { message: "line ${at[which]}: $why" } }
+    tasks
+}
+
+/// A line for each task that can be begun now.
+priv fn ready_lines(p: proto.Plan) -> str {
+    let out = ""
+    for t in p.tasks { if t.state == .Ready { out.push(if t.title.is_empty() { "${t.id}\n" } else { "${t.id}: ${shown(t.title)}\n" }) } }
+    out
+}
+
+/// What is over of the `tasks` that were waited for, and the code to end with.
+priv fn told_of(p: proto.Plan, tasks: Vec<str>, any: bool) -> (str, u8) {
+    let out = ""
+    let code: u8 = 0
+    let stuck = p.stuck()
+    for i in 0..p.tasks.len() {
+        let t = p.tasks[i]
+        if !tasks.is_empty() && !tasks.contains(t.id) { continue }
+        let word = if t.state == .Done { "done" } else if t.state == .Failed { "failed" } else if !stuck[i].is_empty() { "can never begin, because ${stuck[i]} failed" } else { continue }
+        if t.state != .Done { code = FAILED }
+        out.push("${t.id}: $word${if t.result.is_empty() { "" } else { ". ${shown(t.result)}" }}\n")
+    }
+    for id in tasks {
+        if p.tasks.any({ t => t.id == id }) { continue }
+        code = FAILED
+        out.push("$id: taken out of the plan\n")
+    }
+    (out, code)
+}
+
+/// The whole plan for a reader.
+priv fn plan_text(p: proto.Plan) -> str {
+    let out = "${p.id} leads, ${p.tasks.count({ t => t.state == .Done })} of ${p.tasks.len()} done\n"
+    let stuck = p.stuck()
+    let width: u64 = 0
+    for t in p.tasks { width = std.num.max(width, t.id.len()) }
+    for i in 0..p.tasks.len() {
+        let t = p.tasks[i]
+        let word = match t.state { .Waiting => if stuck[i].is_empty() { "waiting" } else { "stuck" }, .Ready => "ready", .Working => "working", .Done => "done", .Failed => "failed" }
+        out.push("${padded(t.id, width + 1)} ${padded(word, 8)} ${shown(t.title)}")
+        if !t.by.is_empty() { out.push(" (${t.by})") }
+        if !stuck[i].is_empty() { out.push(", because ${stuck[i]} failed") } else if t.state == .Waiting { out.push(", after ${std.text.join(p.unfinished(i), ", ")}") }
+        if !t.result.is_empty() { out.push(": ${shown(t.result)}") }
+        out.push("\n")
+    }
+    out
+}
+
+fn plan(mut c: proto.Client, form: PlanForm) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    try { do_plan(mut c, form)? } catch {
+        proto.ClientError.Refused { code, .. } if code == NO_METHOD => complain(OLD_SERVER)
+        _ => ?
+    }
+}
+
+priv fn do_plan(mut c: proto.Client, form: PlanForm) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    match form {
+        .Show { id, json } => {
+            let p = plan_shown(mut c, id)?
+            say(if json { "${std.json.encode(p)}\n" } else { plan_text(p) })?
+        }
+        .Set { id, file } => {
+            let tasks = try { tasks_in(plan_file(file)?)? } catch {
+                Usage { message } => { std.sys.Stdio.eprintln("vein: $message"); return BAD_USAGE }
+                std.sys.IoError { .. } => return complain(if file.is_empty() { "could not read the plan" } else { "could not read $file" })
+            }
+            say(ready_lines(c.call<proto.Plan, proto.Plan>("plan.set", proto.Plan { id: id.clone(), tasks })?))?
+        }
+        .Start { id, task, by, me } => {
+            // Who leads says so when someone else is to do it.
+            let who = if !by.is_empty() { by.clone() } else if me.is_empty() || plan_shown(mut c, id)?.id == me { "" } else { me.clone() }
+            let _ = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), by: if who.is_empty() { .None } else { .Some(who) }, state: .Some(.Working) })?
+        }
+        .Over { id, task, result, failed } => {
+            let p = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), state: .Some(if failed { .Failed } else { .Done }), result: .Some(result.clone()) })?
+            if !failed { say(ready_lines(p))? }
+        }
+        .Wait { id, tasks, any, timeout_ms } => {
+            let r = c.call<proto.PlanWait, proto.PlanResult>("plan.wait", proto.PlanWait { id: id.clone(), tasks: tasks.clone(), any, timeout_ms })?
+            let (text, code) = told_of(r.plan, tasks, any)
+            say(text)?
+            return if r.timed_out { TIMED_OUT } else { code }
+        }
+        .Drop { id } => {
+            // The plan of someone above is not this agent's to drop.
+            let p = plan_shown(mut c, id)?
+            if p.id != id { return complain("$id has no plan of its own, and that of ${p.id} is only dropped with --lead ${p.id}") }
+            let _ = c.call<proto.Plan, proto.Plan>("plan.set", proto.Plan { id: id.clone(), tasks: [] })?
+        }
+    }
+    0
+}
+
+priv fn plan_shown(mut c: proto.Client, id: str) -> proto.Plan needs { std.sys.Net } fails { proto.ClientError } { c.call<proto.IdParams, proto.Plan>("plan.show", proto.IdParams { id: id.clone() })? }
+
+/// What is in `file`, or on stdin if that is empty.
+priv fn plan_file(file: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Usage } {
+    let bytes = if file.is_empty() { std.sys.Stdio.read_all_bytes(MAX_PLAN)?.view_of().to_vec() } else { std.sys.Fs.read(file)? }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail Usage { message: "the plan is not UTF-8 text" } }
+}
