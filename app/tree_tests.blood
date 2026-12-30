@@ -1,0 +1,212 @@
+namespace app
+
+fn sub(id: str, parent: str, over: bool = false) -> proto.SubInfo {
+    proto.SubInfo { id: id.clone(), thread: id.split("/")[0].clone(), parent: parent.clone(), kind: "Explore", task: "task-$id", done: over }
+}
+
+fn said(n: u64, from: str, to: str, ago_ms: u64 = 0) -> proto.Message { proto.Message { n, from: from.clone(), to: to.clone(), text: "text-$n", ago_ms } }
+
+/// `t1` has the subagents `a1` and `a2`, of which `a2` has `a3`, and started thread `t3`.
+fn family() -> App {
+    let a = three()
+    a.threads[0].subagents = true
+    a.threads[2].parent = .Some("t1")
+    a.set_agents(proto.Agents { subs: [sub("t1/a1", "t1", true), sub("t1/a2", "t1"), sub("t1/a3", "t1/a2")], messages: [] }, 0)
+    a
+}
+
+priv fn box_of(d: Diagram, id: str) -> TreeBox { d.boxes[d.boxes.find_index({ b => b.id == id }) ?? 99].clone() }
+
+priv fn overlap(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+test "what an agent started hangs below it" {
+    let d = family().diagram(1000.0)
+    assert [b.id.clone() for b in d.boxes] == ["t1", "t1/a1", "t1/a2", "t1/a3", "t3", "t2"]
+    let top = box_of(d, "t1").rect
+    let second = box_of(d, "t1/a2")
+    assert second.rect.x > top.x && second.rect.y > box_of(d, "t1/a1").rect.y && d.boxes[second.parent ?? 9].id == "t1"
+    assert d.boxes[box_of(d, "t1/a3").parent ?? 9].id == "t1/a2" && box_of(d, "t1/a3").rect.x > second.rect.x
+    assert box_of(d, "t2").parent is .None && box_of(d, "t2").rect.y == top.y && box_of(d, "t2").rect.x > top.x + top.w
+    for i in 0..d.boxes.len() { for j in 0..i { assert !overlap(d.boxes[i].rect, d.boxes[j].rect) } }
+}
+
+test "boxes say what they are" {
+    let d = family().diagram(1000.0)
+    let gone = box_of(d, "t1/a1")
+    assert gone.title == "task-t1/a1" && gone.word == "Finished" && gone.status == .Exited && gone.detail.contains("Explore")
+    assert box_of(d, "t1/a2").word == "Working" && box_of(d, "t1").title == "name-t1"
+    // One that was given its own settings, or was there before Vein could ask it.
+    assert box_of(d, "t2").detail.contains("subagents not shown") && !box_of(d, "t1").detail.contains("not shown")
+}
+
+test "agents go on in the next row when there is no more room" {
+    let a = App.new(1240.0, 700.0)
+    a.set_threads([info("t$i", .Working) for i in 1..9], 0)
+    let d = a.diagram(700.0)
+    for b in d.boxes { assert b.rect.x >= 0.0 && b.rect.x + b.rect.w <= 700.0 && b.rect.y + b.rect.h <= d.h }
+    for i in 0..d.boxes.len() { for j in 0..i { assert !overlap(d.boxes[i].rect, d.boxes[j].rect) } }
+    // Not even one fits, and it is there all the same.
+    assert a.diagram(50.0).boxes.len() == 8
+}
+
+test "agents that name each other as parent are all there, once" {
+    let a = three()
+    a.threads[0].parent = .Some("t2")
+    a.threads[1].parent = .Some("t1")
+    a.set_agents(proto.Agents { subs: [sub("t3/x", "t3/y"), sub("t3/y", "t3/x"), sub("t9/z", "t9")], messages: [] }, 0)
+    let ids = [b.id.clone() for b in a.diagram(1000.0).boxes]
+    ids.sort_by { x, y => x.cmp(y) }
+    assert ids == ["t1", "t2", "t3", "t3/x", "t3/y"]
+}
+
+test "there is an end to how many boxes are drawn" {
+    let a = three()
+    a.set_agents(proto.Agents { subs: [sub("t1/a$i", "t1") for i in 0..400], messages: [] }, 0)
+    let d = a.diagram(1000.0)
+    assert d.boxes.len() == MOST_BOXES && d.left_out == 403 - MOST_BOXES
+}
+
+test "one line for two agents, with an arrow at each end that has received something" {
+    let a = family()
+    a.set_agents(proto.Agents { subs: a.subs.clone(), messages: [said(1, "t2", "t1"), said(2, "t2", "t1"), said(3, "t1/a1", "t1/a2"), said(4, "t1", "t2"), said(5, "t1", "t9")] }, 0)
+    let d = a.diagram(1000.0)
+    assert d.links.len() == 2
+    let l = d.links[0]
+    assert l.a == "t1" && l.b == "t2" && l.count == 3 && l.to_a && l.to_b
+    assert d.links[1].a == "t1/a1" && d.links[1].count == 1 && !d.links[1].to_a && d.links[1].to_b
+    // Beside each other it goes from side to side, and in one column around the right.
+    let one = box_of(d, "t1").rect
+    let two = box_of(d, "t2").rect
+    assert l.curve.p0.x == one.x + one.w && l.curve.p1.x == two.x
+    let mid = d.links[1].curve.at(0.5)
+    let up = box_of(d, "t1/a1").rect
+    assert mid.x > up.x + up.w && mid.y > up.y && mid.x < two.x
+}
+
+test "a line is bright after a message and fades" {
+    let a = family()
+    a.receive(note("agents.message", std.json.encode(said(1, "t1", "t2"))), 100 * S)
+    a.now_ns = 100 * S
+    assert a.diagram(1000.0).links[0].glow == 1.0
+    a.now_ns = 103 * S
+    let half = a.diagram(1000.0).links[0].glow
+    assert half > 0.0 && half < 1.0
+    a.now_ns = 110 * S
+    assert a.diagram(1000.0).links[0].glow == 0.0
+    // One from before the window opened is old already.
+    a.set_agents(proto.Agents { subs: [], messages: [said(1, "t1", "t2", 60000)] }, 200 * S)
+    a.now_ns = 200 * S
+    assert a.diagram(1000.0).links[0].glow == 0.0
+}
+
+test "the window is drawn again only while something fades" {
+    let a = family()
+    a.update(.Tree(.Toggle), 0)
+    a.receive(note("agents.message", std.json.encode(said(1, "t1", "t2"))), 100 * S)
+    let frames: u64 = 0
+    for ms in 0..12000 { a.tick(100 * S + ms * 1_000_000); if a.stale { frames += 1; a.stale = false } }
+    assert frames >= 5 && frames <= 15
+    // Behind the panes nobody sees it.
+    a.update(.Tree(.Toggle), 0)
+    a.receive(note("agents.message", std.json.encode(said(2, "t1", "t2"))), 200 * S)
+    for ms in 0..100 { a.tick(200 * S + ms * 50_000_000); assert !a.stale }
+}
+
+test "news about subagents and messages" {
+    let a = family()
+    a.receive(note("agents.sub", std.json.encode(sub("t1/a2", "t1", true))), 0)
+    a.receive(note("agents.sub", std.json.encode(sub("t2/b1", "t2"))), 0)
+    assert a.subs.len() == 4 && a.subs[1].done
+    for n in 0..700 { a.receive(note("agents.message", std.json.encode(said(n, "t1", "t2"))), 0) }
+    assert a.messages.len() == MOST_MESSAGES
+    a.receive(note("agents.message", std.json.encode(said(900, "t1/a1", "t3"))), 0)
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.subs.len() == 1 && a.messages.is_empty()
+}
+
+test "a click on an agent opens it, and the panes come back" {
+    let a = family()
+    a.shortcut(.Tree, 0)
+    assert a.tree is .Some(_) && a.typing_in() is .None
+    a.update(.Open { id: "t2" }, 0)
+    assert a.tree is .None && a.panes[0].id == "t2"
+    a.shortcut(.Tree, 0)
+    a.shortcut(.ClosePane, 0)
+    assert a.tree is .None && a.panes.len() == 1
+    a.shortcut(.Tree, 0)
+    a.shortcut(.SplitRight, 0)
+    assert a.panes.len() == 1
+    // A review and the diagram are not there at the same time.
+    a.shortcut(.Review, 0)
+    assert a.tree is .None && (a.review is .Some(_))
+    a.shortcut(.Tree, 0)
+    assert a.review is .None && (a.tree is .Some(_))
+}
+
+test "a subagent opens as a conversation that nobody can write to" {
+    let a = family()
+    a.update(.Open { id: "t1/a2" }, 0)
+    assert a.panes.len() == 1 && (a.panes[0].talk is .Some(_)) && a.message_field() is .None && a.typing_in() is .None
+    assert a.effects.any({ e => e is .Follow { id } && id == "t1/a2" })
+    a.receive(chat_news("t1/a2", "I look"), 0)
+    assert a.panes[0].talk is .Some(t) && t.entries.len() == 1
+    a.shortcut(.Review, 0)
+    assert a.review is .None
+    // It belongs to a thread in that folder.
+    a.update(.Split { at: 0, down: false }, 0)
+    assert a.panes[1].empty == .Some("C:\\code\\t1")
+    a.update(.Open { id: "t2" }, 0)
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.panes.len() == 1 && a.panes[0].id == "t2"
+}
+
+test "the pane of a subagent is not kept for the next time" {
+    let a = family()
+    a.server_id = "s"
+    a.update(.Open { id: "t2" }, 0)
+    a.update(.OpenBeside { id: "t1/a2" }, 0)
+    let .Some(kept) = a.to_save() else { assert false; return }
+    assert kept.layout == .Some(Tiles.One { id: "t2" })
+}
+
+test "the messages between two agents" {
+    let a = family()
+    a.set_agents(proto.Agents { subs: a.subs.clone(), messages: [said(1, "t2", "t1", 65000), said(2, "t1", "t3"), said(3, "t1", "t2")] }, 100 * S)
+    a.update(.Tree(.Toggle), 0)
+    a.update(.Tree(.Between { a: "t1", b: "t2" }), 0)
+    let got = a.between()
+    assert got.len() == 2 && got[0].message.n == 1 && got[1].message.n == 3
+    a.now_ns = 100 * S
+    assert ago(got[0], a.now_ns) == "1 min ago" && ago(got[1], a.now_ns) == "just now"
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
+    assert a.between().is_empty() && a.tree is .Some(t) && t.pair is .None
+}
+
+test "a server that knows nothing of this says so" {
+    let a = three()
+    a.no_agents(.Refused { code: -32601, message: "no such method" })
+    assert a.tree_problem.contains("older version")
+    a.lost("gone")
+    assert a.tree_problem.is_empty() && a.subs.is_empty()
+}
+
+test "lines in one column keep apart, and out of the boxes" {
+    let a = family()
+    let talks = [said(1, "t1", "t1/a1"), said(2, "t1", "t1/a2"), said(3, "t1/a1", "t1/a2"), said(4, "t1", "t3"), said(5, "t1", "t2"), said(6, "t1/a2", "t3")]
+    a.set_agents(proto.Agents { subs: a.subs.clone(), messages: talks.to_vec() }, 0)
+    let d = a.diagram(1000.0)
+    let ends: Vec<ui.canvas.Pt> = []
+    for l in d.links {
+        for p in [l.curve.p0, l.curve.p1] {
+            assert !ends.any({ e => (e.x - p.x).abs() < 1.0 && (e.y - p.y).abs() < 5.0 })
+            ends.push(p)
+        }
+        let mid = l.curve.at(0.5)
+        for b in d.boxes { assert mid.x < b.rect.x || mid.x > b.rect.x + b.rect.w || mid.y < b.rect.y || mid.y > b.rect.y + b.rect.h }
+    }
+    // The numbers can be told apart too.
+    for i in 0..d.links.len() { for j in 0..i {
+        let (p, q): (ui.canvas.Pt, ui.canvas.Pt) = (d.links[i].curve.at(0.5), d.links[j].curve.at(0.5))
+        assert (p.x - q.x).abs() >= 14.0 || (p.y - q.y).abs() >= 20.0
+    } }
+}
