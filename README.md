@@ -57,16 +57,16 @@ size of the window itself does not.
 Everything else goes to the program in the focused pane. In a chat, Enter sends the message,
 Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
 
-The taskbar button flashes and Windows shows a notification when a thread that you are not looking
-at needs you or ends, and when Claude Code, Codex or any chat has been done for two seconds. The thread stays
-marked in the sidebar until you open it. Vein never answers an agent's question for you.
+The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
+Code, Codex or any chat has been done for two seconds. The thread stays marked in the sidebar until you
+open it. Vein shows no Windows notifications. Vein never answers an agent's question for you.
 
 Limits:
 
-- Clicking a notification does not bring the window forward.
 - Programs cannot write to the clipboard through the terminal.
 - A thread shown in two windows takes the size of the last one resized.
-- A new agent whose first task takes less than ten seconds finishes without a notification.
+- A new agent whose first task takes less than ten seconds finishes without a
+  sign.
 
 ## The agent tree
 
