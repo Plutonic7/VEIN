@@ -116,8 +116,8 @@ stands at the top of its list.
 
 **How a space comes and goes.** By itself with the first agent in a new folder, or with the plus beside "Spaces", which asks
 for a folder. A folder inside a repository gives the space of the repository, and one that has a space already only chooses
-it. A space stays when its agents are gone and when the server or Windows restarts. One without threads gets a cross under the
-pointer and with the keyboard's focus, which takes it off the list. The folder itself is never touched.
+it. A space stays when its agents are gone and when the server or Windows restarts. One without threads has a faint cross,
+which takes it off the list. The folder itself is never touched.
 
 **Moving an agent.** The "…" menu of a pane gets "Move to space", with the other spaces and "Another folder…". The agent,
 and the agents of the same space that hang below it, go there, and the window shows it there. Its folder does not change.

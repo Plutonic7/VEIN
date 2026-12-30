@@ -1,7 +1,7 @@
 # Checks the spaces in the real window: which agents share one, dropdowns, going from one to another and coming back.
 #
 # Uses a temporary VEIN_HOME with folders of its own, keeps the window below every screen, and stops only
-# the window and the server that it started.
+# the window and the server that it started. Ctrl and Alt are held down in that window's own keyboard state only.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe'),
@@ -23,7 +23,20 @@ Add-Type -Namespace VeinSpaces -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
 [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool on);
+[DllImport("user32.dll")] public static extern bool SetKeyboardState(byte[] keys);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 public struct Rect { public int Left, Top, Right, Bottom; }
+// All in one go, so that the script cannot be on another thread in the middle.
+public static void CtrlAlt(IntPtr window, int key) {
+    uint me = GetCurrentThreadId(), it = GetWindowThreadProcessId(window, IntPtr.Zero);
+    if (!AttachThreadInput(me, it, true)) throw new System.Exception("the window's keyboard could not be reached");
+    byte[] keys = new byte[256];
+    keys[0x11] = 0x80; keys[0xA2] = 0x80; keys[0x12] = 0x80; keys[0xA4] = 0x80;
+    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)0x1000001); System.Threading.Thread.Sleep(200); }
+    finally { SetKeyboardState(new byte[256]); AttachThreadInput(me, it, false); }
+}
 '@
 [void][VeinSpaces.Win]::SetProcessDPIAware()
 
@@ -67,6 +80,25 @@ function Save-Picture {
     $g = [System.Drawing.Graphics]::FromImage($picture)
     $dc = $g.GetHdc(); [void][VeinSpaces.Win]::PrintWindow($window.MainWindowHandle, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
     $picture.Save($Shot); $picture.Dispose()
+}
+
+function Send-Line([string]$Text) {
+    $h = $window.MainWindowHandle
+    foreach ($c in $Text.ToCharArray()) { [void][VeinSpaces.Win]::PostMessage($h, 0x102, [IntPtr][int]$c, [IntPtr]1); Start-Sleep -Milliseconds 5 }
+    [void][VeinSpaces.Win]::PostMessage($h, 0x100, [IntPtr]0x0D, [IntPtr]1)
+}
+
+function Read-Lines([string]$Of, [string]$Pattern) { @(& $Vein read $Of) | Where-Object { $_ -match $Pattern } }
+
+# Types until agent $Of answers. Keys that come before the window shows it are lost, so $Text must be harmless
+# when its start is missing.
+function Send-Until([string]$Of, [string]$Text, [string]$Pattern) {
+    for ($try = 0; $try -lt 5; $try++) {
+        Send-Line $Text
+        $until = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $until) { if (Read-Lines $Of $Pattern) { return }; Start-Sleep -Milliseconds 100 }
+    }
+    throw "gave up waiting for $Of"
 }
 
 # What the window has kept, once $Right says that it is right.
@@ -133,6 +165,31 @@ try {
     $kept = Wait-Kept { param($k) @($k.unfolded) -contains $login } 'the open dropdown'
     Start-Sleep -Milliseconds 700
     Save-Picture
+
+    # What is typed goes to the agent that is shown, once, also after going to another space and back.
+    Send-Until $search 'echo begin' '^begin$'
+    Press 60 145
+    Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq 'notes' } 'the third space' | Out-Null
+    Send-Until $list 'echo begin' '^begin$'
+    Send-Line "'in ' + 'notes'"
+    Wait-Until { Read-Lines $list '^in notes$' } 'the line in the third space' | Out-Null
+    Press 60 80
+    Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq 'shop' } 'the first space again' | Out-Null
+    Start-Sleep -Milliseconds 700
+    Send-Line "'in ' + 'shop'"
+    Wait-Until { Read-Lines $search '^in shop$' } 'the line in the first space' | Out-Null
+    foreach ($id in $login, $tests, $search, $theme, $list) {
+        $want = if ($id -eq $search) { 'in shop' } elseif ($id -eq $list) { 'in notes' } else { '' }
+        $got = @(Read-Lines $id '^in (shop|notes)$')
+        if (($got -join ',') -ne $want) { throw "$id got '$($got -join ',')' and not '$want'" }
+    }
+    # The keys: Page Down twice, and Page Up around the start of the list.
+    $h = $window.MainWindowHandle
+    foreach ($step in @(0x22, 'blog'), @(0x22, 'notes'), @(0x21, 'blog'), @(0x21, 'shop'), @(0x21, 'notes'), @(0x22, 'shop')) {
+        [VeinSpaces.Win]::CtrlAlt($h, $step[0])
+        Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq $step[1] } "the space $($step[1]) by its key" | Out-Null
+    }
+    $kept = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
     Close-Window
 
     Open-Window
@@ -141,7 +198,7 @@ try {
     if ($again.chosen -ne $kept.chosen -or @($again.unfolded).Count -ne 1) { throw "the window came back with $($again.chosen)" }
     Close-Window
     if (@(& $Vein ls --json | ConvertFrom-Json | ForEach-Object { $_ }).Count -ne 5) { throw 'a thread ended with the window' }
-    Write-Output "ok: agents share the space of their repository, and spaces and dropdowns came back"
+    Write-Output "ok: agents share the space of their repository, get what is typed there, and all came back"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
