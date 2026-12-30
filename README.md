@@ -36,7 +36,7 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
 window or with `vein run`. Amber means that a thread needs you, and a red star that something has
 happened in it since you last looked. Click a thread to open it, or the button that appears at its
-right to put it next to the one that is open. Closing the window leaves the threads running; "Stop" in
+right to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
 the "…" menu of a pane ends one.
 
 The header of a pane shows its buttons while the pane has the focus or the pointer is over it. Two of

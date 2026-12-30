@@ -34,3 +34,8 @@ Vein looks coherent and quite usable, but it still feels a little unfinished. Th
 - **The approval card’s placement and structure.** The command, explanation and decision belong together, with “Allow once” prominent.
 - **The restrained tool-call rows.** Expandable details keep the conversation readable.
 - **The two-column New thread layout.** Agent selection and configuration are logically separated and easy to understand.
+
+## What became of it
+
+All ten are in the window, in the colours of the logo where the review says blue. One part is missing: chat lines are 18 points
+apart instead of 19 to 20, because the library does not know `line_height` on Windows.
