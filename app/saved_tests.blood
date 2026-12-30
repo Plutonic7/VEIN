@@ -74,7 +74,7 @@ test "closing everything is remembered as nothing" {
     a.update(.Open { id: "t1" }, 0)
     a.update(.ClosePane { at: 0 }, 0)
     let .Some(s) = a.to_save() else { assert false; return }
-    assert s.layout is .None && reopened(.Some(s.clone()), ["t1"]).panes.len() == 1
+    assert s.spaces[0].tabs[0].layout is .None && reopened(.Some(s.clone()), ["t1"]).panes.len() == 1
 }
 
 test "the arrangement of another server is not used" {
@@ -86,13 +86,24 @@ test "the arrangement of another server is not used" {
 
 priv fn part(id: str, share: f32) -> Part { Part { share, what: .One { id: id.clone() } } }
 
+/// What was kept before there were spaces.
+priv fn old(focus: str, layout: Tiles) -> Saved { Saved { server: "s1", focus: focus.clone(), layout: .Some(layout.clone()), spaces: [], homes: [], unfolded: [] } }
+
 /// A window that opens with a row of `parts`.
 priv fn with(parts: Vec<Part>) -> App {
-    reopened(.Some(Saved { server: "s1", focus: "nobody", layout: .Some(.Split { down: false, parts: parts.clone() }) }), ["t1", "t2", "t3"])
+    kept_in(old("nobody", .Split { down: false, parts: parts.clone() }))
+}
+
+/// The same arrangement as that of `s`, but in a space.
+priv fn kept_in(s: Saved) -> App {
+    let a = reopened(.Some(s.clone()), ["t1", "t2", "t3"])
+    let new = Saved { focus: "", layout: .None, spaces: [Space { folder: "C:\\code", tabs: [Tab { layout: s.layout.clone(), focus: s.focus.clone() }] }], chosen: "C:\\code", ..s.clone() }
+    assert seen(reopened(.Some(new), ["t1", "t2", "t3"])) == seen(a)
+    a
 }
 
 test "a damaged file is ignored, and bad shares and repeated threads are mended" {
-    for text in ["", "{", "[]", "{\"server\":4}", "\0\0"] { assert read(text) is .None }
+    for text in ["", "{", "[]", "4", "\0\0"] { assert read(text) is .None }
     let even = ["t1 240 0 497 700", "t2 743 0 497 700"]
     assert seen(with([part("t1", -1.0), part("t2", 0.5)])) == even
     assert seen(with([part("t1", 0.0), part("t2", 0.0)])) == even
@@ -100,4 +111,127 @@ test "a damaged file is ignored, and bad shares and repeated threads are mended"
     assert seen(with([part("t1", 0.5), part("t1", 0.2), part("t2", 0.5)])) == even
     assert with([part("t1", 0.5), part("t2", 0.5)]).focus == 0
     assert with([]).panes.len() == 1
+}
+
+/// Two projects as in `two_projects`, on server "s1", with `t3` shown in the second and the first one chosen.
+priv fn both_shown() -> App {
+    let a = two_projects()
+    a.server_id = "s1"
+    a.update(.Space { at: 1 }, S)
+    a.update(.Space { at: 0 }, S)
+    let _ = done(mut a)
+    a
+}
+
+/// A window that opens with `s` on server `id`, where the threads of `both_shown` run.
+priv fn again(s: Option<Saved>, id: str) -> App {
+    let a = App.new(1240.0, 700.0)
+    a.home = "C:\\home"
+    a.server_id = id.clone()
+    a.saved = s.clone()
+    a.set_threads([at("t1", APP), at("t2", APP), at("t3", WEB)], S)
+    a
+}
+
+priv fn folders(a: App) -> Vec<str> { [s.folder.clone() for s in a.spaces] }
+
+test "spaces come back with their panes, their threads and the open dropdowns" {
+    let a = both_shown()
+    a.unfolded = ["t1", "t1/done"]
+    a.moved = true
+    let .Some(s) = a.to_save() else { assert false; return }
+    let b = again(read(s.text()), "s1")
+    // Nothing has to be asked, and nothing has changed yet.
+    assert asked_git(mut b).is_empty() && b.to_save() is .None
+    assert folders(b) == [APP, WEB] && b.chosen == .Some(0) && open_ids(b) == ["t1", "t2"] && b.focus == 1
+    assert b.homes == a.homes && b.unfolded == ["t1", "t1/done"]
+    b.update(.Space { at: 1 }, S)
+    assert open_ids(b) == ["t3"]
+}
+
+test "the space that is shown is kept as it is, not as it was left" {
+    let a = both_shown()
+    a.update(.ClosePane { at: 1 }, S)
+    let .Some(s) = a.to_save() else { assert false; return }
+    assert open_ids(again(.Some(s), "s1")) == ["t1"]
+}
+
+test "after a restart of the server only the spaces are used" {
+    let a = both_shown()
+    a.unfolded = ["t1"]
+    a.update(.Space { at: 1 }, S)
+    let b = again(a.to_save(), "s2")
+    assert folders(b) == [APP, WEB] && b.homes.is_empty() && b.unfolded.is_empty() && b.chosen is .None
+    assert b.spaces.all { s => s.tabs.is_empty() }
+    for f in [APP, WEB] { git_says(mut b, f, f, f) }
+    // The space is the chosen one, but the threads are others.
+    assert b.chosen == .Some(1) && open_ids(b) == ["t3"] && b.spaces.len() == 2
+}
+
+test "the chosen space is shown although no agent runs" {
+    let a = both_shown()
+    a.update(.Space { at: 1 }, S)
+    let b = App.new(1240.0, 700.0)
+    b.saved = a.to_save()
+    b.set_threads([], S)
+    assert folders(b) == [APP, WEB] && b.chosen == .Some(1) && b.panes.is_empty()
+}
+
+test "a thread whose space is not there gets one anew" {
+    let a = both_shown()
+    let .Some(s) = a.to_save() else { assert false; return }
+    let cut = Saved { spaces: [s.spaces[0].clone()], ..s.clone() }
+    let b = again(.Some(cut), "s1")
+    assert asked_git(mut b) == ["where $WEB"]
+    git_says(mut b, WEB, WEB, WEB)
+    assert folders(b) == [APP, WEB] && open_ids(b) == ["t1", "t2"]
+}
+
+test "what makes no sense in a file is left out, and the rest counts" {
+    let a = both_shown()
+    let .Some(s) = a.to_save() else { assert false; return }
+    let first = std.json.encode(s.spaces[0])
+    let homes = std.json.encode(s.homes)
+    let .Some(t) = read("{\"server\":\"s1\",\"chosen\":3,\"spaces\":[$first,7,{\"tabs\":[]},{\"folder\":\"\"},{\"folder\":\"D:\\\\x\",\"tabs\":[4]}],\"homes\":4,\"unfolded\":[1,\"t1\"]}") else { assert false; return }
+    assert [x.folder.clone() for x in t.spaces] == [APP, "D:\\x"] && t.spaces[1].tabs.is_empty() && t.homes.is_empty() && t.unfolded == ["t1"] && t.chosen == ""
+    assert t.spaces[0] == s.spaces[0]
+    let .Some(t) = read("{\"server\":4,\"homes\":[{\"thread\":1},${homes[1..homes.len() - 1]}],\"later\":true}") else { assert false; return }
+    assert t.homes == s.homes && t.server == ""
+}
+
+test "two spaces with one folder become one, and a tab that is not there is not shown" {
+    let a = both_shown()
+    let .Some(s) = a.to_save() else { assert false; return }
+    let twice = Saved { spaces: [Space { shown: 9, ..s.spaces[0].clone() }, Space { folder: "c:/code/APP/", tabs: [] }, s.spaces[1].clone()], ..s.clone() }
+    let b = again(.Some(twice), "s1")
+    assert folders(b) == [APP, WEB] && open_ids(b) == ["t1", "t2"]
+}
+
+test "an arrangement from before there were spaces is divided among them" {
+    let layout: Tiles = .Split { down: false, parts: [part("t1", 0.3), part("t3", 0.3), part("t2", 0.4)] }
+    let b = again(.Some(old("t3", layout)), "s1")
+    git_says(mut b, WEB, WEB, WEB)
+    // It waits until it is known where all of them belong.
+    assert b.chosen is .None && b.panes.is_empty()
+    git_says(mut b, APP, APP, APP)
+    assert b.chosen is .Some(at) && b.spaces[at].folder == WEB && open_ids(b) == ["t3"]
+    let .Some(app) = b.space_of("t1") else { assert false; return }
+    b.update(.Space { at: app }, S)
+    assert open_ids(b) == ["t1", "t2"]
+    let .Some(s) = b.to_save() else { assert false; return }
+    assert s.layout is .None && s.focus == ""
+}
+
+test "a new connection to the same server brings everything back" {
+    let a = both_shown()
+    a.moved = true
+    let .Some(s) = a.to_save() else { assert false; return }
+    let before = a.areas()
+    a.lost("gone")
+    assert folders(a) == [APP, WEB] && a.to_save() is .None
+    a.saved = read(s.text())
+    a.set_threads([at("t1", APP), at("t2", APP), at("t3", WEB)], S)
+    assert a.areas() == before && open_ids(a) == ["t1", "t2"] && a.focus == 1 && a.spaces.len() == 2
+    a.update(.Space { at: 1 }, S)
+    assert open_ids(a) == ["t3"]
 }

@@ -4,11 +4,58 @@ namespace app
 priv const FILE: str = "window.json"
 
 /// `server` says which server the threads belong to: another one has other threads with the same ids.
-@derive(Eq, std.Json) struct Saved { server: str, focus: str, layout: Option<Tiles> }
+/// `focus` and `layout` are only read, from before there were spaces.
+@derive(Eq, std.Json) struct Saved {
+    server: str = "",
+    /// The folder of the space that was shown.
+    chosen: str = "",
+    spaces: Vec<Space>,
+    homes: Vec<Home>,
+    unfolded: Vec<str>,
+    focus: str = "",
+    layout: Option<Tiles> = .None,
+}
 
 fn Saved.text(s: Saved) -> str { std.json.encode(s) }
 
-fn Saved.parse(text: str) -> Option<Saved> { try { .Some(std.json.decode<Saved>(text)?) } catch { std.json.Bad { .. } => .None } }
+/// The elements of the list `key` that are of this type.
+priv fn list_of<T: std.Json + std.Clone>(c: std.json.Cursor, key: str) -> Vec<T> {
+    let out: Vec<T> = []
+    try {
+        if c.get_field(key)? is .Some(found) {
+            let list = found
+            while list.next_elem()? is .Some(e) { match try e.decode<T>() { .Ok(v) => out.push(v.clone()), .Err(_) => {} } }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+priv fn spaces_of(c: std.json.Cursor) -> Vec<Space> {
+    let out: Vec<Space> = []
+    try {
+        if c.get_field("spaces")? is .Some(found) {
+            let list = found
+            while list.next_elem()? is .Some(e) {
+                let folder = value_of<str>(e, "folder") ?? ""
+                if !folder.is_empty() { out.push(Space { folder, tabs: list_of<Tab>(e, "tabs"), shown: value_of<u64>(e, "shown") ?? 0 }) }
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    out
+}
+
+/// What a file with this text has, or `.None` if it is no JSON object. A part that makes no sense is left out,
+/// and the others count.
+fn Saved.parse(text: str) -> Option<Saved> {
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let whole = try { let end = std.json.Cursor.new(raw.view_of()); end.skip_value()?; c.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !whole { return .None }
+    .Some(Saved {
+        server: value_of<str>(c, "server") ?? "", chosen: value_of<str>(c, "chosen") ?? "", spaces: spaces_of(c), homes: list_of<Home>(c, "homes"),
+        unfolded: list_of<str>(c, "unfolded"), focus: value_of<str>(c, "focus") ?? "", layout: value_of<Tiles>(c, "layout"),
+    })
+}
 
 fn Saved.load(home: str) -> Option<Saved> needs { std.sys.Fs } {
     try { Saved.parse(std.sys.Fs.read_text(std.path.join(home, FILE))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
@@ -43,25 +90,51 @@ fn Tiles.mended(p: Tiles, known: [str], mut seen: Vec<str>) -> Option<Tiles> {
 fn App.to_save(mut a: App) -> Option<Saved> {
     if !a.moved || a.link != .Live || (a.pressed is .Some(.Border { .. })) { return .None }
     a.moved = false
-    let shown = [p.id.clone() for p in a.panes if p.empty is .None && a.sub(p.id) is .None]
-    let seen: Vec<str> = []
-    let layout: Option<Tiles> = match a.layout { .Some(l) => l.mended(shown.view_of(), mut seen), .None => .None }
-    .Some(Saved { server: a.server_id.clone(), focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }, layout })
+    let spaces = a.spaces.clone()
+    if a.chosen is .Some(at) { spaces[at].tabs = a.shown_tabs(at); spaces[at].shown = 0 }
+    .Some(Saved { server: a.server_id.clone(), chosen: match a.chosen { .Some(at) => a.spaces[at].folder.clone(), .None => "" }, spaces, homes: a.homes.clone(), unfolded: a.unfolded.clone() })
 }
 
-/// Shows the panes of the last time, if they belong to this server and any of their threads is left, with
-/// the space of the one that had the focus.
+/// Takes the spaces of the last time and, if this is still the same server, what they had of its threads.
+fn App.recall(mut a: App) {
+    let .Some(s) = a.saved else { return }
+    let kept = s.clone()
+    let same = kept.server == a.server_id
+    let spaces: Vec<Space> = []
+    for e in kept.spaces {
+        if spaces.any({ o => folder_key(o.folder) == folder_key(e.folder) }) { continue }
+        spaces.push(if same { Space { shown: if e.shown < e.tabs.len() { e.shown } else { 0 }, ..e.clone() } } else { Space { folder: e.folder.clone(), tabs: [] } })
+    }
+    for e in a.spaces { if !spaces.any({ o => folder_key(o.folder) == folder_key(e.folder) }) { spaces.push(e.clone()) } }
+    a.spaces = spaces
+    if !same { return }
+    let homes: Vec<Home> = []
+    for h in kept.homes { if a.thread(h.thread) is .Some(_) && a.space_at(h.folder) is .Some(_) && !homes.any({ o => o.thread == h.thread }) { homes.push(h.clone()) } }
+    for h in a.homes { if !homes.any({ o => o.thread == h.thread }) { homes.push(h.clone()) } }
+    a.homes = homes
+    a.unfolded = [u.clone() for u in kept.unfolded if a.thread(u.split("/")[0]) is .Some(_)]
+}
+
+/// Shows the space of the last time, once every thread has one.
 fn App.restore(mut a: App, now_ns: u64) {
     let .Some(s) = std.mem.replace(mut a.saved, .None) else { return }
-    if s.server != a.server_id { return }
-    let .Some(old) = s.layout else { return }
-    let first: Vec<str> = []
-    if old.mended([t.id.clone() for t in a.threads], mut first) is .None { return }
-    let .Some(space) = a.space_of(if first.contains(s.focus) { s.focus } else { first[0] }) else { return }
-    a.chosen = .Some(space)
-    let known = a.agents_in(space)
-    let ids: Vec<str> = []
-    let .Some(l) = old.mended(known.view_of(), mut ids) else { return }
-    a.show_all(l, ids.view_of(), s.focus, now_ns)
-    a.moved = false
+    if s.server == a.server_id && s.layout is .Some(old) { a.divide(old, s.focus, now_ns) }
+    if a.chosen is .Some(_) { return }
+    let .Some(at) = a.space_at(s.chosen) else { return }
+    let was = a.moved
+    a.go_to(at, true, now_ns)
+    a.moved = was
+}
+
+/// Gives each space its part of an arrangement from before there were spaces, and shows the one with the focus.
+priv fn App.divide(mut a: App, old: Tiles, focus: str, now_ns: u64) {
+    let first: Option<u64> = .None
+    for at in 0..a.spaces.len() {
+        let ids: Vec<str> = []
+        let own = a.agents_in(at)
+        let .Some(l) = old.mended(own.view_of(), mut ids) else { continue }
+        a.spaces[at].tabs = [Tab { layout: .Some(l), focus: focus.clone() }]
+        if first is .None || ids.contains(focus) { first = .Some(at) }
+    }
+    if first is .Some(at) { a.go_to(at, true, now_ns) }
 }
