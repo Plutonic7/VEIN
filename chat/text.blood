@@ -7,6 +7,8 @@ priv const MAX_LATEST: u64 = 150_000
 /// The most bytes of one message, and of one question, that are kept.
 const MAX_TEXT: u64 = 100_000
 const MAX_ASK: u64 = 64_000
+/// The most bytes of a question that also comes in parts. A longer one is only shown as a whole.
+priv const MAX_CARD: u64 = 20_000
 /// How many lines of what a tool was given or said are kept at each end, and the most bytes of it.
 priv const ENDS: u64 = 20
 priv const MAX_OUTPUT: u64 = 16_000
@@ -106,6 +108,31 @@ fn fields(c: std.json.Cursor, hidden: [str]) -> str fails { std.json.Bad } {
         out.push(if value.contains("\n") { "$key:\n$value" } else { "$key: $value" })
     }
     out
+}
+
+/// The fields of a JSON object, each of them in one place: the one called `main`, the agent's `description`,
+/// and all others as `fields` writes them. An agent that sends a name twice has the second one in the rest.
+fn card(does: str, c: std.json.Cursor, main: str, hidden: [str]) -> proto.Card fails { std.json.Bad } {
+    let out = proto.Card { does: does.clone() }
+    let rest = c
+    while rest.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if hidden.any({ h => h == key }) || f.value.kind()? is .Null { continue }
+        let plain = f.value.kind()? is .Str
+        let value = if plain { f.value.as_str()? } else { raw(f.value)? }
+        if plain && key == main && out.what.is_empty() { out.what = value; continue }
+        if plain && key == "description" && out.why.is_empty() { out.why = value; continue }
+        if !out.rest.is_empty() { out.rest.push("\n") }
+        out.rest.push(if value.contains("\n") { "$key:\n$value" } else { "$key: $value" })
+    }
+    out
+}
+
+/// Gives a question its parts, unless it is so long that they could be cut.
+fn with_card(a: proto.Ask, c: proto.Card) -> proto.Ask {
+    let size = c.does.len() + c.what.len() + c.why.len() + c.rest.len()
+    if a.text.len() > MAX_CARD || size > MAX_CARD { return a.clone() }
+    proto.Ask { card: .Some(proto.Card { does: visible(c.does), what: visible(c.what), why: visible(c.why), rest: visible(c.rest) }), ..a.clone() }
 }
 
 /// A tool's result, which is text or a list of parts.
@@ -225,7 +252,8 @@ pub fn Talk.latest(t: Talk) -> str {
     let out = ""
     for i in from..t.entries.len() {
         let e = t.entries[i]
-        if e.kind == .Tool || e.text.trim().is_empty() { continue }
+        // Only the notes of what the person has decided have a title. The agent has not said those.
+        if e.kind == .Tool || (e.kind == .Note && !e.title.is_empty()) || e.text.trim().is_empty() { continue }
         if !out.is_empty() { out.push("\n\n") }
         out.push(if e.kind == .Note { "-- ${e.text}" } else { e.text.trim().clone() })
     }

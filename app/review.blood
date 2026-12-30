@@ -1,9 +1,10 @@
 /// The review of what a thread has changed: committing, pushing and opening a pull request.
 namespace app
 
-/// Below the lines of the file: the message and the buttons, and what came of the last one.
-const FOOT_H: f32 = 84.0
-priv const FILES_W: f32 = 260.0
+/// Below the lines of the file: the message and the buttons, and above them what came of the last one.
+const FOOT_H: f32 = 54.0
+const RESULT_H: f32 = 32.0
+priv const FILES_W: f32 = 240.0
 /// About as many bytes as fit in one line of the foot in a small window.
 priv const ONE_LINE: u64 = 90
 /// Left and right of the lines.
@@ -30,7 +31,12 @@ enum PrMsg { Title(str), Body(str), Draft, Create }
 @derive(Eq, Show) struct PrForm { id: str, title: str, body: str, draft: bool, what: str, left: str }
 
 @derive(Copy, Eq, Show) enum LineKind { Hunk, Added, Removed, Same, Note }
-@derive(Eq, Show) struct Line { kind: LineKind, text: str }
+@derive(Eq, Show) struct Line {
+    kind: LineKind,
+    text: str,
+    /// Which line of the file this is, or of the file as it was for one that is removed. 0 for none.
+    n: u64 = 0,
+}
 
 struct Review {
     id: str,
@@ -55,14 +61,28 @@ struct Review {
 
 fn Review.can_commit(r: Review) -> bool { r.busy.is_empty() && !r.message.trim().is_empty() && (r.changes is .Some(c) && c.unsaved > c.left_out()) }
 
+/// How many files a commit takes.
+fn Review.to_commit(r: Review) -> u64 { match r.changes { .Some(c) => c.unsaved - std.num.min(c.unsaved, c.left_out()), .None => 0 } }
+
+/// Whether the last button has something to say.
+fn Review.has_result(r: Review) -> bool { !r.note.is_empty() || !r.link.is_empty() || !r.problem.is_empty() }
+
+/// The room for the numbers of the lines, in characters.
+fn Review.digits(r: Review) -> u64 {
+    let most: u64 = 0
+    for l in r.rows { most = std.num.max(most, l.n) }
+    std.num.max("$most".len(), 3)
+}
+
 fn Review.can_push(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some(c) && c.to_push > 0 && !c.branch.is_empty()) }
 
 fn Review.can_open_pr(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some(c) && c.commits > 0 && !c.branch.is_empty() && c.branch != c.into) }
 
 /// Where the lines of the file are.
-fn diff_rect(w: f32, h: f32) -> ui.Rect {
-    let files = files_width(w)
-    ui.Rect { x: SIDE_W + files, y: HEAD_H, w: std.num.max<f32>(w - SIDE_W - files, 0.0), h: std.num.max<f32>(h - HEAD_H - FOOT_H, 0.0) }
+fn App.diff_rect(a: App) -> ui.Rect {
+    let files = files_width(a.w)
+    let foot = if a.review is .Some(r) && r.has_result() { FOOT_H + RESULT_H } else { FOOT_H }
+    ui.Rect { x: SIDE_W + files, y: HEAD_H, w: std.num.max<f32>(a.w - SIDE_W - files, 0.0), h: std.num.max<f32>(a.h - HEAD_H - foot, 0.0) }
 }
 
 fn files_width(w: f32) -> f32 { std.num.min<f32>(FILES_W, std.num.max<f32>(w - SIDE_W, 0.0) * 0.4) }
@@ -94,6 +114,8 @@ fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
         .Link => if web_link(.Url(r.link.clone())) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
     }
     a.review = .Some(r)
+    // The foot may have become lower.
+    a.keep_in_file()
 }
 
 fn App.start_review(mut a: App, id: str) {
@@ -223,14 +245,18 @@ priv fn Review.take(mut r: Review, c: work.Changes) {
 fn App.lay_out(mut a: App) {
     let .Some(old) = a.review else { return }
     let r = old.clone()
-    let room = diff_rect(a.w, a.h).w - 2.0 * LINE_PAD
-    let cols = std.num.max<f32>(room / a.metrics.cell_w, 10.0).to_u64()
-    r.rows = match r.changes { .Some(c) => if r.file < c.files.len() { wrapped(lines_of(c.files[r.file]), cols) } else { [] }, .None => [] }
+    let room = a.diff_rect().w - 2.0 * LINE_PAD
+    r.rows = match r.changes { .Some(c) => if r.file < c.files.len() { lines_of(c.files[r.file]) } else { [] }, .None => [] }
+    let cols = std.num.max<f32>((room - number_width(r, a.code)) / a.code.cell_w, 10.0).to_u64()
+    r.rows = wrapped(r.rows, cols)
     a.review = .Some(r)
     a.keep_in_file()
 }
 
-fn App.lines_that_fit(a: App) -> u64 { (diff_rect(a.w, a.h).h / a.metrics.cell_h).to_u64() }
+/// The numbers of the lines, and the room after them.
+fn number_width(r: Review, m: ui.terminal.CellMetrics) -> f32 { (r.digits() + 2).to_f32() * m.cell_w }
+
+fn App.lines_that_fit(a: App) -> u64 { (a.diff_rect().h / a.code.cell_h).to_u64() }
 
 priv fn App.keep_in_file(mut a: App) {
     let fit = a.lines_that_fit()
@@ -251,20 +277,20 @@ fn App.wheel(mut a: App, x: f32, y: f32, dy: f32) {
         a.talk_with(id) { mut t => if y < top + t.h { t.wheel(dy) } }
         return
     }
-    let area = diff_rect(a.w, a.h)
+    let area = a.diff_rect()
     if a.dialog != .None || x < area.x || y < area.y || y >= area.y + area.h { return }
     let .Some(old) = a.review else { return }
     let r = old.clone()
-    let lines = (r.rest + dy) / a.metrics.cell_h
+    let lines = (r.rest + dy) / a.code.cell_h
     // Ten lines can come out as a little less than ten.
     if lines < 0.0 {
         let up = (0.01 - lines).to_u64()
-        r.rest = if r.top > up { (lines + up.to_f32()) * a.metrics.cell_h } else { 0.0 }
+        r.rest = if r.top > up { (lines + up.to_f32()) * a.code.cell_h } else { 0.0 }
         r.top = if r.top > up { r.top - up } else { 0 }
     } else {
         let down = (lines + 0.01).to_u64()
         r.top += down
-        r.rest = (lines - down.to_f32()) * a.metrics.cell_h
+        r.rest = (lines - down.to_f32()) * a.code.cell_h
     }
     a.review = .Some(r)
     a.keep_in_file()
@@ -281,18 +307,35 @@ fn lines_of(f: work.FileChange) -> Vec<Line> {
     if !f.was.is_empty() { out.push(note_line("Moved from ${f.was}.")) }
     if f.binary { out.push(note_line("This is not a text file, so there is nothing to show.")); return out }
     let inside = false
+    let at = (0u64, 0u64)
     for line in f.patch.split("\n") {
-        if line.starts_with("@@") { inside = true; out.push(Line { kind: .Hunk, text: line.clone() }); continue }
+        if line.starts_with("@@") { inside = true; at = starts_at(line); out.push(Line { kind: .Hunk, text: line.clone() }); continue }
         // Lines of the file have a sign or a space in front, so this is another header.
         if line.starts_with("diff --git ") { inside = false }
         if !inside || line.is_empty() { continue }
         if line.starts_with("\\ ") { out.push(note_line(line[2..line.len()].clone())); continue }
         let kind: LineKind = if line.starts_with("+") { .Added } else if line.starts_with("-") { .Removed } else { .Same }
-        out.push(Line { kind, text: line.clone() })
+        out.push(Line { kind, text: line.clone(), n: if kind == .Removed { at.0 } else { at.1 } })
+        if kind != .Added { at.0 += 1 }
+        if kind != .Removed { at.1 += 1 }
     }
     if f.cut { out.push(note_line("The rest is too long to show here. vein diff prints all of it.")) }
     else if !out.any({ l => l.kind == .Hunk }) { out.push(note_line("No line of this file has changed.")) }
     out
+}
+
+/// The first line of a hunk in the old file and in the new one, from `@@ -3,7 +3,9 @@`.
+priv fn starts_at(hunk: str) -> (u64, u64) {
+    let (old, new) = (0u64, 0u64)
+    for part in hunk.split(" ") {
+        let word = part.clone()
+        if word.len() < 2 { continue }
+        let numbers = word[1..word.len()].clone()
+        let n = std.text.parse_u64(numbers.split(",")[0]) ?? 0
+        if word.starts_with("-") && old == 0 { old = n }
+        if word.starts_with("+") { new = n; break }
+    }
+    (old, new)
 }
 
 priv fn note_line(text: str) -> Line { Line { kind: .Note, text: text.clone() } }
@@ -302,15 +345,17 @@ fn wrapped(lines: Vec<Line>, cols: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     for l in lines {
         let text = l.text.replace("\r", "").replace("\t", "    ")
-        if text.len() <= cols { out.push(Line { kind: l.kind, text }); continue }
+        if text.len() <= cols { out.push(Line { kind: l.kind, text, n: l.n }); continue }
         let row = std.text.Builder.new()
         let n: u64 = 0
+        // Only the first of the rows has the number.
+        let number = l.n
         for c in text.chars() {
-            if n == cols { out.push(Line { kind: l.kind, text: row.to_str() }); row = std.text.Builder.new(); n = 0 }
+            if n == cols { out.push(Line { kind: l.kind, text: row.to_str(), n: number }); row = std.text.Builder.new(); n = 0; number = 0 }
             row.push_str(std.text.from_scalar(c))
             n += 1
         }
-        out.push(Line { kind: l.kind, text: row.to_str() })
+        out.push(Line { kind: l.kind, text: row.to_str(), n: number })
     }
     out
 }

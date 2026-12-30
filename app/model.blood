@@ -1,11 +1,17 @@
 /// What the window knows and shows. It does no I/O: what it wants from the server is in `effects`.
 namespace app
 
+/// The size of code in the window, and of the text of terminals at 100%.
 const FONT_PT: f32 = 13.0
 /// Input goes to the server in pieces of at most this many bytes.
 priv const MAX_PIECE: u64 = 4096
 /// The exit code with which `vein` refuses to lose work.
 const PROTECTED: u8 = 3
+
+/// The words for a control that is only a sign, below it.
+@derive(Eq, Show) struct Tip { id: ui.Id, text: str, x: f32, y: f32, since_ns: u64, shown: bool = false, quiet: bool = false }
+/// How long the pointer rests before they show.
+priv const TIP_NS: u64 = 500_000_000
 
 enum Msg {
     Open { id: str },
@@ -14,6 +20,8 @@ enum Msg {
     /// Makes an empty pane beside pane `at`, or below it.
     Split { at: u64, down: bool },
     Focus { at: u64 },
+    /// Shows what else can be done with thread `id`, or stops showing it.
+    Menu { id: str },
     AskStop { id: str },
     Stop,
     Remove { id: str },
@@ -30,9 +38,12 @@ enum Msg {
     Browse,
     Create,
     StartServer,
+    /// Opens the next thread that waits for a person.
+    NextBlocked,
     Review(ReviewMsg),
     Tree(TreeMsg),
     Pr(PrMsg),
+    Settings(SettingsMsg),
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
 }
@@ -61,8 +72,9 @@ enum Effect {
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
+/// `Menu` shows what else can be done with a thread, below the header of its pane.
 /// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm) }
+@derive(Eq, Show) enum Dialog { None, Menu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -111,6 +123,10 @@ struct App {
     now_ns: u64 = 0,
     lit: u64 = 0,
     stale: bool = false,
+    /// What the pointer rests on, if that is only a sign.
+    tip: Option<Tip> = .None,
+    /// Whether the keyboard is in the form's folder.
+    typing_folder: bool = true,
     /// The thread that was reviewed last, and the message that was typed there.
     put_away: Option<(str, str)> = .None,
     /// Messages that were not finished when their conversation was closed.
@@ -119,13 +135,21 @@ struct App {
     unseen: Vec<str>,
     w: f32,
     h: f32,
+    /// The size of a character in the terminals, and in code that the window shows itself.
     metrics: ui.terminal.CellMetrics,
+    code: ui.terminal.CellMetrics,
+    /// The fonts that a terminal can have, once they have been looked for.
+    fonts: Vec<str>,
+    /// The settings could not be kept for the next time.
+    unsaved: bool = false,
     /// The version of the server, once there is one.
     server: str = "",
     /// Where new threads start when none is open.
     home: str = "",
     /// Whether the window has the keyboard.
     active: bool = true,
+    /// The pane that the pointer is over.
+    over: Option<str> = .None,
     /// Where the mouse button that is down was pressed.
     pressed: Option<Under> = .None,
     /// How far from the start of a border it was caught.
@@ -136,14 +160,24 @@ struct App {
     saved: Option<Saved> = .None,
     /// Which server this is, to tell its threads from those of another.
     server_id: str = "",
+    settings: Settings = Settings {},
 }
 
 /// A line of the list. `depth` is 1 or more for a thread that another thread started.
-struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, depth: u64, open: bool, unseen: bool }
+struct Row { id: str, title: str, detail: str, word: str, status: proto.Status, depth: u64, open: bool, focus: bool, unseen: bool }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], w, h, metrics: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], subs: [], messages: [], fonts: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+
+/// How large the text of the terminals is.
+fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
+
+/// The colour of what matters less, and of what matters least.
+fn App.grey(a: App) -> u32 { if a.settings.bright { 0xddd2d0 } else { GREY } }
+fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
+    // Whatever is chosen, the menu has done its work.
+    if a.dialog is .Menu { .. } { a.dialog = .None }
     match m {
         .Open { id } => a.open(id, false, now_ns)
         .OpenBeside { id } => a.open(id, true, now_ns)
@@ -154,6 +188,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
+        .Menu { id } => if a.dialog == .None && (a.pane_of(id) is .Some(_)) { a.dialog = .Menu { id: id.clone() } }
         .AskStop { id } => a.dialog = .Stop { id: id.clone() }
         .Stop => {
             if a.dialog is .Stop { id } { a.effects.push(.Kill { id: id.clone() }) }
@@ -166,10 +201,11 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
             a.dialog = .None
         }
-        .CloseDialog => a.dialog = .None
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else { a.dialog = .None }
         .NewThread => {
             if a.link != .Live || a.dialog != .None { return }
-            a.dialog = .New(Form { folder: if a.focus < a.panes.len() { a.folder_of(a.focus) } else { a.home.clone() } })
+            let folder = if a.focus < a.panes.len() { a.folder_of(a.focus) } else { a.home.clone() }
+            a.dialog = .New(Form { folder, program: a.settings.program.clone(), chat: a.settings.chat })
         }
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
@@ -183,9 +219,11 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.link = .Starting
             a.effects.push(.StartServer)
         }
+        .NextBlocked => a.step_to(1, true, now_ns)
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub)
         .Pr(sub) => a.pr_msg(sub)
+        .Settings(sub) => a.settings_msg(sub)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
@@ -432,6 +470,13 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 /// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
     a.fade(now_ns)
+    if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
+    for i in 0..a.panes.len() {
+        let id = a.panes[i].id.clone()
+        let ready = false
+        a.talk_with(id) { mut t => if t.can_answer(now_ns) != t.ready { t.ready = !t.ready; ready = true } }
+        if ready { a.stale = true }
+    }
     if a.dialog == .None && !a.later.is_empty() { a.dialog = a.later.try_remove(0) ?? .None }
     for i in 0..a.panes.len() {
         let acts: Vec<ui.terminal.PaneAction> = []
@@ -482,9 +527,12 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     let borders = a.borders()
     let here = if a.dialog != .None || a.is_covered() { Under.Controls } else { under(x, y, a.screens().view_of(), borders.view_of()) }
     let target = a.pressed ?? here
+    if kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN { a.point_at(x, y) }
     if kind == ui.engine.EV_DOWN {
         a.pressed = .Some(target)
-        if target is .Pane { at } { a.set_focus(at, now_ns) }
+        a.press_beside_settings(x, y)
+        // Its header counts too.
+        if a.over is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
         if target is .Border { at } { a.grip = if borders[at].down { y - borders[at].rect.y } else { x - borders[at].rect.x } }
     }
     if kind == ui.engine.EV_MOVE && a.pressed is .Some(.Border { at }) && at < borders.len() && a.layout is .Some(l) {
@@ -498,6 +546,19 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     target
 }
 
+/// Remembers which pane the pointer is over, header and all. Outside the window it is over none.
+priv fn App.point_at(mut a: App, x: f32, y: f32) {
+    let over: Option<str> = .None
+    if a.dialog == .None && !a.is_covered() {
+        let all = a.areas()
+        for i in 0..all.len() { if x >= all[i].x && x < all[i].x + all[i].w && y >= all[i].y && y < all[i].y + all[i].h { over = .Some(a.panes[i].id.clone()) } }
+    }
+    if over != a.over { a.over = over; a.stale = true }
+}
+
+/// Whether pane `at` shows its buttons. The others would only be in the way.
+fn App.shows_tools(a: App, at: u64) -> bool { at == a.focus || a.over == .Some(a.panes[at].id.clone()) }
+
 /// The pane that gets what is typed, unless something covers it.
 fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || a.is_covered() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
 
@@ -507,6 +568,14 @@ priv fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) &&
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
 fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
+    // Whoever cannot read what is open needs these now.
+    match s {
+        .Larger => { a.resize_contents(stepped(a.settings.size, true, .Window)); return }
+        .Smaller => { a.resize_contents(stepped(a.settings.size, false, .Window)); return }
+        .Standard => { a.resize_contents(100); return }
+        .Settings => { a.update(.Settings(.Toggle), now_ns); return }
+        _ => {}
+    }
     if a.dialog != .None { return }
     if a.is_covered() {
         // Copying and pasting are for the message, which has them of its own.
@@ -537,6 +606,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
             a.panes[a.focus].term.dirty = true
         }
         .Paste => a.effects.push(.Paste)
+        .Larger | .Smaller | .Standard | .Settings => {}
     }
 }
 
@@ -563,10 +633,11 @@ fn App.activate(mut a: App, on: bool, now_ns: u64) {
 }
 
 /// Uses another size of character.
-fn App.measure(mut a: App, m: ui.terminal.CellMetrics, now_ns: u64) {
+fn App.measure(mut a: App, m: ui.terminal.CellMetrics, code: ui.terminal.CellMetrics, now_ns: u64) {
     a.metrics = m
+    a.code = code
     for i in 0..a.panes.len() {
-        a.panes[i].term.set_metrics(m, FONT_PT)
+        a.panes[i].term.set_metrics(m, a.term_pt())
         a.input(i, .Resize { width_pt: a.panes[i].w, height_pt: a.panes[i].h }, now_ns)
     }
     a.lay_out()
@@ -717,6 +788,7 @@ fn App.talk_with(mut a: App, id: str, change: |mut TalkView| -> ()) {
 fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
     let .Some(l) = a.layout else { return }
     let id = a.panes[at].id.clone()
+    if a.dialog is .Menu { .. } { a.dialog = .None }
     let next = if at == a.focus { l.heir(id) ?? "" } else { a.panes[a.focus].id.clone() }
     // The panes after it get other numbers, and so do the borders.
     if a.pressed is .Some(.Pane { at: held }) && held != at { a.pressed = .Some(.Pane { at: if held > at { held - 1 } else { held } }) } else { a.pressed = .None }
@@ -751,7 +823,12 @@ priv fn App.fit(mut a: App, now_ns: u64) {
 
 priv fn App.terminal(a: App, rows: u64, cols: u64, focused: bool, now_ns: u64) -> ui.terminal.PaneState {
     let t = ui.terminal.PaneState.new(rows, cols, .Dark)
-    t.set_metrics(a.metrics, FONT_PT)
+    t.set_metrics(a.metrics, a.term_pt())
+    t.set_custom_theme(ui.terminal.Theme { bg: rgb(MAIN_BG), cursor: rgb(ACCENT), cursor_text: rgb(MAIN_BG), ..ui.terminal.Theme.dark() }, .Dark)
+    t.mono_face = TERM
+    t.italic_face = TERM
+    t.bold_face = TERM_BOLD
+    t.bold_italic_face = TERM_BOLD
     let none: Vec<ui.terminal.PaneAction> = []
     t.handle_input(.Focus(focused && a.active), now_ns, mut none)
     t
@@ -772,8 +849,8 @@ fn App.rows(a: App) -> Vec<Row> {
 priv fn App.add_rows(a: App, t: proto.ThreadInfo, depth: u64, mut out: Vec<Row>) {
     if out.any({ r => r.id == t.id }) { return }
     out.push(Row {
-        id: t.id.clone(), title: t.name.clone(), detail: "${match t.tree { .Some(tree) => tree.branch.clone(), .None => last_part(t.cwd) }} · ${t.agent}", word: word_of(t),
-        status: t.status, depth, open: a.pane_of(t.id) is .Some(_), unseen: a.unseen.contains(t.id),
+        id: t.id.clone(), title: t.name.clone(), detail: match t.tree { .Some(tree) => tree.branch.clone(), .None => last_part(t.cwd) }, word: word_of(t),
+        status: t.status, depth, open: a.pane_of(t.id) is .Some(_), focus: a.pane_of(t.id) == .Some(a.focus), unseen: a.unseen.contains(t.id),
     })
     for child in a.threads { if child.parent == .Some(t.id.clone()) { a.add_rows(child, depth + 1, mut out) } }
 }
