@@ -1,0 +1,207 @@
+namespace app
+
+/// The rows in short: how far in, what they are, and what their arrow says.
+priv fn listed(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in a.rows() {
+        let what = match r.kind { .Agent => r.id.clone(), .Sub => "sub ${r.id}", .Done { count } => "$count done" }
+        out.push("${r.depth} $what${match r.fold { .Nothing => "", .Closed => " > ${r.inside}", .Open => " v" }}")
+    }
+    out
+}
+
+priv fn side_id() -> ui.Id { ui.key("all").child("window").child("side") }
+
+/// A drawn window, 1240 points wide and `h` high.
+priv fn list_drawn(a: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn list_again(a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) {
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+}
+
+test "a dropdown is closed at first and says how many run in it" {
+    let a = family()
+    assert listed(a) == ["0 t1 > 3", "0 t2"]
+    a.threads[2].status = .Exited
+    assert listed(a) == ["0 t1 > 2", "0 t2"]
+}
+
+test "an open dropdown has threads, then running subagents, then one line for the others" {
+    let a = family()
+    a.know_sub(sub("t1/a4", "t1", true))
+    a.update(.Fold { id: "t1" }, 0)
+    assert listed(a) == ["0 t1 v", "1 t3", "1 sub t1/a2", "1 sub t1/a3", "1 2 done > 0", "0 t2"]
+    a.update(.Fold { id: "t1/done" }, 0)
+    assert listed(a) == ["0 t1 v", "1 t3", "1 sub t1/a2", "1 sub t1/a3", "1 2 done v", "2 sub t1/a1", "2 sub t1/a4", "0 t2"]
+    a.update(.Fold { id: "t1" }, 0)
+    assert listed(a) == ["0 t1 > 3", "0 t2"]
+    assert a.to_save() is .Some(s) && s.unfolded == ["t1/done"]
+}
+
+test "a helper that needs a person is shown although its dropdown is closed" {
+    let a = three()
+    a.threads.push(proto.ThreadInfo { parent: .Some("t3"), ..info("t4", .Blocked) })
+    a.homes.push(Home { thread: "t4", folder: "C:\\code" })
+    a.threads[1].parent = .Some("t1")
+    a.threads[2].parent = .Some("t2")
+    assert listed(a) == ["0 t1 > 2", "1 t4"]
+    a.unfolded = ["t1"]
+    assert listed(a) == ["0 t1 v", "1 t2 > 1", "2 t4"]
+}
+
+test "a helper in another space is at the top there, and has no part in the dropdown" {
+    let a = two_projects()
+    a.threads[2].parent = .Some("t1")
+    assert listed(a) == ["0 t1", "0 t2"]
+    a.update(.Space { at: 1 }, S)
+    assert listed(a) == ["0 t3"]
+}
+
+test "threads that name each other as parent are listed once, and their agents are all there for the keys" {
+    let a = three()
+    a.threads[0].parent = .Some("t2")
+    a.threads[1].parent = .Some("t1")
+    assert listed(a) == ["0 t3", "0 t1 > 1"]
+    a.unfolded = ["t1", "t2"]
+    assert listed(a) == ["0 t3", "0 t1 v", "1 t2"]
+    assert a.agents_in(0) == ["t3", "t1", "t2"]
+}
+
+test "a thread that is removed takes its dropdown along" {
+    let a = family()
+    a.unfolded = ["t1", "t1/done", "t2"]
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    assert a.unfolded == ["t2"]
+}
+
+test "a space says who waits, else who works, and whether there is news" {
+    let a = two_projects()
+    a.set_agents(proto.Agents { subs: [sub("t3/a1", "t3")], messages: [] }, 0)
+    assert a.tally(0) == Tally { waiting: 0, working: 2, news: false } && a.tally(1) == Tally { waiting: 0, working: 1, news: false }
+    assert a.tally(0).words() == "2 working"
+    a.threads[2].status = .Blocked
+    a.alerted("t3")
+    assert a.tally(1) == Tally { waiting: 1, working: 0, news: true } && a.tally(1).words() == "1 needs you"
+    assert (Tally { waiting: 2, working: 3, news: false }).words() == "2 need you" && (Tally { waiting: 0, working: 0, news: false }).words() == ""
+}
+
+test "a press on a space chooses it, on an arrow only folds, and on a name opens" {
+    let a = two_projects()
+    a.threads[1].parent = .Some("t1")
+    a.update(.ClosePane { at: 1 }, S)
+    a.set_agents(proto.Agents { subs: [sub("t1/a1", "t1")], messages: [] }, S)
+    let sh = ui.Window.headless(.Dark)
+    let w = list_drawn(a, mut sh)
+    let rows = side_id().child("rows")
+    press(mut w, mut a, rows.child("t1").child("row").child("face").child("fold"))
+    assert a.unfolded == ["t1"] && open_ids(a) == ["t1"]
+    list_again(a, mut w, mut sh)
+    press(mut w, mut a, rows.child("t1/a1"))
+    assert open_ids(a) == ["t1/a1"]
+    press(mut w, mut a, rows.child("t2"))
+    assert open_ids(a) == ["t2"]
+    press(mut w, mut a, side_id().child("spaces").child(WEB))
+    assert a.chosen == .Some(1) && open_ids(a) == ["t3"]
+}
+
+test "many spaces scroll in a third of the window, and leave room for the agents" {
+    let a = two_projects()
+    for n in 1..30 { let _ = a.space_for("C:\\more\\p$n") }
+    for h in [300.0f32, 700.0] {
+        a.resized(1240.0, h, S)
+        let sh = ui.Window.headless(.Dark)
+        let w = list_drawn(a, mut sh)
+        let top = rect_of(w, side_id().child("title"))
+        let list = rect_of(w, side_id().child("spaces"))
+        let first = rect_of(w, side_id().child("rows").child("t1"))
+        assert list.h > 25.0 && list.y + list.h - (top.y + top.h) <= h / 3.0 + 0.5
+        assert first.h > 40.0 && first.y + first.h <= h
+    }
+}
+
+test "a long name leaves the words and the star inside the list" {
+    let a = two_projects()
+    let long = "x"
+    for _ in 1..200 { long.push("x") }
+    a.spaces[0].folder = "C:\\$long"
+    for i in 0..a.homes.len() { if a.homes[i].folder == APP { a.homes[i].folder = "C:\\$long" } }
+    a.threads[0].name = long.clone()
+    a.threads[1].parent = .Some("t1")
+    a.threads[0].status = .Blocked
+    a.unseen = ["t1"]
+    let sh = ui.Window.headless(.Dark)
+    let w = list_drawn(a, mut sh)
+    let face = side_id().child("spaces").child("C:\\$long").child("face")
+    for id in [face.child("name"), face.child("news"), face.child("word"), side_id().child("agents").child("name"), side_id().child("rows").child("t1").child("row").child("face").child("text").child("title").child("news")] {
+        let r = rect_of(w, id)
+        assert r.w > 5.0 && r.x + r.w <= SIDE_W - 4.0
+    }
+    let (name, news, word) = (rect_of(w, face.child("name")), rect_of(w, face.child("news")), rect_of(w, face.child("word")))
+    assert name.x + name.w <= news.x && news.x + news.w <= word.x
+}
+
+test "every space, arrow and plus can be reached with the keyboard" {
+    let a = two_projects()
+    a.threads[1].parent = .Some("t1")
+    let sh = ui.Window.headless(.Dark)
+    let w = list_drawn(a, mut sh)
+    let left: Vec<ui.Id> = [side_id().child("spaces").child(APP).child("open"), side_id().child("spaces").child(WEB).child("open"), side_id().child("agents").child("new").child("press"),
+        side_id().child("rows").child("t1").child("row").child("open"), side_id().child("rows").child("t1").child("row").child("face").child("fold").child("press")]
+    for _ in 0..40 {
+        w.input_with(mut a, .Key { key: .Tab }, draw, on)
+        list_again(a, mut w, mut sh)
+        left.retain { id => w.focused() != id }
+    }
+    assert left.is_empty()
+}
+
+test "an arrow says what it does" {
+    let a = family()
+    assert a.rows()[0].fold_label() == "Show what name-t1 started, 3 running"
+    a.unfolded = ["t1"]
+    assert a.rows()[0].fold_label() == "Hide what name-t1 started"
+    assert a.rows()[4].fold_label() == "Show 1 finished subagent of name-t1"
+    a.unfolded = ["t1", "t1/done"]
+    assert a.rows()[4].fold_label() == "Hide 1 finished subagent of name-t1"
+}
+
+test "a space without agents says so, with a button for the first" {
+    let a = two_projects()
+    let at = a.space_for("C:\\code\\new")
+    a.update(.Space { at }, S)
+    assert a.panes.is_empty() && a.empty_words().0 == "No agents in new yet"
+    let sh = ui.Window.headless(.Dark)
+    let w = list_drawn(a, mut sh)
+    press(mut w, mut a, ui.key("all").child("window").child("panes").child("empty").child("new"))
+    assert a.dialog is .New(f) && f.folder == "C:\\code\\new"
+}
+
+test "a space shows its whole folder as a tip" {
+    let a = two_projects()
+    assert a.tips().any({ t => t.0 == side_id().child("spaces").child(WEB) && t.1 == WEB })
+}
+
+test "without a server no space can be chosen" {
+    let a = two_projects()
+    a.lost("gone")
+    a.update(.Space { at: 1 }, S)
+    assert a.chosen is .None && a.spaces.len() == 2
+}
+
+test "what an agent started stands in one line below it" {
+    let a = family()
+    a.unfolded = ["t1"]
+    let sh = ui.Window.headless(.Dark)
+    let w = list_drawn(a, mut sh)
+    let rows = side_id().child("rows")
+    let thread = rect_of(w, rows.child("t3").child("row").child("face").child("mark"))
+    for (id, sign) in [("t1/a2", "sign"), ("t1/done", "sign")] {
+        let r = rect_of(w, rows.child(id).child("row").child("face").child(sign))
+        assert r.w == 14.0 && r.x + r.w / 2.0 == thread.x + thread.w / 2.0
+    }
+}
