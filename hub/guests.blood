@@ -1,14 +1,174 @@
 /// Agents that other tools started and tell about.
 namespace hub
 
-struct Guests { all: Vec<proto.Guest> }
+/// More guests than this are not kept.
+priv const MAX_GUESTS: u64 = 500
+priv const MAX_KEY: u64 = 64
+priv const MAX_NAME_CHARS: u64 = 100
+priv const MAX_AGENT_CHARS: u64 = 40
+/// No id of an agent is longer.
+priv const MAX_AGENT_REF: u64 = 200
+/// How many messages wait for an agent that is not there yet.
+priv const MAX_LETTERS: u64 = 100
 
-fn Guests.new() -> Guests { Guests { all: [] } }
+/// `guest.parent` is what the windows know, and `parent` what the tool said, which can be the key of a
+/// guest that is still to come.
+struct Visitor { guest: proto.Guest, parent: str, heard_ns: u64 }
+
+/// A message to an agent that is not there yet.
+struct Letter { from: str, to: str, text: str }
+
+struct Guests {
+    all: Vec<Visitor>,
+    letters: Vec<Letter>,
+    /// Whether agents have come or gone since the parents were worked out.
+    stale: bool = false,
+}
+
+fn Guests.new() -> Guests { Guests { all: [], letters: [] } }
 
 /// Those there are now, for a window that opens.
-fn Hub.guests_now(h: Hub, now_ns: u64) -> Vec<proto.Guest> { [] }
+fn Hub.guests_now(h: Hub, now_ns: u64) -> Vec<proto.Guest> { [g.now(now_ns) for g in h.guests.all] }
+
+priv fn Visitor.now(g: Visitor, now_ns: u64) -> proto.Guest { proto.Guest { heard_ms: ms_between(g.heard_ns, now_ns), ..g.guest.clone() } }
+
+fn Hub.guest(h: Hub, id: str) -> Option<u64> { h.guests.all.find_index { g => g.guest.id == id } }
 
 /// Takes what a tool tells, and passes it on as `agents.guest`, or as `agents.gone` with an `IdParams`.
-fn Hub.report_guest(mut h: Hub, p: proto.GuestReport, now_ns: u64) fails { jsonrpc.RpcError } { fail jsonrpc.RpcError.invalid_params("not built yet") }
+fn Hub.report_guest(mut h: Hub, p: proto.GuestReport, now_ns: u64) fails { jsonrpc.RpcError } {
+    if !is_key(p.key) { fail jsonrpc.RpcError.invalid_params("a key has 1 to $MAX_KEY characters, which are letters, digits, -, _ and .") }
+    let id = "${proto.GUEST}${p.key}"
+    if p.gone {
+        h.forget_guest(id)
+        h.place_guests("", now_ns)
+        return
+    }
+    if p.to.is_empty() != p.text.trim().is_empty() { fail jsonrpc.RpcError.invalid_params("a message needs a text and an agent that it is for") }
+    let known = h.guest(id)
+    if known is .None {
+        h.make_room()?
+        // Nobody knows yet whether it works.
+        h.guests.all.push(Visitor { guest: proto.Guest { id: id.clone(), name: p.key.clone(), status: .Idle }, parent: reference(p.from), heard_ns: now_ns })
+    }
+    let at = known ?? h.guests.all.len() - 1
+    let was = h.guests.all[at].guest.status
+    h.guests.all[at].heard_ns = now_ns
+    if p.name is .Some(n) { h.guests.all[at].guest.name = gist(if n.trim().is_empty() { p.key.clone() } else { n.clone() }, MAX_NAME_CHARS) }
+    if p.agent is .Some(a) { h.guests.all[at].guest.agent = gist(proto.agent_name(a), MAX_AGENT_CHARS) }
+    if p.parent is .Some(a) { h.guests.all[at].parent = reference(a) }
+    if p.status is .Some(s) { h.guests.all[at].guest.status = s }
+    let begins = is_at_rest(was) && !is_at_rest(h.guests.all[at].guest.status)
+    let said: Option<str> = if p.result is .Some(r) { .Some(r.clone()) } else if begins || h.abouts.is_other_task(id, p.task) { .Some("") } else { .None }
+    h.abouts.change(id, p.task, said)
+    // The others only have to be looked at when it can have a place among them that it had not before.
+    if known is .None || p.parent is .Some(_) { h.place_guests(id, now_ns) } else { h.tell_guest(at, now_ns) }
+    if p.to.is_empty() { return }
+    h.guests.letters.push(Letter { from: id, to: reference(p.to), text: start_of(p.text, MAX_SAID_TEXT) })
+    if h.guests.letters.len() > MAX_LETTERS { let _ = h.guests.letters.try_remove(0) }
+    h.deliver(now_ns)
+}
 
-fn Hub.step_guests(mut h: Hub, now_ns: u64) {}
+/// These become part of ids.
+priv fn is_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+/// What a tool calls an agent, or nothing if no agent can be called that.
+priv fn reference(name: str) -> str { if name.len() > MAX_AGENT_REF { "" } else { name.clone() } }
+
+/// Lets go of the guest that ended and was silent longest, if there are too many.
+priv fn Hub.make_room(mut h: Hub) fails { jsonrpc.RpcError } {
+    if h.guests.all.len() < MAX_GUESTS { return }
+    let oldest: Option<u64> = .None
+    for i in 0..h.guests.all.len() {
+        if h.guests.all[i].guest.status != .Exited { continue }
+        if oldest is .Some(o) && h.guests.all[o].heard_ns <= h.guests.all[i].heard_ns { continue }
+        oldest = .Some(i)
+    }
+    let .Some(at) = oldest else { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "there are $MAX_GUESTS agents of other tools already, and none of them has ended") }
+    let id = h.guests.all[at].guest.id.clone()
+    h.forget_guest(id)
+}
+
+priv fn Hub.forget_guest(mut h: Hub, id: str) {
+    let .Some(at) = h.guest(id) else { return }
+    let _ = h.guests.all.try_remove(at)
+    h.guests.letters.retain { l => l.from != id }
+    h.forget_agents(id)
+    h.tell_agents(id, "agents.gone", proto.IdParams { id: id.clone() })
+}
+
+/// Works out the parents again if agents have come or gone.
+fn Hub.step_guests(mut h: Hub, now_ns: u64) { if h.guests.stale { h.place_guests("", now_ns) } }
+
+/// Tells of guest `heard`, and of every other one that has another parent now. Then delivers what has been
+/// waiting for one of them.
+priv fn Hub.place_guests(mut h: Hub, heard: str, now_ns: u64) {
+    h.guests.stale = false
+    let parents = h.parents()
+    for i in 0..parents.len() {
+        if h.guests.all[i].guest.id != heard && h.guests.all[i].guest.parent == parents[i] { continue }
+        h.guests.all[i].guest.parent = parents[i].clone()
+        h.tell_guest(i, now_ns)
+    }
+    h.deliver(now_ns)
+}
+
+priv fn Hub.tell_guest(mut h: Hub, at: u64, now_ns: u64) {
+    let now = h.guests.all[at].now(now_ns)
+    h.tell_agents(now.id, "agents.guest", now)
+}
+
+/// The parent of each guest. Those that are in a circle have none.
+priv fn Hub.parents(h: Hub) -> Vec<str> {
+    let count = h.guests.all.len()
+    let places: Map<str, u64> = Map.new()
+    for i in 0..count { places.insert(h.guests.all[i].guest.id.clone(), i) }
+    let out: Vec<str> = []
+    // For each guest, the place of the guest above it, or `count`.
+    let above: Vec<u64> = []
+    for g in h.guests.all {
+        let parent = h.agent_called(g.parent)
+        above.push(places.get_cloned(parent) ?? count)
+        out.push(parent)
+    }
+    // On which walk upwards each was met first. A walk that meets itself has found a circle.
+    let met: Vec<u64> = Vec.filled(count, 0)
+    for start in 0..count {
+        let at = start
+        while at < count && met[at] == 0 { met[at] = start + 1; at = above[at] }
+        if at == count || met[at] != start + 1 { continue }
+        let first = at
+        loop {
+            out[at] = ""
+            at = above[at]
+            if at == first { break }
+        }
+    }
+    out
+}
+
+/// The id of the agent that a tool calls `name`: that is its id already, or the key of a guest. Empty if
+/// there is none.
+priv fn Hub.agent_called(h: Hub, name: str) -> str {
+    if name.is_empty() { return "" }
+    if h.is_agent(name) { return name.clone() }
+    let id = "${proto.GUEST}$name"
+    if h.guest(id) is .Some(_) { id } else { "" }
+}
+
+/// Passes on the messages whose reader is there by now.
+priv fn Hub.deliver(mut h: Hub, now_ns: u64) {
+    if h.guests.letters.is_empty() { return }
+    let kept: Vec<Letter> = []
+    for l in std.mem.replace(mut h.guests.letters, []) {
+        let to = h.agent_called(l.to)
+        if to.is_empty() { kept.push(l.clone()) } else { h.heard_between(l.from, to, l.text, now_ns) }
+    }
+    h.guests.letters = move kept
+}
