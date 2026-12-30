@@ -55,6 +55,82 @@ test "only the last messages are kept, and only the start of long ones" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { Hub.close(move h) }
 }
 
+test "what a window gets first fits in one line, without the oldest messages if it must" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        for i in 0..100 { let _ = tell(mut h, "Started", "\"agent\":\"a$i\",\"task\":\"Look around\"") }
+        h.step_abouts(0)
+        for i in 1..=MAX_SAID { h.heard("t1", "t1/a1", "m$i.", 0) }
+        assert count_of(seen(mut h, 0), "\"from\"") == MAX_SAID
+        // In JSON, some characters take six bytes.
+        for filler in ["x", "\u{1}"] {
+            for i in 1..=MAX_SAID { h.heard("t1", "t1/a1", "m$i.${filler.repeat(4000)}", 0) }
+            let all = seen(mut h, 0)
+            assert all.len() <= proto.MAX_LINE && all.len() > proto.MAX_LINE - 50000
+            assert all.contains("m500.") && all.contains("m499.") && !all.contains("\"m1.") && (all.find("m499.")?) < (all.find("m500.")?)
+            assert count_of(all, "\"done\"") == 100 && count_of(all, "\"since_ms\"") == 101
+        }
+    }
+}
+
+/// Subagent `id` of `thread` with texts that are as long as they can be.
+priv fn put_sub(mut h: Hub, thread: str, name: str, done: bool) {
+    let id = "$thread/$name"
+    h.subs.push(Sub { info: proto.SubInfo { id: id.clone(), thread: thread.clone(), parent: thread.clone(), kind: "k".repeat(200), task: "s".repeat(200), done } })
+    h.abouts.change(id, .Some("w".repeat(200)), .Some("r".repeat(300)))
+}
+
+/// A hub with something of every kind, of which `finished` subagents have ended.
+priv fn full_hub(finished: u64) -> Hub needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let h = Hub.new("s", "0.5.0")
+    start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+    for i in 0..100 { put_sub(mut h, "t1", "live$i.", false) }
+    for i in 0..finished { put_sub(mut h, "t${i / 500 + 1}", "old$i.", true) }
+    let long = "g".repeat(300)
+    for i in 0..500 { let _ = ask(mut h, "guest.report", "{\"key\":\"g$i\",\"name\":\"$long\",\"status\":\"Working\",\"task\":\"$long\",\"parent\":\"t1\"}", 0) }
+    h.asks.all.push(proto.Asking { id: "t1", ask: .Some(proto.Ask { id: "q1", title: "May I?", text: "q".repeat(8000), choices: [] }) })
+    h.plans.all.push(proto.Plan { id: "t1", tasks: [proto.PlanTask { id: "p$i", title: "p".repeat(200), after: [] } for i in 0..200] })
+    for i in 0..MAX_SAID { h.heard("t1", "x:g1", "m$i.${"x".repeat(4000)}", 0) }
+    h.step_abouts(0)
+    h
+}
+
+/// What a window gets first, which has to fit in the longest line that it takes.
+priv fn first_answer(mut h: Hub) -> proto.Agents
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.Error } {
+    let line = seen(mut h, 0)
+    assert line.len() <= proto.MAX_LINE
+    let all = jsonrpc.parse_response(line[4..line.len()])?.decode_result<proto.Agents>()?
+    // Never without these, however much there is.
+    assert all.subs.count({ s => !s.done }) == 100 && all.guests.len() == 500 && all.asks.len() == 1 && all.plans[0].tasks.len() == 200
+    assert all.about.count({ a => (a.id == "t1" || a.id.starts_with(proto.GUEST) || a.id.contains("live")) }) == 601
+    assert all.subs.count({ s => !s.done && s.task.len() == 200 }) == 100
+    all
+}
+
+test "finished subagents lose their results, then their tasks, and then their places in what a window gets first" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for finished in [100u64, 700, 1000, 2500] {
+            let h = full_hub(finished)
+            defer Hub.close(move h)
+            let all = first_answer(mut h)?
+            let old = [s.clone() for s in all.subs if s.done]
+            let results = [a.id.clone() for a in all.about if a.id.contains("old") && !a.result.is_empty()]
+            let tasks = [a.id.clone() for a in all.about if a.id.contains("old") && !a.task.is_empty()]
+            assert tasks.len() == old.count({ s => !s.task.is_empty() })
+            let newest = "old${finished - 1}."
+            match finished {
+                100 => assert results.len() == 100 && tasks.len() == 100 && !all.messages.is_empty() && all.messages.len() < MAX_SAID
+                700 => assert all.messages.is_empty() && !results.is_empty() && results.len() < 700 && tasks.len() == 700 && results[results.len() - 1].ends_with(newest)
+                1000 => assert results.is_empty() && old.len() == 1000 && !tasks.is_empty() && tasks.len() < 1000 && tasks[tasks.len() - 1].ends_with(newest)
+                _ => assert tasks.is_empty() && !old.is_empty() && old.len() < 2500 && old[old.len() - 1].id.ends_with(newest) && all.about.count({ a => a.id.contains("old") }) == old.len()
+            }
+        }
+    }
+}
+
 test "a subagent starts, ends more than once and starts again" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let h = Hub.new("s", "0.5.0")

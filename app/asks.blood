@@ -1,0 +1,100 @@
+/// The questions of all agents, and answering them from the tree.
+namespace app
+
+/// A question that says more than this is not shown whole in the list, and so not answered there.
+const MOST_ASK: u64 = 6000
+
+/// An agent that needs the person. Its question is not always known.
+struct Need { id: str, ask: Option<proto.Ask>, since_ns: u64, guest: bool }
+
+/// What has become of the list of questions since it was opened.
+struct AskList {
+    /// The agents and questions that it shows, and since when it has been the same. When one goes, the next one
+    /// takes its place below the pointer.
+    shown: Vec<str> = [],
+    since_ns: u64 = 0,
+    /// Whether that is long enough for a click to be meant for what is there, as the buttons show it.
+    ready: bool = false,
+    /// Answers that are on their way, as the agent and its question.
+    sent: Vec<(str, str)> = [],
+    /// Why the server did not take the last answer to an agent.
+    refused: Vec<(str, str)> = [],
+}
+
+/// Whether the list of questions is on screen.
+fn App.shows_asks(a: App) -> bool { a.dialog == .None && a.review is .None && a.tree is .Some(t) && t.side == .Asks }
+
+/// All that need the person, those first that have waited longest.
+fn App.needs(a: App) -> Vec<Need> {
+    let all: Vec<Need> = []
+    for t in a.threads {
+        let ask: Option<proto.Ask> = match a.ask_of(t.id) { .Some(at) => a.asks[at].ask.clone(), .None => .None }
+        if t.status != .Exited && (t.status == .Blocked || (ask is .Some(_))) { all.push(Need { id: t.id.clone(), ask, since_ns: a.waits_since(t.id), guest: false }) }
+    }
+    for g in a.guests { if g.guest.status == .Blocked && !a.is_unheard(g) { all.push(Need { id: g.guest.id.clone(), ask: .None, since_ns: a.waits_since(g.guest.id), guest: true }) } }
+    // Those that began together stay in the order of the tree.
+    let out: Vec<Need> = []
+    while !all.is_empty() {
+        let first: u64 = 0
+        for i in 1..all.len() { if all[i].since_ns < all[first].since_ns { first = i } }
+        if all.try_remove(first) is .Some(n) { out.push(move n) }
+    }
+    out
+}
+
+priv fn App.waits_since(a: App, id: str) -> u64 { match a.about(id) { .Some(at) => a.abouts[at].since_ns, .None => std.u64.MAX } }
+
+/// Whether the list has all that it takes to answer `q`: its whole text, and choices of which one is the answer.
+fn is_simple(q: proto.Ask) -> bool { !q.many && !q.free && !q.choices.is_empty() && q.text.len() <= MOST_ASK }
+
+fn App.is_answering(a: App, id: str) -> bool { a.asking.sent.any({ s => s.0 == id }) }
+
+/// Why the last answer to agent `id` was not taken, or nothing.
+fn App.refusal(a: App, id: str) -> str { match a.asking.refused.find_index({ r => r.0 == id }) { .Some(at) => a.asking.refused[at].1.clone(), .None => "" } }
+
+/// Notices what has changed in the list, and when it has been the same for long enough.
+fn App.step_asking(mut a: App, now_ns: u64) {
+    if !a.shows_asks() {
+        a.asking.shown.clear()
+        a.asking.ready = false
+        a.asking.refused.clear()
+        return
+    }
+    let needs = a.needs()
+    let open: Vec<(str, str)> = [(n.id.clone(), match n.ask { .Some(q) => q.id.clone(), .None => "" }) for n in needs]
+    a.asking.sent.retain { s => open.any({ o => o == s }) }
+    a.asking.refused.retain { r => open.any({ o => o.0 == r.0 && !o.1.is_empty() }) }
+    // It is never empty while the list is open, so that one that has just opened is always news.
+    let shown: Vec<str> = ["open"]
+    for o in open { shown.push("${o.0} ${o.1} ${a.refusal(o.0)}") }
+    if shown != a.asking.shown {
+        a.asking.shown = move shown
+        a.asking.since_ns = now_ns
+        a.asking.ready = false
+        a.stale = true
+    }
+    if !a.asking.ready && now_ns >= a.asking.since_ns + TOO_SOON_NS { a.asking.ready = true; a.stale = true }
+}
+
+/// Answers question `ask` of agent `id` from the tree, unless that is not what the person can have meant.
+fn App.reply_from_tree(mut a: App, id: str, ask: str, answer: [str]) {
+    if !a.shows_asks() || !a.asking.ready || a.is_answering(id) || answer.len != 1 { return }
+    let .Some(at) = a.ask_of(id) else { return }
+    let .Some(q) = a.asks[at].ask else { return }
+    if q.id != ask || !is_simple(q) || !q.choices.any({ c => c.id == answer[0] }) { return }
+    a.asking.sent.push((id.clone(), ask.clone()))
+    a.asking.refused.retain { r => r.0 != id }
+    a.effects.push(.Answer { id: id.clone(), ask: ask.clone(), answer: answer.to_vec() })
+}
+
+/// The server has taken an answer to agent `id`, or says why not. False if it was not given in the list.
+fn App.answer_told(mut a: App, id: str, r: std.Result<(), str>) -> bool {
+    if !a.is_answering(id) { return false }
+    // One that was taken is under way until its question is gone.
+    if r is .Err(why) {
+        a.asking.sent.retain { s => s.0 != id }
+        a.asking.refused.push((id.clone(), why.clone()))
+        a.stale = true
+    }
+    true
+}

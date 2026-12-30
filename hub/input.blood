@@ -8,8 +8,9 @@ priv const ENTER_DELAY_NS: u64 = 150_000_000
 /// every other thread.
 priv const WRITE_STEP: u64 = 16384
 
-/// Text or keys on their way to a program. A message is followed by Enter.
-struct Input { bytes: std.bytes.Bytes, message: bool }
+/// Text or keys on their way to a program. A message is followed by Enter. A `report` only says where the pointer
+/// is and the like, and answers nothing.
+struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false }
 
 /// Types `input` now, or as soon as what was sent before it is done. The status is `Working` until
 /// the screen says otherwise, so that a wait that follows at once does not see the old one.
@@ -25,7 +26,8 @@ fn Thread.type_in(mut t: Thread, move input: Input, now_ns: u64) needs { pty.Pty
 /// Types what a person types in a window. It waits its turn like everything else, but says nothing
 /// about the status, because the screen will.
 fn Thread.pass(mut t: Thread, move bytes: std.bytes.Bytes, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    t.queue.push(Input { bytes: move bytes, message: false })
+    let report = is_report(bytes.view_of())
+    t.queue.push(Input { bytes: move bytes, message: false, report })
     t.advance(now_ns)?
 }
 
@@ -37,13 +39,17 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
         t.enter_due_ns = .None
         if t.is_asking() { t.queue.clear(); return }
         t.write([13])?
+        t.has_typed()
     }
+    // What was printed before the key is no reaction to it.
+    if !t.queue.is_empty() { let _ = t.pump(now_ns) }
     let room = WRITE_STEP
     while !t.queue.is_empty() {
         let n = std.num.min(room, t.queue[0].bytes.len())
         let piece = t.queue[0].bytes.view_of()[0..n].to_vec()
         t.write(piece.view_of())?
         t.sent_ns = now_ns
+        if !t.queue[0].report { t.has_typed() }
         room -= n
         t.queue[0].bytes.consume(n)
         if t.queue[0].bytes.len() > 0 { return }
@@ -51,6 +57,32 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
         let _ = t.queue.try_remove(0)
         if message { t.enter_due_ns = .Some(now_ns + ENTER_DELAY_NS); return }
     }
+}
+
+/// Whether `bytes` are only what a terminal tells by itself: the pointer or the wheel moved, the window got the
+/// keyboard or lost it, a key or button was let go, or an answer to what the program asked the terminal.
+fn is_report(bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while at < bytes.len {
+        if at + 2 >= bytes.len || bytes[at] != 27 || bytes[at + 1] != '[' { return false }
+        let from = at + 2
+        at = from
+        while at < bytes.len && bytes[at] >= 0x20 && bytes[at] <= 0x3f { at += 1 }
+        if at == bytes.len { return false }
+        let end = bytes[at]
+        let said = std.text.from_utf8_lossy(bytes[from..at])
+        at += 1
+        let ok = if said.is_empty() { end == 'I' || end == 'O' } else if said.starts_with("?") { true } else if said.starts_with("<") {
+            // 32 is for a movement, and 64 for the wheel.
+            let parts = said.replace("<", "").split(";")
+            end == 'm' || (end == 'M' && ((std.num.parse_u64(parts[0]) ?? 0) & 96) != 0)
+        } else if end == '_' {
+            let parts = said.split(";")
+            parts.len() > 3 && parts[3] == "0"
+        } else { false }
+        if !ok { return false }
+    }
+    bytes.len > 0
 }
 
 /// Whether the screen shows a question right now, whatever status was last worked out.

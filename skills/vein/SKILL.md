@@ -20,9 +20,10 @@ vein ask $id "Run the test suite and fix what fails. Finish with a short summary
 - 0: that was the answer. It says what the agent claims, not that it is so: check work with
   `vein diff $id --stat` or by running the tests.
 - 4: it asks something, often whether you trust the folder or approve a command, and you see the whole
-  question. Allow only what the person you work for would allow; if you are unsure, ask them. Answer with
-  `vein keys $id down enter`, then `vein ask $id` without a text waits on. If it says that the message was
-  not sent, send it again.
+  question. Allow only what the person you work for would allow; if you are unsure, ask them. If a line
+  with `vein answer` stands below it, use that: it fails if another question has come up meanwhile. Else
+  answer with `vein keys $id down enter`. Then `vein ask $id` without a text waits on. If it says that the
+  message was not sent, send it again.
 - 124: the time ran out. `vein ask $id` waits on.
 
 Give your own tool at least as much time as `--timeout`. Without it, `ask` gives up after 100 seconds,
@@ -31,6 +32,15 @@ because Claude Code stops a command after two minutes and never lets it run for 
 Ask for short answers, and for long ones in a file. To do something else meanwhile, use
 `vein send $id TEXT`, and `vein ask $id` later. `vein read $id --lines 20` shows the end of the screen; you
 seldom need it.
+
+## Several at once
+
+If you lead more than one agent, or their tasks wait for each other, read `vein guide` once. It shows in a few
+lines how to give Vein a plan (`vein plan set`), and to be woken once when a group of tasks is over
+(`vein plan wait`) instead of asking again and again. If you were given a task of a plan, say when it is over:
+`vein plan done TASK "what came of it, in a line"`, or `vein plan fail TASK "why"`.
+
+`vein report` shows agents in the tree that Vein did not start; see `vein help`.
 
 ## Without a terminal
 
