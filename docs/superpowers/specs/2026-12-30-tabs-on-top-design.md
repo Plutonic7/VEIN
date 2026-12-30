@@ -1,6 +1,6 @@
 # Tabs in the top row, folders in the list: design
 
-Status: written on 2026-12-30, waits for approval. Nothing of it is built.
+Status: written on 2026-12-30. Being built, see `docs/superpowers/plans/2026-12-30-vein-13-tabs-on-top.md`.
 
 What marks a decision: **(owner)** was chosen by the owner of Vein in the conversation on 2026-12-30. Everything else is a
 proposal of the author, and approved with this document. The mockup to click through is
