@@ -1,5 +1,5 @@
-# Drafts by Claude Opus 5.6
+# Second round, by Claude Opus 5.6
 
-1. **Branch.** A V whose left arm lets a second, white line go: an agent that started another one, as in the tree. Weakness: at 16 pixels the branch is only a light spot.
-2. **Two panes.** Two panes with their headers lean together into a V, and the lighter one has the focus. Weakness: without a tile behind it, the dark blue half is weak on a dark taskbar.
-3. **Seam.** A vein of ore in stone. It runs past both edges, as the agents go on when the window is closed. Weakness: it needs its tile; without it, it is a plain V.
+1. **Fangs.** An upper lip that dips to a V, with a fang on each side. Weakness: the V is the second thing you see, after the mouth.
+2. **Nightwing.** A bat whose raised wings are the V. It is awake when you are not, as the agents are. Weakness: bats are the first thing everyone thinks of for vampires.
+3. **Awake.** Horns that run down to a V, and two eyes in the dark between them: something is still at work after you close the window. Weakness: a face has a mood, and this one always has the same.

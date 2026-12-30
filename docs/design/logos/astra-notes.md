@@ -1,19 +1,23 @@
 # Vein
 
-## A1 · Slipstream
+## A1 · Overbite
 
-The V has two rising strokes. The short one stops at the window’s edge while the longer one carries on, like an agent running after you close Vein.
+A vampire’s crooked grin leaves two fangs hanging in the dark after the window closes. The tips of the V turn up at the same mischievous angle.
 
-**Weakness** — At a glance the longer stroke can read as a check mark, suggesting that work has finished.
+**Weakness** At a glance, the fangs can read as horns.
 
-## A2 · Return
+## A2 · Light Sleeper
 
-Two panes sit side by side, with a terminal cursor in the left one. The right pane curves underneath both and leads back to a dot representing the background server.
+A window slides almost shut, leaving one eye open for the agent that needs you. The slant of the lid repeats across the e and the dot of the i.
 
-**Weakness** — The cursor is only one pixel high at 16 px. If it blurs, the outline can look like a headset.
+**Weakness** An eye can suggest surveillance, especially without the name.
 
-## A3 · Graft
+## A3 · Bad Return
 
-A cut through a teal drop draws a trunk and two offshoots, tracing which agent started which. The drop nods to Blood, and the branching line doubles as a leaf vein.
+The underscore of a command prompt curls back on itself into a devil’s tail. The red square over the i is the cursor waiting for your reply.
 
-**Weakness** — The leaf shape and teal colour can suggest a nature app before they suggest a coding tool.
+**Weakness** At 16 pixels the tail can look like an undo arrow.
+
+## Use
+
+Use the small drawings at 16 and 24 px and the regular marks at 32, 48 and 256 px. The marks are transparent. For one-colour use, set `currentColor` through the surrounding text colour in inline SVG. Use bone white (`#f6f3ed`) on dark surfaces and near-black (`#0e0e0e`) on light ones. The lockups pair crimson (`#dc1f3a`) with bone white on a dark surface.
