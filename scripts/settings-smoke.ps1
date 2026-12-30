@@ -159,7 +159,7 @@ try {
         [void][VeinSettings.Win]::PostMessage($h, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 60
         [void][VeinSettings.Win]::PostMessage($h, 0x202, [IntPtr]0, $at); Start-Sleep -Milliseconds 250
     }
-    Press 203 19
+    Press 239 19
     foreach ($i in 1..4) { Press ($left + 539) ($top + 204) }
     Wait-Until { (Test-Path $file) -and (Get-Size) -eq 140 } 'four presses on + in the box' | Out-Null
     if ((Get-Place) -ne $place) { throw "the box moved the window from $place to $(Get-Place)" }

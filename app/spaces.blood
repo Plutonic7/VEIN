@@ -1,0 +1,336 @@
+/// Spaces: a folder, usually that of a repository, with the agents that work in it.
+namespace app
+
+/// An arrangement of panes that is not shown at the moment. `focus` is the thread that has the focus in it.
+@derive(Eq, Show, std.Json) struct Tab { name: str = "", layout: Option<Tiles> = .None, focus: str = "" }
+
+/// It has no tab until it is first shown.
+@derive(Eq, Show, std.Json) struct Space { folder: str, tabs: Vec<Tab>, shown: u64 = 0 }
+
+priv fn parts_of(path: str) -> Vec<str> { [p.clone() for p in path.replace("/", "\\").split("\\") if !p.is_empty()] }
+
+/// The same text for every way to write one folder.
+fn folder_key(path: str) -> str { std.text.join(parts_of(path), "\\").lower() }
+
+/// What git is asked, to learn which repository `cwd` is in.
+fn repo_args(cwd: str) -> Vec<str> { ["-C", cwd.clone(), "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"] }
+
+/// The folder of the repository, from what git printed: where it keeps its data, and the top of the checkout.
+fn repo_of(out: str) -> Option<str> {
+    let lines = [l.trim().replace("/", "\\") for l in out.lines() if !l.trim().is_empty()]
+    if lines.len() != 2 { return .None }
+    // A submodule keeps its data with the repository that it is in.
+    if lines[0].contains("\\.git\\") { return .Some(lines[1].clone()) }
+    if last_part(lines[0]).starts_with(".") { return try std.path.parent_in(.Windows, lines[0]) }
+    .Some(lines[0].clone())
+}
+
+/// The space whose folder is the closest one around `cwd`, or `cwd` itself. The home folder has too much in it
+/// to count for more than itself.
+fn around(spaces: [Space], cwd: str, home: str) -> Option<u64> {
+    let own = folder_key(cwd)
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..spaces.len {
+        let key = folder_key(spaces[i].folder)
+        let holds = key == own || (key != folder_key(home) && own.starts_with("$key\\"))
+        if holds && key.len() > longest { best = .Some(i); longest = key.len() }
+    }
+    best
+}
+
+/// What the spaces are called: the last part of the folder, with the one before it where two would be the same.
+fn space_names(spaces: [Space], home: str) -> Vec<str> {
+    let short = [last_part(s.folder) for s in spaces]
+    let out: Vec<str> = []
+    for i in 0..spaces.len {
+        let parts = parts_of(spaces[i].folder)
+        let same = short.count({ n => n.lower() == short[i].lower() }) > 1
+        out.push(if folder_key(spaces[i].folder) == folder_key(home) { "~" } else if same && parts.len() > 1 { "${parts[parts.len() - 2]}\\${short[i]}" } else { short[i].clone() })
+    }
+    out
+}
+
+/// How long git has to say which repository a folder is in. The folder may be on a drive that does not answer.
+priv const ASK_NS: u64 = 2_000_000_000
+
+/// What the person chooses a folder for.
+@derive(Eq, Show) enum Picking { Form, Space, Move { id: str } }
+
+/// Which space a thread is in, by the folder of the space.
+@derive(Eq, Show, std.Json) struct Home { thread: str, folder: str }
+
+priv fn App.home_of(a: App, id: str) -> Option<str> {
+    for h in a.homes { if h.thread == id { return .Some(h.folder.clone()) } }
+    .None
+}
+
+/// The space with this folder.
+fn App.space_at(a: App, folder: str) -> Option<u64> { a.spaces.find_index { s => folder_key(s.folder) == folder_key(folder) } }
+
+/// The space that thread `id` is in. It has none only until git has answered.
+fn App.space_of(a: App, id: str) -> Option<u64> { match a.home_of(id) { .Some(folder) => a.space_at(folder), .None => .None } }
+
+/// The space with this folder, which is made if there is none.
+fn App.space_for(mut a: App, folder: str) -> u64 {
+    if a.space_at(folder) is .Some(at) { return at }
+    a.spaces.push(Space { folder: folder.replace("/", "\\"), tabs: [] })
+    a.moved = true
+    a.spaces.len() - 1
+}
+
+/// Puts every thread that has no space yet into one, as far as it is known where it belongs. It stays there.
+/// Shows what was waiting for that.
+fn App.house(mut a: App, now_ns: u64) {
+    if a.has_homeless() { a.place_all(now_ns) }
+    if a.chosen is .None { a.choose_first(now_ns) }
+    a.use_found(now_ns)
+    if a.to_open is .Some(id) && a.space_of(id.split("/")[0]) is .Some(_) {
+        let ready = id.clone()
+        a.to_open = .None
+        a.open(ready, false, now_ns)
+        a.show_opened(ready, now_ns)
+    }
+}
+
+/// Whether it is not known yet for some thread where it belongs.
+priv fn App.has_homeless(a: App) -> bool { a.threads.any { t => a.home_of(t.id) is .None } }
+
+priv fn App.place_all(mut a: App, now_ns: u64) {
+    // The agent that started another can come after it in the list. Those that name each other as parent wait
+    // for nobody.
+    for wait in [true, false] {
+        let again = true
+        while again {
+            again = false
+            for t in a.threads.clone() {
+                if a.home_of(t.id) is .Some(_) { continue }
+                let .Some(folder) = a.folder_for(t, wait, now_ns) else { continue }
+                let at = a.space_for(folder)
+                a.homes.push(Home { thread: t.id.clone(), folder: a.spaces[at].folder.clone() })
+                a.moved = true
+                a.stale = true
+                again = true
+            }
+        }
+    }
+}
+
+/// The folder of the space for thread `t`, if it is known by now.
+priv fn App.folder_for(mut a: App, t: proto.ThreadInfo, wait: bool, now_ns: u64) -> Option<str> {
+    if t.parent is .Some(p) && a.thread(p) is .Some(i) && folder_key(a.threads[i].cwd) == folder_key(t.cwd) {
+        if a.home_of(p) is .Some(folder) { return .Some(folder) }
+        if wait { return .None }
+    }
+    if t.tree is .Some(tree) { return .Some(tree.repo.clone()) }
+    let .Some(repo) = a.repo_at(t.cwd, now_ns) else { return .None }
+    .Some(a.place_for(t.cwd, repo))
+}
+
+/// The repository `repo` of `cwd`, if it counts. Whoever keeps the home folder in git still has other projects in it.
+priv fn App.project_of(a: App, cwd: str, repo: Option<str>) -> Option<str> {
+    let home = folder_key(a.home)
+    if repo is .Some(folder) && (folder_key(folder) != home || folder_key(cwd) == home) { .Some(folder.clone()) } else { .None }
+}
+
+/// The folder of the space for `cwd`, which is in `repo`.
+priv fn App.place_for(a: App, cwd: str, repo: Option<str>) -> str {
+    if a.project_of(cwd, repo) is .Some(folder) { return folder }
+    match around(a.spaces.view_of(), cwd, a.home) { .Some(at) => a.spaces[at].folder.clone(), .None => cwd.clone() }
+}
+
+/// The repository that `cwd` is in, or `.None` as long as that is not known. Asks git the first time.
+priv fn App.repo_at(mut a: App, cwd: str, now_ns: u64) -> Option<Option<str>> {
+    let key = folder_key(cwd)
+    for r in a.roots { if r.0 == key { return .Some(r.1.clone()) } }
+    for q in a.asked { if q.0 == key { return if now_ns >= q.1 + ASK_NS { .Some(.None) } else { .None } } }
+    a.asked.push((key, now_ns))
+    a.effects.push(.Where { cwd: cwd.clone() })
+    .None
+}
+
+/// What git said about `cwd`.
+fn App.found_repo(mut a: App, cwd: str, done: Done, now_ns: u64) {
+    let key = folder_key(cwd)
+    a.asked.retain { q => q.0 != key }
+    a.roots.retain { r => r.0 != key }
+    a.roots.push((key, if done.code == 0 { repo_of(done.out) } else { .None }))
+    a.house(now_ns)
+    // One can be made there before the next agent starts.
+    a.roots.retain { r => r.1 is .Some(_) }
+}
+
+/// The threads are gone, and with them what the spaces had of them.
+fn App.empty_spaces(mut a: App) {
+    for i in 0..a.spaces.len() { a.spaces[i].tabs.clear(); a.spaces[i].shown = 0 }
+    a.homes.clear()
+    a.asked.clear()
+    a.unfolded.clear()
+    a.chosen = .None
+    a.to_open = .None
+    a.found = .None
+    a.picking = .Form
+}
+
+/// Shows a space for the first time, once every thread has one: that of the arrangement that was kept, else
+/// that of the thread that most needs a person.
+priv fn App.choose_first(mut a: App, now_ns: u64) {
+    if a.link != .Live || a.has_homeless() { return }
+    a.restore(now_ns)
+    if a.threads.is_empty() { return }
+    if a.chosen is .Some(at) {
+        // A window that opens shows something, even if everything was closed.
+        if a.panes.is_empty() && a.neediest(a.agents_in(at).view_of()) is .Some(id) { a.open(id, false, now_ns) }
+        return
+    }
+    let all = [t.id.clone() for t in a.threads]
+    let first = a.neediest(all.view_of()) ?? all[all.len() - 1].clone()
+    if a.space_of(first) is .Some(at) { a.go_to(at, true, now_ns) }
+}
+
+/// Of these threads the first that waits for a person, else the last that has not ended.
+priv fn App.neediest(a: App, ids: [str]) -> Option<str> {
+    let pick: Option<str> = .None
+    for id in ids {
+        let .Some(at) = a.thread(id) else { continue }
+        if a.threads[at].status == .Blocked { return .Some(id.clone()) }
+        if a.threads[at].status != .Exited { pick = .Some(id.clone()) }
+    }
+    pick
+}
+
+/// The threads of a space, each below the one of that space that started it.
+fn App.agents_in(a: App, space: u64) -> Vec<str> {
+    let own = [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)]
+    let out: Vec<str> = []
+    for t in own { if !own.any({ o => t.parent == .Some(o.id.clone()) }) { add_agents(own.view_of(), t.id, mut out) } }
+    // Threads that name each other as parent have no top.
+    for t in own { add_agents(own.view_of(), t.id, mut out) }
+    out
+}
+
+priv fn add_agents(own: [proto.ThreadInfo], id: str, mut out: Vec<str>) {
+    if out.contains(id) { return }
+    out.push(id.clone())
+    for t in own { if t.parent == .Some(id.clone()) { add_agents(own, t.id, mut out) } }
+}
+
+/// Shows a thread that was started here, as soon as it has a space.
+fn App.show_new(mut a: App, id: str, now_ns: u64) {
+    a.to_open = .Some(id.clone())
+    a.house(now_ns)
+}
+
+/// Shows space `at` as it was left.
+fn App.show_space(mut a: App, at: u64, now_ns: u64) {
+    if at >= a.spaces.len() || a.link != .Live { return }
+    a.end_review()
+    if a.chosen != .Some(at) { a.go_to(at, true, now_ns) }
+    a.show_panes(now_ns)
+}
+
+/// Shows the next space, or the one before it. The list has no end.
+fn App.step_space(mut a: App, back: bool, now_ns: u64) {
+    let n = a.spaces.len()
+    if n == 0 { return }
+    let at = match a.chosen { .Some(from) => (from + if back { n - 1 } else { 1 }) % n, .None => if back { n - 1 } else { 0 } }
+    a.show_space(at, now_ns)
+}
+
+/// Goes to space `at`. If it has not been shown yet, it opens who most needs a person only if `pick`.
+fn App.go_to(mut a: App, at: u64, pick: bool, now_ns: u64) {
+    a.stow()
+    a.chosen = .Some(at)
+    a.moved = true
+    let own = a.agents_in(at)
+    if a.spaces[at].tabs.is_empty() {
+        if pick && a.neediest(own.view_of()) is .Some(id) { a.open(id, false, now_ns) }
+        return
+    }
+    let tab = a.spaces[at].tabs[a.spaces[at].shown].clone()
+    let .Some(l) = tab.layout else { return }
+    let ids: Vec<str> = []
+    if l.mended(own.view_of(), mut ids) is .Some(left) { a.show_all(left, ids.view_of(), tab.focus, now_ns) }
+}
+
+/// What is shown at the moment, for space `at`, without empty panes and the conversations of subagents. A
+/// space without threads has none, so that it opens its first one like a new space.
+fn App.shown_tabs(a: App, at: u64) -> Vec<Tab> {
+    let own = a.agents_in(at)
+    if own.is_empty() { return [] }
+    let ids: Vec<str> = []
+    let layout: Option<Tiles> = match a.layout { .Some(l) => l.mended(own.view_of(), mut ids), .None => .None }
+    [Tab { layout, focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" } }]
+}
+
+/// Puts what is shown away, for the next time that its space is shown.
+priv fn App.stow(mut a: App) {
+    if a.chosen is .Some(at) {
+        a.spaces[at].tabs = a.shown_tabs(at)
+        a.spaces[at].shown = 0
+    }
+    for i in 0..a.panes.len() { a.leave(i) }
+    if a.has_menu() { a.dialog = .None }
+    a.panes.clear()
+    a.layout = .None
+    a.alone = .None
+    a.focus = 0
+    a.over = .None
+    a.line = .None
+    a.pressed = .None
+}
+
+/// Asks for a folder.
+fn App.pick_for(mut a: App, what: Picking) {
+    a.picking = what.clone()
+    a.effects.push(.PickFolder)
+}
+
+/// Uses the folder that the person has chosen, once it is known which repository it is in. One without a
+/// repository is a space of its own, because the person asked for exactly that.
+priv fn App.use_found(mut a: App, now_ns: u64) {
+    let .Some(old) = a.found else { return }
+    let (path, what) = old.clone()
+    let .Some(repo) = a.repo_at(path, now_ns) else { return }
+    a.found = .None
+    let folder = a.project_of(path, repo) ?? path.clone()
+    match what {
+        .Move { id } => a.move_to(id, folder, now_ns)
+        .Space => { let at = a.space_for(folder); a.show_space(at, now_ns) }
+        .Form => {}
+    }
+}
+
+/// Takes space `at` off the list, if no thread is in it. If it was shown, the one before it is, else the next.
+fn App.drop_space(mut a: App, at: u64, now_ns: u64) {
+    if a.link != .Live || at >= a.spaces.len() || !a.agents_in(at).is_empty() { return }
+    if a.chosen == .Some(at) {
+        a.end_review()
+        if a.spaces.len() > 1 { a.go_to(if at > 0 { at - 1 } else { 1 }, true, now_ns) } else { a.stow(); a.chosen = .None }
+        a.show_panes(now_ns)
+    }
+    let _ = a.spaces.try_remove(at)
+    if a.chosen is .Some(shown) && shown > at { a.chosen = .Some(shown - 1) }
+    a.moved = true
+}
+
+/// Puts thread `id`, and those of its space that hang below it, into the space with this folder, and shows it there.
+fn App.move_to(mut a: App, id: str, folder: str, now_ns: u64) {
+    if a.thread(id) is .None { return }
+    let own = match a.space_of(id) { .Some(from) => a.agents_in(from), .None => [] }
+    let to = a.space_for(folder)
+    let key = a.spaces[to].folder.clone()
+    let moving: Vec<str> = [id.clone()]
+    let n: u64 = 0
+    while n < moving.len() {
+        for t in a.threads { if t.parent == .Some(moving[n].clone()) && own.contains(t.id) && !moving.contains(t.id) { moving.push(t.id.clone()) } }
+        n += 1
+    }
+    a.homes.retain { h => !moving.contains(h.thread) }
+    for m in moving { a.homes.push(Home { thread: m.clone(), folder: key.clone() }) }
+    a.moved = true
+    a.end_review()
+    if a.chosen != .Some(to) { a.go_to(to, false, now_ns) }
+    a.open(id, false, now_ns)
+    a.show_opened(id, now_ns)
+}

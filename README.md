@@ -33,13 +33,24 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 
 ## The window
 
-Start `vein-app.exe`. The sidebar lists every thread, whether it was started in the
-window or with `vein run`. The sign before its name says how it is going: a pulse is working, a full amber
+Start `vein-app.exe`. On the left you choose a space, and below it are the agents of that space, whether they were
+started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
 drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
 happened in it since you last looked. Below the name are its folder and, for a chat, a small bubble, and at
 the right the logo of its agent. Click a thread to open it, or the button that appears in place of the
 logo to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
 the "…" menu of a pane ends one.
+
+A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
+agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
+space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
+says how many agents need you, or else how many are working. Each space has its own panes, which are there again when you
+come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
+of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
+
+An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads,
+subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news or has the
+focus is shown in any case.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row
 is free you can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of
@@ -50,20 +61,21 @@ it, and the others when the pointer is over them, together with buttons to revie
 to close it. In a narrow pane at the top right, these are only in the menu. "Split to the right" and "Split downwards"
 make an empty pane, as long as there is room, which offers a new agent and the threads that are not open.
 "Show only this pane" lets one fill the window for a while. The others keep their places and sizes, and
-come back when you choose "Show all panes" or go to another one. Drag the gaps between panes to change the sizes. The panes come back when you open the window again, unless the server was restarted; the
-size of the window itself does not.
+come back when you choose "Show all panes" or go to another one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their panes
+unless the server was restarted; the size of the window itself does not.
 
 | Keys | What they do |
 | --- | --- |
-| Ctrl+Shift+N | New thread |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread |
-| Ctrl+Shift+J | Next thread that needs you |
+| Ctrl+Shift+N | New thread in this space |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread in this space |
+| Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
+| Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others |
 | Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
-| Ctrl+Alt+arrow | Go to the pane on that side |
+| Ctrl+Alt+arrow | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
 | Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+comma | Settings |
@@ -85,15 +97,18 @@ open it. Vein shows no Windows notifications. Vein never answers an agent's ques
 Limits:
 
 - Programs cannot write to the clipboard through the terminal.
-- A thread shown in two windows takes the size of the last one resized.
+- A thread shown in two windows takes the size of the last one resized. Two windows also share one file for
+  the spaces, and the last change counts.
+- An agent stays in the space where it was started, even if it goes to work in another folder. You can move it.
+- Commands such as `vein ls` do not know of spaces.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
 
 ## The agent tree
 
-The tree button above the threads opens a sidebar at the right of the panes with every agent. It has a column for
-each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click a box to
-open its agent; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
+The tree button above the spaces opens a sidebar at the right of the panes with the agents of all spaces. It has a
+column for each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click
+a box to open its agent in its space; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
 write to.
 
 A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
@@ -110,7 +125,8 @@ only changes what it does.
   as its task.
 
 Drag the left edge of the sidebar to make it wider, or give it all the room of the panes with the sign in its head. It
-gets narrower when the panes need the room, and in a small window it lies over them until you open an agent.
+gets narrower when the panes need the room, and in a small window it lies over them until you open an agent or choose a
+space.
 `Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
 what is open in the lower part, and then makes the sidebar small.
 
@@ -456,6 +472,7 @@ blood lint
 blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\spaces-smoke.ps1    # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe

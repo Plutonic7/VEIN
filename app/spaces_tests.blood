@@ -1,0 +1,390 @@
+namespace app
+
+priv fn space(folder: str) -> Space { Space { folder: folder.clone(), tabs: [] } }
+
+test "folders are the same whatever their slashes and case" {
+    assert folder_key("C:/Code/App/") == folder_key("c:\\code\\app")
+    assert folder_key("C:\\") == "c:"
+}
+
+test "git is asked for the repository and the checkout" {
+    assert repo_args("C:\\code\\app") == ["-C", "C:\\code\\app", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"]
+}
+
+test "a repository is where its main checkout is" {
+    assert repo_of("C:/code/app/.git\nC:/code/app\n") == .Some("C:\\code\\app")
+    // A worktree.
+    assert repo_of("C:/code/app/.git\nC:/trees/fix\n") == .Some("C:\\code\\app")
+    // Worktrees of a bare repository, with a hidden name and without.
+    assert repo_of("C:/code/hub/.bare\nC:/code/one\n") == .Some("C:\\code\\hub")
+    assert repo_of("C:/code/hub.git\nC:/code/one\n") == .Some("C:\\code\\hub.git")
+    // A submodule.
+    assert repo_of("C:/code/app/.git/modules/sub\nC:/code/app/sub\n") == .Some("C:\\code\\app\\sub")
+    // The same in a worktree of the repository that has it.
+    assert repo_of("C:/code/app/.git/worktrees/fix/modules/sub\nC:/trees/fix/sub\n") == .Some("C:\\trees\\fix\\sub")
+    assert repo_of("C:/code/app/.git\r\nC:/code/app\r\n") == .Some("C:\\code\\app")
+}
+
+test "what is no answer from git gives no repository" {
+    assert repo_of("") is .None && repo_of("nonsense") is .None && repo_of("\n\n") is .None
+}
+
+test "the closest space around a folder counts, and the home folder only for itself" {
+    let all = [space("C:\\home"), space("C:\\home\\notes"), space("C:\\home\\notes\\old")]
+    assert around(all, "C:\\home\\notes\\old\\x", "C:\\home") == .Some(2)
+    assert around(all, "C:\\home\\notes\\new", "C:\\home") == .Some(1)
+    assert around(all, "C:\\home\\notes2", "C:\\home") is .None
+    assert around(all, "c:/home", "C:\\home") == .Some(0)
+}
+
+test "spaces are called by their folder, and by more when that is not enough" {
+    let all = [space("C:\\home"), space("C:\\a\\app"), space("C:\\b\\App"), space("C:\\b\\web"), space("D:\\")]
+    assert space_names(all, "C:\\home") == ["~", "a\\app", "b\\App", "web", "D:"]
+}
+
+/// A thread that works in `cwd`.
+priv fn works_in(id: str, cwd: str) -> proto.ThreadInfo { proto.ThreadInfo { cwd: cwd.clone(), ..info(id, .Working) } }
+
+/// The same, started by `parent`.
+priv fn below(id: str, cwd: str, parent: str) -> proto.ThreadInfo { proto.ThreadInfo { parent: .Some(parent.clone()), ..works_in(id, cwd) } }
+
+/// A window that has just heard of these threads.
+priv fn knows(threads: Vec<proto.ThreadInfo>) -> App {
+    let a = App.new(1240.0, 700.0)
+    a.home = "C:\\home"
+    a.set_threads(threads.clone(), 0)
+    a
+}
+
+/// What git says about `cwd`: it is in the checkout `top` of the repository `repo`, or in none if that is empty.
+priv fn git_says(mut a: App, cwd: str, repo: str, top: str) {
+    let said = if repo.is_empty() { Done { code: 128, out: "", problem: "not a git repository" } } else { Done { code: 0, out: "$repo/.git\n$top\n", problem: "" } }
+    a.finished(.Where { cwd: cwd.clone() }, said, 0)
+}
+
+/// Which space each thread is in, by the folder of the space.
+priv fn housed(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in a.threads { if a.space_of(t.id) is .Some(i) { out.push("${t.id} ${a.spaces[i].folder}") } }
+    out
+}
+
+/// The folders that git is asked about since the last call.
+priv fn asked_git(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.effects { if e is .Where { cwd } { out.push("where $cwd") } }
+    a.effects.clear()
+    out
+}
+
+test "a thread in a worktree goes to the space of its repository" {
+    let a = knows([works_in("t1", "C:\\code\\app"), works_in("t2", "C:\\trees\\fix")])
+    assert housed(a).is_empty() && asked_git(mut a) == ["where C:\\code\\app", "where C:\\trees\\fix"]
+    git_says(mut a, "C:\\trees\\fix", "C:/code/app", "C:/trees/fix")
+    assert housed(a) == ["t2 C:\\code\\app"]
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    assert housed(a) == ["t1 C:\\code\\app", "t2 C:\\code\\app"] && a.spaces.len() == 1
+}
+
+test "a worktree that Vein made needs no git" {
+    let tree = proto.Tree { repo: "C:\\code\\app", path: "C:\\trees\\x", branch: "vein/x", base: "1", into: "main" }
+    let a = knows([proto.ThreadInfo { tree: .Some(tree), ..works_in("t1", "C:\\trees\\x") }])
+    assert housed(a) == ["t1 C:\\code\\app"] && asked_git(mut a).is_empty()
+}
+
+test "a helper in the same folder is with the one that started it, and any other in its own project" {
+    let a = knows([works_in("t1", "C:\\home")])
+    git_says(mut a, "C:\\home", "", "")
+    a.homes = [Home { thread: "t1", folder: "C:\\code\\web" }]
+    a.spaces = [Space { folder: "C:\\home", tabs: [] }, Space { folder: "C:\\code\\web", tabs: [] }]
+    a.set_threads([below("t2", "c:/home/", "t1"), works_in("t1", "C:\\home"), below("t3", "C:\\code\\app", "t1")], 0)
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    assert housed(a) == ["t2 C:\\code\\web", "t1 C:\\code\\web", "t3 C:\\code\\app"]
+}
+
+test "threads that name each other as parent get a space" {
+    let a = knows([below("t1", "C:\\code\\app", "t2"), below("t2", "C:\\code\\app", "t1")])
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    assert housed(a) == ["t1 C:\\code\\app", "t2 C:\\code\\app"]
+}
+
+test "a folder without a repository uses the space around it, else gets its own" {
+    let a = knows([works_in("t1", "C:\\home"), works_in("t2", "C:\\home\\notes"), works_in("t3", "C:\\home\\notes\\old")])
+    for f in ["C:\\home", "C:\\home\\notes", "C:\\home\\notes\\old"] { git_says(mut a, f, "", "") }
+    assert housed(a) == ["t1 C:\\home", "t2 C:\\home\\notes", "t3 C:\\home\\notes"]
+}
+
+test "a repository in the home folder is not that of everything in it" {
+    let a = knows([works_in("t1", "C:\\home"), works_in("t2", "C:\\home\\notes")])
+    for f in ["C:\\home", "C:\\home\\notes"] { git_says(mut a, f, "C:/home", "C:/home") }
+    assert housed(a) == ["t1 C:\\home", "t2 C:\\home\\notes"]
+}
+
+test "each folder is asked about once" {
+    let a = knows([works_in("t1", "C:\\code\\app"), works_in("t2", "c:/code/app"), works_in("t3", "C:\\code\\app\\")])
+    assert asked_git(mut a) == ["where C:\\code\\app"]
+    a.tick(1_000_000_000)
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    a.set_threads([works_in("t4", "C:\\code\\app")], 0)
+    assert asked_git(mut a).is_empty() && housed(a) == ["t4 C:\\code\\app"]
+}
+
+test "git that does not answer does not hide an agent" {
+    let a = knows([works_in("t1", "C:\\code\\app\\src")])
+    a.tick(1_900_000_000)
+    assert housed(a).is_empty()
+    a.tick(2_100_000_000)
+    assert housed(a) == ["t1 C:\\code\\app\\src"]
+    git_says(mut a, "C:\\code\\app\\src", "C:/code/app", "C:/code/app")
+    assert housed(a) == ["t1 C:\\code\\app\\src"] && a.spaces.len() == 1
+}
+
+test "a thread that is removed while git is asked is forgotten" {
+    let a = knows([works_in("t1", "C:\\code\\app"), works_in("t2", "C:\\code\\web")])
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    git_says(mut a, "C:\\code\\web", "C:/code/web", "C:/code/web")
+    assert housed(a) == ["t2 C:\\code\\web"] && a.spaces.len() == 1
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
+    // The space stays, for the next agent there.
+    assert a.homes.is_empty() && a.spaces.len() == 1
+}
+
+test "two folders of a new repository make one space, whichever answer is first" {
+    for first in [0u64, 1] {
+        let folders: Vec<str> = ["C:\\code\\app\\a", "C:\\code\\app\\b"]
+        let a = knows([works_in("t1", folders[0]), works_in("t2", folders[1])])
+        for i in [first, 1 - first] { git_says(mut a, folders[i], "C:/code/app", "C:/code/app") }
+        assert housed(a) == ["t1 C:\\code\\app", "t2 C:\\code\\app"] && a.spaces.len() == 1
+    }
+}
+
+test "without a server the spaces are still known, but not who is in them" {
+    let a = knows([works_in("t1", "C:\\code\\app")])
+    git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
+    a.spaces[0].tabs = [Tab { focus: "t1" }]
+    a.lost("gone")
+    assert a.spaces.len() == 1 && a.spaces[0].tabs.is_empty() && a.homes.is_empty()
+}
+
+test "a folder that became a repository since then is asked about again" {
+    let a = knows([works_in("t1", "C:\\home\\new")])
+    git_says(mut a, "C:\\home\\new", "", "")
+    let _ = done(mut a)
+    a.set_threads([works_in("t1", "C:\\home\\new"), works_in("t2", "C:\\home\\new")], 0)
+    assert asked_git(mut a) == ["where C:\\home\\new"]
+}
+
+priv const APP: str = "C:\\code\\app"
+priv const WEB: str = "C:\\code\\web"
+
+/// `t1` beside `t2`, which has the focus, in one project, and `t3` in another that has not been shown yet.
+priv fn two_projects() -> App {
+    let a = App.new(1240.0, 700.0)
+    a.home = "C:\\home"
+    a.roots = [(folder_key(APP), .Some(APP.clone())), (folder_key(WEB), .Some(WEB.clone()))]
+    a.set_threads([works_in("t1", APP), works_in("t2", APP)], 0)
+    a.set_threads([works_in("t1", APP), works_in("t2", APP), works_in("t3", WEB)], 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.tick(S)
+    let _ = done(mut a)
+    a
+}
+
+priv fn open_ids(a: App) -> Vec<str> { [p.id.clone() for p in a.panes] }
+
+test "a space comes back as it was left" {
+    let a = two_projects()
+    let _ = a.pointer(ui.engine.EV_DOWN, 740.0, 300.0, S)
+    let _ = a.pointer(ui.engine.EV_MOVE, 640.0, 300.0, S)
+    let _ = a.pointer(ui.engine.EV_UP, 640.0, 300.0, S)
+    a.tick(3 * S)
+    let _ = done(mut a)
+    let before = a.areas()
+    a.update(.Space { at: 1 }, 3 * S)
+    assert a.chosen == .Some(1) && done(mut a) == ["detach t1", "detach t2", "attach t3"]
+    a.update(.Space { at: 0 }, 3 * S)
+    assert done(mut a) == ["detach t3", "attach t1", "attach t2"]
+    assert a.areas() == before && open_ids(a) == ["t1", "t2"] && a.focus == 1
+}
+
+test "choosing the space that is shown changes nothing" {
+    let a = two_projects()
+    a.update(.Space { at: 0 }, S)
+    a.update(.Space { at: 7 }, S)
+    assert done(mut a).is_empty() && open_ids(a) == ["t1", "t2"]
+}
+
+test "a message that was being written is still there in its space" {
+    let a = two_projects()
+    a.set_threads([proto.ThreadInfo { chat: true, ..works_in("t1", APP) }, works_in("t3", WEB)], S)
+    a.update(.ClosePane { at: 0 }, S)
+    a.update(.Open { id: "t1" }, S)
+    a.update(.Talk { id: "t1", sub: .Line("not sent yet") }, S)
+    a.update(.Space { at: 1 }, S)
+    a.update(.Space { at: 0 }, S)
+    let .Some(i) = a.pane_of("t1") else { assert false; return }
+    assert a.panes[i].talk is .Some(t) && t.line == "not sent yet"
+}
+
+test "an empty pane and the conversation of a subagent are not kept" {
+    let a = two_projects()
+    a.know_sub(proto.SubInfo { id: "t1/s1", thread: "t1", parent: "t1", kind: "", task: "look", done: false })
+    a.update(.Split { at: 1, down: true }, S)
+    a.update(.Open { id: "t1/s1" }, S)
+    a.update(.Split { at: 0, down: true }, S)
+    assert a.panes.len() == 4
+    a.update(.Space { at: 1 }, S)
+    a.update(.Space { at: 0 }, S)
+    assert open_ids(a) == ["t1", "t2"]
+}
+
+test "a space that is shown for the first time opens who most needs a person" {
+    let a = two_projects()
+    a.set_threads([works_in("t1", APP), works_in("t3", WEB), proto.ThreadInfo { status: .Blocked, ..works_in("t4", WEB) }, works_in("t5", WEB)], S)
+    a.update(.Space { at: 1 }, S)
+    assert open_ids(a) == ["t4"]
+}
+
+test "a space in which everything was closed stays that way" {
+    let a = two_projects()
+    a.update(.Space { at: 1 }, S)
+    a.update(.ClosePane { at: 0 }, S)
+    a.update(.Space { at: 0 }, S)
+    a.update(.Space { at: 1 }, S)
+    assert a.panes.is_empty() && a.chosen == .Some(1)
+}
+
+test "opening an agent of another space shows that space" {
+    let a = two_projects()
+    a.update(.Tree(.Toggle), S)
+    a.update(.Open { id: "t3" }, S)
+    assert a.chosen == .Some(1) && open_ids(a) == ["t3"] && is_beside(a)
+    assert done(mut a) == ["detach t1", "detach t2", "attach t3"]
+    a.update(.Open { id: "t1" }, S)
+    assert open_ids(a) == ["t1", "t2"] && a.focus == 0
+}
+
+test "an agent that was started elsewhere changes nothing on the screen" {
+    let a = two_projects()
+    a.receive(note("thread.changed", std.json.encode(works_in("t4", "C:\\code\\new"))), S)
+    git_says(mut a, "C:\\code\\new", "C:/code/new", "C:/code/new")
+    assert a.spaces.len() == 3 && a.chosen == .Some(0) && open_ids(a) == ["t1", "t2"] && done(mut a).is_empty()
+}
+
+test "a new agent is shown in its space, also when git answers late" {
+    let a = two_projects()
+    a.update(.NewThread, S)
+    a.update(.Folder("C:\\code\\new"), S)
+    a.update(.Create, S)
+    a.ran(.Ok(works_in("t4", "C:\\code\\new")), S)
+    assert a.dialog == .None && a.chosen == .Some(0)
+    git_says(mut a, "C:\\code\\new", "C:/code/new", "C:/code/new")
+    assert a.chosen == .Some(2) && open_ids(a) == ["t4"]
+    a.update(.Space { at: 0 }, S)
+    assert open_ids(a) == ["t1", "t2"]
+}
+
+test "a new agent goes to the empty pane that it was started from" {
+    let a = two_projects()
+    a.update(.Split { at: 1, down: true }, S)
+    a.update(.NewThread, S)
+    a.update(.Create, S)
+    a.ran(.Ok(works_in("t4", "C:\\code\\app\\src")), S)
+    git_says(mut a, "C:\\code\\app\\src", "C:/code/app", "C:/code/app")
+    assert open_ids(a) == ["t1", "t2", "t4"] && a.focus == 2
+}
+
+test "the form begins with the folder of the space, and from an empty pane with that of the agent" {
+    let a = two_projects()
+    a.set_threads([works_in("t1", APP), works_in("t2", "C:\\trees\\fix"), works_in("t3", WEB)], S)
+    a.update(.NewThread, S)
+    assert a.dialog is .New(f) && f.folder == APP
+    a.update(.CloseDialog, S)
+    a.update(.Split { at: 1, down: true }, S)
+    a.update(.NewThread, S)
+    assert a.dialog is .New(f) && f.folder == "C:\\trees\\fix"
+}
+
+test "a thread that is removed is also gone from a space that is not shown" {
+    let a = two_projects()
+    a.update(.Space { at: 1 }, S)
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), S)
+    let _ = done(mut a)
+    a.update(.Space { at: 0 }, S)
+    assert open_ids(a) == ["t1"] && done(mut a) == ["detach t3", "attach t1"]
+}
+
+test "changing the space ends a drag" {
+    let a = two_projects()
+    let before = a.areas()
+    let _ = a.pointer(ui.engine.EV_DOWN, 740.0, 300.0, S)
+    a.update(.Space { at: 1 }, S)
+    assert a.pressed is .None
+    let _ = a.pointer(ui.engine.EV_MOVE, 640.0, 300.0, S)
+    let _ = a.pointer(ui.engine.EV_UP, 640.0, 300.0, S)
+    a.update(.Space { at: 0 }, S)
+    assert a.areas() == before
+}
+
+test "the keys go through the agents of this space, and to who waits in any" {
+    let a = two_projects()
+    a.shortcut(.NextThread, S)
+    a.shortcut(.NextThread, S)
+    assert a.chosen == .Some(0) && a.focus == 1
+    a.set_threads([proto.ThreadInfo { status: .Blocked, ..works_in("t1", APP) }, works_in("t2", APP), proto.ThreadInfo { status: .Blocked, ..works_in("t3", WEB) }], S)
+    // First the one in this space, though it is above the focus. From one that waits it goes on to the next.
+    for (space, id) in [(0u64, "t1"), (1, "t3"), (0, "t1")] {
+        a.shortcut(.NextBlocked, S)
+        assert a.chosen == .Some(space) && a.panes[a.focus].id == id
+    }
+}
+
+test "the keys go around the spaces, whatever is in front, but not behind a dialog" {
+    let a = two_projects()
+    let _ = a.space_for("C:\\code\\new")
+    for want in [1u64, 2, 0, 1] { a.shortcut(.NextSpace, S); assert a.chosen == .Some(want) }
+    for want in [0u64, 2, 1] { a.shortcut(.PrevSpace, S); assert a.chosen == .Some(want) }
+    a.update(.Split { at: 0, down: false }, S)
+    a.shortcut(.NextSpace, S)
+    assert a.chosen == .Some(2)
+    a.update(.Tree(.Toggle), S)
+    a.shortcut(.NextSpace, S)
+    assert a.chosen == .Some(0) && is_beside(a)
+    a.update(.NewThread, S)
+    a.shortcut(.NextSpace, S)
+    assert a.chosen == .Some(0)
+    a.lost("gone")
+    a.shortcut(.NextSpace, S)
+    assert a.chosen is .None
+}
+
+test "without a chosen space the keys begin at the first or the last" {
+    for (key, want) in [(Shortcut.NextSpace, 0u64), (Shortcut.PrevSpace, 1)] {
+        let a = App.new(1240.0, 700.0)
+        a.set_threads([], 0)
+        a.shortcut(key, S)
+        assert a.chosen is .None
+        let _ = a.space_for("C:\\one")
+        let _ = a.space_for("C:\\two")
+        a.shortcut(key, S)
+        assert a.chosen == .Some(want)
+    }
+}
+
+test "a menu goes with its pane when a new agent takes that place" {
+    for beside in [false, true] {
+        let a = two_projects()
+        a.update(.NewThread, S)
+        a.update(.Folder("C:\\code\\app\\src"), S)
+        a.update(.Create, S)
+        a.ran(.Ok(works_in("t4", "C:\\code\\app\\src")), S)
+        a.update(.Menu { id: "t2" }, S)
+        assert a.has_menu()
+        // Into its own space in place of t2, or into another one.
+        let repo = if beside { "C:/code/other" } else { "C:/code/app" }
+        git_says(mut a, "C:\\code\\app\\src", repo, repo)
+        assert a.pane_of("t4") is .Some(_) && a.pane_of("t2") is .None && a.dialog == .None
+    }
+}

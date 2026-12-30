@@ -46,6 +46,9 @@ function Open-Window {
     Wait-Until { $window.Refresh(); if ($window.HasExited) { throw 'the window ended at once' }; $window.MainWindowHandle -ne 0 } 'the window' | Out-Null
     # Below every screen, so that a real mouse has no part in this and nobody is disturbed.
     [void][VeinSmoke.Win]::SetWindowPos($window.MainWindowHandle, [IntPtr]0, 0, 20000, 0, 0, 0x15)
+    # Keys that come before the thread is shown are lost, and what is left of the line is an error. PowerShell can
+    # draw its line in two after a resize when that is on the screen.
+    Start-Sleep -Milliseconds 700
 }
 
 function Send-Line([string]$Text) {

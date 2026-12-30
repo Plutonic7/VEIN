@@ -153,6 +153,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
             } else if e is .Cli { job, args } {
                 let exe = server_exe()
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
+            } else if e is .Where { cwd } {
+                try { jobs.start(.Where { cwd: cwd.clone() }, "git", repo_args(cwd))? } catch { e => w.app.finished(.Where { cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
             } else if e is .Sync { answers } {
                 let exe = server_exe()
                 try { jobs.write_sync(exe, answers)? } catch { e => w.app.finished(.SyncWrite, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
@@ -277,7 +279,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -308,7 +310,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
                 .Paste => if w.sh.clipboard_read() is .Some(text) { w.app.input(w.app.focus, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
-                .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle())); w.dirty = true }
+                .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle()), std.perf.now_ns()); w.dirty = true }
                 other => out.push(move other)
             }
         }
@@ -428,9 +430,10 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
+    let spaces = w.app.spaces.len() > 1
     let .Some(at) = w.app.typing_in() else {
-        // The arrows would also move the caret in a field.
-        if shortcut(ev, AtHand { panes }) is .Some(.Go(way)) { w.app.shortcut(.Go(way), now_ns); w.dirty = true; return }
+        // The arrows would also move the caret in a field, and the others scroll.
+        if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
         // A field takes one line, so text with more of them does not go through it.
         if w.app.message_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
             let text = w.sh.clipboard_read() ?? ""
@@ -445,7 +448,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         return
     }
     let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
-    if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes }) is .Some(s) {
+    if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes, spaces }) is .Some(s) {
         // The scene has the same key, and also puts the caret in the form.
         if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
         w.dirty = true
@@ -461,7 +464,7 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let opens_form = m is .NewThread
     let goes: Option<SyncMove> = if m is .Sync(.Move(to)) { .Some(to) } else { .None }
-    let opens_menu = m is .Menu { .. }
+    let opens_menu = (m is .Menu { .. }) || (m is .MoveMenu { .. })
     // After a button of a conversation, what is typed is the message again.
     let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     let list = a.open_list()
