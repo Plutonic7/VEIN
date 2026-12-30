@@ -64,13 +64,14 @@ test "a turn with an approval" {
     assert t.sending() == ["{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req-1\",\"response\":{\"behavior\":\"allow\",\"updatedInput\":$WRITE}}}"]
     assert t.status() == .Working
     let e = entries(t)
-    assert e.len() == 3 && e[0].kind == .Person && e[1].kind == .Agent && e[2].kind == .Tool
+    assert e.len() == 4 && e[0].kind == .Person && e[1].kind == .Agent && e[2].kind == .Tool
     assert e[2].title == "Write C:\\code\\a.txt" && e[2].step == .Running
     t.take(tool_result("tool-1", "File created"))
     t.take(DONE)
     assert t.status() == .Idle
     let after = entries(t)
-    assert after.len() == 3 && after[2].step == .Done && after[2].text.contains("File created")
+    assert after.len() == 4 && after[2].step == .Done && after[2].text.contains("File created")
+    assert after[3].kind == .Note && after[3].title == "allowed" && after[3].text == "You allowed this once: Write C:\\code\\a.txt"
 }
 
 test "what a turn answers without a message of its own is shown" {
@@ -110,11 +111,38 @@ test "an answer is for one question" {
     assert t.ask() is .None && !t.answer(second, ["allow"]) && t.sending().is_empty()
 }
 
+/// Every value that an agent sends has to be somewhere in the parts of its question.
+priv fn parts(t: Talk) -> proto.Card {
+    let none = proto.Card { does: "" }
+    if t.ask() is .Some(a) && a.card is .Some(c) { c.clone() } else { none }
+}
+
+test "a request comes in parts, and no field is left out of them" {
+    let t = claude_at_work()
+    t.take(may_i("a", "1", "Bash", "{\"command\":\"rm a\",\"description\":\"Tidy up\",\"timeout\":5000,\"dangerouslyDisableSandbox\":true}"))
+    assert parts(t) == proto.Card { does: "Claude Code wants to run a command", what: "rm a", why: "Tidy up", rest: "timeout: 5000\ndangerouslyDisableSandbox: true" }
+    assert t.answer(open_ask(t), ["decline"])
+    // One that is not what its name says, and one that comes twice.
+    t.take(may_i("b", "2", "Bash", "{\"command\":[\"rm\",\"b\"],\"description\":7}"))
+    assert parts(t).what.is_empty() && parts(t).why.is_empty() && parts(t).rest == "command: [\"rm\",\"b\"]\ndescription: 7"
+    assert t.answer(open_ask(t), ["decline"])
+    t.take(may_i("c", "3", "Bash", "{\"command\":\"dir\",\"command\":\"rm c\"}"))
+    assert parts(t).what == "dir" && parts(t).rest == "command: rm c"
+    assert t.answer(open_ask(t), ["decline"])
+    t.take(may_i("d", "4", "mcp__x__y", "{\"path\":\"p\",\"deep\":{\"list\":[1,2]}}"))
+    assert parts(t).does == "Claude Code wants to use mcp__x__y" && parts(t).what.is_empty() && parts(t).rest == "path: p\ndeep: {\"list\":[1,2]}"
+    assert t.answer(open_ask(t), ["decline"])
+    // One that is too long for that is only shown as a whole.
+    t.take(may_i("e", "5", "Bash", "{\"command\":\"${"x".repeat(30000)}\"}"))
+    let .Some(long) = t.ask() else { assert false; return }
+    assert long.card is .None && long.text.len() > 30000
+}
+
 test "the whole request can be read" {
     let t = claude_at_work()
     t.take(may_i("a", "1", "Bash", "{\"command\":\"echo one\\necho two\",\"timeout\":5000}"))
     let .Some(bash) = t.ask() else { assert false; return }
-    assert bash.title == "Bash echo one" && bash.text.contains("echo one\necho two") && bash.text.contains("timeout: 5000")
+    assert bash.title == "Run echo one" && bash.text.contains("echo one\necho two") && bash.text.contains("timeout: 5000")
     assert t.answer(bash.id, ["decline"])
     t.take(may_i("b", "2", "Edit", "{\"file_path\":\"C:\\\\a\",\"old_string\":\"before\",\"new_string\":\"after\",\"replace_all\":true}"))
     let .Some(edit) = t.ask() else { assert false; return }

@@ -121,13 +121,16 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   long to be shown is refused. A click in the half second after a question
   appears does nothing, so that a double click cannot allow the next one.
 - Vein only ever allows something once. An agent that offers no way to do that can only be told no.
+  Codex keeps extra permissions for one turn, and the button says so. The conversation notes what you
+  allowed or declined.
+- A question stands where you write your messages. What you had typed is there again after you answer.
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
   Antigravity does not ask either, and may change files in the folder without asking, depending on its
   settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
-- The text is plain: no bold, no links to click, and no selecting with the mouse. "Copy" copies a whole
-  message.
+- The text is plain: no bold, no links to click, and no selecting with the mouse. The button beside a message
+  copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
 
 ## Worktrees and reviews
