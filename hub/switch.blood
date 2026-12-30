@@ -13,6 +13,8 @@ linear struct Switch {
     conn: u64,
     request: jsonrpc.Id,
     until_ns: u64,
+    /// Whether subagents may be stopped for it.
+    force: bool,
 }
 
 /// What is to become of a switch. `No` says why it does not happen.
@@ -21,7 +23,8 @@ priv enum Verdict { Wait, Go, No(jsonrpc.RpcError) }
 /// Starts the agent that chat `at` is to go on with. The answer to `r` comes when that is over.
 fn Hub.start_switch(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u64)
 needs { std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
-    let program = r.decode_params<proto.SwitchParams>()?.program.clone()
+    let asked = r.decode_params<proto.SwitchParams>()?
+    let (program, force) = (asked.program.clone(), asked.force)
     let info = h.chats[at].info.clone()
     let id = info.id.clone()
     if info.status == .Exited { fail exited(id) }
@@ -31,12 +34,14 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcEr
     if agent.label() == now { fail jsonrpc.RpcError.invalid_params("thread $id is with $now already") }
     if h.chats[at].talk.ask() is .Some(a) { fail asking(id, a.id) }
     if !h.chats[at].talk.at_rest() { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $id is working; wait until it is done, or stop it with vein interrupt $id") }
+    let left = h.still_at_work(at, true)
+    if !force && !left.is_empty() { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "$left, which a switch would stop; wait until that is done, or use vein switch with --force") }
     // What the thread was started with was meant for the old agent.
     let p = proto.RunParams { program, args: [], cwd: info.cwd.clone(), chat: true }
     let next = try { Chat.spawn(id, p, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
     h.chats[at].talk.leave()
     h.chats[at].info.status = h.chats[at].talk.status()
-    h.switches.push_linear(Switch { thread: id, next: move next, conn, request: r.id.clone(), until_ns: now_ns + READY_MS * NS_PER_MS })
+    h.switches.push_linear(Switch { thread: id, next: move next, conn, request: r.id.clone(), until_ns: now_ns + READY_MS * NS_PER_MS, force })
 }
 
 /// Goes on with every switch. Returns the bytes read.
@@ -65,7 +70,18 @@ priv fn Hub.verdict(h: Hub, i: u64, now_ns: u64) -> Verdict {
         return if now_ns < h.switches[i].until_ns { .Wait } else { .No(failed(program, "$program was not ready after ${READY_MS / 1000} seconds")) }
     }
     // The old agent can have gone on by itself, and may even ask something.
-    if h.chats[at].talk.at_rest() { .Go } else { .Wait }
+    if !h.chats[at].talk.at_rest() { return .Wait }
+    let left = h.still_at_work(at, !h.switches[i].force)
+    if left.is_empty() { .Go } else { .No(failed(program, left)) }
+}
+
+/// What the agent of chat `at` still does although it has no turn, or empty. What it started without
+/// telling Vein, such as a command in the background, is not in it.
+priv fn Hub.still_at_work(h: Hub, at: u64, subs_count: bool) -> str {
+    let (id, agent) = (h.chats[at].info.id.clone(), h.chats[at].talk.program())
+    let n = if subs_count { h.subs.count({ s => s.info.thread == id && !s.info.done }) } else { 0 }
+    if n > 0 { return "$agent still has $n subagent${if n == 1 { "" } else { "s" }} at work" }
+    if h.chats[at].talk.is_loose() { "$agent may still be doing what you allowed" } else { "" }
 }
 
 priv fn failed(program: str, why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_SPAWN, "Could not switch to $program: $why") }
