@@ -1,0 +1,97 @@
+/// What the agents have, and how one server of one agent is changed.
+namespace sync
+
+@derive(Copy, Eq, Show) pub struct Place { pub kind: Kind, pub side: Side }
+
+pub struct Seen {
+    pub found: Vec<Found>,
+    pub problems: Vec<str>,
+    /// What could not be read. Nothing counts as gone from there.
+    pub unread: Vec<Place>,
+}
+
+pub fn look(h: Homes) -> Seen needs { std.sys.Fs } {
+    let out = Seen { found: [], problems: [], unread: [] }
+    match try skills(h) {
+        .Ok(all) => out.found = all.clone()
+        .Err(p) => { out.problems.push(p.message.clone()); for side in Kind.Skill.sides() { out.unread.push(Place { kind: .Skill, side }) } }
+    }
+    let there = h.there()
+    for side in Kind.Mcp.sides() {
+        if !there.contains(side) { continue }
+        match try servers(h, side) {
+            .Ok(all) => for s in all { out.found.push(found_server(s.0, s.1, side)) }
+            .Err(p) => { out.problems.push(p.message.clone()); out.unread.push(Place { kind: .Mcp, side }) }
+        }
+    }
+    out
+}
+
+priv fn found_server(name: str, s: Server, side: Side) -> Found {
+    let cannot: Vec<Refusal> = []
+    for to in Kind.Mcp.sides() { if s.cannot(name, to) is .Some(why) { cannot.push(Refusal { side: to, why }) } }
+    Found { kind: .Mcp, name: name.clone(), side, sum: s.sum(), same: s.sum(), cannot, secrets: s.secrets() }
+}
+
+/// What there is to do, from what was `seen` and what is known.
+pub fn steps(h: Homes, seen: Seen) -> Vec<Step> needs { std.sys.Fs } fails { Problem } {
+    let known = load(h)?
+    let out: Vec<Step> = []
+    for kind in [Kind.Skill, Kind.Mcp] {
+        let there: Vec<Side> = [s for s in h.there() if !seen.unread.contains(Place { kind, side: s })]
+        for s in decide(known, [f.clone() for f in seen.found if f.kind == kind], there) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn servers_file(h: Homes, side: Side) -> str {
+    match side { .Codex => under(h.codex, "config.toml"), .Agy => under(under(h.gemini, "config"), "mcp_config.json"), .Claude | .Shared => h.claude_file.clone() }
+}
+
+fn servers(h: Homes, side: Side) -> Vec<(str, Server)> needs { std.sys.Fs } fails { Problem } {
+    let file = servers_file(h, side)
+    let text = text_in_file(file)?
+    in_file(file, match side { .Codex => try codex_servers(text), .Agy => try agy_servers(text), .Claude | .Shared => try claude_servers(text) })?
+}
+
+/// The server `name` as the agent wrote it, with what Vein does not know. Empty if there is none.
+fn server_raw(h: Homes, side: Side, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let file = servers_file(h, side)
+    let text = text_in_file(file)?
+    in_file(file, if side == .Codex { try codex_section(text, name) } else { try claude_raw(text, name) })?
+}
+
+/// Makes `s` the server `name`. What Vein does not know of the one before stays.
+fn put_server(h: Homes, side: Side, name: str, s: Server) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let file = servers_file(h, side)
+    let text = text_in_file(file)?
+    match side {
+        .Codex => save(file, in_file(file, try codex_with(text, name, s))?)?
+        .Agy => save(file, in_file(file, try agy_with(text, name, s))?)?
+        .Claude | .Shared => {
+            let old = in_file(file, try claude_raw(text, name))?
+            claude_put(h.claude_program, Change { name: name.clone(), entry: claude_entry(s, old)?, old })?
+        }
+    }
+}
+
+/// Puts a server back that is gone, as `raw` from `server_raw`.
+fn put_back(h: Homes, side: Side, name: str, raw: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let file = servers_file(h, side)
+    let text = text_in_file(file)?
+    match side {
+        .Codex => save(file, codex_with_section(text, raw))?
+        .Agy => save(file, in_file(file, try json_set(text, [SERVERS, name.clone()], raw))?)?
+        .Claude | .Shared => claude_put(h.claude_program, Change { name: name.clone(), entry: raw.clone(), old: "" })?
+    }
+}
+
+fn drop_server(h: Homes, side: Side, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let file = servers_file(h, side)
+    let text = text_in_file(file)?
+    match side {
+        .Codex => save(file, in_file(file, try codex_without(text, name))?)?
+        .Agy => save(file, in_file(file, try agy_without(text, name))?)?
+        .Claude | .Shared => claude_drop(h.claude_program, name)?
+    }
+}
