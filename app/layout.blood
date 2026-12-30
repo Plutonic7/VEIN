@@ -3,33 +3,247 @@ namespace app
 
 const SIDE_W: f32 = 240.0
 const HEAD_H: f32 = 36.0
-/// About forty columns of text.
+/// The smallest pane: about forty columns of text, and a header with about six lines.
 const MIN_PANE_W: f32 = 320.0
-const MAX_PANES: u64 = 4
+const MIN_PANE_H: f32 = 160.0
+/// Between two panes.
+const GAP: f32 = 4.0
+/// How far beside a border it can still be caught.
+priv const REACH: f32 = 2.0
 
-/// The terminals of `count` panes: equal columns right of the sidebar, each below its header.
-fn pane_rects(w: f32, h: f32, count: u64) -> Vec<ui.Rect> {
+/// Which panes there are and where: a pane, or a row (a column if `down`) of such places. The shares
+/// of a row add up to 1, and no row is directly in a row, nor a column in a column.
+@derive(Eq, Show, std.Json) enum Tiles { One { id: str }, Split { down: bool, parts: Vec<Part> } }
+
+@derive(Eq, Show, std.Json) struct Part { share: f32, what: Tiles }
+
+/// What is between part `at` and the next one, in the place that `path` leads to.
+struct Border { rect: ui.Rect, down: bool, path: Vec<u64>, at: u64 }
+
+@derive(Copy, Eq, Show) enum Way { Left, Right, Up, Down }
+
+priv fn length(r: ui.Rect, down: bool) -> f32 { if down { r.h } else { r.w } }
+
+/// What the parts of a row of length `all` share.
+priv fn to_share(all: f32, count: u64) -> f32 { std.num.max<f32>(all - GAP * (std.num.max(count, 1) - 1).to_f32(), 0.0) }
+
+/// Where the parts of a row or column in `r` are, on whole points so that text stays sharp.
+priv fn cells(parts: [Part], down: bool, r: ui.Rect) -> Vec<ui.Rect> {
     let out: Vec<ui.Rect> = []
-    if count == 0 { return out }
-    let each = std.num.max<f32>(w - SIDE_W, 0.0) / count.to_f32()
-    for i in 0..count { out.push(ui.Rect { x: SIDE_W + each * i.to_f32(), y: HEAD_H, w: each, h: std.num.max<f32>(h - HEAD_H, 0.0) }) }
+    let all = to_share(length(r, down), parts.len())
+    let from: f32 = 0.0
+    for p in parts {
+        let to = from + p.share * all
+        let (a, b) = (from.round(), to.round())
+        out.push(if down { ui.Rect { x: r.x, y: r.y + a, w: r.w, h: b - a } } else { ui.Rect { x: r.x + a, y: r.y, w: b - a, h: r.h } })
+        from = to + GAP
+    }
     out
 }
 
-/// How many panes a window of width `w` has room for.
-fn panes_that_fit(w: f32) -> u64 {
-    let n: u64 = 1
-    while n < MAX_PANES && (w - SIDE_W) / (n + 1).to_f32() >= MIN_PANE_W { n += 1 }
-    n
+/// A row or column of `parts`, in the simplest form.
+fn joined(down: bool, parts: [Part]) -> Tiles {
+    if parts.len() == 1 { return parts[0].what.clone() }
+    let out: Vec<Part> = []
+    for p in parts {
+        if p.what is .Split { down: same, parts: inner } && same == down {
+            for i in inner { out.push(Part { share: p.share * i.share, what: i.what.clone() }) }
+        } else { out.push(p.clone()) }
+    }
+    .Split { down, parts: out }
+}
+
+priv fn Tiles.is_one(p: Tiles, id: str) -> bool { match p { .One { id: own } => own == id, .Split { .. } => false } }
+
+/// Every pane with its place, when all of them have `r`.
+fn Tiles.areas(p: Tiles, r: ui.Rect) -> Vec<(str, ui.Rect)> {
+    let out: Vec<(str, ui.Rect)> = []
+    p.add_areas(r, mut out)
+    out
+}
+
+priv fn Tiles.add_areas(p: Tiles, r: ui.Rect, mut out: Vec<(str, ui.Rect)>) {
+    match p {
+        .One { id } => out.push((id.clone(), r))
+        .Split { down, parts } => {
+            let at = cells(parts.view_of(), down, r)
+            for i in 0..parts.len() { parts[i].what.add_areas(at[i], mut out) }
+        }
+    }
+}
+
+/// Every border that can be dragged.
+fn Tiles.borders(p: Tiles, r: ui.Rect) -> Vec<Border> {
+    let out: Vec<Border> = []
+    p.add_borders(r, [], mut out)
+    out
+}
+
+priv fn Tiles.add_borders(p: Tiles, r: ui.Rect, path: [u64], mut out: Vec<Border>) {
+    let .Split { down, parts } = p else { return }
+    let at = cells(parts.view_of(), down, r)
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() {
+            let c = at[i]
+            let rect = if down { ui.Rect { x: r.x, y: c.y + c.h, w: r.w, h: GAP } } else { ui.Rect { x: c.x + c.w, y: r.y, w: GAP, h: r.h } }
+            out.push(Border { rect, down, path: path.to_vec(), at: i })
+        }
+        let deeper = path.to_vec()
+        deeper.push(i)
+        parts[i].what.add_borders(at[i], deeper.view_of(), mut out)
+    }
+}
+
+/// The least width, or height if `down`, at which no pane in it is too small.
+priv fn Tiles.least(p: Tiles, down: bool) -> f32 {
+    match p {
+        .One { .. } => if down { MIN_PANE_H } else { MIN_PANE_W }
+        .Split { down: along, parts } => {
+            let most: f32 = 0.0
+            for part in parts {
+                let own = part.what.least(down)
+                most = std.num.max<f32>(most, if along == down { own / std.num.max<f32>(part.share, 0.0001) } else { own })
+            }
+            if along == down { most + GAP * (parts.len() - 1).to_f32() } else { most }
+        }
+    }
+}
+
+priv fn Tiles.fits(p: Tiles, down: bool, r: ui.Rect) -> bool { p.least(down) <= length(r, down) + 0.01 }
+
+/// Gives half of the pane `id` to a new one beside it, or below it if `down`. If that is too little,
+/// all in that row or column share it equally. `.None` if there is no room for that either.
+fn Tiles.split(p: Tiles, id: str, new: str, down: bool, r: ui.Rect) -> Option<Tiles> {
+    let fresh: Tiles = .One { id: new.clone() }
+    match p {
+        .One { id: own } => {
+            if own != id { return .None }
+            let two: Tiles = .Split { down, parts: [Part { share: 0.5, what: p.clone() }, Part { share: 0.5, what: fresh }] }
+            if two.fits(down, r) { .Some(two) } else { .None }
+        }
+        .Split { down: along, parts } => {
+            if along == down && parts.find_index({ e => e.what.is_one(id) }) is .Some(at) {
+                let half = parts[at].share / 2.0
+                let more: Vec<Part> = []
+                for i in 0..parts.len() {
+                    more.push(Part { share: if i == at { half } else { parts[i].share }, what: parts[i].what.clone() })
+                    if i == at { more.push(Part { share: half, what: fresh.clone() }) }
+                }
+                let halved: Tiles = .Split { down, parts: more.clone() }
+                if halved.fits(down, r) { return .Some(halved) }
+                let each = 1.0 / more.len().to_f32()
+                for i in 0..more.len() { more[i].share = each }
+                let equal: Tiles = .Split { down, parts: more }
+                return if equal.fits(down, r) { .Some(equal) } else { .None }
+            }
+            let at = cells(parts.view_of(), along, r)
+            for i in 0..parts.len() {
+                if parts[i].what.split(id, new, down, at[i]) is .Some(changed) {
+                    let all = parts.clone()
+                    all[i].what = changed.clone()
+                    return .Some(joined(along, all.view_of()))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Takes the pane `id` away and gives its place to the one before it, or to the next if it was the first.
+fn Tiles.without(p: Tiles, id: str) -> Option<Tiles> {
+    let .Split { down, parts } = p else { return if p.is_one(id) { .None } else { .Some(p.clone()) } }
+    let left = parts.clone()
+    if left.find_index({ e => e.what.is_one(id) }) is .Some(at) {
+        let share = left[at].share
+        let _ = left.try_remove(at)
+        left[std.num.max(at, 1) - 1].share += share
+    } else {
+        for i in 0..left.len() { if parts[i].what.without(id) is .Some(rest) { left[i].what = rest.clone() } }
+    }
+    .Some(joined(down, left.view_of()))
+}
+
+/// The pane that is beside the free place when `id` is taken away.
+fn Tiles.heir(p: Tiles, id: str) -> Option<str> {
+    let .Split { parts, .. } = p else { return .None }
+    let .Some(at) = parts.find_index({ e => e.what.is_one(id) }) else {
+        for part in parts { if part.what.heir(id) is .Some(found) { return .Some(found.clone()) } }
+        return .None
+    }
+    let beside = parts[if at > 0 { at - 1 } else { 1 }].what.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+    .Some(beside[if at > 0 { beside.len() - 1 } else { 0 }].0.clone())
+}
+
+/// Shows `new` where `old` was.
+fn Tiles.rename(p: Tiles, old: str, new: str) -> Tiles {
+    match p {
+        .One { id } => .One { id: if id == old { new.clone() } else { id.clone() } }
+        .Split { down, parts } => {
+            let out: Vec<Part> = []
+            for e in parts { out.push(Part { share: e.share, what: e.what.rename(old, new) }) }
+            .Split { down, parts: out }
+        }
+    }
+}
+
+/// Moves border `b` to `to`, or as far as the panes on both sides allow.
+fn Tiles.slide(p: Tiles, b: Border, to: f32, r: ui.Rect) -> Tiles { p.slide_at(b, 0, to, r) }
+
+priv fn Tiles.slide_at(p: Tiles, b: Border, depth: u64, to: f32, r: ui.Rect) -> Tiles {
+    let .Split { down, parts } = p else { return p.clone() }
+    let out = parts.clone()
+    let at = cells(parts.view_of(), down, r)
+    if depth < b.path.len() {
+        let i = b.path[depth]
+        if i >= parts.len() { return p.clone() }
+        out[i].what = parts[i].what.slide_at(b, depth + 1, to, at[i])
+        return .Split { down, parts: out }
+    }
+    if b.at + 1 >= parts.len() { return p.clone() }
+    let all = to_share(length(r, down), parts.len())
+    let both = (parts[b.at].share + parts[b.at + 1].share) * all
+    let least = parts[b.at].what.least(down)
+    let most = both - parts[b.at + 1].what.least(down)
+    if most < least { return p.clone() }
+    let from = if down { at[b.at].y } else { at[b.at].x }
+    let size = std.num.min<f32>(std.num.max<f32>(to - from, least), most)
+    out[b.at].share = size / all
+    out[b.at + 1].share = (both - size) / all
+    .Split { down, parts: out }
+}
+
+/// The nearest pane on one side of `id`. Of several, the one that shares the most of the edge.
+fn toward(areas: [(str, ui.Rect)], id: str, way: Way) -> Option<str> {
+    let .Some(own) = areas.find_index({ e => e.0 == id }) else { return .None }
+    let r = areas[own].1
+    let best: Option<str> = .None
+    let (near, shared): (f32, f32) = (0.0, 0.0)
+    for e in areas {
+        let o = e.1
+        let far = match way { .Left => r.x - (o.x + o.w), .Right => o.x - (r.x + r.w), .Up => r.y - (o.y + o.h), .Down => o.y - (r.y + r.h) }
+        let edge = match way {
+            .Left | .Right => std.num.min<f32>(r.y + r.h, o.y + o.h) - std.num.max<f32>(r.y, o.y)
+            .Up | .Down => std.num.min<f32>(r.x + r.w, o.x + o.w) - std.num.max<f32>(r.x, o.x)
+        }
+        if e.0 == id || far < 0.0 || edge <= 0.0 { continue }
+        if (best is .None) || far < near || (far == near && edge > shared) { best = .Some(e.0.clone()); near = far; shared = edge }
+    }
+    best
 }
 
 /// What is at a point of the window.
 @derive(Copy, Eq, Show)
-enum Under { Controls, Pane { at: u64 } }
+enum Under { Controls, Pane { at: u64 }, Border { at: u64 } }
 
-fn under(x: f32, y: f32, rects: [ui.Rect]) -> Under {
-    for i in 0..rects.len() {
-        let r = rects[i]
+/// `screens` are the panes without their headers.
+fn under(x: f32, y: f32, screens: [ui.Rect], borders: [Border]) -> Under {
+    for i in 0..borders.len() {
+        let r = borders[i].rect
+        let (dx, dy): (f32, f32) = if borders[i].down { (0.0, REACH) } else { (REACH, 0.0) }
+        if x >= r.x - dx && x < r.x + r.w + dx && y >= r.y - dy && y < r.y + r.h + dy { return .Border { at: i } }
+    }
+    for i in 0..screens.len() {
+        let r = screens[i]
         if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return .Pane { at: i } }
     }
     .Controls

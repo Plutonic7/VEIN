@@ -36,12 +36,19 @@ Start `vein-app.exe`. The sidebar lists every thread with its status, whether it
 window or with `vein run`. Click a thread to open it, or "Beside" to put it next to the one that is
 open. Closing the window leaves the threads running; "Stop" ends one.
 
+The two small buttons in the header of a pane split it to the right or downwards, as long as there is
+room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
+the sizes. The panes come back when you open the window again, unless the server was restarted; the
+size of the window itself does not.
+
 | Keys | What they do |
 | --- | --- |
 | Ctrl+Shift+N | New thread |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous thread |
 | Ctrl+Shift+J | Next thread that needs you |
 | Ctrl+Shift+R | Review what the thread changed |
+| Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
+| Ctrl+Alt+arrow | Go to the pane on that side |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |

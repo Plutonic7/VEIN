@@ -1,4 +1,4 @@
-# Checks the real window: typing, resizing, closing and coming back.
+# Checks the real window: typing, resizing, closing and coming back, also with two panes.
 #
 # Keys are posted to Vein's own window only, so it does not need the keyboard. Uses a temporary
 # VEIN_HOME, and stops only the window and the server that it started.
@@ -20,6 +20,8 @@ Add-Type -Namespace VeinSmoke -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 public struct Rect { public int Left, Top, Right, Bottom; }
 '@
@@ -76,6 +78,24 @@ function Get-Width {
     [int](@($line)[0] -split '=')[1]
 }
 
+# The width that a thread has, asked without the window.
+function Get-ThreadWidth([string]$Of) {
+    $mark = 'v' + (Get-Random -Maximum 99999)
+    & $Vein send $Of "'$mark=' + [Console]::WindowWidth" | Out-Null
+    $line = Wait-Until { @(& $Vein read $Of) | Where-Object { $_ -match "^$mark=\d+$" } } "the width of $Of"
+    [int](@($line)[0] -split '=')[1]
+}
+
+# Presses the mouse at one point and lets go at another, both in pixels of the window's inside.
+function Move-Mouse([int]$FromX, [int]$ToX, [int]$Y) {
+    $h = $window.MainWindowHandle
+    $from = [IntPtr](($Y -shl 16) -bor $FromX); $to = [IntPtr](($Y -shl 16) -bor $ToX)
+    [void][VeinSmoke.Win]::PostMessage($h, 0x200, [IntPtr]0, $from); Start-Sleep -Milliseconds 100
+    [void][VeinSmoke.Win]::PostMessage($h, 0x201, [IntPtr]1, $from); Start-Sleep -Milliseconds 100
+    [void][VeinSmoke.Win]::PostMessage($h, 0x200, [IntPtr]1, $to); Start-Sleep -Milliseconds 100
+    [void][VeinSmoke.Win]::PostMessage($h, 0x202, [IntPtr]0, $to); Start-Sleep -Milliseconds 600
+}
+
 $code = 1
 try {
     New-Item -ItemType Directory $root | Out-Null
@@ -112,7 +132,45 @@ try {
     Open-Window
     Send-Until 'echo back-again' '^back-again$' 'text typed into the reopened window'
     Close-Window
-    Write-Output "ok: the window typed, resized, closed and came back"
+
+    # Two panes, as an earlier window would have left them.
+    $second = & $Vein run powershell -NoLogo -NoProfile
+    Wait-Until { @(& $Vein read $second) | Where-Object { $_ -match '^PS ' } } 'the second prompt' | Out-Null
+    $server = Get-Content (Join-Path $root 'server.json') -Raw | ConvertFrom-Json
+    $kept = Join-Path $root 'window.json'
+    $old = Get-Content $kept -Raw
+    if ($old -notmatch [regex]::Escape("$($server.pid)-$($server.port)")) { throw "the window did not keep which server it showed: $old" }
+    $one = { param($name) @{ One = @{ id = $name } } }
+    $layout = @{ Split = @{ down = $false; parts = @(@{ share = 0.5; what = (& $one $id) }, @{ share = 0.5; what = (& $one $second) }) } }
+    $text = @{ server = "$($server.pid)-$($server.port)"; focus = $id; layout = $layout } | ConvertTo-Json -Depth 9 -Compress
+    [IO.File]::WriteAllText($kept, $text)
+
+    Open-Window
+    Start-Sleep -Milliseconds 800
+    $left = Get-ThreadWidth $id; $right = Get-ThreadWidth $second
+    if ([Math]::Abs($left - $right) -gt 1 -or $left -ge $wide) { throw "two equal panes have $left and $right columns, and one alone had $wide" }
+
+    $h = $window.MainWindowHandle
+    [void][VeinSmoke.Win]::GetClientRect($h, [ref]$r)
+    $scale = [VeinSmoke.Win]::GetDpiForWindow($h) / 96
+    $border = [int]((240 * $scale + $r.Right) / 2)
+    Move-Mouse $border ($border + [int](100 * $scale)) ([int](300 * $scale))
+    $wider = Get-ThreadWidth $id; $less = Get-ThreadWidth $second
+    if ($wider -le $left -or $less -ge $right) { throw "dragging the border changed $left and $right columns to $wider and $less" }
+    Close-Window
+    Open-Window
+    Start-Sleep -Milliseconds 800
+    if ((Get-ThreadWidth $id) -ne $wider -or (Get-ThreadWidth $second) -ne $less) { throw 'the panes did not come back as they were' }
+    Send-Until 'echo still-first' '^still-first$' 'text typed into the pane that had the focus'
+
+    $h = $window.MainWindowHandle
+    [void][VeinSmoke.Win]::GetWindowRect($h, [ref]$r)
+    $picture = New-Object System.Drawing.Bitmap ($r.Right - $r.Left), ($r.Bottom - $r.Top)
+    $g = [System.Drawing.Graphics]::FromImage($picture)
+    $dc = $g.GetHdc(); [void][VeinSmoke.Win]::PrintWindow($h, $dc, 2); $g.ReleaseHdc($dc); $g.Dispose()
+    $picture.Save($Shot); $picture.Dispose()
+    Close-Window
+    Write-Output "ok: the window typed, resized, closed and came back, also with two panes"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

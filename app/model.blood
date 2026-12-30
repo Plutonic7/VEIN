@@ -11,6 +11,8 @@ enum Msg {
     Open { id: str },
     OpenBeside { id: str },
     ClosePane { at: u64 },
+    /// Makes an empty pane beside pane `at`, or below it.
+    Split { at: u64, down: bool },
     Focus { at: u64 },
     AskStop { id: str },
     Stop,
@@ -72,6 +74,8 @@ struct Pane {
     asked: Option<vt.GridSize> = .None,
     unanswered: u64 = 0,
     started: bool = false,
+    /// Set in a pane that shows no thread yet: the folder where a new agent would start.
+    empty: Option<str> = .None,
     /// What it shows instead of a terminal.
     talk: Option<TalkView> = .None,
 }
@@ -79,7 +83,11 @@ struct Pane {
 struct App {
     threads: Vec<proto.ThreadInfo>,
     panes: Vec<Pane>,
+    /// Where the panes are. It has the id of each of them once, and is `.None` when there are none.
+    layout: Option<Tiles> = .None,
     focus: u64 = 0,
+    /// How many empty panes there have been.
+    empties: u64 = 0,
     link: Link = .Starting,
     dialog: Dialog = .None,
     effects: Vec<Effect>,
@@ -108,6 +116,14 @@ struct App {
     active: bool = true,
     /// Where the mouse button that is down was pressed.
     pressed: Option<Under> = .None,
+    /// How far from the start of a border it was caught.
+    grip: f32 = 0.0,
+    /// Whether the panes or the focus have changed since `to_save`.
+    moved: bool = false,
+    /// What the last window kept, until the threads are known.
+    saved: Option<Saved> = .None,
+    /// Which server this is, to tell its threads from those of another.
+    server_id: str = "",
 }
 
 /// A line of the list. `depth` is 1 or more for a thread that another thread started.
@@ -124,6 +140,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.leave(at)
             a.drop_pane(at, now_ns)
         }
+        .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
         .AskStop { id } => a.dialog = .Stop { id: id.clone() }
         .Stop => {
@@ -140,8 +157,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .CloseDialog => a.dialog = .None
         .NewThread => {
             if a.link != .Live || a.dialog != .None { return }
-            let at: Option<u64> = if a.focus < a.panes.len() { a.thread(a.panes[a.focus].id) } else { .None }
-            a.dialog = .New(Form { folder: match at { .Some(t) => a.threads[t].cwd.clone(), .None => a.home.clone() } })
+            a.dialog = .New(Form { folder: if a.focus < a.panes.len() { a.folder_of(a.focus) } else { a.home.clone() } })
         }
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
@@ -180,7 +196,7 @@ priv fn App.create(mut a: App) {
             f.problem = "Vein's server is from an older version, which cannot run this as a chat. Run \"vein server stop --force\" to end it and its agents, then start it again."
         }
         .Ok(p) => {
-            let (_, r) = a.place(false)
+            let r = a.next_screen()
             let grid = a.metrics.grid_for(r.w, r.h)
             let sized = proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }
             f.start = 0
@@ -260,6 +276,8 @@ fn App.picked(mut a: App, folder: Option<str>) { if folder is .Some(path) { a.fi
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
     a.panes.clear()
+    a.layout = .None
+    a.moved = false
     a.threads.clear()
     a.unseen.clear()
     a.later.clear()
@@ -310,6 +328,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo) {
 fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
     a.threads = move threads
     a.link = .Live
+    if a.panes.is_empty() { a.restore(now_ns) }
     if !a.panes.is_empty() { return }
     let pick: Option<str> = .None
     for t in a.threads { if t.status != .Exited { pick = .Some(t.id.clone()) } }
@@ -404,7 +423,7 @@ fn App.tick(mut a: App, now_ns: u64) {
 
 /// Gives the pane at `at` something a person did in it.
 fn App.input(mut a: App, at: u64, inp: ui.terminal.PaneInput, now_ns: u64) {
-    if at >= a.panes.len() { return }
+    if at >= a.panes.len() || (a.panes[at].empty is .Some(_)) { return }
     let acts: Vec<ui.terminal.PaneAction> = []
     a.panes[at].term.handle_input(inp, now_ns, mut acts)
     if !a.panes[at].is_terminal() { return }
@@ -439,20 +458,30 @@ fn web_link(target: ui.terminal.LinkTarget) -> Option<str> {
 /// Says which part of the window gets a pointer event. Everything from a press to its release goes
 /// to the part it began in.
 fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
-    let here = if a.dialog != .None || (a.review is .Some(_)) { Under.Controls } else { under(x, y, pane_rects(a.w, a.h, a.panes.len()).view_of()) }
+    let borders = a.borders()
+    let here = if a.dialog != .None || (a.review is .Some(_)) { Under.Controls } else { under(x, y, a.screens().view_of(), borders.view_of()) }
     let target = a.pressed ?? here
     if kind == ui.engine.EV_DOWN {
         a.pressed = .Some(target)
         if target is .Pane { at } { a.set_focus(at, now_ns) }
+        if target is .Border { at } { a.grip = if borders[at].down { y - borders[at].rect.y } else { x - borders[at].rect.x } }
+    }
+    if kind == ui.engine.EV_MOVE && a.pressed is .Some(.Border { at }) && at < borders.len() && a.layout is .Some(l) {
+        a.layout = .Some(l.slide(borders[at], (if borders[at].down { y } else { x }) - a.grip, a.main_area()))
+        a.moved = true
+        a.fit(now_ns)
     }
     if kind == ui.engine.EV_UP { a.pressed = .None }
-    // A conversation is made of controls.
-    if target is .Pane { at } && at < a.panes.len() && (a.panes[at].talk is .Some(_)) { return .Controls }
+    // A conversation is made of controls, and so is an empty pane.
+    if target is .Pane { at } && at < a.panes.len() && !a.takes_keys(at) { return .Controls }
     target
 }
 
 /// The pane that gets what is typed, unless a dialog or a review does.
-fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.review is .Some(_)) || a.panes.is_empty() || (a.panes[a.focus].talk is .Some(_)) { .None } else { .Some(a.focus) } }
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.review is .Some(_)) || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
+
+/// Whether pane `at` shows a terminal, or will once more is known about its thread.
+priv fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
@@ -462,14 +491,22 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         // Copying and pasting are for the message, which has them of its own.
         if s == .Copy || s == .Paste { return }
         if s == .Review || s == .ClosePane { a.end_review(); return }
+        if s == .SplitRight || s == .SplitDown || (s is .Go(_)) { return }
     }
     match s {
-        .Review => if a.focus < a.panes.len() { a.start_review(a.panes[a.focus].id.clone()) }
+        .Review => if a.focus < a.panes.len() && (a.panes[a.focus].empty is .None) { a.start_review(a.panes[a.focus].id.clone()) }
         .NewThread => a.update(.NewThread, now_ns)
         .NextThread => a.step_to(1, false, now_ns)
         .PrevThread => a.step_to(std.num.max(a.threads.len(), 1) - 1, false, now_ns)
         .NextBlocked => a.step_to(1, true, now_ns)
         .ClosePane => a.update(.ClosePane { at: a.focus }, now_ns)
+        .SplitRight => a.split(a.focus, false, now_ns)
+        .SplitDown => a.split(a.focus, true, now_ns)
+        .Go(way) => {
+            if a.focus >= a.panes.len() { return }
+            let .Some(l) = a.layout else { return }
+            if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
+        }
         .Copy => {
             if !a.has_selection() { return }
             a.input(a.focus, .Copy, now_ns)
@@ -517,24 +554,106 @@ fn App.pane_of(a: App, id: str) -> Option<u64> { a.panes.find_index { p => p.id 
 
 fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id == id } }
 
-/// Shows thread `id`: where it is already open, else in a new column if `beside` and there is
-/// room, else in place of the focused one.
-priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
-    a.end_review()
-    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
-    let count = a.panes.len()
-    let (at, r) = a.place(beside)
-    if at < count { a.leave(at) }
-    let grid = a.metrics.grid_for(r.w, r.h)
-    let pane = Pane { id: id.clone(), term: a.terminal(grid.rows, grid.cols, false, now_ns), w: r.w, h: r.h }
-    if at < count { a.panes[at] = move pane } else { a.panes.push(move pane) }
+/// The part of the window that has the panes.
+priv fn App.main_area(a: App) -> ui.Rect { ui.Rect { x: SIDE_W, y: 0.0, w: std.num.max<f32>(a.w - SIDE_W, 0.0), h: std.num.max<f32>(a.h, 0.0) } }
+
+/// Where each pane is, with its header, in the order of `panes`.
+fn App.areas(a: App) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let .Some(l) = a.layout else { return out }
+    let all = l.areas(a.main_area())
+    for p in a.panes { if all.find_index({ e => e.0 == p.id }) is .Some(at) { out.push(all[at].1) } }
+    out
+}
+
+/// What each pane has for its terminal, below its header.
+fn App.screens(a: App) -> Vec<ui.Rect> { [ui.Rect { x: r.x, y: r.y + HEAD_H, w: r.w, h: std.num.max<f32>(r.h - HEAD_H, 0.0) } for r in a.areas()] }
+
+/// Where the next thread that is opened shows its terminal.
+fn App.next_screen(a: App) -> ui.Rect {
+    if a.focus < a.panes.len() { return a.screens()[a.focus] }
+    let r = a.main_area()
+    ui.Rect { x: r.x, y: HEAD_H, w: r.w, h: std.num.max<f32>(r.h - HEAD_H, 0.0) }
+}
+
+fn App.borders(a: App) -> Vec<Border> {
+    match a.layout { .Some(l) => l.borders(a.main_area()), .None => [] }
+}
+
+/// The arrangement with a pane `new` beside pane `at`, or below it, if there is room.
+priv fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
+    if at >= a.panes.len() { return .None }
+    let .Some(l) = a.layout else { return .None }
+    l.split(a.panes[at].id, new, down, a.main_area())
+}
+
+fn App.can_split(a: App, at: u64, down: bool) -> bool { a.with_split(at, "", down) is .Some(_) }
+
+/// Where a new agent starts from pane `at`.
+priv fn App.folder_of(a: App, at: u64) -> str {
+    if a.panes[at].empty is .Some(folder) { return folder.clone() }
+    match a.thread(a.panes[at].id) { .Some(t) => a.threads[t].cwd.clone(), .None => a.home.clone() }
+}
+
+priv fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
+    let id = "empty ${a.empties}"
+    let .Some(l) = a.with_split(at, id, down) else { return }
+    let folder = a.folder_of(at)
+    a.empties += 1
+    a.show_in(l, id, now_ns)
+    a.panes[a.focus].empty = .Some(folder)
+}
+
+/// Uses an arrangement that has a new pane `id`, which gets the focus.
+priv fn App.show_in(mut a: App, l: Tiles, id: str, now_ns: u64) {
+    if a.pressed is .Some(.Border { .. }) { a.pressed = .None }
+    a.layout = .Some(l.clone())
+    a.panes.push(Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 })
+    let at = a.panes.len() - 1
+    a.size_up(at, now_ns)
     a.start(at)
     a.set_focus(at, now_ns)
     a.fit(now_ns)
 }
 
+/// Shows the threads `ids`, which are those of `l`, in a window that shows none.
+fn App.show_all(mut a: App, l: Tiles, ids: [str], focus: str, now_ns: u64) {
+    a.layout = .Some(l.clone())
+    for id in ids { a.panes.push(Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 }) }
+    for at in 0..ids.len() { a.size_up(at, now_ns); a.start(at) }
+    a.set_focus(a.pane_of(focus) ?? 0, now_ns)
+}
+
+/// Gives a pane that is new the size that it has in the window.
+priv fn App.size_up(mut a: App, at: u64, now_ns: u64) {
+    let r = a.screens()[at]
+    let grid = a.metrics.grid_for(r.w, r.h)
+    a.panes[at].term = a.terminal(grid.rows, grid.cols, false, now_ns)
+    a.panes[at].w = r.w
+    a.panes[at].h = r.h
+}
+
+/// Shows thread `id`: where it is already open, else in the empty pane that has the focus, else in a
+/// new pane if `beside` and there is room, else in place of the focused one.
+priv fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
+    a.end_review()
+    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
+    let .Some(l) = a.layout else { a.show_in(.One { id: id.clone() }, id, now_ns); return }
+    let at = a.focus
+    if beside && (a.panes[at].empty is .None) {
+        for down in [false, true] { if a.with_split(at, id, down) is .Some(more) { a.show_in(more, id, now_ns); return } }
+    }
+    a.leave(at)
+    a.layout = .Some(l.rename(a.panes[at].id, id))
+    a.panes[at] = Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 }
+    a.size_up(at, now_ns)
+    a.start(at)
+    a.set_focus(at, now_ns)
+}
+
 /// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
 priv fn App.leave(mut a: App, at: u64) {
+    if a.panes[at].empty is .Some(_) { return }
     a.effects.push(.Detach { id: a.panes[at].id.clone() })
     let kept: Vec<(Vec<str>, str)> = []
     if a.panes[at].talk is .Some(t) && !t.draft().is_empty() { kept.push((t.lines.clone(), t.line.clone())) }
@@ -571,16 +690,17 @@ fn App.talk_with(mut a: App, id: str, change: |mut TalkView| -> ()) {
     }
 }
 
-/// Which pane the next thread opens in, and where that is.
-fn App.place(a: App, beside: bool) -> (u64, ui.Rect) {
-    let count = a.panes.len()
-    let at = if count == 0 || (beside && count < panes_that_fit(a.w)) { count } else { a.focus }
-    (at, pane_rects(a.w, a.h, std.num.max(count, at + 1))[at])
-}
-
+/// Takes pane `at` away. Another one gets its place, and the focus if it had that.
 priv fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
+    let .Some(l) = a.layout else { return }
+    let id = a.panes[at].id.clone()
+    let next = if at == a.focus { l.heir(id) ?? "" } else { a.panes[a.focus].id.clone() }
+    // The panes after it get other numbers, and so do the borders.
+    if a.pressed is .Some(.Pane { at: held }) && held != at { a.pressed = .Some(.Pane { at: if held > at { held - 1 } else { held } }) } else { a.pressed = .None }
+    a.layout = l.without(id)
     let _ = a.panes.try_remove(at)
-    if a.focus > at || a.focus >= a.panes.len() { a.focus = std.num.max(a.focus, 1) - 1 }
+    a.moved = true
+    a.focus = a.pane_of(next) ?? 0
     a.set_focus(a.focus, now_ns)
     a.fit(now_ns)
 }
@@ -589,12 +709,13 @@ priv fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
     if at >= a.panes.len() { return }
     if a.focus != at { a.input(a.focus, .Focus(false), now_ns) }
     a.focus = at
+    a.moved = true
     a.input(at, .Focus(a.active), now_ns)
 }
 
 /// Tells each terminal whose place has another size now.
 priv fn App.fit(mut a: App, now_ns: u64) {
-    let rects = pane_rects(a.w, a.h, a.panes.len())
+    let rects = a.screens()
     for i in 0..rects.len() {
         if a.panes[i].w == rects[i].w && a.panes[i].h == rects[i].h { continue }
         a.panes[i].w = rects[i].w

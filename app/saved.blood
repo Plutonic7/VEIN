@@ -1,0 +1,62 @@
+/// What the window keeps for the next time it opens: where the panes were.
+namespace app
+
+priv const FILE: str = "window.json"
+
+/// `server` says which server the threads belong to: another one has other threads with the same ids.
+@derive(Eq, std.Json) struct Saved { server: str, focus: str, layout: Option<Tiles> }
+
+fn Saved.text(s: Saved) -> str { std.json.encode(s) }
+
+fn Saved.parse(text: str) -> Option<Saved> { try { .Some(std.json.decode<Saved>(text)?) } catch { std.json.Bad { .. } => .None } }
+
+fn Saved.load(home: str) -> Option<Saved> needs { std.sys.Fs } {
+    try { Saved.parse(std.sys.Fs.read_text(std.path.join(home, FILE))?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// The window works as well without it, so a failure is not reported.
+fn Saved.save(s: Saved, home: str) needs { std.sys.Fs } { std.sys.Fs.write_atomic(std.path.join(home, FILE), std.bytes.of_str(s.text())) ?? () }
+
+/// The arrangement without the panes that are not in `known` and those that came before, and with
+/// shares that make sense. `seen` gets the panes that are left.
+priv fn Tiles.mended(p: Tiles, known: [str], mut seen: Vec<str>) -> Option<Tiles> {
+    match p {
+        .One { id } => {
+            if !known.any({ k => k == id }) || seen.any({ s => s == id }) { return .None }
+            seen.push(id.clone())
+            .Some(p.clone())
+        }
+        .Split { down, parts } => {
+            let left: Vec<Part> = []
+            for e in parts { if e.what.mended(known, mut seen) is .Some(what) { left.push(Part { share: e.share, what: what.clone() }) } }
+            if left.is_empty() { return .None }
+            if left.any({ e => !e.share.is_finite() || e.share <= 0.0 || e.share > 1.0 }) { for i in 0..left.len() { left[i].share = 1.0 } }
+            let sum: f32 = 0.0
+            for e in left { sum += e.share }
+            for i in 0..left.len() { left[i].share /= sum }
+            .Some(joined(down, left.view_of()))
+        }
+    }
+}
+
+/// What to keep, if it has changed since the last call. Not while a border is being dragged.
+fn App.to_save(mut a: App) -> Option<Saved> {
+    if !a.moved || a.link != .Live || (a.pressed is .Some(.Border { .. })) { return .None }
+    a.moved = false
+    let shown = [p.id.clone() for p in a.panes if p.empty is .None]
+    let seen: Vec<str> = []
+    let layout: Option<Tiles> = match a.layout { .Some(l) => l.mended(shown.view_of(), mut seen), .None => .None }
+    .Some(Saved { server: a.server_id.clone(), focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }, layout })
+}
+
+/// Opens the panes of the last time, if they belong to this server and any of their threads is left.
+fn App.restore(mut a: App, now_ns: u64) {
+    let .Some(s) = std.mem.replace(mut a.saved, .None) else { return }
+    if s.server != a.server_id { return }
+    let .Some(old) = s.layout else { return }
+    let known = [t.id.clone() for t in a.threads]
+    let ids: Vec<str> = []
+    let .Some(l) = old.mended(known.view_of(), mut ids) else { return }
+    a.show_all(l, ids.view_of(), s.focus, now_ns)
+    a.moved = false
+}
