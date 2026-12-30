@@ -70,7 +70,7 @@ it. If a chosen font is gone the next time, IBM Plex Mono stands in, and the cho
 
 - An icon between the tree and the plus in the header of the list opens it: a gear with the star of the logo, solid, and
   with a tooth at the top and at the bottom (`docs/design/settings/vein-settings.svg`). It goes into `fonts/Vein.ttf`.
-- The box is 584 points wide and keeps its place and its size on the screen while everything behind it changes. Only its
+- The box is 584 pixels wide on a screen of 96 dpi and keeps its place and its size on the screen while everything behind it changes. Only its
   text grows, up to 140%. Below 100% its text stays at 100%, so that there is always a way back.
 - From the top: the title, the preview, the four settings for reading, a line, new threads, a line, the footer.
 - The preview has a thread's name with its grey line, in the size of the window, and a line from a terminal.
@@ -78,7 +78,7 @@ it. If a chosen font is gone the next time, IBM Plex Mono stands in, and the cho
 - "Restore defaults" sets all five. It then says "Undo restore" until something is changed or the box closes. When there
   is nothing to restore, it cannot be pressed.
 - The cross, Escape and a click beside the box close it. A click beside it does nothing else.
-- In a window of 860 by 560 points it still shows everything at the largest sizes. In a smaller one it scrolls.
+- In a window of 860 by 560 such pixels it still shows everything at the largest sizes. In a smaller one it scrolls.
 
 ## Keeping them
 

@@ -54,11 +54,18 @@ size of the window itself does not.
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Alt+arrow | Go to the pane on that side |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
+| Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
+| Ctrl+comma | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
 
 Everything else goes to the program in the focused pane. In a chat, Enter sends the message,
 Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
+
+The gear above the list opens the settings: the size of everything in the window, the size and the font
+of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
+number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
+the window only: the agents keep their own.
 
 The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
 Code, Codex or any chat has been done for two seconds. The thread stays marked in the sidebar until you
