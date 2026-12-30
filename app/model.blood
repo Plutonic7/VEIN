@@ -17,6 +17,8 @@ enum Msg {
     Open { id: str },
     OpenBeside { id: str },
     ClosePane { at: u64 },
+    /// Shows a tab of this space.
+    ShowTab { at: u64 },
     /// Makes an empty pane beside pane `at`, or below it.
     Split { at: u64, down: bool },
     Focus { at: u64 },
@@ -122,6 +124,8 @@ struct App {
     focus: u64 = 0,
     /// The pane that fills the window for a while. It is the one with the focus, and there are others.
     alone: Option<str> = .None,
+    /// A subagent whose conversation is shown for a while instead of the tab, because that has no room for it.
+    guest: Option<str> = .None,
     /// How many empty panes there have been.
     empties: u64 = 0,
     link: Link = .Starting,
@@ -223,11 +227,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     match m {
         .Open { id } => a.open(id, false, now_ns)
         .OpenBeside { id } => a.open(id, true, now_ns)
-        .ClosePane { at } => {
-            if at >= a.panes.len() { return }
-            a.leave(at)
-            a.drop_pane(at, now_ns)
-        }
+        .ClosePane { at } => a.close_pane(at, now_ns)
+        .ShowTab { at } => a.show_tab(at, now_ns)
         .Space { at } => a.show_space(at, now_ns)
         .Fold { id } => a.toggle_fold(id)
         .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
@@ -272,7 +273,11 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub)
         .Pr(sub) => a.pr_msg(sub)
-        .Settings(sub) => a.settings_msg(sub)
+        .Settings(sub) => {
+            let was = a.settings.by_hand
+            a.settings_msg(sub)
+            if a.settings.by_hand != was { a.refill(now_ns) }
+        }
         .Sync(sub) => a.sync_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
@@ -391,6 +396,7 @@ fn App.lost(mut a: App, why: str) {
     a.panes.clear()
     a.layout = .None
     a.alone = .None
+    a.guest = .None
     a.moved = false
     a.threads.clear()
     a.empty_spaces()
@@ -475,8 +481,10 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.unseen.retain { u => u != id }
             a.unfolded.retain { u => u.split("/")[0] != id }
             if a.review is .Some(r) && r.id == id { a.end_review() }
+            let open = a.panes.len()
             a.forget_agents(id, now_ns)
             if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
+            if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             a.drafts.retain { d => d.id != id }
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
@@ -777,9 +785,9 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
 /// What each pane has for its terminal, below its header.
 fn App.screens(a: App) -> Vec<ui.Rect> { [ui.Rect { x: r.x, y: r.y + HEAD_H, w: r.w, h: std.num.max<f32>(r.h - HEAD_H, 0.0) } for r in a.areas()] }
 
-/// Where the next thread that is opened shows its terminal.
+/// Where a new agent shows its terminal: in the empty pane that has the focus, else in a tab of its own.
 fn App.next_screen(a: App) -> ui.Rect {
-    if a.focus < a.panes.len() { return a.screens()[a.focus] }
+    if a.focus < a.panes.len() && (a.panes[a.focus].empty is .Some(_)) { return a.screens()[a.focus] }
     let r = a.main_area()
     ui.Rect { x: r.x, y: HEAD_H, w: r.w, h: std.num.max<f32>(r.h - HEAD_H, 0.0) }
 }
@@ -790,8 +798,8 @@ fn App.borders(a: App) -> Vec<Border> {
 }
 
 /// The arrangement with a pane `new` beside pane `at`, or below it, if there is room.
-priv fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
-    if at >= a.panes.len() { return .None }
+fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
+    if at >= a.panes.len() || (a.guest is .Some(_)) { return .None }
     let .Some(l) = a.layout else { return .None }
     l.split(a.panes[at].id, new, down, a.main_area())
 }
@@ -811,17 +819,22 @@ priv fn App.folder_of(a: App, at: u64) -> str {
     match a.thread(a.panes[at].id.split("/")[0]) { .Some(t) => a.threads[t].cwd.clone(), .None => a.home.clone() }
 }
 
+/// The id of the next empty pane.
+fn App.empty_id(mut a: App) -> str {
+    a.empties += 1
+    "empty ${a.empties}"
+}
+
 priv fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
-    let id = "empty ${a.empties}"
+    let id = a.empty_id()
     let .Some(l) = a.with_split(at, id, down) else { return }
     let folder = a.folder_of(at)
-    a.empties += 1
     a.show_in(l, id, now_ns)
     a.panes[a.focus].empty = .Some(folder)
 }
 
 /// Uses an arrangement that has a new pane `id`, which gets the focus.
-priv fn App.show_in(mut a: App, l: Tiles, id: str, now_ns: u64) {
+fn App.show_in(mut a: App, l: Tiles, id: str, now_ns: u64) {
     if a.pressed is .Some(.Border { .. }) { a.pressed = .None }
     a.layout = .Some(l.clone())
     a.alone = .None
@@ -833,12 +846,16 @@ priv fn App.show_in(mut a: App, l: Tiles, id: str, now_ns: u64) {
     a.fit(now_ns)
 }
 
-/// Shows the threads `ids`, which are those of `l`, in a window that shows none.
-fn App.show_all(mut a: App, l: Tiles, ids: [str], focus: str, now_ns: u64) {
+/// Shows the threads `ids`, which are those of `l`, in a window that shows none. The focus is as in `tab`.
+fn App.show_all(mut a: App, l: Tiles, ids: [str], tab: Tab, now_ns: u64) {
     a.layout = .Some(l.clone())
     for id in ids { a.panes.push(Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 }) }
-    for at in 0..ids.len() { a.size_up(at, now_ns); a.start(at) }
-    a.set_focus(a.pane_of(focus) ?? 0, now_ns)
+    for at in 0..ids.len() { a.size_up(at, now_ns) }
+    let on = a.pane_of(tab.focus) ?? 0
+    // The others have the sizes that they get when all of them are shown again.
+    if ids.len() > 1 && a.panes[on].id == tab.alone { a.alone = .Some(tab.alone.clone()); a.size_up(on, now_ns) }
+    for at in 0..ids.len() { a.start(at) }
+    a.set_focus(on, now_ns)
 }
 
 /// Gives a pane that is new the size that it has in the window.
@@ -850,34 +867,18 @@ priv fn App.size_up(mut a: App, at: u64, now_ns: u64) {
     a.panes[at].h = r.h
 }
 
-/// Shows thread `id`: where it is already open, else in the empty pane that has the focus, else in a
-/// new pane if `beside` and there is room, else in place of the focused one.
-fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
-    a.uncover()
-    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
-    // A subagent is where its thread is.
-    let thread = id.split("/")[0].clone()
-    if a.thread(thread) is .Some(_) {
-        let .Some(space) = a.space_of(thread) else { a.to_open = .Some(id.clone()); return }
-        if a.chosen != .Some(space) {
-            a.go_to(space, false, now_ns)
-            if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
-        }
-    }
-    let .Some(l) = a.layout else { a.show_in(.One { id: id.clone() }, id, now_ns); return }
-    let at = a.focus
-    if beside && (a.panes[at].empty is .None) {
-        for down in [false, true] { if a.with_split(at, id, down) is .Some(more) { a.show_in(more, id, now_ns); return } }
-    }
+/// Shows `id` in pane `at` instead of what is there.
+fn App.replace(mut a: App, at: u64, id: str, now_ns: u64) {
+    let .Some(l) = a.layout else { return }
     a.leave(at)
     // Without its pane it would not be drawn, and still have the keyboard.
     if a.has_menu() { a.dialog = .None }
     a.layout = .Some(l.rename(a.panes[at].id, id))
-    if a.alone is .Some(_) { a.alone = .Some(id.clone()) }
+    if a.alone == .Some(a.panes[at].id.clone()) { a.alone = .Some(id.clone()) }
     a.panes[at] = Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 }
+    a.set_focus(at, now_ns)
     a.size_up(at, now_ns)
     a.start(at)
-    a.set_focus(at, now_ns)
 }
 
 /// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
@@ -939,7 +940,7 @@ fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
     a.fit(now_ns)
 }
 
-priv fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
+fn App.set_focus(mut a: App, at: u64, now_ns: u64) {
     if at >= a.panes.len() { return }
     if a.focus != at { a.input(a.focus, .Focus(false), now_ns) }
     a.focus = at

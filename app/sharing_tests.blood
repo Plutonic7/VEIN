@@ -1,0 +1,450 @@
+namespace app
+
+/// Who is in each tab of the space that is shown, with a ">" before the tab that is.
+priv fn laid(a: App) -> Vec<str> {
+    let .Some(at) = a.chosen else { return [] }
+    let s = a.with_shown(at)
+    let out: Vec<str> = []
+    for i in 0..s.tabs.len() { out.push("${if i == s.shown { ">" } else { "" }}${std.text.join(s.tabs[i].threads(), " ")}") }
+    out
+}
+
+/// The effects since the last call. None of them ends a thread.
+priv fn asked_for(mut a: App) -> Vec<str> {
+    let all = done(mut a)
+    for e in all { assert !e.starts_with("kill") && !e.starts_with("remove") }
+    all
+}
+
+/// Who has the focus.
+priv fn focused(a: App) -> str { if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" } }
+
+/// `t1` beside `t2`, which has the focus, and `t3` in a tab of its own.
+priv fn pair(by_hand: bool) -> App {
+    let a = three()
+    a.settings.by_hand = by_hand
+    a.update(.Open { id: "t3" }, 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.tick(S)
+    let _ = asked_for(mut a)
+    a
+}
+
+priv fn gone(mut a: App, id: str) { a.receive(note("thread.removed", "{\"id\":\"$id\"}"), S) }
+
+priv fn starts(mut a: App, id: str) { a.receive(note("thread.changed", std.json.encode(info(id, .Working))), S) }
+
+priv fn sub_of(mut a: App, thread: str, name: str) -> str {
+    let id = "$thread/$name"
+    a.know_sub(proto.SubInfo { id: id.clone(), thread: thread.clone(), parent: thread.clone(), kind: "", task: "look", done: false })
+    id
+}
+
+test "a new agent has all the room" {
+    let a = pair(false)
+    a.update(.NewThread, S)
+    a.update(.Create, S)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    let grid = a.metrics.grid_for(1000.0, 664.0)
+    assert p.rows.to_u64() == grid.rows && p.cols.to_u64() == grid.cols
+    a.ran(.Ok(info("t4", .Working)), S)
+    assert open_ids(a) == ["t4"] && a.areas()[0].w == 1000.0 && laid(a) == ["t1 t2", "t3", ">t4"]
+}
+
+test "a new agent goes to the empty pane that has the focus" {
+    let a = pair(false)
+    a.update(.Split { at: 1, down: true }, S)
+    a.update(.NewThread, S)
+    a.update(.Create, S)
+    let .Run(p) = a.effects[a.effects.len() - 1] else { assert false; return }
+    let r = a.screens()[2]
+    assert p.rows.to_u64() == a.metrics.grid_for(r.w, r.h).rows
+    a.ran(.Ok(info("t4", .Working)), S)
+    assert open_ids(a) == ["t1", "t2", "t4"] && focused(a) == "t4" && laid(a) == [">t1 t2 t4", "t3"]
+}
+
+test "opening an agent shows its tab and pushes nobody out" {
+    for by_hand in [false, true] {
+        let a = pair(by_hand)
+        let before = a.areas()
+        a.update(.Open { id: "t3" }, S)
+        assert open_ids(a) == ["t3"] && asked_for(mut a) == ["detach t1", "detach t2", "attach t3"]
+        a.update(.Open { id: "t1" }, S)
+        assert asked_for(mut a) == ["detach t3", "attach t1", "attach t2"]
+        assert open_ids(a) == ["t1", "t2"] && a.areas() == before && focused(a) == "t1"
+        // The focus is remembered as well.
+        a.update(.Open { id: "t3" }, S)
+        let .Some(at) = a.spaces[0].tab_of("t1") else { assert false; return }
+        a.update(.ShowTab { at }, S)
+        assert focused(a) == "t1" && a.areas() == before
+    }
+}
+
+test "showing the tab that is shown, or one that is not there, changes nothing" {
+    let a = pair(false)
+    a.update(.ShowTab { at: 0 }, S)
+    a.update(.ShowTab { at: 9 }, S)
+    assert asked_for(mut a).is_empty() && open_ids(a) == ["t1", "t2"]
+    a.update(.Tree(.Toggle), S)
+    a.update(.ShowTab { at: 0 }, S)
+    assert a.tree is .None
+}
+
+test "beside takes an agent out of its tab and into this one" {
+    for by_hand in [false, true] {
+        let a = pair(by_hand)
+        a.resized(900.0, 700.0, S)
+        a.update(.Open { id: "t3" }, S)
+        let _ = asked_for(mut a)
+        a.update(.OpenBeside { id: "t2" }, S)
+        // The tab that it came from keeps the other one.
+        assert open_ids(a) == ["t3", "t2"] && focused(a) == "t2" && a.areas()[1].x > a.areas()[0].x && asked_for(mut a) == ["attach t2"]
+        a.update(.OpenBeside { id: "t1" }, S)
+        // There is no more room at the right.
+        assert a.areas()[2].x == a.areas()[1].x && a.areas()[2].y > a.areas()[1].y
+        let left = [e.clone() for e in laid(a) if !e.is_empty()]
+        assert left == [">t3 t2 t1"] && laid(a).len() == if by_hand { 2 } else { 1 }
+    }
+}
+
+test "without room beside is not possible and changes nothing" {
+    let a = pair(false)
+    a.resized(900.0, 300.0, S)
+    assert !a.can_join("t3") && !a.can_join("t1")
+    a.tick(2 * S)
+    let _ = asked_for(mut a)
+    a.update(.OpenBeside { id: "t3" }, 2 * S)
+    assert asked_for(mut a).is_empty() && open_ids(a) == ["t1", "t2"] && laid(a) == [">t1 t2", "t3"]
+    a.resized(1240.0, 700.0, S)
+    assert a.can_join("t3")
+}
+
+test "an empty pane takes the agent that is opened next, and the others of its tab stay as they are" {
+    for by_hand in [false, true] {
+        let a = pair(by_hand)
+        starts(mut a, "t4")
+        a.update(.OpenBeside { id: "t4" }, S)
+        a.update(.Focus { at: 0 }, S)
+        let old = a.layout.clone() ?? .One { id: "" }
+        a.update(.Open { id: "t3" }, S)
+        a.update(.Split { at: 0, down: false }, S)
+        let _ = asked_for(mut a)
+        a.update(.Open { id: "t2" }, S)
+        assert open_ids(a) == ["t3", "t2"] && focused(a) == "t2" && a.panes[1].empty is .None && asked_for(mut a) == ["attach t2"]
+        a.update(.Open { id: "t4" }, S)
+        a.update(.Open { id: "t1" }, S)
+        assert a.layout == old.without("t2") && focused(a) == "t1" && open_ids(a) == ["t1", "t4"]
+    }
+}
+
+test "an empty pane is gone when another tab has been shown" {
+    let a = pair(false)
+    a.update(.Split { at: 1, down: true }, S)
+    a.update(.Focus { at: 0 }, S)
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Open { id: "t2" }, S)
+    assert open_ids(a) == ["t1", "t2"] && focused(a) == "t2"
+}
+
+test "a closed pane gives its agent a tab of its own, right after this one" {
+    let a = pair(false)
+    a.threads[1].chat = true
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Open { id: "t2" }, S)
+    a.update(.Talk { id: "t2", sub: .Line("not sent yet") }, S)
+    let _ = asked_for(mut a)
+    a.update(.ClosePane { at: 1 }, S)
+    assert laid(a) == [">t1", "t2", "t3"] && open_ids(a) == ["t1"] && asked_for(mut a) == ["detach t2"]
+    a.update(.Open { id: "t2" }, S)
+    assert a.panes[0].talk is .Some(t) && t.line == "not sent yet"
+}
+
+test "an agent that is alone in its own tab cannot be closed" {
+    let a = pair(false)
+    a.update(.Open { id: "t3" }, S)
+    let r = a.areas()[0]
+    let _ = a.pointer(ui.engine.EV_MOVE, r.x + 5.0, r.y + 300.0, S)
+    let _ = asked_for(mut a)
+    assert a.tools(0).more && !a.tools(0).close && a.menu("t3").any({ e => e.key == "close" && !e.on })
+    a.shortcut(.ClosePane, S)
+    a.update(.ClosePane { at: 0 }, S)
+    assert open_ids(a) == ["t3"] && asked_for(mut a).is_empty()
+    // An empty pane beside it is no other agent, and goes.
+    a.update(.Split { at: 0, down: false }, S)
+    assert !a.can_close(0) && a.can_close(1)
+    a.shortcut(.ClosePane, S)
+    assert open_ids(a) == ["t3"] && laid(a) == ["t1 t2", ">t3"]
+}
+
+test "by hand a closed pane leaves its agent in no tab, and the tab stays" {
+    let a = pair(true)
+    assert laid(a) == ["t3", ">t1 t2"]
+    a.update(.ClosePane { at: 1 }, S)
+    assert laid(a) == ["t3", ">t1"] && a.can_close(0)
+    a.update(.ClosePane { at: 0 }, S)
+    assert laid(a) == ["t3", ">"] && a.panes.len() == 1 && (a.panes[0].empty is .Some(_)) && !a.can_close(0)
+    a.shortcut(.ClosePane, S)
+    assert a.panes.len() == 1
+    // It takes the next one, and what is in no tab gets a new one otherwise.
+    a.update(.Open { id: "t2" }, S)
+    assert laid(a) == ["t3", ">t2"]
+    a.update(.Open { id: "t1" }, S)
+    assert laid(a) == ["t3", "t2", ">t1"] && a.spaces[0].tabs[2].name == "name-t1"
+    let _ = asked_for(mut a)
+}
+
+test "by hand a new agent gets a new tab" {
+    let a = pair(true)
+    a.update(.NewThread, S)
+    a.update(.Create, S)
+    a.ran(.Ok(info("t4", .Working)), S)
+    assert laid(a) == ["t3", "t1 t2", ">t4"]
+    // One that was started elsewhere is in none.
+    starts(mut a, "t5")
+    assert laid(a) == ["t3", "t1 t2", ">t4"] && open_ids(a) == ["t4"]
+}
+
+test "a subagent opens beside its agent, in that agent's tab" {
+    let a = pair(false)
+    let s = sub_of(mut a, "t1", "a")
+    a.update(.Open { id: "t3" }, S)
+    let _ = asked_for(mut a)
+    a.update(.Open { id: s.clone() }, S)
+    assert open_ids(a) == ["t1", "t2", "t1/a"] && focused(a) == "t1/a" && asked_for(mut a) == ["detach t3", "attach t1", "attach t2", "follow t1/a"]
+    assert a.areas()[2].x > a.areas()[0].x && a.areas()[2].x < a.areas()[1].x && a.guest is .None
+    // It closes without a trace, and so it does when another tab is shown.
+    a.shortcut(.ClosePane, S)
+    assert open_ids(a) == ["t1", "t2"] && laid(a) == [">t1 t2", "t3"]
+    a.update(.Open { id: s }, S)
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Open { id: "t1" }, S)
+    assert open_ids(a) == ["t1", "t2"]
+}
+
+test "without room a subagent takes the place of another one, else it is alone for a while" {
+    let a = pair(false)
+    a.update(.Open { id: "t3" }, S)
+    let (one, two) = (sub_of(mut a, "t3", "a"), sub_of(mut a, "t3", "b"))
+    a.resized(900.0, 300.0, S)
+    a.update(.Open { id: one.clone() }, S)
+    a.update(.Open { id: two.clone() }, S)
+    assert open_ids(a) == ["t3", "t3/b"] && focused(a) == "t3/b"
+    let far = sub_of(mut a, "t1", "c")
+    a.server_id = "s1"
+    a.update(.Open { id: far.clone() }, S)
+    assert open_ids(a) == ["t1/c"] && a.guest == .Some(far.clone()) && a.areas()[0].w == 660.0
+    assert laid(a) == [">t1 t2", "t3"] && !a.can_split(0, false) && !a.can_join("t3")
+    let .Some(kept) = a.to_save() else { assert false; return }
+    assert !kept.text().contains("t1/c")
+    a.shortcut(.ClosePane, S)
+    assert open_ids(a) == ["t1", "t2"] && a.guest is .None
+    for id in ["t1", "t3"] {
+        a.update(.Open { id: far.clone() }, S)
+        a.update(.Open { id: id.clone() }, S)
+        assert a.guest is .None && focused(a) == id && !open_ids(a).contains("t1/c")
+    }
+    a.update(.Open { id: far.clone() }, S)
+    a.update(.ShowTab { at: 0 }, S)
+    assert open_ids(a) == ["t1", "t2"]
+    a.update(.Open { id: far }, S)
+    gone(mut a, "t1")
+    assert open_ids(a) == ["t2"] && a.guest is .None
+}
+
+test "by hand the subagent of an agent in no tab is alone" {
+    let a = pair(true)
+    let s = sub_of(mut a, "t2", "a")
+    a.update(.ClosePane { at: 1 }, S)
+    a.update(.Open { id: s.clone() }, S)
+    assert open_ids(a) == ["t2/a"] && a.guest == .Some(s)
+    a.update(.ClosePane { at: 0 }, S)
+    assert open_ids(a) == ["t1"]
+}
+
+test "a removed thread leaves no tab behind" {
+    for by_hand in [false, true] {
+        let a = pair(by_hand)
+        starts(mut a, "t4")
+        a.update(.Open { id: "t4" }, S)
+        let _ = asked_for(mut a)
+        // Not shown: nothing on the screen changes.
+        gone(mut a, "t3")
+        assert open_ids(a) == ["t4"] && asked_for(mut a).is_empty()
+        assert laid(a) == if by_hand { ["", "t1 t2", ">t4"] } else { ["t1 t2", ">t4"] }
+        gone(mut a, "t4")
+        if by_hand {
+            assert laid(a) == ["", "t1 t2", ">"] && a.panes.len() == 1 && (a.panes[0].empty is .Some(_))
+        } else { assert laid(a) == [">t1 t2"] && open_ids(a) == ["t1", "t2"] }
+    }
+    // The first has none before it.
+    let a = pair(false)
+    gone(mut a, "t1")
+    assert open_ids(a) == ["t2"]
+    gone(mut a, "t2")
+    assert open_ids(a) == ["t3"] && laid(a) == [">t3"]
+    gone(mut a, "t3")
+    assert a.panes.is_empty() && laid(a).is_empty()
+    // Who comes then from elsewhere is only listed.
+    starts(mut a, "t5")
+    assert a.panes.is_empty() && laid(a) == [">t5"]
+}
+
+test "a removed thread that shares its tab with an empty pane takes that along" {
+    let a = pair(false)
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Split { at: 0, down: false }, S)
+    gone(mut a, "t3")
+    assert open_ids(a) == ["t1", "t2"]
+}
+
+test "moving an agent to another space gives it a tab there" {
+    for by_hand in [false, true] {
+        let a = two_projects()
+        a.settings.by_hand = by_hand
+        a.update(.Space { at: 1 }, S)
+        a.update(.Space { at: 0 }, S)
+        a.update(.Focus { at: 1 }, S)
+        let _ = asked_for(mut a)
+        a.update(.Move { id: "t2", to: .Some(1) }, S)
+        assert laid(a) == ["t3", ">t2"] && open_ids(a) == ["t2"] && asked_for(mut a) == ["detach t1", "detach t2", "attach t2"]
+        a.update(.Space { at: 0 }, S)
+        assert laid(a) == [">t1"]
+    }
+}
+
+test "opening an agent of another space shows only its own tab" {
+    let a = two_projects()
+    a.set_threads([works_in("t1", APP), works_in("t2", APP), works_in("t3", WEB), works_in("t4", WEB)], S)
+    a.update(.Open { id: "t4" }, S)
+    assert laid(a) == ["t3", ">t4"]
+    a.update(.Open { id: "t1" }, S)
+    let _ = asked_for(mut a)
+    a.update(.Open { id: "t3" }, S)
+    assert laid(a) == [">t3", "t4"] && asked_for(mut a) == ["detach t1", "detach t2", "attach t3"]
+}
+
+test "one pane alone is remembered for each tab" {
+    let a = pair(false)
+    a.update(.Alone { at: 1 }, S)
+    a.tick(3 * S)
+    let _ = asked_for(mut a)
+    a.update(.Open { id: "t3" }, 3 * S)
+    assert a.alone is .None
+    a.update(.Open { id: "t2" }, 3 * S)
+    assert a.alone == .Some("t2") && focused(a) == "t2" && a.areas()[1].w == 1000.0 && a.areas()[0].w == 0.0
+    // Neither is asked for a size of nothing.
+    let sizes: Vec<u16> = []
+    for e in a.effects { if e is .Attach { id, cols, .. } && id != "t3" { sizes.push(cols) } }
+    assert sizes.len() == 2 && sizes[0] > 30 && sizes[1] > sizes[0]
+    a.update(.Alone { at: 1 }, 3 * S)
+    assert a.alone is .None && a.areas()[0].w == 497.0
+    // To open the other one shows both.
+    a.update(.Alone { at: 1 }, 3 * S)
+    a.update(.Open { id: "t3" }, 3 * S)
+    a.update(.Open { id: "t1" }, 3 * S)
+    assert a.alone is .None && focused(a) == "t1"
+}
+
+/// Chooses who makes the tabs, as the box does.
+priv fn choose_way(mut a: App, by_hand: bool) {
+    a.settings.by_hand = by_hand
+    a.refill(S)
+}
+
+test "changing the setting keeps an empty pane, and whoever is in front" {
+    let a = pair(false)
+    a.update(.Split { at: 1, down: true }, S)
+    let _ = asked_for(mut a)
+    let before = open_ids(a)
+    for by_hand in [true, false] {
+        choose_way(mut a, by_hand)
+        assert open_ids(a) == before && a.focus == 2 && asked_for(mut a).is_empty() && laid(a) == [">t1 t2", "t3"]
+    }
+}
+
+test "changing the setting keeps a subagent's conversation" {
+    let a = pair(false)
+    let s = sub_of(mut a, "t1", "a")
+    a.update(.Open { id: s.clone() }, S)
+    let _ = asked_for(mut a)
+    choose_way(mut a, true)
+    choose_way(mut a, false)
+    assert focused(a) == s && a.panes.len() == 3 && asked_for(mut a).is_empty()
+    // Without its agent in the tab too.
+    choose_way(mut a, true)
+    a.update(.ClosePane { at: 0 }, S)
+    a.update(.ClosePane { at: 0 }, S)
+    assert open_ids(a) == ["t1/a"] && a.guest is .None
+    let _ = asked_for(mut a)
+    choose_way(mut a, false)
+    assert open_ids(a) == ["t1/a"] && a.guest == .Some(s) && asked_for(mut a).is_empty()
+    choose_way(mut a, true)
+    assert open_ids(a) == ["t1/a"]
+}
+
+test "changing the setting keeps one pane alone" {
+    let a = pair(false)
+    a.update(.Alone { at: 0 }, S)
+    a.tick(3 * S)
+    let _ = asked_for(mut a)
+    for by_hand in [true, false] {
+        choose_way(mut a, by_hand)
+        assert a.alone == .Some("t1") && focused(a) == "t1" && asked_for(mut a).is_empty()
+    }
+}
+
+test "back to one for each agent, empty tabs go and nobody is without one" {
+    let a = pair(true)
+    a.update(.ClosePane { at: 1 }, S)
+    a.update(.ClosePane { at: 0 }, S)
+    assert laid(a) == ["t3", ">"]
+    choose_way(mut a, false)
+    assert laid(a) == [">t3", "t1", "t2"] && open_ids(a) == ["t3"]
+    choose_way(mut a, true)
+    assert laid(a) == [">t3", "t1", "t2"]
+}
+
+test "a tab from a larger window fits in a small one" {
+    let a = pair(false)
+    for id in ["t4", "t5", "t6"] { starts(mut a, id) }
+    a.update(.OpenBeside { id: "t4" }, S)
+    a.update(.Split { at: 0, down: true }, S)
+    a.update(.Open { id: "t5" }, S)
+    assert a.panes.len() == 4
+    a.update(.Open { id: "t3" }, S)
+    a.resized(560.0, 300.0, S)
+    a.update(.Open { id: "t1" }, S)
+    a.tick(3 * S)
+    let all = a.areas()
+    assert all.len() == 4 && all.all({ r => r.w > 0.0 && r.h > HEAD_H && r.x >= SIDE_W && r.x + r.w <= 560.0 && r.y + r.h <= 300.0 })
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    for p in a.panes { assert rect_of(w, body_id(p.id).child("head")).h == HEAD_H }
+    let before = [r for r in all]
+    a.resized(1240.0, 700.0, 3 * S)
+    a.update(.Open { id: "t3" }, 3 * S)
+    a.update(.Open { id: "t1" }, 3 * S)
+    assert a.areas().len() == before.len() && a.areas().all({ r => r.w >= MIN_PANE_W })
+}
+
+test "tabs come back with the window" {
+    for by_hand in [false, true] {
+        let a = pair(by_hand)
+        a.server_id = "s1"
+        a.update(.Alone { at: 0 }, S)
+        a.update(.Open { id: "t3" }, S)
+        let .Some(s) = a.to_save() else { assert false; return }
+        let b = App.new(1240.0, 700.0)
+        one_project(mut b)
+        b.settings.by_hand = by_hand
+        b.server_id = "s1"
+        b.saved = Saved.parse(s.text())
+        b.set_threads([info("t1", .Working), info("t2", .Working), info("t3", .Working)], S)
+        assert laid(b) == laid(a) && open_ids(b) == ["t3"] && b.to_save() is .None
+        let .Some(at) = b.spaces[0].tab_of("t1") else { assert false; return }
+        b.update(.ShowTab { at }, S)
+        assert b.alone == .Some("t1") && open_ids(b) == ["t1", "t2"]
+    }
+}
