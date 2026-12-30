@@ -50,10 +50,13 @@ a branch of its own:
 
 ```bash
 id=$(vein run --worktree fix-login claude)   # branch vein/fix-login, from the last commit
-vein diff $id --stat                         # what it changed; without --stat as a patch
+vein diff $id --stat                         # which files it changed, and how much
+vein diff $id src/login.ts test              # the patch of the files and folders that matter
 vein commit $id -m "Fix login"
 vein pr $id --title T --body B               # pushes and prints a link; only if your person wants that
 ```
+
+Look at `--stat` first. Without a name `vein diff $id` prints the whole patch, which can be very long.
 
 ## Run a program
 
@@ -66,7 +69,9 @@ vein read $id
 
 ## Clean up
 
-`vein kill $id` ends a thread and `vein rm $id` forgets it and deletes its worktree, but not its branch. Do
-this only to threads you started. Exit code 3 means that it would lose work: look at `vein diff $id`, and do
+An agent that waits for more work keeps using memory. When you have accepted what one that you started has
+done, and need nothing more from it, end it: `vein kill $id`, then `vein rm $id`, which forgets it and deletes
+its worktree, but not its branch. If someone may still want to look at its work or go on with it, leave it and
+say so. Never do this to threads you did not start. Exit code 3 means that it would lose work: look at `vein diff $id`, and do
 not use `--force` unless that work is yours to throw away. Never run `vein server stop --force`: it ends
 everyone's threads.

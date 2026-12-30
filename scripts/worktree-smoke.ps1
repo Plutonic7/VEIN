@@ -66,6 +66,11 @@ try {
     Check ((Vein 3 "commit $a -m try --snapshot $seen") -match 'changed') 'an old snapshot was not explained'
     Check ((Vein 3 "rm $a") -match '1 file') 'rm did not say what would be lost'
     Check ((Test-Path (Join-Path $fix 'new.txt')) -and (Test-Thread $a)) 'rm deleted unsaved work'
+    Set-Content -Encoding ascii (Join-Path $fix 'a.txt') 'two'
+    $seen = Vein 0 "diff $a new.txt"
+    Check ($seen -match '\+more' -and $seen -notmatch 'a\.txt') "diff did not show just one file: $seen"
+    $seen = Vein 1 "diff $a .\new.txt gone.txt"
+    Check ($seen -match '\+more' -and $seen -match 'nothing has changed in gone\.txt') "diff did not say which file has not changed: $seen"
     Vein 0 "commit $a -m `"Add new`"" | Out-Null
     Check ((Vein 0 "push $a") -match 'vein/fix') 'push did not name the branch'
     Check ((Git $bare 'log -1 --format=%s vein/fix') -eq 'Add new') 'the commit did not arrive'
