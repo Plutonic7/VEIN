@@ -19,11 +19,11 @@ enum Msg {
     ClosePane { at: u64 },
     /// Shows a tab of this space.
     ShowTab { at: u64 },
-    /// Goes to a thread in the tab that it is in.
-    Visit { id: str },
-    /// What a person does where they make the tabs. The threads of a tab that is closed are in none then.
+    /// Makes an empty tab. The threads of a tab that is closed are in none then.
     NewTab,
     CloseTab { at: u64 },
+    /// Moves pane `at` to a tab of its own.
+    OwnTab { at: u64 },
     Rename { at: u64 },
     TabName(str),
     TakeName,
@@ -133,12 +133,10 @@ struct App {
     focus: u64 = 0,
     /// The pane that fills the window for a while. It is the one with the focus, and there are others.
     alone: Option<str> = .None,
-    /// A subagent whose conversation is shown for a while instead of the tab, because that has no room for it.
-    lone_sub: Option<str> = .None,
     /// The tab that is being named, and what has been typed. All of it is selected at first, if `select_name`.
     renaming: Option<(u64, str)> = .None,
     select_name: bool = false,
-    /// The heading that was pressed last and when, and how soon the second press of a double press has to come.
+    /// The tab that was pressed last and when, and how soon the second press of a double press has to come.
     pressed_tab: Option<(u64, u64)> = .None,
     double_ns: u64 = 500_000_000,
     /// The list has to scroll to who has the focus.
@@ -273,12 +271,12 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     if !naming { a.take_name() }
     match m {
         .Open { id } => { a.open(id, false, now_ns); a.show_opened(id, now_ns) }
-        .Visit { id } => { a.visit(id, now_ns); a.show_opened(id, now_ns) }
         .OpenBeside { id } => { a.open(id, true, now_ns); a.show_opened(id, now_ns) }
         .ClosePane { at } => a.close_pane(at, now_ns)
         .ShowTab { at } => a.press_tab(at, now_ns)
         .NewTab => a.new_tab(now_ns)
         .CloseTab { at } => a.close_tab(at, now_ns)
+        .OwnTab { at } => a.own_tab(at, now_ns)
         .Rename { at } => a.rename_tab(at)
         .TabName(name) => if a.renaming is .Some((at, _)) { a.renaming = .Some((at, name.clone())) }
         .TakeName => a.take_name()
@@ -327,11 +325,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
-        .Settings(sub) => {
-            let was = a.settings.by_hand
-            a.settings_msg(sub)
-            if a.settings.by_hand != was { a.refill(now_ns) }
-        }
+        .Settings(sub) => a.settings_msg(sub)
         .Sync(sub) => a.sync_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
@@ -450,7 +444,6 @@ fn App.lost(mut a: App, why: str) {
     a.panes.clear()
     a.layout = .None
     a.alone = .None
-    a.lone_sub = .None
     a.renaming = .None
     a.moved = false
     a.threads.clear()
@@ -506,8 +499,11 @@ fn sentence(problem: str) -> str {
 priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     // An agent can have changed what it has.
     if info.status == .Exited { a.box.wants_look = true }
+    let was = a.name_of(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
+    // Its tab can be called by it.
+    if a.name_of(info.id) != was { a.tidy() }
     a.house(now_ns)
 }
 
@@ -777,7 +773,7 @@ priv fn App.step_to(mut a: App, back: bool, now_ns: u64) {
     if ids.is_empty() { return }
     let from = a.place_in(ids.view_of())
     let id = ids[(from + if back { ids.len() - 1 } else { 1 }) % ids.len()].clone()
-    a.visit(id, now_ns)
+    a.open(id, false, now_ns)
     a.show_opened(id, now_ns)
     a.reveal = true
 }
@@ -795,7 +791,7 @@ priv fn App.step_blocked(mut a: App, now_ns: u64) {
     if !on { for id in before { order.push(id.clone()) } }
     for n in 1..a.spaces.len() { for id in a.agents_in((here + n) % a.spaces.len()) { order.push(id.clone()) } }
     if on { for id in before { order.push(id.clone()) } }
-    for id in order { if waits.contains(id) { a.visit(id, now_ns); a.show_opened(id, now_ns); a.reveal = true; return } }
+    for id in order { if waits.contains(id) { a.open(id, false, now_ns); a.show_opened(id, now_ns); a.reveal = true; return } }
 }
 
 /// Where the thread with the focus is among `ids`, else the last place.
@@ -878,9 +874,13 @@ fn App.borders(a: App) -> Vec<Border> {
 
 /// The arrangement with a pane `new` beside pane `at`, or below it, if there is room.
 fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
-    if at >= a.panes.len() || (a.lone_sub is .Some(_)) { return .None }
+    if at >= a.panes.len() { return .None }
     let .Some(l) = a.layout else { return .None }
-    let id = a.panes[at].id
+    a.divided(l, a.panes[at].id, new, down)
+}
+
+/// The arrangement `l` with a pane `new` beside the pane `id`, or below it, if the window has room for that.
+fn App.divided(a: App, l: Tiles, id: str, new: str, down: bool) -> Option<Tiles> {
     let all = ui.Rect { w: std.num.max<f32>(a.w - SIDE_W, 0.0), ..a.main_area() }
     // The tree gets narrower before a pane is refused, and then lies over them.
     if a.tree is .Some(_) && l.split(id, new, down, ui.Rect { w: all.w - LEAST_TREE_W - GAP, ..all }) is .Some(p) { return .Some(p.clone()) }
