@@ -77,8 +77,9 @@ What only one agent knows, such as a timeout, stays as it is in that agent and d
 ### MCP servers
 
 - Command, arguments, folder, address, variables and headers are synced. References to environment variables are rewritten to the way each agent writes them. If an agent has none, or does not know the kind of connection, the server is not shared with it.
-- Claude Code: through `claude mcp add-json --scope user <name> -`, with the text on stdin, because Claude Code writes `~/.claude.json` all the time. If adding fails, the old entry is put back. Codex: only that table in `config.toml`. Antigravity: only that entry in `mcp_config.json`. Everything else in these files stays byte for byte.
+- Claude Code: through `claude mcp add-json --scope user <name> -`, with the text on stdin, because Claude Code writes `~/.claude.json` all the time. If adding fails, the old entry is put back. Claude Code refuses this inside one of its own sessions, so that no agent adds a server unseen. Vein keeps to that: the plan says that these items need `vein sync` in a terminal of its own. Codex: only that table in `config.toml`. Antigravity: only that entry in `mcp_config.json`. Everything else in these files stays byte for byte.
 - If a server has a key or token written into it, the plan names the variable, never the value, and says that it will be copied.
+- Claude Code has no setting for the folder a server starts in, and takes only letters, digits, `-` and `_` in names. A server that needs more is not shared with it.
 - Vein never starts a server to look at it.
 
 ### Plugins
@@ -139,10 +140,14 @@ Each is a pull request that is useful alone:
 
 ## To confirm first
 
-These come from the agents' guides and are tried before code depends on them:
+Tried on 2026-12-29:
 
-- Antigravity shows a skill that is only in `~/.agents/skills`, and shows it once.
-- `claude mcp add-json` keeps fields that Vein does not know, or what happens to them.
+- Antigravity lists skills from folders that its `skills.json` names, and a skill that is in several places only once.
+- `claude mcp add-json` refuses a name that exists, keeps `timeout`, and silently drops `cwd` and fields it does not know.
+- Blood sees a linked folder as a link, and removing the link leaves the folder that it points to alone.
+
+Still to try, before the subagents and hooks:
+
 - What each agent does with a hook that ends with an error, and in which shell it runs it on Windows.
 - Antigravity finds subagents in a plugin folder that was not installed by command.
 
