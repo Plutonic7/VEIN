@@ -34,11 +34,13 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 ## The window
 
 Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
-window or with `vein run`. Click a thread to open it, or "Beside" to put it next to the one that is
-open. Closing the window leaves the threads running; "Stop" ends one.
+window or with `vein run`. Amber means that a thread needs you, and a blue dot that something has
+happened in it since you last looked. Click a thread to open it, or the button that appears at its
+right to put it next to the one that is open. Closing the window leaves the threads running; "Stop" in
+the "…" menu of a pane ends one.
 
-The two small buttons in the header of a pane split it to the right or downwards, as long as there is
-room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
+The header of a pane shows its buttons while the pane has the focus or the pointer is over it. Two of
+them split the pane to the right or downwards, as long as there is room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
 the sizes. The panes come back when you open the window again, unless the server was restarted; the
 size of the window itself does not.
 
@@ -71,7 +73,7 @@ Limits:
 
 ## The agent tree
 
-"Tree" above the list shows every agent, with the ones that it started hanging below it. Click one to
+The list button above the threads shows every agent, with the ones that it started hanging below it. Click one to
 open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
 
 A curved line joins two agents that have sent each other something, with an arrow at each end that has
