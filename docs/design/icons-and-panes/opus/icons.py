@@ -1,89 +1,154 @@
-"""The icons of Vein, on a grid of 16. A line is 1.5 wide with sharp corners; its outer edge lies on the grid.
-In each one, `S(...)` is the solid part: the thing that the button makes, moves or is about."""
+"""The icons of Vein, on a grid of 16. They are shapes and not lines, so that they get thick and thin like the letters of
+the logo: edges bend inwards and end in points, like the wings of its bat and the arms of its star."""
+import math, pathlib
 
 STAR = 'M8 .5Q10.5 5.5 15.5 8Q10.5 10.5 8 15.5Q5.5 10.5 .5 8Q5.5 5.5 8 .5Z'  # the star of the logo
-DROP = 'M8 .6C9.4 3.6 13.4 6.6 13.4 10.1A5.4 5.4 0 0 1 2.6 10.1C2.6 6.6 6.6 3.6 8 .6Z'
-SHIELD = 'M2 1.5H14V7.2C14 10.9 11.4 13.4 8 15.4C4.6 13.4 2 10.9 2 7.2Z'          # the outer edge, solid
-ARMS = 'M2.75 2.25H13.25V7.2C13.25 10.4 11.1 12.7 8 14.55C4.9 12.7 2.75 10.4 2.75 7.2Z'  # its line
+DROP = 'M8 .3C9 3.6 13.6 6.4 13.6 10.2A5.6 5.5 0 0 1 2.4 10.2C2.4 6.4 7 3.6 8 .3Z'
 
 
-def L(d, w=1.5, extra=''): return f'<path d="{d}" stroke-width="{w}"{extra}/>' if w != 1.5 else f'<path d="{d}"{extra}/>'
-def S(d): return f'<path d="{d}" fill="currentColor" stroke="none" fill-rule="evenodd"/>'
-def box(x, y, w, h): return f'M{x + .75:g} {y + .75:g}H{x + w - .75:g}V{y + h - .75:g}H{x + .75:g}Z'
-def full(x, y, w, h): return f'M{x:g} {y:g}H{x + w:g}V{y + h:g}H{x:g}Z'
+def n(v): return f'{v:.2f}'.rstrip('0').rstrip('.').replace('-0.', '-.') or '0'
+def S(d): return f'<path d="{d}"/>'
 
 
-PANE = L(box(1, 2, 14, 12))
-GEAR = 'M6.9 1.1H9.1L9.7 3Q10.9 4.1 13.2 3.45L14.35 5.4Q12.88 6.65 12.88 8T14.35 10.6L13.2 12.55Q10.9 11.9 9.7 13L9.1 14.9H6.9L6.3 13Q5.1 11.9 2.8 12.55L1.65 10.6Q3.12 9.35 3.12 8T1.65 5.4L2.8 3.45Q5.1 4.1 6.3 3Z'
+def vein(points, w0, w1, mid=None):
+    """A curve (2, 3 or 4 points) as a shape that is `w0` wide at its start, `mid` in its middle and `w1` at its end."""
+    mid = (w0 + w1) / 2 if mid is None else mid
+    steps = 1 if len(points) == 2 and abs(mid - (w0 + w1) / 2) < .01 else 10
+    left, right = [], []
+    for s in range(steps + 1):
+        t = s / steps
+        p, q = list(points), []
+        while len(p) > 1:
+            q = p
+            p = [(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t) for a, b in zip(p, p[1:])]
+        dx, dy = q[1][0] - q[0][0], q[1][1] - q[0][1]
+        size = math.hypot(dx, dy) or 1
+        w = (w0 * (1 - t) * (1 - 2 * t) + mid * 4 * t * (1 - t) + w1 * t * (2 * t - 1)) / 2
+        x, y = p[0]
+        left.append((x - dy / size * w, y + dx / size * w)); right.append((x + dy / size * w, y - dx / size * w))
+    return 'M' + 'L'.join(f'{n(x)} {n(y)}' for x, y in left + right[::-1]) + 'Z'
+
+
+def ring(cx, cy, r, a0, a1, w0, w1):
+    """A part of a circle, from the angle a0 to a1, whose width goes from w0 to w1."""
+    out, inn = [], []
+    for s in range(25):
+        a = math.radians(a0 + (a1 - a0) * s / 24); w = w0 + (w1 - w0) * s / 24
+        out.append((cx + (r + w / 2) * math.cos(a), cy + (r + w / 2) * math.sin(a))); inn.append((cx + (r - w / 2) * math.cos(a), cy + (r - w / 2) * math.sin(a)))
+    return 'M' + 'L'.join(f'{n(x)} {n(y)}' for x, y in out + inn[::-1]) + 'Z'
+
+
+def hide(x0, y0, x1, y1, bend=1.0):
+    """A sheet whose four edges bend inwards, so that its corners become points."""
+    mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+    b = bend * 2
+    return f'M{n(x0)} {n(y0)}Q{n(mx)} {n(y0 + b)} {n(x1)} {n(y0)}Q{n(x1 - b)} {n(my)} {n(x1)} {n(y1)}Q{n(mx)} {n(y1 - b)} {n(x0)} {n(y1)}Q{n(x0 + b)} {n(my)} {n(x0)} {n(y0)}Z'
+
+
+def hole(x0, y0, x1, y1): return f'M{n(x0)} {n(y0)}V{n(y1)}H{n(x1)}V{n(y0)}Z'
+
+
+def frame(*holes): return S(hide(.6, 1.4, 15.4, 14.6, .7) + ''.join(hole(*h) for h in holes))
+
+
+def star(x, y, r):
+    k = r / 3
+    return f'M{n(x)} {n(y - r)}Q{n(x + k)} {n(y - k)} {n(x + r)} {n(y)}Q{n(x + k)} {n(y + k)} {n(x)} {n(y + r)}Q{n(x - k)} {n(y + k)} {n(x - r)} {n(y)}Q{n(x - k)} {n(y - k)} {n(x)} {n(y - r)}Z'
+
+
+def drop(x, y, s): return f'M{n(x)} {n(y - 1.45 * s)}C{n(x + .3 * s)} {n(y - .75 * s)} {n(x + s)} {n(y - .4 * s)} {n(x + s)} {n(y + .2 * s)}A{n(s)} {n(s)} 0 0 1 {n(x - s)} {n(y + .2 * s)}C{n(x - s)} {n(y - .4 * s)} {n(x - .3 * s)} {n(y - .75 * s)} {n(x)} {n(y - 1.45 * s)}Z'
+
+
+def turned(d, a): return f'<path transform="rotate({a} 8 8)" d="{d}"/>'
+
+
+IN = (2.6, 3.5, 13.4, 12.5)      # the inside of a frame
+MARK = 'M7 5.4Q8 6 9 5.4L8.5 9.9H7.5ZM8 10.9L9.1 12L8 13.1L6.9 12Z'
+ASKS = 'M5.6 7.3Q6.1 5.2 8.1 5.2Q10.5 5.3 10.5 7.4Q10.4 8.9 8.8 9.5V10.4H7.3V8.6Q8.8 8.3 8.8 7.4Q8.7 6.6 8 6.6Q7.3 6.6 7.1 7.6ZM8 11L9.1 12.1L8 13.2L6.9 12.1Z'
+
+
+def fang(x, y, a, size=3.6):
+    """The head of an arrow: a point with a back that bends inwards. `a` is where it points to, in degrees."""
+    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+    def at(u, v): return f'{n(x + u * c - v * s)} {n(y + u * s + v * c)}'
+    z = size
+    return f'M{at(0, 0)}Q{at(-z * .7, z * .35)} {at(-z * 1.25, z)}Q{at(-z * .72, 0)} {at(-z * 1.25, -z)}Q{at(-z * .7, -z * .35)} {at(0, 0)}Z'
+
+
+def logo(key, scale=.62):
+    d = (pathlib.Path(__file__).resolve().parent / 'agents' / f'{key}.txt').read_text(encoding='utf-8').strip()
+    m = 8 - 12 * scale
+    return f'<path transform="translate({n(m)} {n(m)}) scale({scale})" d="{d}"/>'
+
+
+GEAR = ('M6.7 .5Q8 1.5 9.3 .5L10 2.7Q11.3 3.7 13.4 3L14.8 5.2Q13.3 6.6 13.3 8T14.8 10.8L13.4 13Q11.3 12.3 10 13.3L9.3 15.5Q8 14.5 6.7 15.5L6 13.3Q4.7 12.3 2.6 13L1.2 10.8Q2.7 9.4 2.7 8T1.2 5.2L2.6 3Q4.7 3.7 6 2.7Z'
+        'M8 3.9A4.1 4.1 0 1 0 8 12.1A4.1 4.1 0 1 0 8 3.9Z') + star(8, 8, 3)
+BAT = 'M8 5.6L9 4L9.5 6.1Q12 5.4 13.3 2.6Q15.6 6 15.5 10.6Q14.2 9.2 12.6 9.9Q11.6 9.1 10.4 10.5Q8.7 11 8 13.6Q7.3 11 5.6 10.5Q4.4 9.1 3.4 9.9Q1.8 9.2 .5 10.6Q.4 6 2.7 2.6Q4 5.4 6.5 6.1L7 4Z'
 
 GROUPS = [
  ('Window', [
-  ('minimize', 'Minimize', L('M3 8.25H13')),
-  ('maximize', 'Maximize', L(box(3, 3, 10, 10))),
-  ('restore', 'Restore', L(box(3, 5, 8, 8)) + L('M5.25 3.75H12.25V10.75')),
-  ('close', 'Close', L('M3.2 3.2L12.8 12.8M12.8 3.2L3.2 12.8')),
+  ('minimize', 'Minimize', S(vein([(2, 8), (14, 8)], 1, 1, 2))),
+  ('maximize', 'Maximize', S(hide(2.2, 2.2, 13.8, 13.8, .6) + hole(4, 4, 12, 12))),
+  ('restore', 'Restore', S(hide(1.6, 4.6, 11.4, 14.4, .5) + hole(3.3, 6.3, 9.7, 12.7)) + S('M4.4 1.4Q9.7 2.5 14.6 1.4Q13.5 6.6 14.6 11.6L12.6 10.4V3.4H5.8Z')),
+  ('close', 'Close', S(vein([(2.4, 2.4), (13.6, 13.6)], .5, .5, 2.4)) + S(vein([(13.6, 2.4), (2.4, 13.6)], .5, .5, 2.4))),
  ]),
  ('List header', [
-  ('tree', 'Agent tree', S(full(1, 1, 6, 4)) + L('M3.75 5V12.75H9M3.75 6.75H9') + L(box(9, 4, 6, 5)) + L(box(9, 10, 6, 5))),
-  ('settings', 'Settings', L(GEAR, 1.4) + S('M8 4.7Q8.65 7.35 11.3 8Q8.65 8.65 8 11.3Q7.35 8.65 4.7 8Q7.35 7.35 8 4.7Z')),
-  ('new-thread', 'New thread', L('M7.75 1.75V13.75M1.75 7.75H13.75')),
+  ('tree', 'Agent tree', S(vein([(8, 4), (8, 8.4), (3.4, 7), (3.3, 11)], 2, 1.4)) + S(vein([(8, 4), (8, 8.4), (12.6, 7), (12.7, 11)], 2, 1.4)) + S(vein([(8, 4), (8, 11)], 1.7, 1.4)) + S(drop(8, 3.3, 2.2)) + S(drop(3.1, 12.8, 1.9)) + S(drop(8, 12.8, 1.9)) + S(drop(12.9, 12.8, 1.9))),
+  ('settings', 'Settings', S(GEAR)),
+  ('new-thread', 'New thread', S(vein([(8, 1), (8, 15)], 1.3, 1.3, 2.3)) + S(vein([(1, 8), (15, 8)], 1.3, 1.3, 2.3))),
  ]),
  ('Pane', [
-  ('review', 'Review', L(box(2, 1, 12, 14)) + S('M7.25 3.5H8.75V5.25H10.5V6.75H8.75V8.5H7.25V6.75H5.5V5.25H7.25Z') + S(full(5.5, 10.5, 5, 1.5))),
-  ('split-right', 'Split right', PANE + S(full(8, 2, 7, 12))),
-  ('split-down', 'Split down', PANE + S(full(1, 8, 14, 6))),
-  ('more', 'More', S(full(2, 7, 2, 2) + full(7, 7, 2, 2) + full(12, 7, 2, 2))),
-  ('close-pane', 'Close pane', PANE + L('M5.4 5.4L10.6 10.6M10.6 5.4L5.4 10.6')),
-  ('open-beside', 'Open beside', L('M7 2.75H1.75V13.25H7') + S(full(9, 2, 6, 12))),
-  ('zoom', 'Zoom one pane', L('M1.75 5.5V2.75H5.5M10.5 2.75H14.25V5.5M14.25 10.5V13.25H10.5M5.5 13.25H1.75V10.5') + S(full(5, 6, 6, 4))),
+  ('review', 'Review', S('M.4 8Q4 2.9 8 2.9T15.6 8Q12 13.1 8 13.1T.4 8ZM2.9 8Q5.4 11.5 8 11.5T13.1 8Q10.6 4.5 8 4.5T2.9 8Z') + S('M8 3.6Q10 8 8 12.4Q6 8 8 3.6Z')),
+  ('split-right', 'Split right', frame((2.6, 3.5, 7.6, 12.5))),
+  ('split-down', 'Split down', frame((2.6, 3.5, 13.4, 7.6))),
+  ('more', 'More', S(star(2.7, 8, 2.1) + star(8, 8, 2.1) + star(13.3, 8, 2.1))),
+  ('close-pane', 'Close pane', frame(IN) + S(vein([(5, 5), (11, 11)], .6, .6, 2)) + S(vein([(11, 5), (5, 11)], .6, .6, 2))),
+  ('open-beside', 'Open beside', S('M.6 1.4Q3.6 2.5 6.6 2.2V3.6H2.6V12.4H6.6V13.8Q3.6 13.5 .6 14.6Q1.8 8 .6 1.4Z') + S(hide(8.6, 1.4, 15.6, 14.6, .55))),
+  ('zoom', 'Zoom one pane', S('M1 1.6L6 2.3L4.4 3.6H3V5L1.7 6.4ZM15 1.6L14.3 6.4L13 5V3.6H11.6L10 2.3ZM15 14.4L10 13.7L11.6 12.4H13V11L14.3 9.6ZM1 14.4L1.7 9.6L3 11V12.4H4.4L6 13.7Z') + S(star(8, 8, 3.4))),
  ]),
  ('Thread states', [
-  ('working', 'Working', L('M.5 8.75H3.9L6.1 3L9.4 13.2L11.6 8.75H15.5')),
-  ('needs-you', 'Needs you', S(DROP + 'M7.1 5.6H8.9L8.6 10H7.4ZM7.1 11.2H8.9V13H7.1Z')),
-  ('idle', 'Idle', L('M8 2.3C9.4 4.9 12.65 7.3 12.65 10.1A4.65 4.65 0 0 1 3.35 10.1C3.35 7.3 6.6 4.9 8 2.3Z')),
-  ('ended', 'Ended', L('M1 8.75H12') + S(full(12, 4, 2.5, 9))),
+  ('working', 'Working', S('M.3 8.9Q2.5 9.1 3.6 7.9L5.9 1.2L9 11L10.7 7.3Q12.6 9.1 15.7 8.5Q13 10.4 11.2 9.7L9 15.4L5.9 6L4.8 9.1Q2.6 10.4 .3 8.9Z')),
+  ('needs-you', 'Needs you', S(DROP + MARK)),
+  ('idle', 'Idle', S(DROP + 'M8 4.3C7.1 6.3 4 8.1 4 10.3A4 3.9 0 0 0 12 10.3C12 8.1 8.9 6.3 8 4.3Z')),
+  ('ended', 'Ended', S('M5.6 .6Q8 1.4 10.4 .6L13.4 5.2L10.6 15.4Q8 14.6 5.4 15.4L2.6 5.2ZM6.4 2.4L4.3 5.5L6.6 13.5Q8 13.2 9.4 13.5L11.7 5.5L9.6 2.4Q8 2.8 6.4 2.4Z') + S(star(8, 6.4, 2.3))),
   ('new', 'Something new', S(STAR)),
  ]),
  ('Kinds of thread', [
-  ('terminal', 'Terminal', PANE + S('M4 5L8 8L4 11Z') + S(full(8.5, 10, 4, 1.5))),
-  ('chat', 'Chat', L('M1.75 2.75H14.25V10.75H8L4.75 13.6V10.75H1.75Z') + S(full(4.5, 6, 7, 1.5))),
-  ('subagent', 'Subagent', L('M2.75 1V10.25H8') + S(full(8, 7, 7, 6.5))),
+  ('terminal', 'Terminal', frame(IN) + S('M4 5Q6 7.3 9 8Q6 8.7 4 11L5.3 8Z') + S(vein([(8.6, 10.9), (12.4, 10.9)], 1.2, .6, 1.5))),
+  ('chat', 'Chat', S('M8 .8C12.6 .8 15.5 3 15.5 6.1C15.5 8.2 14.3 9.8 12.4 10.7Q12.2 13.3 11 15.6Q9.4 13.6 9 11.4H7Q6.6 13.6 5 15.6Q3.8 13.3 3.6 10.7C1.7 9.8 .5 8.2 .5 6.1C.5 3 3.4 .8 8 .8ZM8 2.6C4.5 2.6 2.4 4 2.4 6.1S4.5 9.6 8 9.6S13.6 8.2 13.6 6.1S11.5 2.6 8 2.6Z')),
+  ('subagent', 'Subagent', S(BAT)),
  ]),
  ('Agents', [
-  ('claude-code', 'Claude Code', L(ARMS) + S('M2 1.5H8V15.4C4.6 13.4 2 10.9 2 7.2Z')),
-  ('codex', 'Codex', L(ARMS) + S(full(2, 1.5, 12, 5))),
-  ('antigravity', 'Antigravity', L(ARMS) + S('M2 1.5L12.6 11.6C11.5 13.2 9.9 14.3 8 15.4C4.6 13.4 2 10.9 2 7.2Z')),
-  ('grok-build', 'Grok Build', L(ARMS) + S('M2 1.5H8V7.5H2ZM8 7.5H14C13.9 11 11.3 13.45 8 15.4Z')),
-  ('cursor', 'Cursor', L(ARMS) + S(full(2, 5.5, 12, 3.5))),
-  ('opencode', 'OpenCode', L(ARMS) + S('M6 1.5H10V14.1C9.4 14.6 8.7 15 8 15.4C7.3 15 6.6 14.6 6 14.1Z')),
-  ('other-command', 'Other command', L(ARMS) + S('M6 4.4L10.6 7.5L6 10.6Z')),
+  ('claude-code', 'Claude Code', logo('claude-code')), ('codex', 'Codex', logo('codex')), ('antigravity', 'Antigravity', logo('antigravity')),
+  ('grok-build', 'Grok Build', logo('grok-build')), ('cursor', 'Cursor', logo('cursor')), ('opencode', 'OpenCode', logo('opencode')),
+  ('other-command', 'Other command', S('M1.6 2.4Q5.2 6.6 9.6 8Q5.2 9.4 1.6 13.6L3.9 8Z') + S(vein([(8.6, 13), (15.2, 13)], 2, .5))),
  ]),
  ('Chat', [
-  ('send', 'Send', S('M1 2L15.3 8L1 14L3.6 8.9H9V7.1H3.6Z')),
-  ('interrupt', 'Interrupt', f'<circle cx="8" cy="8" r="6.25"/>' + S(full(5.5, 5.5, 5, 5))),
-  ('copy', 'Copy', L('M3.5 10.25H1.75V1.75H10.25V3.5') + S(full(5, 5, 10, 10))),
-  ('closed', 'Closed', S('M5 3L11.5 8L5 13Z')),
-  ('open', 'Open', S('M3 5L8 11.5L13 5Z')),
-  ('tool-call', 'Tool call', L('M9.2 6.8L2.2 13.8', 2) + S('M6.2 3.9L9.3 .8L15.2 6.7L12.1 9.8Z')),
-  ('file-edit', 'File edit', L('M2 14.25H14') + L('M4.2 9.2L10.6 2.8L13 5.2L6.6 11.6') + S('M3.7 8.7L7.1 12.1L2 13.6Z')),
-  ('command', 'Command', L('M2.2 3L7.7 8L2.2 13') + S(full(8.5, 11.5, 6, 2))),
-  ('web', 'Web', '<circle cx="8" cy="8" r="6.25"/>' + L('M8 2C4.6 5.2 4.6 10.8 8 14C11.4 10.8 11.4 5.2 8 2Z', 1.1) + L('M2 8H14', 1.1)),
-  ('question', 'Question, approval', S(DROP + 'M5.9 6H10.1V9.7H8.75V10.9H7.25V8.3H8.6V7.5H5.9ZM7.25 11.8H8.75V13.3H7.25Z')),
-  ('switch-agent', 'Switch agent', L('M1.5 5H10') + S('M9.5 1.5L15 5L9.5 8.5Z') + L('M14.5 11.5H6') + S('M6.5 8L1 11.5L6.5 15Z')),
+  ('send', 'Send', S('M15.6 8L.7 1.4Q3 4 2.8 6.4Q5.6 6 8.4 8Q5.6 10 2.8 9.6Q3 12 .7 14.6Z')),
+  ('interrupt', 'Interrupt', S(ring(8, 8, 6.3, 0, 360, 1.5, 1.5)) + S(hide(4.7, 4.7, 11.3, 11.3, .6))),
+  ('copy', 'Copy', S('M.8 .8Q6 1.9 11.2 .8L10.6 3.4H2.6V11.4L.8 11.9Q1.9 6.4 .8 .8Z') + S(hide(4.6, 4.6, 15.4, 15.4, .6))),
+  ('closed', 'Closed', S('M4.6 2.2Q7.4 6.4 12.4 8Q7.4 9.6 4.6 13.8Q6.3 8 4.6 2.2Z')),
+  ('open', 'Open', S('M2.2 4.6Q6.4 7.4 8 12.4Q9.6 7.4 13.8 4.6Q8 6.3 2.2 4.6Z')),
+  ('tool-call', 'Tool call', S('M5.2 1.2Q9.2 .3 11.6 2.7L14.9 6.1L12 9L8.9 5.9Q7.5 3.4 5.2 1.2Z') + S('M8.4 6.6L9.9 8.1L3.4 15.2L.9 12.7Z')),
+  ('file-edit', 'File edit', S('M15.4 .6Q7.2 1.2 4.4 7.4L3.6 10.6L1 15.2L2.2 15.6L4.9 12Q11.5 12.2 13 6.6L10.4 6.9L14.2 4.2Q15.2 2.4 15.4 .6ZM11.6 3.6L5.3 10.4Q6.6 6 11.6 3.6Z')),
+  ('command', 'Command', S('M1.6 2.4Q5.2 6.6 9.6 8Q5.2 9.4 1.6 13.6L3.9 8Z') + S(vein([(8.6, 13), (15.2, 13)], 2, .5))),
+  ('web', 'Web', S(vein([(1.2, 1.2), (15.2, 15.2)], 1.8, .5)) + S(vein([(1.2, 1.2), (15.6, 1.8)], 1.9, .5)) + S(vein([(1.2, 1.2), (1.8, 15.6)], 1.9, .5)) + S(vein([(6.4, 1.5), (5.6, 4), (5.4, 5.4)], 1.2, 1.2)) + S(vein([(1.5, 6.4), (4, 5.6), (5.4, 5.4)], 1.2, 1.2)) + S(vein([(12, 1.6), (9.9, 6), (10.4, 10.4)], 1.2, 1.3)) + S(vein([(1.6, 12), (6, 9.9), (10.4, 10.4)], 1.2, 1.3))),
+  ('question', 'Question, approval', S(DROP + ASKS)),
+  ('switch-agent', 'Switch agent', S(vein([(1, 7), (3, 4), (11, 4.6)], .6, 1.8)) + S(fang(15.6, 4.8, 4, 3.6)) + S(vein([(15, 9), (13, 12), (5, 11.4)], .6, 1.8)) + S(fang(.4, 11.2, 184, 3.6))),
  ]),
  ('Review and git', [
-  ('branch', 'Branch, worktree', L('M3.75 5V15M3.75 10.25H9.5L11.75 8V6') + S(full(2, 1, 4, 4)) + S(full(10, 2, 4, 4))),
-  ('commit', 'Commit', L('M7.75 1V15') + S('M7.75 3.5L12.25 8L7.75 12.5L3.25 8Z')),
-  ('push', 'Push', L('M7.75 15V8M2 1.75H13.5') + S('M7.75 3.75L12.5 9.75H3Z')),
-  ('pull-request', 'Pull request', L('M3.75 5V15M7 3.75H12.25V9') + S(full(2, 1, 4, 4)) + S('M8.8 9L12.25 14.5L15.7 9Z')),
-  ('refresh', 'Refresh', L('M13.6 9.4A5.75 5.75 0 1 1 11.9 3.8') + S('M14.6 1V6.6H9Z')),
+  ('branch', 'Branch, worktree', S(vein([(4, 15.6), (4, 3)], .7, 1.9)) + S(vein([(4, 12.4), (4.4, 8.4), (11.6, 10.4), (12, 5)], 1.1, 1.9)) + S(drop(4, 3.3, 2.2)) + S(drop(12, 4.6, 2.2))),
+  ('commit', 'Commit', S(vein([(8, .3), (8, 6)], 1.4, 1.8)) + S(vein([(8, 15.7), (8, 10)], 1, 1.8)) + S(drop(8, 8.6, 4))),
+  ('push', 'Push', S(vein([(8, 15.6), (8, 6)], .7, 2)) + S(fang(8, 3.4, -90, 4.8)) + S(vein([(1.6, 1.6), (14.4, 1.6)], .4, .4, 2))),
+  ('pull-request', 'Pull request', S(vein([(3.6, 15.6), (3.6, 3)], .7, 1.9)) + S(drop(3.6, 3.3, 2.2)) + S(vein([(6.8, 3), (12.4, 2.2), (12.2, 6), (12.2, 11)], 1.3, 1.9)) + S(fang(12.2, 15.6, 90, 3.6))),
+  ('refresh', 'Refresh', S(ring(8, 8.3, 5.7, -30, -300, 2, .6)) + S(fang(15.2, 7.6, 62, 4))),
  ]),
  ('Dialogs', [
-  ('check', 'Check', L('M2 8.4L6.2 12.6L14 3.6', 2)),
-  ('folder', 'Folder', L('M1.75 13.25V2.75H6.4L8.2 4.75H14.25V13.25Z') + S(full(1, 7, 14, 1.5))),
-  ('reset', 'Reset', L('M2.4 9.4A5.75 5.75 0 1 0 4.1 3.8') + S('M1.4 1V6.6H7Z')),
-  ('chevron-down', 'Chevron down', L('M3 5.5L8 10.5L13 5.5')),
-  ('chevron-right', 'Chevron right', L('M5.5 3L10.5 8L5.5 13')),
+  ('check', 'Check', S('M1.2 8.2Q4.6 9.2 6.1 11.4Q9 5.4 15 2Q9.4 7.6 6.4 14.6Q4.4 10.8 1.2 8.2Z')),
+  ('folder', 'Folder', S('M.6 1.8Q3.4 2.9 6.2 2.2L8 4.2Q11.8 4.6 15.4 3.6Q14.3 9 15.4 14.2Q8 12.9 .6 14.2Q1.8 8 .6 1.8ZM2.7 6.3V12H13.3V6.3Z')),
+  ('reset', 'Reset', S(ring(8, 8.3, 5.7, 210, 480, 2, .6)) + S(fang(.8, 7.6, 118, 4))),
+  ('chevron-down', 'Chevron down', S('M1.8 4.2Q5.6 6.4 8 9.6Q10.4 6.4 14.2 4.2Q10.4 8 8 13Q5.6 8 1.8 4.2Z')),
+  ('chevron-right', 'Chevron right', S('M4.2 1.8Q6.4 5.6 9.6 8Q6.4 10.4 4.2 14.2Q8 10.4 13 8Q8 5.6 4.2 1.8Z')),
  ]),
 ]
 ALL = {k: (name, body) for _, items in GROUPS for k, name, body in items}
@@ -91,5 +156,4 @@ ALL = {k: (name, body) for _, items in GROUPS for k, name, body in items}
 
 def svg(key):
     name, body = ALL[key]
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
-            f'stroke-miterlimit="10"><title>{name}</title>{body}</svg>\n')
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" fill-rule="evenodd"><title>{name}</title>{body}</svg>\n'
