@@ -1,0 +1,136 @@
+namespace app
+
+/// `parents` says for each member whose helper it is; a number that is not smaller than its own means nobody's.
+priv fn members(parents: [u64]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    for i in 0..parents.len() {
+        let parent: Option<u64> = if parents[i] < i { .Some(parents[i]) } else { .None }
+        out.push(Member { id: "m$i", kind: .Thread { at: i }, parent, depth: match parent { .Some(p) => out[p].depth + 1, .None => 0 }, inside: .None })
+    }
+    out
+}
+
+/// Trees with `n` members of all shapes up to `deep` levels, always the same ones.
+priv fn made_up(n: u64, deep: u64, seed: u64) -> Vec<Member> {
+    let parents: Vec<u64> = []
+    let depth: Vec<u64> = []
+    let r = seed
+    for i in 0..n {
+        r = (r * 1103515245 + 12345) % 2147483648
+        let p = r / 65536 % (i + 2)
+        if p < i && depth[p] + 1 < deep { parents.push(p); depth.push(depth[p] + 1) } else { parents.push(n); depth.push(0) }
+    }
+    members(parents)
+}
+
+priv fn cross(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+/// Whether a line has a part inside a box, and not only at its edge.
+priv fn goes_through(s: Stretch, r: ui.Rect) -> bool {
+    let (l, e) = (std.num.min<f32>(s.x0, s.x1), std.num.max<f32>(s.x0, s.x1))
+    let (t, b) = (std.num.min<f32>(s.y0, s.y1), std.num.max<f32>(s.y0, s.y1))
+    l < r.x + r.w && e > r.x && t < r.y + r.h && b > r.y
+}
+
+/// Whether the ends of the stretches meet, from one point to the other.
+priv fn joins_up(way: Vec<Stretch>, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+    let (x, y) = (x0, y0)
+    for s in way {
+        if s.x0 != x || s.y0 != y || (s.x0 != s.x1 && s.y0 != s.y1) { return false }
+        x = s.x1
+        y = s.y1
+    }
+    x == x1 && y == y1
+}
+
+test "every board is in order" {
+    for n in [1u64, 3, 12, 60] {
+        for deep in [1u64, 2, 3, 4, 6] {
+            let all = made_up(n, deep, n * 7 + deep)
+            for w in [280.0f32, 320.0, 400.0, 760.0, 1000.0, 1600.0] {
+                let b = board_of(all.view_of(), w)
+                assert b.boxes.len() == n && b.left_out == 0
+                assert b.box_w >= LEAST_COLUMN && (b.w <= w || b.box_w == LEAST_COLUMN)
+                for i in 0..n {
+                    let p = b.boxes[i]
+                    // One size, and each level begins at one place.
+                    assert p.rect.w == b.box_w && p.rect.h == b.box_h && p.rect.x == b.heads[p.level] && p.level == all[p.who].depth
+                    assert p.rect.y >= 0.0 && p.rect.x + p.rect.w <= b.w && p.rect.y + p.rect.h <= b.h
+                    for j in 0..i { assert !cross(p.rect, b.boxes[j].rect) }
+                }
+                for s in b.lines { for p in b.boxes { assert !goes_through(s, p.rect) } }
+                for y in b.rules { for p in b.boxes { assert y <= p.rect.y || y >= p.rect.y + p.rect.h } }
+            }
+        }
+    }
+}
+
+test "each helper is joined to its lead, and the first one stands beside it" {
+    let all = made_up(60, 4, 3)
+    let b = board_of(all.view_of(), 400.0)
+    let seen: Vec<u64> = []
+    for q in b.boxes {
+        let .Some(lead) = all[q.who].parent else { continue }
+        let p = b.boxes[b.boxes.find_index({ o => o.who == lead }) ?? 999]
+        if !seen.contains(lead) { seen.push(lead); assert q.rect.y == p.rect.y }
+        assert p.leads && q.level == p.level + 1
+        let mid = p.rect.x + p.rect.w + 10.0
+        let y = middle(q.rect)
+        assert b.lines.any({ s => s.y0 == y && s.y1 == y && s.x0 == mid && s.x1 == q.rect.x })
+        assert b.lines.any({ s => s.y0 == middle(p.rect) && s.x0 == p.rect.x + p.rect.w && s.x1 == mid })
+        assert y == middle(p.rect) || b.lines.any({ s => s.x0 == mid && s.x1 == mid && s.y0 == middle(p.rect) && s.y1 >= y })
+    }
+}
+
+test "messages go through the gaps, from box to box" {
+    for deep in [2u64, 4] {
+        let all = made_up(24, deep, deep)
+        let b = board_of(all.view_of(), 400.0)
+        for i in 0..b.boxes.len() {
+            for j in 0..i {
+                let way = b.way(all.view_of(), i, j)
+                let (p, q) = if b.boxes[i].level <= b.boxes[j].level { (b.boxes[i].rect, b.boxes[j].rect) } else { (b.boxes[j].rect, b.boxes[i].rect) }
+                assert joins_up(way, p.x + p.w, middle(p), if p.x == q.x { q.x + q.w } else { q.x }, middle(q))
+                for s in way { for o in b.boxes { assert !goes_through(s, o.rect) } }
+            }
+        }
+    }
+}
+
+test "teams come first, with a faint line below each, and those on their own last" {
+    // 0 is alone, 1 leads 2 and 3, 4 is alone, 5 leads 6.
+    let all = members([9, 9, 1, 1, 9, 9, 5])
+    let b = board_of(all.view_of(), 320.0)
+    assert [p.who for p in b.boxes] == [1u64, 2, 3, 5, 6, 0, 4]
+    assert b.rules.len() == 2 && [p.leads for p in b.boxes] == [true, false, false, true, false, false, false]
+    let y = [p.rect.y for p in b.boxes]
+    assert y[0] == 0.0 && y[1] == 0.0 && y[2] == 52.0 && y[3] == y[2] + 44.0 + 22.0 && y[6] == y[5] + 52.0
+    assert b.rules[0] > y[2] + 44.0 && b.rules[0] < y[3]
+}
+
+test "columns share the width, and boxes get a third line when they are wide" {
+    let two = members([9, 0])
+    let three = members([9, 0, 1])
+    assert board_of(three.view_of(), 400.0).box_w == 112.0 && board_of(three.view_of(), 400.0).box_h == 44.0
+    assert board_of(two.view_of(), 400.0).box_w == 178.0 && board_of(two.view_of(), 400.0).box_h == 61.0
+    assert board_of(two.view_of(), 1600.0).box_w == 200.0
+    let slim = board_of(three.view_of(), 280.0)
+    assert slim.box_w == 88.0 && slim.w > 280.0
+    assert [level_name(i, 4) for i in 0..4] == ["Lead", "Helpers", "Their helpers", "Level 4"] && level_name(0, 1) == "Agents"
+}
+
+test "what is hidden has no box and no column, but its lead is still one" {
+    let all = members([9, 0, 1, 9])
+    all[1].inside = .Some(0)
+    all[2].inside = .Some(0)
+    let b = board_of(all.view_of(), 400.0)
+    assert [p.who for p in b.boxes] == [0u64, 3] && b.heads.len() == 1 && b.lines.is_empty() && b.boxes[0].leads
+}
+
+test "there is an end to how many boxes there are" {
+    let parents: Vec<u64> = [if i % 10 == 0 { 999u64 } else { i / 10 * 10 } for i in 0..425]
+    let all = members(parents)
+    let b = board_of(all.view_of(), 400.0)
+    assert b.boxes.len() == MOST_BOXES && b.left_out == 425 - MOST_BOXES
+    assert board_of([], 400.0).boxes.is_empty() && board_of([], 400.0).heads.is_empty()
+}
