@@ -31,11 +31,23 @@ enum TreeMsg {
     Toggle,
     /// Shows the messages between two agents.
     Between { a: str, b: str },
-    HideMessages,
+    /// Shows the questions of all agents, or the plan of one.
+    Asks,
+    Plan { id: str },
+    /// Shows only the diagram.
+    Hide,
+    /// Hides what hangs below an agent, or shows it again.
+    Fold { id: str },
+    /// Answers the question `ask` of agent `id`.
+    Reply { id: str, ask: str, answer: Vec<str> },
 }
 
-/// The diagram, while it is open. `pair` are the agents whose messages are shown.
-struct TreeView { pair: Option<(str, str)> = .None }
+/// What is shown beside the diagram.
+@derive(Eq)
+enum TreeSide { Nothing, Between { a: str, b: str }, Asks, Plan { id: str } }
+
+/// The diagram, while it is open. `folded` are the agents whose own ones are hidden.
+struct TreeView { side: TreeSide = .Nothing, folded: Vec<str> = [] }
 
 /// A message, and when it was sent.
 struct Heard { message: proto.Message, at_ns: u64 }
@@ -233,9 +245,24 @@ fn App.tree_msg(mut a: App, m: TreeMsg) {
             a.uncover()
             if !open { a.tree = .Some(TreeView {}) }
         }
-        .Between { a: one, b: two } => a.tree = .Some(TreeView { pair: .Some((one.clone(), two.clone())) })
-        .HideMessages => if a.tree is .Some(_) { a.tree = .Some(TreeView {}) }
+        .Between { a: one, b: two } => a.show_beside(.Between { a: one.clone(), b: two.clone() })
+        .Asks => a.show_beside(.Asks)
+        .Plan { id } => a.show_beside(.Plan { id: id.clone() })
+        .Hide => if a.tree is .Some(_) { a.show_beside(.Nothing) }
+        .Fold { id } => {
+            let t = a.tree.clone() ?? TreeView {}
+            if t.folded.contains(id) { t.folded.retain { f => f != id } } else { t.folded.push(id.clone()) }
+            a.tree = .Some(move t)
+        }
+        .Reply { id, ask, answer } => a.reply_from_tree(id, ask, answer.view_of())
     }
+}
+
+/// Shows `side` beside the diagram, and opens that if it is not.
+priv fn App.show_beside(mut a: App, side: TreeSide) {
+    let t = a.tree.clone() ?? TreeView {}
+    t.side = side.clone()
+    a.tree = .Some(move t)
 }
 
 /// Closes the review or the diagram.
@@ -248,8 +275,8 @@ fn App.uncover(mut a: App) {
 fn App.between(a: App) -> Vec<Heard> {
     let out: Vec<Heard> = []
     let .Some(t) = a.tree else { return out }
-    let .Some(p) = t.pair else { return out }
-    for m in a.messages { if (m.message.from == p.0 && m.message.to == p.1) || (m.message.from == p.1 && m.message.to == p.0) { out.push(m.clone()) } }
+    let .Between { a: one, b: two } = t.side else { return out }
+    for m in a.messages { if (m.message.from == one && m.message.to == two) || (m.message.from == two && m.message.to == one) { out.push(m.clone()) } }
     out
 }
 
@@ -264,6 +291,7 @@ fn App.set_agents(mut a: App, all: proto.Agents, now_ns: u64) {
     a.subs = all.subs.clone()
     a.messages.clear()
     for m in all.messages { a.hear(m, now_ns) }
+    a.set_known(all, now_ns)
 }
 
 /// The server could not say.
@@ -284,7 +312,8 @@ fn App.forget_agents(mut a: App, id: str, now_ns: u64) {
     for s in a.subs { if s.thread == id && a.pane_of(s.id) is .Some(at) { a.drop_pane(at, now_ns) } }
     a.subs.retain { s => s.thread != id }
     a.messages.retain { m => !proto.is_part_of(m.message.from, id) && !proto.is_part_of(m.message.to, id) }
-    if a.tree is .Some(t) && t.pair is .Some(p) && (proto.is_part_of(p.0, id) || proto.is_part_of(p.1, id)) { a.tree = .Some(TreeView {}) }
+    a.forget_known_of(id)
+    if a.tree is .Some(t) && (match t.side { .Between { a: one, b: two } => proto.is_part_of(one, id) || proto.is_part_of(two, id), .Plan { id: of } => of == id, _ => false }) { a.show_beside(.Nothing) }
 }
 
 /// Asks for another frame when a line has faded a step, or the age of a message on screen has changed.
