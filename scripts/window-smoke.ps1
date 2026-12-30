@@ -157,7 +157,7 @@ try {
     Start-Sleep -Milliseconds 300
     [void][VeinSmoke.Win]::GetClientRect($h, [ref]$r)
     $scale = [VeinSmoke.Win]::GetDpiForWindow($h) / 96
-    $border = [int]((240 * $scale + $r.Right) / 2)
+    $border = [int]((240 * 1.1 * $scale + $r.Right) / 2)
     Move-Mouse $border ($border + [int](100 * $scale)) ([int](300 * $scale))
     [void][VeinSmoke.Win]::SetWindowPos($h, [IntPtr]0, $x, $y, 0, 0, 0x15)
     $wider = Get-ThreadWidth $id; $less = Get-ThreadWidth $second

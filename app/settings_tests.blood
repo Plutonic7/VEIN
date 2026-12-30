@@ -1,0 +1,204 @@
+namespace app
+
+test "a step goes to the next full ten and stops at the limits" {
+    assert stepped(100, true, .Window) == 110 && stepped(100, false, .Window) == 90
+    assert stepped(113, true, .Window) == 120 && stepped(113, false, .Window) == 110
+    assert stepped(140, true, .Window) == 140 && stepped(70, false, .Window) == 70
+    assert stepped(150, true, .Terminal) == 150 && stepped(80, false, .Terminal) == 80
+}
+
+test "a whole number counts as a size, with or without a sign for percent" {
+    for text in ["113", "113%", " 113 % "] { assert typed_size(text, .Window) == .Some(113) }
+    assert typed_size("145", .Terminal) == .Some(145)
+}
+
+test "a size beyond the limits becomes the limit, however long it is" {
+    assert typed_size("900", .Window) == .Some(140) && typed_size("5", .Window) == .Some(70) && typed_size("0", .Terminal) == .Some(80)
+    assert typed_size("9999999999999999999999999999999999999999", .Window) == .Some(140)
+}
+
+test "anything else is no size" {
+    for text in ["", "%", " ", "abc", "-5", "1.5", "1 2", "12%%"] { assert typed_size(text, .Window) == .None }
+}
+
+test "settings come back as they were kept" {
+    let s = Settings { size: 113, text: 120, font: "Consolas", bright: true, program: "codex", chat: true }
+    assert Settings.parse(s.text()) == s
+}
+
+test "without a file that makes sense everything is as it comes" {
+    for text in ["", "{", "[]", "7", "{}"] { assert Settings.parse(text) == Settings {} }
+}
+
+test "one bad value does not cost the others" {
+    assert Settings.parse("{\"size\":120,\"font\":7,\"new\":1}") == Settings { size: 120 }
+    assert Settings.parse("{\"size\":900,\"text\":1,\"bright\":true}") == Settings { size: 140, text: 80, bright: true }
+    assert Settings.parse("{\"size\":-3,\"program\":\"emacs\",\"chat\":true}") == Settings { chat: true }
+    // It has no chat.
+    assert Settings.parse("{\"program\":\"powershell\",\"chat\":true}") == Settings { program: "powershell" }
+}
+
+priv fn opened() -> App {
+    let a = App.new(1240.0, 700.0)
+    a.fonts = [PLEX, "Consolas", "Courier New"]
+    a.settings_msg(.Toggle)
+    a
+}
+
+priv fn open_box(a: App) -> SettingsBox { match a.dialog { .Settings(b) => b.clone(), _ => SettingsBox { select: true, list: .Some((.Fonts, 99)) } } }
+
+/// What Enter does in a list.
+priv fn pick_pointed(mut a: App) { if open_box(a).list is .Some((_, at)) { a.settings_msg(.Pick { at }) } }
+
+test "plus and minus change a size at once" {
+    let a = opened()
+    a.settings_msg(.Step { of: .Window, up: true })
+    a.settings_msg(.Step { of: .Terminal, up: false })
+    assert a.settings == Settings { size: 110, text: 90 }
+}
+
+test "a number that is being typed counts once it is taken" {
+    let a = opened()
+    assert a.watch_sizes(.Some(.Window)) && open_box(a).typed == .Some((Measure.Window, "100")) && open_box(a).select
+    a.settings_msg(.Type { of: .Window, text: "1" })
+    a.settings_msg(.Type { of: .Window, text: "120" })
+    assert a.settings.size == 100
+    a.settings_msg(.Take)
+    assert a.settings.size == 120 && open_box(a).typed == .Some((Measure.Window, "120"))
+    a.settings_msg(.Type { of: .Window, text: "900" })
+    a.settings_msg(.Take)
+    assert a.settings.size == 140 && open_box(a).typed == .Some((Measure.Window, "140"))
+    a.settings_msg(.Type { of: .Window, text: "big" })
+    a.settings_msg(.Take)
+    assert a.settings.size == 140 && open_box(a).typed == .Some((Measure.Window, "140"))
+}
+
+test "a number also counts when the keyboard goes elsewhere" {
+    let a = opened()
+    let _ = a.watch_sizes(.Some(.Window))
+    a.settings_msg(.Type { of: .Window, text: "85" })
+    assert !a.watch_sizes(.Some(.Window)) && a.settings.size == 100
+    assert a.watch_sizes(.Some(.Terminal)) && a.settings.size == 85 && open_box(a).typed == .Some((Measure.Terminal, "100"))
+    a.settings_msg(.Type { of: .Terminal, text: "125%" })
+    assert a.watch_sizes(.None) && a.settings.text == 125 && open_box(a).typed == .None
+    assert !a.watch_sizes(.None)
+}
+
+test "a step starts from what was typed, and shows the new number" {
+    let a = opened()
+    let _ = a.watch_sizes(.Some(.Window))
+    a.settings_msg(.Type { of: .Window, text: "113" })
+    a.settings_msg(.Step { of: .Window, up: true })
+    assert a.settings.size == 120 && open_box(a).typed == .Some((Measure.Window, "120"))
+    // The keys for the window leave alone what is typed for the terminals.
+    let _ = a.watch_sizes(.Some(.Terminal))
+    a.settings_msg(.Type { of: .Terminal, text: "8" })
+    a.shortcut(.Larger, 0)
+    assert a.settings == Settings { size: 130 } && open_box(a).typed == .Some((Measure.Terminal, "8"))
+    let _ = a.watch_sizes(.Some(.Window))
+    a.shortcut(.Standard, 0)
+    assert open_box(a).typed == .Some((Measure.Window, "100"))
+}
+
+test "Escape closes a list, then takes back a number, then closes the box" {
+    let a = opened()
+    a.settings_msg(.Open(.Fonts))
+    a.settings_msg(.Escape)
+    assert open_box(a).list == .None
+    let _ = a.watch_sizes(.Some(.Window))
+    a.settings_msg(.Type { of: .Window, text: "12" })
+    a.settings_msg(.Escape)
+    assert open_box(a).typed == .Some((Measure.Window, "100")) && a.settings.size == 100
+    a.settings_msg(.Escape)
+    assert a.dialog == .None && a.settings == Settings {}
+}
+
+test "closing the box any other way uses the number that was typed" {
+    for by_key in [true, false] {
+        let a = opened()
+        let _ = a.watch_sizes(.Some(.Terminal))
+        a.settings_msg(.Type { of: .Terminal, text: "130" })
+        if by_key { a.settings_msg(.Toggle) } else { a.update(.CloseDialog, 0) }
+        assert a.dialog == .None && a.settings.text == 130
+    }
+}
+
+test "everything is restored and taken back, until something else is changed" {
+    let a = opened()
+    assert !a.can_restore()
+    a.settings_msg(.Restore)
+    assert a.settings == Settings {} && !a.can_undo_restore()
+    let mine = Settings { size: 113, text: 120, font: "Consolas", bright: true, program: "codex", chat: true }
+    a.settings = mine.clone()
+    assert a.can_restore() && !a.can_undo_restore()
+    a.settings_msg(.Restore)
+    assert a.settings == Settings {} && a.can_restore() && a.can_undo_restore()
+    a.settings_msg(.Restore)
+    assert a.settings == mine && !a.can_undo_restore()
+    a.settings_msg(.Restore)
+    a.settings_msg(.Bright)
+    assert a.settings == Settings { bright: true } && !a.can_undo_restore()
+    a.settings_msg(.Bright)
+    assert !a.can_restore()
+    // The keys count as a change too.
+    a.settings = mine.clone()
+    a.settings_msg(.Restore)
+    a.shortcut(.Larger, 0)
+    a.shortcut(.Standard, 0)
+    assert !a.can_restore()
+    a.settings = mine.clone()
+    a.settings_msg(.Restore)
+    a.settings_msg(.Toggle)
+    a.settings_msg(.Toggle)
+    assert !a.can_restore()
+}
+
+test "pointing at a font only shows it, and choosing takes it" {
+    let a = opened()
+    assert a.entries(.Fonts) == [PLEX, "Consolas", "Courier New"]
+    a.settings_msg(.Open(.Fonts))
+    assert open_box(a).list == .Some((Choices.Fonts, 0)) && a.sample_font() == .None
+    a.settings_msg(.Move { down: false })
+    assert open_box(a).list == .Some((Choices.Fonts, 0))
+    a.settings_msg(.Point { at: 1 })
+    assert a.sample_font() == .Some("Consolas")
+    a.settings_msg(.Point { at: 9 })
+    a.settings_msg(.Move { down: true })
+    a.settings_msg(.Move { down: true })
+    assert open_box(a).list == .Some((Choices.Fonts, 2)) && a.settings == Settings {}
+    pick_pointed(mut a)
+    assert a.settings == Settings { font: "Courier New" } && open_box(a).list == .None && a.sample_font() == .None
+    a.settings_msg(.Open(.Fonts))
+    assert open_box(a).list == .Some((Choices.Fonts, 2))
+    a.settings_msg(.Open(.Fonts))
+    assert open_box(a).list == .None
+}
+
+test "new threads start with an agent, and only those that can chat have a chat" {
+    let a = opened()
+    assert a.entries(.Agents) == ["Claude Code", "Codex", "Antigravity", "Grok Build", "OpenCode", "PowerShell"]
+    a.settings_msg(.Chat { on: true })
+    a.settings_msg(.Open(.Agents))
+    a.settings_msg(.Move { down: true })
+    pick_pointed(mut a)
+    assert a.settings == Settings { program: "codex", chat: true }
+    a.settings_msg(.Open(.Agents))
+    a.settings_msg(.Point { at: 5 })
+    pick_pointed(mut a)
+    assert a.settings == Settings { program: "powershell" }
+    a.settings_msg(.Chat { on: true })
+    assert !a.settings.chat
+}
+
+test "the settings leave another dialog alone, and a list closes with them" {
+    let a = opened()
+    a.settings_msg(.Open(.Fonts))
+    a.settings_msg(.Toggle)
+    assert a.dialog == .None
+    a.settings_msg(.Toggle)
+    assert open_box(a).list == .None
+    a.dialog = .Notice { why: "no" }
+    a.settings_msg(.Toggle)
+    a.settings_msg(.Bright)
+    assert a.dialog == .Notice { why: "no" } && a.settings == Settings {}
+}

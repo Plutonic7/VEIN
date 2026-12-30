@@ -20,7 +20,8 @@ language that is still in pre-alpha.
    powershell -ExecutionPolicy Bypass -File install.ps1 -Version 0.0.26
    ```
 
-3. In a new terminal, build both programs and put them in one folder on your `PATH`:
+3. In a new terminal, build both programs and put them, with the `fonts` folder, in one folder on your
+   `PATH`. Without that folder the window uses the fonts of Windows:
 
    ```powershell
    blood build vein.main -o vein.exe
@@ -33,11 +34,13 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 ## The window
 
 Start `vein-app.exe`. The sidebar lists every thread with its status, whether it was started in the
-window or with `vein run`. Click a thread to open it, or "Beside" to put it next to the one that is
-open. Closing the window leaves the threads running; "Stop" ends one.
+window or with `vein run`. Amber means that a thread needs you, and a red star that something has
+happened in it since you last looked. Click a thread to open it, or the button that appears at its
+right to put it next to the one that is open. Closing the window leaves the threads running; "Stop thread" in
+the "…" menu of a pane ends one.
 
-The two small buttons in the header of a pane split it to the right or downwards, as long as there is
-room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
+The header of a pane shows its buttons while the pane has the focus or the pointer is over it. Two of
+them split the pane to the right or downwards, as long as there is room. The new pane offers a new agent and the threads that are not open. Drag the borders to change
 the sizes. The panes come back when you open the window again, unless the server was restarted; the
 size of the window itself does not.
 
@@ -51,11 +54,18 @@ size of the window itself does not.
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Alt+arrow | Go to the pane on that side |
 | Ctrl+Shift+W | Close the pane; its thread keeps running |
+| Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
+| Ctrl+comma | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
 
 Everything else goes to the program in the focused pane. In a chat, Enter sends the message,
 Shift+Enter starts another line, Escape interrupts the agent, and Page Up and Page Down scroll.
+
+The gear above the list opens the settings: the size of everything in the window, the size and the font
+of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
+number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
+the window only: the agents keep their own.
 
 The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
 Code, Codex or any chat has been done for two seconds. The thread stays marked in the sidebar until you
@@ -70,7 +80,7 @@ Limits:
 
 ## The agent tree
 
-"Tree" above the list shows every agent, with the ones that it started hanging below it. Click one to
+The list button above the threads shows every agent, with the ones that it started hanging below it. Click one to
 open it. A subagent of Claude Code opens as a conversation that you can follow but not write to.
 
 A curved line joins two agents that have sent each other something, with an arrow at each end that has
@@ -105,7 +115,7 @@ its own worktree, and other agents can write to it.
 | Codex | `codex` | `codex login` |
 | Antigravity | `agy` | `agy login` |
 | Grok Build | `grok` | `grok login` |
-| Cursor | `cursor-agent`, under "Other…" | `cursor-agent login` |
+| Cursor | `cursor-agent`, under "Other command" | `cursor-agent login` |
 | OpenCode | `opencode` | `opencode auth login` |
 
 Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
@@ -118,11 +128,17 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   long to be shown is refused. A click in the half second after a question
   appears does nothing, so that a double click cannot allow the next one.
 - Vein only ever allows something once. An agent that offers no way to do that can only be told no.
+  Codex keeps extra permissions for one turn, and the button says so. The conversation notes what you
+  allowed or declined.
+- A question stands where you write your messages. What you had typed is there again after you answer.
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
   Antigravity does not ask either, and may change files in the folder without asking, depending on its
   settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
+- The text is plain: no bold, no links to click, and no selecting with the mouse. The button beside a message
+  copies all of it. It shows when the pointer is there.
+- A conversation is kept as long as the server runs and its thread is there.
 
 ### Going on with another agent
 
@@ -139,9 +155,6 @@ not Cursor, for which there is `vein switch t1 cursor-agent`.
 - What you allowed one agent does not count for the next one, which asks for itself.
 - Going back starts a new session, which gets the conversation too. The arguments that you started the
   thread with were for the first agent and are not used again.
-- The text is plain: no bold, no links to click, and no selecting with the mouse. "Copy" copies a whole
-  message.
-- A conversation is kept as long as the server runs and its thread is there.
 
 ## One setup for all agents
 
@@ -204,7 +217,7 @@ work on one repository without touching each other's files or yours.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder.
-- "Commit all" commits what you see. If a file has changed since you looked, nothing is committed and
+- "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
   "left out" with git's reason. The other files can still be reviewed and committed.
@@ -311,3 +324,7 @@ powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vei
 
 The rules that recognise an agent's status were adapted from herdr; see `NOTICE`. Vein is not
 affiliated with or endorsed by herdr, T3 Code, Anthropic or OpenAI.
+
+The window uses IBM Plex Sans, Mono and Serif, copyright IBM Corp., under the SIL Open Font License 1.1.
+Their files in `fonts` are unchanged and come with their licences. `Vein.ttf` and `vein.ico` there are
+Vein's own logo, made by `docs/design/logos/chosen/make.py`.

@@ -1,0 +1,331 @@
+/// Where everything in the settings box is, and drawing it.
+namespace app
+
+/// Where the parts of the box are, in points of the window. The box keeps its size on the screen, so its own unit, a
+/// pixel at 96 dpi, is `unit` points. `grow` is how much larger than usual its text is.
+struct Places {
+    unit: f32, grow: f32, panel: ui.Rect, close: ui.Rect, preview: ui.Rect
+    size_down: ui.Rect, size: ui.Rect, size_up: ui.Rect, text_down: ui.Rect, text: ui.Rect, text_up: ui.Rect
+    font: ui.Rect, bright: ui.Rect, program: ui.Rect, terminal: ui.Rect, chat: ui.Rect, restore: ui.Rect, foot: ui.Rect
+    /// How high the rows of the two sizes are, with the room between them, and everything in the box.
+    row_h: f32, inside_h: f32
+}
+
+/// The corner of the box, in its own units.
+@derive(Copy) priv struct Corner { x: f32, y: f32, unit: f32 }
+
+/// A place in the box, given in its own units and from that corner.
+priv fn Corner.at(o: Corner, x: f32, y: f32, w: f32, h: f32) -> ui.Rect { ui.Rect { x: (o.x + x) * o.unit, y: (o.y + y) * o.unit, w: w * o.unit, h: h * o.unit } }
+
+/// The places in a window of `w` by `h` points whose contents have `size` percent of their usual size.
+fn places(w: f32, h: f32, size: u64) -> Places {
+    let unit = 1.0 / (size.to_f32() * 0.011)
+    // Whole pixels, so that nothing moves by one because of rounding.
+    let (across, down) = ((w / unit).round(), (h / unit).round())
+    let low = down < 684.0
+    let wide = std.num.min<f32>(584.0, across - 32.0)
+    let right = if wide < 560.0 { 200.0 } else { 256.0 }
+    let (head, preview, row, gap, around, foot) = if low { (48.0f32, 108.0f32, 50.0f32, 6.0f32, 10.0f32, 46.0f32) } else { (54.0f32, 112.0f32, 42.0f32, 10.0f32, 16.0f32, 52.0f32) }
+    let first = 1.0 + head + preview + around
+    let font = first + 2.0 * (row + gap)
+    let bright = font + CONTROL + gap
+    let program = bright + CONTROL + 2.0 * around + 1.0
+    let kind = program + CONTROL + gap
+    let bottom = kind + CONTROL + around
+    let inside = bottom + foot + 1.0
+    let high = std.num.min<f32>(inside, down - 24.0)
+    let o = Corner { x: ((across - wide) / 2.0).floor(), y: ((down - high) / 2.0).floor(), unit }
+    let left = 1.0 + PAD
+    let from = wide - left - right
+    let grow = if across < 640.0 { 1.0 } else { std.num.max<f32>(size.to_f32() / 100.0, 1.0) }
+    let (one, two) = (first + (row - CONTROL) / 2.0, first + row + gap + (row - CONTROL) / 2.0)
+    let half = (right - 8.0) / 2.0
+    Places {
+        unit, grow, panel: o.at(0.0, 0.0, wide, high), close: o.at(wide - left - 28.0, 1.0 + (head - 36.0) / 2.0, 36.0, 36.0), preview: o.at(left, 1.0 + head, wide - 2.0 * left, preview)
+        size_down: o.at(from, one, STEP, CONTROL), size: o.at(from + STEP, one, right - 2.0 * STEP, CONTROL), size_up: o.at(from + right - STEP, one, STEP, CONTROL)
+        text_down: o.at(from, two, STEP, CONTROL), text: o.at(from + STEP, two, right - 2.0 * STEP, CONTROL), text_up: o.at(from + right - STEP, two, STEP, CONTROL)
+        font: o.at(from, font, right, CONTROL), bright: o.at(left, bright, from + CONTROL - left, CONTROL), program: o.at(from, program, right, CONTROL)
+        terminal: o.at(from, kind, half, CONTROL), chat: o.at(from + half + 8.0, kind, half, CONTROL)
+        restore: o.at(left - 8.0, bottom + (foot - 32.0) / 2.0, std.num.min<f32>(152.0 * grow, wide / 2.0), 32.0), foot: o.at(left, bottom, wide - 2.0 * left, foot)
+        row_h: (row + gap) * unit, inside_h: inside * unit
+    }
+}
+
+priv const PAD: f32 = 22.0
+/// How high a control is, and how wide the buttons beside a size.
+priv const CONTROL: f32 = 34.0
+priv const STEP: f32 = 44.0
+
+/// Where a list with `count` entries is that `from` opens: below that if it fits there, or else above it, or over it.
+/// The entries get lower when even the window is too low for them.
+fn list_place(from: ui.Rect, h: f32, unit: f32, count: u64) -> ui.Rect {
+    let (gap, edge) = (4.0 * unit, 12.0 * unit)
+    let high = std.num.min<f32>((count.to_f32() * 32.0 + 10.0) * unit, h - 2.0 * edge)
+    let y = from.y + from.h + gap
+    if y + high > h - edge { y = if from.y - gap - high >= edge { from.y - gap - high } else { h - edge - high } }
+    ui.Rect { x: from.x, y, w: from.w, h: high }
+}
+
+/// The part `key` of the box, and the entry `at` of its list.
+fn settings_part(key: str) -> ui.Id { ui.key("all").child("settings").child("place").child("panel").child("all").child("inside").child("at $key").child(key) }
+
+fn entry_id(at: u64) -> ui.Id { ui.key("all").child("list").child("place").child("panel").child("o$at") }
+
+/// Which size is typed in the field `id`.
+fn size_at(id: ui.Id) -> Option<Measure> {
+    if id == settings_part("size") { .Some(.Window) } else if id == settings_part("text") { .Some(.Terminal) } else { .None }
+}
+
+/// Closes the box when (`x`, `y`), where the pointer was pressed, is beside it. (Something to click there would be a stop
+/// for Tab that nobody can see.)
+fn App.press_beside_settings(mut a: App, x: f32, y: f32) {
+    let .Settings(b) = a.dialog else { return }
+    if b.list is .None && !holds(places(a.w, a.h, a.settings.size).panel, x, y) { a.close_settings(); a.stale = true }
+}
+
+/// Remembers which entry of a list the pointer is at.
+fn App.point_at_entries(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32) {
+    let .Settings(b) = a.dialog else { return }
+    let .Some((which, now)) = b.list else { return }
+    for i in 0..a.entries(which).len() {
+        if i != now && w.rect_of(entry_id(i)) is .Some(r) && holds(r, x, y) { a.settings_msg(.Point { at: i }); a.stale = true; return }
+    }
+}
+
+/// Text in the box that is `n` units high.
+priv fn Places.font(p: Places, n: f32, face: u8) -> ui.Font { ui.Font.sized(n * p.unit * p.grow, face) }
+
+priv fn word_in(p: Places, mut v: ui.View<Msg>, key: str, text: str, n: f32, face: u8, rgb: u32) { v.text(key, text, v.style(ui.Style { font: p.font(n, face), color: .Some(color(rgb)) })) }
+
+fn draw_settings(a: App, b: SettingsBox, mut v: ui.View<Msg>) {
+    let p = places(a.w, a.h, a.settings.size)
+    // Nothing is darkened, because the window shows what is being changed.
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("settings", ui.Box { style: cover, w: .Fill, h: .Fill }) { mut v =>
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.panel.x, top: p.panel.y } }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: p.unit, border: .Some(color(FAINT)), radius: 5.0 * p.unit, clip_children: true })
+            v.col("panel", ui.Box { style: look, w: .Fixed { pt: p.panel.w }, h: .Fixed { pt: p.panel.h } }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.Settings(.Escape))
+                v.scroll("all", ui.Box.fill()) { mut v => v.stack("inside", ui.Box { w: .Fill, h: .Fixed { pt: p.inside_h } }) { mut v => draw_inside(a, b, p, mut v) } }
+            }
+        }
+    }
+    if b.list is .Some((which, at)) { draw_list(a, p, which, at, mut v) }
+}
+
+/// Lets `body` draw one thing at `r`, a place of the box.
+priv fn place_at(p: Places, mut v: ui.View<Msg>, key: str, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    v.col("at $key", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - p.panel.x, top: r.y - p.panel.y } }) { mut v => body(mut v) }
+}
+
+/// Lets `body` draw on `r` what is only looked at, from the left in its middle.
+priv fn face_at(p: Places, mut v: ui.View<Msg>, key: str, r: ui.Rect, pad: f32, body: |mut ui.View<Msg>| -> ()) {
+    place_at(p, mut v, "$key face", r) { mut v =>
+        v.row("face", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, gap: 8.0 * p.unit, align: .Center, pad: ui.Insets.xy(pad * p.unit, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v => v.decorative(); body(mut v) }
+    }
+}
+
+/// A sign in the middle of `r`.
+priv fn sign_at(p: Places, mut v: ui.View<Msg>, key: str, r: ui.Rect, symbol: str, n: f32, rgb: u32) {
+    place_at(p, mut v, "$key sign", r) { mut v =>
+        v.col("face", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .Center }) { mut v => v.decorative(); v.system_symbol("sign", symbol, n * 1.2 * p.unit, n * p.unit, 0, .Color { color: color(rgb) }) }
+    }
+}
+
+/// What can be pressed at `r`. Its words and signs are drawn over it.
+priv fn pad_at(p: Places, mut v: ui.View<Msg>, key: str, label: str, r: ui.Rect, look: ui.Style, move m: Msg) {
+    let id = settings_part(key)
+    place_at(p, mut v, key, r) { mut v =>
+        v.button_box(key, "", .Fixed { pt: r.w }, .Fixed { pt: r.h }, v.style(ui.Style { focus_for: id, ..look }), m.clone())
+        v.describe_label(label)
+    }
+}
+
+/// The words beside the control at `r`, and below them what helps.
+priv fn label_at(a: App, p: Places, key: str, text: str, hint: str, r: ui.Rect, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let high = if hint.is_empty() { r.h } else { p.row_h }
+    place_at(p, mut v, "$key label", ui.Rect { x: p.preview.x, y: r.y + (r.h - high) / 2.0, w: 0.0, h: 0.0 }) { mut v =>
+        v.col("$key label", ui.Box { w: .Fixed { pt: p.font.x - p.preview.x - 10.0 * u }, h: .Fixed { pt: high }, justify: .Center, gap: 1.0 * u, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            word_in(p, mut v, "text", text, 16.0, SANS_MEDIUM, TEXT)
+            if !hint.is_empty() { word_in(p, mut v, "hint", hint, 13.0, SANS, a.grey()) }
+        }
+    }
+}
+
+/// A line through the box.
+priv fn rule_at(p: Places, key: str, y: f32, mut v: ui.View<Msg>) {
+    place_at(p, mut v, key, ui.Rect { y, ..p.preview }) { mut v => v.rect("line", ui.Box { w: .Fixed { pt: p.preview.w }, h: .Fixed { pt: p.unit }, style: v.style(ui.Style { bg: .Some(color(LINE)) }) }) }
+}
+
+priv fn draw_inside(a: App, b: SettingsBox, p: Places, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let clear = ui.Color.clear()
+    let left = p.preview.x
+    face_at(p, mut v, "title", ui.Rect { x: left, y: p.panel.y + u, w: p.close.x - left, h: p.preview.y - p.panel.y - u }, 0.0) { mut v => word_in(p, mut v, "title", "Settings", 20.0, SERIF, TEXT) }
+    pad_at(p, mut v, "close", "Close the settings", p.close, ui.Style { bg: .Some(clear), hover_bg: .Some(color(LINE)), radius: 4.0 * u }, Msg.CloseDialog)
+    sign_at(p, mut v, "close", p.close, "xmark", 15.0, TEXT)
+    draw_preview(a, p, mut v)
+
+    label_at(a, p, "size", "Window size", "Ctrl + or −  ·  Ctrl 0 for 100%", p.size, mut v)
+    draw_size(a, b, p, .Window, mut v)
+    label_at(a, p, "text", "Terminal text", "100% matches the window", p.text, mut v)
+    draw_size(a, b, p, .Terminal, mut v)
+    label_at(a, p, "font", "Terminal font", "", p.font, mut v)
+    draw_opener(a, b, p, "font", .Fonts, p.font, mut v)
+    let row = settings_part("bright")
+    pad_at(p, mut v, "bright", "Brighter grey text", p.bright, ui.Style { bg: .Some(clear), radius: 3.0 * u }, Msg.Settings(.Bright))
+    label_at(a, p, "bright", "Brighter grey text", "", p.bright, mut v)
+    let tick = ui.Rect { x: p.font.x, y: p.bright.y + 7.0 * u, w: 20.0 * u, h: 20.0 * u }
+    place_at(p, mut v, "bright box", tick) { mut v =>
+        let on = a.settings.bright
+        let look = v.style(ui.Style { radius: 3.0 * u, border_w: 1.5 * u, border: .Some(color(if on { MAIN_BUTTON } else { DIM })), bg: .Some(if on { color(MAIN_BUTTON) } else { clear }), focus_for: row })
+        v.rect("box", ui.Box { style: look, w: .Fixed { pt: tick.w }, h: .Fixed { pt: tick.h } })
+        v.decorative()
+    }
+    if a.settings.bright { sign_at(p, mut v, "bright", tick, "checkmark", 13.0, 0xffffff) }
+
+    rule_at(p, "rule", (p.bright.y + p.bright.h + p.program.y) / 2.0 - u / 2.0, mut v)
+    label_at(a, p, "program", "New threads start with", "", p.program, mut v)
+    draw_opener(a, b, p, "program", .Agents, p.program, mut v)
+    draw_kind(a, p, "terminal", "Terminal", p.terminal, !a.settings.chat, true, mut v)
+    draw_kind(a, p, "chat", "Chat", p.chat, a.settings.chat, a.starts_chats(), mut v)
+
+    rule_at(p, "end", p.foot.y, mut v)
+    let can = a.can_restore()
+    let word = if a.can_undo_restore() { "Undo restore" } else { "Restore defaults" }
+    pad_at(p, mut v, "restore", word, p.restore, ui.Style { bg: .Some(clear), hover_bg: .Some(if can { color(LINE) } else { clear }), radius: 4.0 * u }, Msg.Settings(.Restore))
+    if !can { v.describe(ui.DISABLED, "") }
+    face_at(p, mut v, "restore", p.restore, 8.0) { mut v =>
+        let ink = if can { TEXT } else { FAINT }
+        v.system_symbol("sign", "arrow.counterclockwise", 16.0 * u * p.grow, 14.0 * u * p.grow, 0, .Color { color: color(ink) })
+        word_in(p, mut v, "word", word, 14.0, SANS_MEDIUM, ink)
+    }
+    let from = p.restore.x + p.restore.w + 8.0 * u
+    let told = ui.Rect { x: from, y: p.foot.y, w: p.foot.x + p.foot.w - from, h: p.foot.h }
+    place_at(p, mut v, "told", told) { mut v =>
+        v.col("told", ui.Box { w: .Fixed { pt: told.w }, h: .Fixed { pt: told.h }, justify: .Center }) { mut v =>
+            let (text, ink) = if a.unsaved { ("Could not be saved. They hold until Vein closes.", RED) } else { ("Changes apply immediately", a.grey()) }
+            v.text_box("text", text, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0 * u * p.grow, SANS, .Right), color: .Some(color(ink)) }))
+        }
+    }
+}
+
+/// What the window's own text and that of a terminal look like now, as large as they are there.
+priv fn draw_preview(a: App, p: Places, mut v: ui.View<Msg>) {
+    let (u, r) = (p.unit, p.preview)
+    let head = 32.0 * u
+    place_at(p, mut v, "preview", r) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), border_w: u, border: .Some(color(LINE)), radius: 4.0 * u, clip_children: true })
+        v.col("preview", ui.Box { style: look, w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+            v.row("head", ui.Box { style: v.style(ui.Style { bg: .Some(color(SIDE_BG)) }), w: .Fill, h: .Fixed { pt: head - u }, align: .Center, pad: ui.Insets.xy(15.0 * u, 0.0) }) { mut v => word_in(p, mut v, "name", "Preview", 13.0, SANS_MEDIUM, a.grey()) }
+            draw_rule(mut v, "rule")
+            v.col("words", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 5.0 * u, pad: ui.Insets.xy(15.0 * u, 0.0) }) { mut v =>
+                v.row("thread", ui.Box { h: .Hug, gap: 10.0, align: .Baseline }) { mut v =>
+                    v.text("name", "Fix rounding", written(mut v, 14.0, SANS_MEDIUM, TEXT))
+                    v.text("detail", "Working, vein/rounding", words(mut v, 12.0, a.grey()))
+                }
+                let (pt, font) = (a.term_pt(), if a.sample_font() is .Some(_) { SAMPLE } else { TERM })
+                v.row("terminal", ui.Box { h: .Hug, gap: v.measure_text("M", ui.Font.sized(pt, font)), align: .Baseline }) { mut v =>
+                    v.text("start", ">", written(mut v, pt, font, TEXT))
+                    v.text("passed", "12 passed", written(mut v, pt, font, GREEN))
+                    v.text("time", "(0.81s)", written(mut v, pt, font, a.grey()))
+                }
+            }
+        }
+    }
+}
+
+/// The button of a size that makes it smaller, or larger with `up`.
+priv fn draw_step(p: Places, of: Measure, key: str, label: str, r: ui.Rect, up: bool, can: bool, mut v: ui.View<Msg>) {
+    let over = if can { color(FOCUS_BG) } else { ui.Color.clear() }
+    // Inside the frame, which stays whole.
+    pad_at(p, mut v, key, label, r, ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(over), radius: 4.0 * p.unit }, Msg.Settings(.Step { of, up }))
+    if !can { v.describe(ui.DISABLED, "") }
+    sign_at(p, mut v, key, r, if up { "plus" } else { "minus" }, 15.0, if can { TEXT } else { FAINT })
+}
+
+/// A size with a button at each side, whose number can be typed.
+priv fn draw_size(a: App, b: SettingsBox, p: Places, of: Measure, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let (key, name, less, field, more) = match of { .Window => ("size", "Window size", p.size_down, p.size, p.size_up), .Terminal => ("text", "Terminal text", p.text_down, p.text, p.text_up) }
+    let all = ui.Rect { x: less.x, y: less.y, w: more.x + more.w - less.x, h: less.h }
+    place_at(p, mut v, "$key frame", all) { mut v =>
+        v.rect("frame", ui.Box { style: v.style(ui.Style { bg: .Some(color(MAIN_BG)), border_w: u, border: .Some(color(FAINT)), radius: 4.0 * u }), w: .Fixed { pt: all.w }, h: .Fixed { pt: all.h } })
+        v.decorative()
+    }
+    let (now, (least, most)) = (a.settings.of(of), of.limits())
+    draw_step(p, of, "$key down", "$name, smaller", less, false, now > least, mut v)
+    place_at(p, mut v, key, field) { mut v =>
+        let typing = b.typed is .Some((which, _)) && which == of
+        let text = if b.typed is .Some((which, typed)) && which == of { typed.clone() } else { "$now%" }
+        let font = ui.Font.aligned(15.0 * u * p.grow, SANS_MEDIUM, .Center)
+        let look = v.style(ui.Style { font, bg: .Some(if typing { color(HEAD_BG) } else { ui.Color.clear() }), hover_bg: .Some(color(HEAD_BG)), color: .Some(color(TEXT)), border_w: if typing { 2.0 * u } else { u }, border: .Some(color(if typing { TEXT } else { LINE })), pad: ui.Insets.xy(6.0 * u, 0.0) })
+        v.field(key, "", text, ui.FieldSpec { w: .Fixed { pt: field.w }, h: .Fixed { pt: field.h }, font: .Some(font), style: look }) { move t => Msg.Settings(.Type { of, text: t }) }
+        v.on_key(.Enter, ui.Mods {}, Msg.Settings(.Take))
+        v.on_key(.Up, ui.Mods {}, Msg.Settings(.Step { of, up: true }))
+        v.on_key(.Down, ui.Mods {}, Msg.Settings(.Step { of, up: false }))
+        v.describe_label("$name in percent, from $least to $most")
+    }
+    draw_step(p, of, "$key up", "$name, larger", more, true, now < most, mut v)
+}
+
+/// What opens a list, with the entry that is set.
+priv fn draw_opener(a: App, b: SettingsBox, p: Places, key: str, which: Choices, r: ui.Rect, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let open = b.list is .Some((now, _)) && now == which
+    pad_at(p, mut v, key, "${if which == .Fonts { "Terminal font" } else { "New threads start with" }}: ${a.entry_now(which)}", r, ui.Style { bg: .Some(color(MAIN_BG)), hover_bg: .Some(color(FOCUS_BG)), border_w: u, border: .Some(color(if open { ACCENT } else { FAINT })), radius: 4.0 * u }, Msg.Settings(.Open(which)))
+    face_at(p, mut v, key, r, 12.0) { mut v =>
+        v.row("name", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => word_in(p, mut v, "text", a.entry_now(which), 15.0, SANS, TEXT) }
+        v.system_symbol("sign", "chevron.down", 14.0 * u, 11.0 * u, 0, .Color { color: color(TEXT) })
+    }
+}
+
+/// One of the two that a new thread can be.
+priv fn draw_kind(a: App, p: Places, key: str, word: str, r: ui.Rect, on: bool, can: bool, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let (back, over, edge) = if on { (color(ACTIVE_BG), color(ACTIVE_BG), ACCENT) } else if can { (ui.Color.clear(), color(FOCUS_BG), FAINT) } else { (ui.Color.clear(), ui.Color.clear(), LINE) }
+    pad_at(p, mut v, key, word, r, ui.Style { bg: .Some(back), hover_bg: .Some(over), border_w: u, border: .Some(color(edge)), radius: 4.0 * u }, Msg.Settings(.Chat { on: key == "chat" }))
+    v.describe_radio(on)
+    if !can { v.describe(ui.DISABLED, "") }
+    place_at(p, mut v, "$key word", r) { mut v =>
+        v.col("face", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, align: .Center, justify: .Center }) { mut v => v.decorative(); word_in(p, mut v, "word", word, 15.0, SANS_MEDIUM, if can { TEXT } else { FAINT }) }
+    }
+}
+
+/// The list that is open, over everything else. It has the keyboard, and a press beside it closes it.
+priv fn draw_list(a: App, p: Places, which: Choices, at: u64, mut v: ui.View<Msg>) {
+    let u = p.unit
+    let all = a.entries(which)
+    let r = list_place(if which == .Fonts { p.font } else { p.program }, a.h, u, all.len())
+    v.stack("list", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Settings(.Escape))
+        v.key(.Tab, ui.Mods {}, Msg.Settings(.Escape))
+        v.key(.Tab, ui.Mods { shift: true }, Msg.Settings(.Escape))
+        v.key(.Up, ui.Mods {}, Msg.Settings(.Move { down: false }))
+        v.key(.Down, ui.Mods {}, Msg.Settings(.Move { down: true }))
+        v.key(.Enter, ui.Mods {}, Msg.Settings(.Pick { at }))
+        v.key(.Space, ui.Mods {}, Msg.Settings(.Pick { at }))
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(Msg.Settings(.Escape))
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y } }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: u, border: .Some(color(FAINT)), radius: 5.0 * u, pad: ui.Insets.all(4.0 * u), clip_children: true })
+            v.col("panel", ui.Box { style: look, w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+                let set = a.entry_now(which)
+                for i in 0..all.len() {
+                    let (on, here) = (all[i] == set, i == at)
+                    let back = v.style(ui.Style { bg: .Some(if on { color(ACTIVE_BG) } else if here { color(FOCUS_BG) } else { ui.Color.clear() }), border_w: u, border: .Some(if here { color(ACCENT) } else { ui.Color.clear() }), radius: 3.0 * u })
+                    v.row("o$i", ui.Box { style: back, w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(9.0 * u, 0.0) }) { mut v =>
+                        v.row("name", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => word_in(p, mut v, "text", all[i], 15.0, SANS, TEXT) }
+                        if on { v.system_symbol("sign", "checkmark", 16.0 * u, 12.0 * u, 0, .Color { color: color(TEXT) }) }
+                    }
+                    v.on_click(Msg.Settings(.Pick { at: i }))
+                    v.describe_label(all[i])
+                    v.describe_radio(on)
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,10 @@ namespace app
 
 priv const START_W: f32 = 1240.0
 priv const START_H: f32 = 760.0
+priv const MIN_W: f32 = SIDE_W + MIN_PANE_W
+priv const MIN_H: f32 = 300.0
+/// What the library calls a size of one percent. The usual size is a tenth larger than the library's.
+priv const UI_SCALE: u64 = 11
 /// How long to wait for the person when there is nothing to draw. The server's messages wait too.
 priv const IDLE_MS: u64 = 5
 priv const EVENTS: u64 = 64
@@ -27,6 +31,13 @@ struct Win {
     /// Something other than a terminal has changed since the last frame.
     dirty: bool = true,
     quit: bool = false,
+    /// Where the settings are kept, and what is there. Empty when there is no such place.
+    home: str = "",
+    kept: Settings = Settings {},
+    /// The font that was last pointed at in the settings.
+    sample: str = "",
+    /// The settings that the window shows now.
+    shown: Settings = Settings { size: 0, font: "" },
 }
 
 pub fn main() -> u8 {
@@ -34,12 +45,16 @@ pub fn main() -> u8 {
 }
 
 fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
-    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: SIDE_W + MIN_PANE_W, min_h_pt: 300.0 })
+    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
+    load_fonts(mut sh)
+    dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
     let w = Win {
         sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(),
     }
-    w.app.measure(metrics(w.sh), std.perf.now_ns())
+    w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
+    if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
+    w.apply()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
@@ -136,10 +151,92 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     ""
 }
 
-/// The server's program, next to this one.
-priv fn server_exe() -> str needs { std.sys.Process } {
+/// A file in the folder of this program.
+priv fn beside_me(name: str) -> str needs { std.sys.Process } {
     let me = std.sys.Process.self_path() ?? "vein-app.exe"
-    std.path.join_in(.Windows, std.path.parent_in(.Windows, me) ?? ".", "vein.exe")
+    std.path.join_in(.Windows, std.path.parent_in(.Windows, me) ?? ".", name)
+}
+
+priv fn server_exe() -> str needs { std.sys.Process } { beside_me("vein.exe") }
+
+/// Loads the fonts next to this program, or others for those that are not there.
+priv fn load_fonts(mut sh: ui.Window) needs { std.sys.Process, ui.WindowHost } {
+    for f in faces() {
+        if sh.font(f.slot, beside_me("fonts\\${f.file}"), f.weight) { continue }
+        for name in f.others { if sh.font(f.slot, name, f.weight) { break } }
+    }
+}
+
+/// Gives a face for terminals the font `name`, or Vein's own if that is not there.
+priv fn load_mono(mut sh: ui.Window, slot: u8, name: str, bold: bool) needs { std.sys.Process, ui.WindowHost } {
+    if name != PLEX && sh.font(slot, name, if bold { 2 } else { 0 }) { return }
+    for f in faces() {
+        if f.slot != (if bold { MONO_BOLD } else { MONO }) { continue }
+        if sh.font(slot, beside_me("fonts\\${f.file}"), f.weight) { return }
+        for other in f.others { if sh.font(slot, other, f.weight) { return } }
+    }
+}
+
+/// Has the fonts ready that the settings box shows: which of them there are, and the one that is pointed at.
+priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
+    if !(w.app.dialog is .Settings(_)) { return }
+    if w.app.fonts.is_empty() {
+        w.app.fonts.push(PLEX.clone())
+        for name in FONTS { if w.sh.font(LOOKING, name, 0) { w.app.fonts.push(name.clone()) } }
+        w.dirty = true
+    }
+    if w.app.sample_font() is .Some(name) && name != w.sample {
+        load_mono(mut w.sh, SAMPLE, name, false)
+        w.sample = name.clone()
+        w.dirty = true
+    }
+}
+
+/// Selects the number of a size that has just got the keyboard, so that typing replaces it. A press with the mouse has
+/// to be over, and the number to be drawn.
+priv fn Win.select_number(mut w: Win) {
+    if !(w.app.dialog is .Settings(b) && b.select) || !(w.app.pressed is .None) || w.app.stale || w.dirty { return }
+    w.scene.input_with(mut w.app, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on_msg)
+    w.app.number_selected()
+    w.dirty = true
+}
+
+/// Does what the settings say, and keeps them, if they have changed.
+priv fn Win.apply(mut w: Win) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
+    let want = w.app.settings.clone()
+    if want != w.shown {
+        let was = std.mem.replace(mut w.shown, want.clone())
+        if want.font != was.font { load_mono(mut w.sh, TERM, want.font, false); load_mono(mut w.sh, TERM_BOLD, want.font, true) }
+        if want.size != was.size { w.set_size(want.size) }
+        w.app.measure(metrics(w.sh, w.app.term_pt(), TERM), metrics(w.sh, FONT_PT, MONO), std.perf.now_ns())
+        w.dirty = true
+    }
+    if w.app.settings != w.kept {
+        w.kept = w.app.settings.clone()
+        w.app.unsaved = w.home.is_empty() || !w.kept.save(w.home)
+        w.dirty = true
+    }
+}
+
+/// Makes everything in the window `size` percent of its usual size. The window itself stays as it is.
+priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
+    let host = w.sh.host_handle()
+    let old = w.sh.ui_scale()
+    let was = window_rect(host)
+    // The library resizes the window so that as much fits in as before. Its smallest size must not stop it from
+    // coming back. (Telling the library another size beforehand avoids the detour, but then the picture is not as
+    // large as a maximized window for a moment, at which AMD's driver has hung.)
+    let _ = w.sh.set_min_size(1.0, 1.0)
+    if !w.sh.set_ui_scale(size * UI_SCALE) { return }
+    if was is .Some(r) { place_window(host, r) }
+    let by = old / w.sh.ui_scale()
+    let (across, down) = (w.app.w * by, w.app.h * by)
+    let _ = w.sh.set_min_size(std.num.min<f32>(MIN_W, across - 1.0), std.num.min<f32>(MIN_H, down - 1.0))
+    w.x *= by
+    w.y *= by
+    if w.app.pressed is .Some(.Border { .. }) { w.app.pressed = .None }
+    // Windows sends the exact size too, but only after the next frame.
+    w.route(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (across * 16.0).to_i32(), b: (down * 16.0).to_i32(), t_ns: 0 })
 }
 
 /// Asks the server for what the window wants from it.
@@ -192,7 +289,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
 }
 
 /// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
-fn Win.turn(mut w: Win, ms: u64) needs { ui.WindowHost } {
+fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
     let wait = if w.wants_frame() { 0 } else { ms }
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let n: u64 = {
@@ -201,7 +298,14 @@ fn Win.turn(mut w: Win, ms: u64) needs { ui.WindowHost } {
     }
     for i in 0..n { w.route(events.get(i)) }
     w.app.tick(std.perf.now_ns())
+    let typing = w.scene.focused() == folder_field()
+    if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
+    if w.app.watch_sizes(size_at(w.scene.focused())) { w.app.stale = true }
+    // Before anything is drawn, because the box is drawn for the size that is set.
+    w.apply()
+    w.ready_fonts()
     if w.wants_frame() && !w.quit { w.draw_frame() }
+    w.select_number()
     w.keep_field()
 }
 
@@ -231,8 +335,8 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost } 
         ui.engine.EV_RESIZE => {
             w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)
             // The window may have come to a screen with another scale.
-            let m = metrics(w.sh)
-            if m != w.app.metrics { w.app.measure(m, now) }
+            let (m, code) = (metrics(w.sh, w.app.term_pt(), TERM), metrics(w.sh, FONT_PT, MONO))
+            if m != w.app.metrics || code != w.app.code { w.app.measure(m, code, now) }
             w.to_controls(ev)
         }
         ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_SCROLL => w.route_pointer(ev, now)
@@ -248,6 +352,9 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
         if w.sh.event_input(ev, w.x, w.y) is .Some(.Wheel { dy, .. }) { w.app.wheel(w.x, w.y, dy) }
     }
     if target is .Pane { at } { w.to_pane(ev, at, now_ns) }
+    w.app.point_at_rows(w.scene, w.x, w.y)
+    if ev.kind == ui.engine.EV_MOVE { w.app.point_at_entries(w.scene, w.x, w.y) }
+    w.app.point_at_signs(w.scene, w.x, w.y, ev.kind == ui.engine.EV_DOWN, now_ns)
     // The controls also need to know that the pointer has left them.
     if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
     let cursor: ui.PointerCursor = match target {
@@ -291,10 +398,15 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let opens_form = m is .NewThread
+    let opens_menu = m is .Menu { .. }
     // After a button of a conversation, what is typed is the message again.
     let types = match m { .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let list = a.open_list()
     a.update(move m, std.perf.now_ns())
+    // The list had the keyboard, and what opened it gets it back.
+    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
+    if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }
     move cmds
 }
@@ -341,14 +453,14 @@ priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
     }
 }
 
-/// The size of a character on the screen that the window is on.
-priv fn metrics(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+/// The size of a character of `pt` points on the screen that the window is on.
+priv fn metrics(sh: ui.Window, pt: f32, face: u8) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     let usual = ui.terminal.CellMetrics.default_mono()
-    let ten = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "")
+    let ten = sh.measure_text("MMMMMMMMMM", pt, face, "")
     let backing = match sh.window_display() { .Some(d) => if d.scale > 0.0 { d.scale } else { 1.0 }, .None => 1.0 }
     let m = ui.terminal.CellMetrics { cell_w: if ten >= 20.0 { ten / 10.0 } else { usual.cell_w }, scale_factor: backing * sh.ui_scale(), ..usual }
-    if sh.font_metrics(FONT_PT, ui.FACE_MONO) is .Some(f) && f.valid() && f.line_h() >= 8.0 {
-        m = ui.terminal.CellMetrics { cell_h: f.line_h() * 1.12, ascent: f.ascent, descent: f.descent, ..m }
+    if sh.font_metrics(pt, face) is .Some(f) && f.valid() && f.line_h() >= 8.0 {
+        m = ui.terminal.CellMetrics { cell_h: f.line_h() * 1.06, ascent: f.ascent, descent: f.descent, ..m }
     }
     m
 }
