@@ -22,6 +22,14 @@ enum Msg {
     Focus { at: u64 },
     /// Shows a space.
     Space { at: u64 },
+    /// Asks for the folder of a new space.
+    AddSpace,
+    /// Takes a space without threads off the list.
+    DropSpace { at: u64 },
+    /// Shows the spaces that a thread can move to, in place of its menu.
+    MoveMenu { id: str },
+    /// Puts a thread into another space, or asks for a folder first.
+    Move { id: str, to: Option<u64> },
     /// Opens or closes a dropdown of the list.
     Fold { id: str },
     /// Shows only pane `at` for a while, or all of them again.
@@ -84,7 +92,7 @@ enum Effect {
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what else can be done with a thread, below the header of its pane.
 /// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox) }
+@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -182,6 +190,10 @@ struct App {
     chosen: Option<u64> = .None,
     /// A thread that was started here, until it has a space to be shown in.
     to_open: Option<str> = .None,
+    /// What the folder that the person is choosing is for, and one that was chosen, until it is known which
+    /// repository it is in.
+    picking: Picking = .Form,
+    found: Option<(str, Picking)> = .None,
     /// The space of each thread.
     homes: Vec<Home>,
     /// What git has said about folders, by `folder_key`, and what it is being asked since when.
@@ -202,7 +214,7 @@ fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // Whatever is chosen, the menu has done its work.
-    if a.dialog is .Menu { .. } { a.dialog = .None }
+    if a.has_menu() { a.dialog = .None }
     match m {
         .Open { id } => a.open(id, false, now_ns)
         .OpenBeside { id } => a.open(id, true, now_ns)
@@ -213,6 +225,10 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .Space { at } => a.show_space(at, now_ns)
         .Fold { id } => a.toggle_fold(id)
+        .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
+        .DropSpace { at } => a.drop_space(at, now_ns)
+        .MoveMenu { id } => if a.dialog == .None && (a.pane_of(id) is .Some(_)) { a.dialog = .MoveMenu { id: id.clone() } }
+        .Move { id, to } => match to { .Some(at) => if at < a.spaces.len() { a.move_to(id, a.spaces[at].folder.clone(), now_ns) }, .None => a.pick_for(.Move { id: id.clone() }) }
         .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
         .Alone { at } => a.show_alone(at, now_ns)
@@ -241,7 +257,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Name(t) => a.fill({ mut f => f.name = t.clone() })
         .Chat { on } => a.fill({ mut f => f.chat = on })
         .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
-        .Browse => a.effects.push(.PickFolder)
+        .Browse => a.pick_for(.Form)
         .Create => a.create()
         .StartServer => {
             a.link = .Starting
@@ -351,7 +367,16 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
 }
 
 /// The answer to `Effect.PickFolder`, `.None` if the person changed their mind.
-fn App.picked(mut a: App, folder: Option<str>) { if folder is .Some(path) { a.fill({ mut f => f.folder = path.clone() }) } }
+fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
+    let what = std.mem.replace(mut a.picking, .Form)
+    let .Some(path) = folder else { return }
+    if what == .Form { a.fill({ mut f => f.folder = path.clone() }); return }
+    a.found = .Some((path.clone(), what))
+    a.house(now_ns)
+}
+
+/// Whether the menu of a pane is open, or the spaces in its place.
+fn App.has_menu(a: App) -> bool { (a.dialog is .Menu { .. }) || (a.dialog is .MoveMenu { .. }) }
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
@@ -879,7 +904,7 @@ fn App.talk_with(mut a: App, id: str, change: |mut TalkView| -> ()) {
 fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
     let .Some(l) = a.layout else { return }
     let id = a.panes[at].id.clone()
-    if a.dialog is .Menu { .. } { a.dialog = .None }
+    if a.has_menu() { a.dialog = .None }
     let next = if at == a.focus { l.heir(id) ?? "" } else { a.panes[a.focus].id.clone() }
     // The panes after it get other numbers, and so do the borders.
     if a.pressed is .Some(.Pane { at: held }) && held != at { a.pressed = .Some(.Pane { at: if held > at { held - 1 } else { held } }) } else { a.pressed = .None }
