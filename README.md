@@ -108,7 +108,7 @@ its own worktree, and other agents can write to it.
 | Codex | `codex` | `codex login` |
 | Antigravity | `agy` | `agy login` |
 | Grok Build | `grok` | `grok login` |
-| Cursor | `cursor-agent`, under "Other…" | `cursor-agent login` |
+| Cursor | `cursor-agent`, under "Other command" | `cursor-agent login` |
 | OpenCode | `opencode` | `opencode auth login` |
 
 Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
@@ -144,7 +144,7 @@ work on one repository without touching each other's files or yours.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder.
-- "Commit all" commits what you see. If a file has changed since you looked, nothing is committed and
+- "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
   "left out" with git's reason. The other files can still be reviewed and committed.
