@@ -127,6 +127,21 @@ try {
     if ("$($r.Right - $r.Left) x $($r.Bottom - $r.Top)" -ne $usual) { throw "a window that opens at 140 is not $usual" }
     if ((Get-Columns) -ge $wide) { throw 'the size was not there after opening again' }
     Close-Window
+
+    Open-Window '{"text":150}'
+    $large = Get-Columns
+    if ($large -ge $wide * 0.75) { throw "terminal text of 150 left $large of $wide columns" }
+    Close-Window
+
+    # A font that is not there any more. Vein's own stands in, and the choice is kept.
+    Open-Window '{"font":"No Such Font"}'
+    if ((Get-Columns) -ne $wide) { throw 'a font that is missing was not replaced by the usual one' }
+    [void](Test-Key $Plus 1 110 'with a font that is missing')
+    if ((Get-Content $file -Raw | ConvertFrom-Json).font -ne 'No Such Font') { throw 'the choice of a font was lost' }
+    Close-Window
+    Open-Window '{"font":"Courier New"}'
+    if ((Get-Columns) -le 20) { throw 'Courier New does not work' }
+    Close-Window
     Write-Output "ok: $wide columns, $many at 70, and the window stayed $usual"
     $code = 0
 } catch {

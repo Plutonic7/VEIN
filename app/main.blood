@@ -34,8 +34,8 @@ struct Win {
     /// Where the settings are kept, and what is there. Empty when there is no such place.
     home: str = "",
     kept: Settings = Settings {},
-    /// The size that the window has now.
-    size: u64 = 0,
+    /// The settings that the window shows now.
+    shown: Settings = Settings { size: 0, font: "" },
 }
 
 pub fn main() -> u8 {
@@ -52,7 +52,6 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
     }
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
-    w.app.measure(metrics(w.sh), std.perf.now_ns())
     w.apply()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     while !w.quit {
@@ -166,9 +165,27 @@ priv fn load_fonts(mut sh: ui.Window) needs { std.sys.Process, ui.WindowHost } {
     }
 }
 
+/// Gives the terminals the font `name`, or their own if that is not there.
+priv fn load_terminal_font(mut sh: ui.Window, name: str) needs { std.sys.Process, ui.WindowHost } {
+    if name != PLEX && sh.font(TERM, name, 0) { let _ = sh.font(TERM_BOLD, name, 2); return }
+    for f in faces() {
+        if f.slot != MONO && f.slot != MONO_BOLD { continue }
+        let slot = if f.slot == MONO { TERM } else { TERM_BOLD }
+        if sh.font(slot, beside_me("fonts\\${f.file}"), f.weight) { continue }
+        for other in f.others { if sh.font(slot, other, f.weight) { break } }
+    }
+}
+
 /// Does what the settings say, and keeps them, if they have changed.
-priv fn Win.apply(mut w: Win) needs { std.sys.Fs, ui.WindowHost, Win32 } {
-    if w.app.settings.size != w.size { w.set_size(w.app.settings.size) }
+priv fn Win.apply(mut w: Win) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
+    let want = w.app.settings.clone()
+    if want != w.shown {
+        let was = std.mem.replace(mut w.shown, want.clone())
+        if want.font != was.font { load_terminal_font(mut w.sh, want.font) }
+        if want.size != was.size { w.set_size(want.size) }
+        w.app.measure(metrics(w.sh, w.app.term_pt(), TERM), metrics(w.sh, FONT_PT, MONO), std.perf.now_ns())
+        w.dirty = true
+    }
     if w.app.settings != w.kept {
         w.kept = w.app.settings.clone()
         if !w.home.is_empty() { let _ = w.kept.save(w.home) }
@@ -178,7 +195,6 @@ priv fn Win.apply(mut w: Win) needs { std.sys.Fs, ui.WindowHost, Win32 } {
 /// Makes everything in the window `size` percent of its usual size. The window itself stays as it is.
 priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
     let host = w.sh.host_handle()
-    w.size = size
     let old = w.sh.ui_scale()
     let was = window_rect(host)
     // The library resizes the window so that as much fits in as before. Its smallest size must not stop it from
@@ -195,7 +211,6 @@ priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
     if w.app.pressed is .Some(.Border { .. }) { w.app.pressed = .None }
     // Windows sends the exact size too, but only after the next frame.
     w.route(ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (across * 16.0).to_i32(), b: (down * 16.0).to_i32(), t_ns: 0 })
-    w.dirty = true
 }
 
 /// Asks the server for what the window wants from it.
@@ -289,8 +304,8 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost } 
         ui.engine.EV_RESIZE => {
             w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)
             // The window may have come to a screen with another scale.
-            let m = metrics(w.sh)
-            if m != w.app.metrics { w.app.measure(m, now) }
+            let (m, code) = (metrics(w.sh, w.app.term_pt(), TERM), metrics(w.sh, FONT_PT, MONO))
+            if m != w.app.metrics || code != w.app.code { w.app.measure(m, code, now) }
             w.to_controls(ev)
         }
         ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_SCROLL => w.route_pointer(ev, now)
@@ -403,13 +418,13 @@ priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
     }
 }
 
-/// The size of a character on the screen that the window is on.
-priv fn metrics(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+/// The size of a character of `pt` points on the screen that the window is on.
+priv fn metrics(sh: ui.Window, pt: f32, face: u8) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     let usual = ui.terminal.CellMetrics.default_mono()
-    let ten = sh.measure_text("MMMMMMMMMM", FONT_PT, MONO, "")
+    let ten = sh.measure_text("MMMMMMMMMM", pt, face, "")
     let backing = match sh.window_display() { .Some(d) => if d.scale > 0.0 { d.scale } else { 1.0 }, .None => 1.0 }
     let m = ui.terminal.CellMetrics { cell_w: if ten >= 20.0 { ten / 10.0 } else { usual.cell_w }, scale_factor: backing * sh.ui_scale(), ..usual }
-    if sh.font_metrics(FONT_PT, MONO) is .Some(f) && f.valid() && f.line_h() >= 8.0 {
+    if sh.font_metrics(pt, face) is .Some(f) && f.valid() && f.line_h() >= 8.0 {
         m = ui.terminal.CellMetrics { cell_h: f.line_h() * 1.06, ascent: f.ascent, descent: f.descent, ..m }
     }
     m
