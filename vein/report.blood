@@ -1,9 +1,124 @@
 /// `vein report`: tells about an agent that Vein did not start.
 namespace vein
 
-pub struct ReportForm { pub what: proto.GuestReport }
+/// `Lines` takes one report from each line of stdin. `from` is the thread that it runs in, or empty.
+pub enum ReportForm { One(proto.GuestReport), Lines { from: str } }
+
+/// A longer line could not be passed on in one piece.
+priv const MAX_REPORT: u64 = proto.MAX_LINE / 2
 
 /// The command line after `report`. `self_id` is the thread that it runs in, or empty.
-fn report_form(args: [str], self_id: str) -> ReportForm fails { Usage } { fail Usage { message: "report is not built yet" } }
+fn report_form(args: [str], self_id: str) -> ReportForm fails { Usage } {
+    if args.len > 0 && args[0] == "--lines" {
+        if args.len > 1 { fail Usage { message: "--lines takes nothing else; the reports come on stdin" } }
+        return .Lines { from: self_id.clone() }
+    }
+    if args.len == 0 || args[0].starts_with("-") { fail Usage { message: "report needs a key first, which is any short name for the agent" } }
+    let p = proto.GuestReport { key: args[0].clone(), from: self_id.clone() }
+    let rest = args[1..args.len]
+    // The text can start with a dash.
+    if rest.len > 0 && rest[0] == "--to" {
+        if rest.len < 3 { fail Usage { message: "--to needs the id of an agent and a text" } }
+        if rest.len > 3 { fail Usage { message: "--to takes one text and nothing else; put it in quotes" } }
+        if rest[2].trim().is_empty() { fail Usage { message: "the text is empty" } }
+        p.to = rest[1].clone()
+        p.text = rest[2].clone()
+        return .One(p)
+    }
+    let o = options(rest, ["--name", "--agent", "--parent", "--status", "--task", "--result"], ["--gone"])?
+    no_words(o)?
+    p.gone = o.has("--gone")
+    if p.gone && o.found.len() > 1 { fail Usage { message: "--gone takes nothing else" } }
+    p.name = o.last("--name")
+    p.agent = o.last("--agent")
+    p.parent = o.last("--parent")
+    p.task = o.last("--task")
+    p.result = o.last("--result")
+    if o.last("--status") is .Some(s) { p.status = .Some(status_of(s)?) }
+    .One(p)
+}
 
-fn tell_of(mut c: proto.Client, form: ReportForm) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } { complain("report is not built yet") }
+priv fn status_of(name: str) -> proto.Status fails { Usage } {
+    match name {
+        "working" => .Working
+        "blocked" => .Blocked
+        "idle" => .Idle
+        "exited" => .Exited
+        _ => fail Usage { message: "there is no status $name; use working, blocked, idle, exited" }
+    }
+}
+
+fn tell_of(mut c: proto.Client, form: ReportForm) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    match form {
+        .One(p) => match refusal(mut c, p)? { .Some(why) => complain(why), .None => 0 }
+        .Lines { from } => tell_lines(mut c, from)?
+    }
+}
+
+/// Passes on the reports on stdin as they come, until it ends.
+priv fn tell_lines(mut c: proto.Client, from: str) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let r = ReportLines.new()
+    let code: u8 = 0
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let over = std.sys.Stdio.read_in(mut buf)? == 0
+        for l in if over { r.rest() } else { r.take(buf.view_of()) } {
+            let why: Option<str> = if l.what is .Some(p) { refusal(mut c, if p.from.is_empty() { proto.GuestReport { from: from.clone(), ..p.clone() } } else { p.clone() })? } else { .Some("this is not a report") }
+            if why is .Some(w) { code = complain("line ${l.n}: $w") }
+        }
+        if over { return code }
+    }
+}
+
+/// Passes on `p`, and returns why the server did not take it.
+priv fn refusal(mut c: proto.Client, p: proto.GuestReport) -> Option<str> needs { std.sys.Net } fails { proto.ClientError } {
+    try { c.tell("guest.report", p)?; .None } catch {
+        // It would refuse all the others too.
+        proto.ClientError.Refused { code, .. } if code == NO_METHOD => fail .Broken { detail: "the running server is from an older version, which knows no reports" }
+        proto.ClientError.Refused { message, .. } => .Some(message.clone())
+        e => fail e
+    }
+}
+
+/// A line of stdin by its number, with the report in it unless there is none that makes sense.
+struct ReportLine { n: u64, what: Option<proto.GuestReport> }
+
+/// Cuts stdin into lines. `part` is the start of one whose end has not come yet.
+struct ReportLines { priv part: std.bytes.Bytes, priv n: u64 = 0, priv too_long: bool = false }
+
+fn ReportLines.new() -> ReportLines { ReportLines { part: std.bytes.Bytes.new() } }
+
+/// The lines that end in `bytes`, without the empty ones.
+fn ReportLines.take(mut r: ReportLines, bytes: [u8]) -> Vec<ReportLine> {
+    let out: Vec<ReportLine> = []
+    let from: u64 = 0
+    for at in 0..bytes.len {
+        if bytes[at] != 10 { continue }
+        r.keep(bytes[from..at])
+        from = at + 1
+        if r.line() is .Some(l) { out.push(l.clone()) }
+    }
+    r.keep(bytes[from..bytes.len])
+    out
+}
+
+/// The last line, if stdin ended without ending it.
+fn ReportLines.rest(mut r: ReportLines) -> Vec<ReportLine> { match r.line() { .Some(l) => [l.clone()], .None => [] } }
+
+priv fn ReportLines.keep(mut r: ReportLines, bytes: [u8]) {
+    r.too_long = r.too_long || r.part.len() + bytes.len > MAX_REPORT
+    if r.too_long { r.part.clear() } else { r.part.push_bytes(bytes) }
+}
+
+priv fn ReportLines.line(mut r: ReportLines) -> Option<ReportLine> {
+    r.n += 1
+    let long = r.too_long
+    // PowerShell can put a mark in front of what it passes on.
+    let line = std.text.from_utf8_lossy(r.part.view_of())
+    let text = (if line.starts_with("\u{feff}") { line[3..line.len()].clone() } else { line }).trim().clone()
+    r.part.clear()
+    r.too_long = false
+    if long { return .Some(ReportLine { n: r.n, what: .None }) }
+    if text.is_empty() { return .None }
+    .Some(ReportLine { n: r.n, what: (try std.json.decode<proto.GuestReport>(text)).ok() })
+}

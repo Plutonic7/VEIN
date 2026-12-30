@@ -1,0 +1,60 @@
+namespace vein
+
+/// The report of `vein report` with `args`, called in thread t3.
+priv fn one(args: Vec<str>) -> Option<proto.GuestReport> {
+    let all: Vec<str> = ["report"]
+    for a in args { all.push(a.clone()) }
+    if parse(all.view_of(), "C:\\", .Some("t3")) is .Ok(.Report(.One(p))) { .Some(p.clone()) } else { .None }
+}
+
+priv fn wrong(args: Vec<str>) -> str {
+    let all: Vec<str> = ["report"]
+    for a in args { all.push(a.clone()) }
+    if parse(all.view_of(), "C:\\", .None) is .Err(message) { message.clone() } else { "" }
+}
+
+/// What each line came to: its number and the key, or `bad`.
+priv fn shown_lines(got: Vec<ReportLine>) -> str { std.text.join(["${l.n} ${match l.what { .Some(p) => p.key.clone(), .None => "bad" }}" for l in got], ", ") }
+
+priv fn bytes_of(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "report says only what it was given" {
+    assert one(["w1", "--name", "Worker", "--agent", "codex", "--parent", "w0", "--status", "blocked", "--task", "--fix it", "--result", ""]) == .Some(proto.GuestReport {
+        key: "w1", name: .Some("Worker"), agent: .Some("codex"), parent: .Some("w0"), status: .Some(.Blocked), task: .Some("--fix it"), result: .Some(""), from: "t3"
+    })
+    assert one(["w1"]) == .Some(proto.GuestReport { key: "w1", from: "t3" })
+    for s in [("working", proto.Status.Working), ("idle", .Idle), ("exited", .Exited)] {
+        let .Some(p) = one(["w1", "--status", s.0.clone()]) else { assert false; return }
+        assert p.status == .Some(s.1)
+    }
+}
+
+test "report passes on a message, which can start with a dash" {
+    assert one(["w1", "--to", "t2", "--gone"]) == .Some(proto.GuestReport { key: "w1", to: "t2", text: "--gone", from: "t3" })
+    assert one(["w1", "--gone"]) == .Some(proto.GuestReport { key: "w1", gone: true, from: "t3" })
+}
+
+test "report explains what is wrong" {
+    assert wrong([]).contains("key") && wrong(["w1", "w2"]).contains("w2") && wrong(["--task", "x"]).contains("key")
+    assert wrong(["w1", "--status", "busy"]).contains("working, blocked, idle, exited")
+    assert wrong(["w1", "--to", "t2"]).contains("text") && wrong(["w1", "--to", "t2", "two", "words"]).contains("quotes") && wrong(["w1", "--to", "t2", " "]).contains("empty")
+    assert wrong(["w1", "--task", "x", "--gone"]).contains("--gone") && wrong(["--lines", "w1"]).contains("--lines")
+    assert parse(["report", "--lines"], "C:\\", .Some("t3")) is .Ok(.Report(.Lines { .. }))
+}
+
+test "lines are taken as they come, and a bad one does not stop the others" {
+    let r = ReportLines.new()
+    assert shown_lines(r.take(bytes_of("\u{feff}{\"key\":\"a\",\"status\":\"Working\"}\r\n\n{\"key\":").view_of())) == "1 a"
+    assert shown_lines(r.take(bytes_of("\"b\"}\nnonsense\n{\"key\":\"c\",\"status\":\"busy\"}\n[]\n{\"key\":\"d\",\"more\":1}\n{\"key\":\"e\"}").view_of())) == "3 b, 4 bad, 5 bad, 6 bad, 7 d"
+    // The last one has no end.
+    assert shown_lines(r.rest()) == "8 e" && r.rest().is_empty()
+}
+
+test "a line that is too long is a bad one" {
+    let r = ReportLines.new()
+    let piece = bytes_of("x".repeat(100000))
+    let got: Vec<ReportLine> = []
+    for i in 0..30 { for l in r.take(piece.view_of()) { got.push(l.clone()) } }
+    for l in r.take(bytes_of("\n{\"key\":\"a\"}\n").view_of()) { got.push(l.clone()) }
+    assert shown_lines(got) == "1 bad, 2 a"
+}

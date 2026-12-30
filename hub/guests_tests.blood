@@ -1,0 +1,189 @@
+namespace hub
+
+priv fn guest_says(mut h: Hub, params: str, ms: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "guest.report", params, ms * MS) }
+
+/// The guests as `id<parent status`.
+priv fn guests_of(h: Hub) -> str { std.text.join([ "${g.id}<${g.parent} ${g.status}" for g in h.guests_now(0)], ", ").replace("Status.", "") }
+
+/// The lines of notices with `method`.
+priv fn told_of(mut h: Hub, method: str) -> Vec<str> { [n.line.clone() for n in h.notices() if n.line.contains(method)] }
+
+test "a guest comes, changes and goes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = seen(mut h, 0)
+        assert guest_says(mut h, "{\"key\":\"w1\",\"name\":\"Worker\",\"agent\":\"C:\\\\bin\\\\Claude.exe\",\"status\":\"Working\",\"task\":\"Fix it\"}", 1000).contains("null")
+        let told = told_of(mut h, "agents.guest")
+        assert told.len() == 1 && told[0].contains("{\"id\":\"x:w1\",\"name\":\"Worker\",\"agent\":\"claude\",\"parent\":\"\",\"status\":\"Working\",\"heard_ms\":0}")
+        // What it leaves out stays as it was, and even nothing new is a sign of life.
+        let _ = guest_says(mut h, "{\"key\":\"w1\"}", 3000)
+        assert told_of(mut h, "agents.guest").len() == 1
+        let now = seen(mut h, 5000 * MS)
+        assert now.contains("\"name\":\"Worker\"") && now.contains("\"heard_ms\":2000")
+        h.step_abouts(5000 * MS)
+        assert h.about_now(6000 * MS) == [proto.About { id: "x:w1", task: "Fix it", since_ms: 1000 }]
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"status\":\"Idle\",\"result\":\"Fixed\"}", 7000)
+        h.step_abouts(7000 * MS)
+        assert h.about_now(7000 * MS) == [proto.About { id: "x:w1", task: "Fix it", result: "Fixed" }]
+        // It works again, and what it said before is not the result of that.
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"status\":\"Working\"}", 8000)
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"status\":\"Exited\"}", 9000)
+        h.step_abouts(9000 * MS)
+        assert h.about_now(9000 * MS) == [proto.About { id: "x:w1", task: "Fix it" }] && guests_of(h) == "x:w1< Exited"
+        let _ = h.notices()
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"gone\":true}", 9000)
+        let gone = h.notices()
+        assert gone.len() == 1 && gone[0].line.contains("agents.gone") && gone[0].line.contains("\"id\":\"x:w1\"")
+        assert h.guests_now(0).is_empty() && h.about_now(0).is_empty()
+        assert guest_says(mut h, "{\"key\":\"w1\",\"gone\":true}", 9000).contains("null") && h.notices().is_empty()
+    }
+}
+
+test "a guest that says little is not taken to be working" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"task\":\"Fix it\"}", 0)
+        assert guests_of(h) == "x:w1< Idle" && h.guests_now(0)[0].name == "w1"
+    }
+}
+
+test "the same report twice is told, but nothing new about the agent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = seen(mut h, 0)
+        for ms in [1000u64, 2000] { let _ = guest_says(mut h, "{\"key\":\"w1\",\"status\":\"Idle\",\"task\":\"Fix it\",\"result\":\"Fixed\"}", ms); h.step_abouts(ms * MS) }
+        assert told_of(mut h, "agents.about").len() == 1
+    }
+}
+
+test "a key has to be plain, and a message needs both ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        for bad in ["", "a b", "a/b", "x:a", "é", "a".repeat(65)] { assert guest_says(mut h, "{\"key\":\"$bad\"}", 0).contains("-32602") }
+        assert guest_says(mut h, "{\"key\":\"w1\",\"text\":\"hi\"}", 0).contains("-32602") && guest_says(mut h, "{\"key\":\"w1\",\"to\":\"w2\"}", 0).contains("-32602")
+        assert h.guests_now(0).is_empty()
+        assert guest_says(mut h, "{\"key\":\"${"Az09-_."}${"a".repeat(57)}\"}", 0).contains("null")
+    }
+}
+
+test "names cannot be long or hide something" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"name\":\"a\\u202eb${"c".repeat(500)}\",\"agent\":\"${"d".repeat(500)}\"}", 0)
+        let g = h.guests_now(0)[0].clone()
+        assert g.name.starts_with("a\\u{202e}b") && std.text.char_count(g.name) <= 100 && std.text.char_count(g.agent) <= 40
+        // Without a name it has its key.
+        let _ = guest_says(mut h, "{\"key\":\"w1\",\"name\":\"\"}", 0)
+        assert h.guests_now(0)[0].name == "w1"
+    }
+}
+
+test "a parent is a thread, a subagent or a guest, and can be told before it comes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = seen(mut h, 0)
+        for p in ["{\"key\":\"a\",\"parent\":\"t1\"}", "{\"key\":\"b\",\"parent\":\"a\"}", "{\"key\":\"c\",\"parent\":\"x:a\"}", "{\"key\":\"d\",\"parent\":\"late\"}", "{\"key\":\"e\",\"parent\":\"t1/s1\"}"] {
+            let _ = guest_says(mut h, p, 1000)
+        }
+        assert guests_of(h) == "x:a<t1 Idle, x:b<x:a Idle, x:c<x:a Idle, x:d< Idle, x:e< Idle"
+        let _ = h.notices()
+        let _ = guest_says(mut h, "{\"key\":\"late\"}", 4000)
+        let told = told_of(mut h, "agents.guest")
+        // Nothing was heard of the other one, so its age stays.
+        assert told.len() == 2 && told.any({ l => l.contains("\"id\":\"x:d\"") && l.contains("\"parent\":\"x:late\"") && l.contains("\"heard_ms\":3000") })
+        let _ = tell(mut h, "Started", "\"agent\":\"s1\"")
+        h.step_abouts(4000 * MS)
+        h.step_guests(4000 * MS)
+        assert guests_of(h).contains("x:e<t1/s1 Idle")
+    }
+}
+
+test "a new guest hangs below the thread that its tool runs in, and an old one stays where it is" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        for p in ["{\"key\":\"a\",\"from\":\"t1\"}", "{\"key\":\"b\",\"parent\":\"a\",\"from\":\"t1\"}", "{\"key\":\"b\",\"from\":\"t1\"}", "{\"key\":\"c\",\"parent\":\"\",\"from\":\"t1\"}"] {
+            let _ = guest_says(mut h, p, 0)
+        }
+        assert guests_of(h) == "x:a<t1 Idle, x:b<x:a Idle, x:c< Idle"
+    }
+}
+
+test "guests that are each other's parents have none" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        for p in ["{\"key\":\"a\",\"parent\":\"b\"}", "{\"key\":\"b\",\"parent\":\"c\"}", "{\"key\":\"c\",\"parent\":\"a\"}", "{\"key\":\"d\",\"parent\":\"a\"}", "{\"key\":\"e\",\"parent\":\"e\"}"] {
+            let _ = guest_says(mut h, p, 0)
+        }
+        assert guests_of(h) == "x:a< Idle, x:b< Idle, x:c< Idle, x:d<x:a Idle, x:e< Idle"
+        let _ = guest_says(mut h, "{\"key\":\"c\",\"parent\":\"\"}", 0)
+        assert guests_of(h).starts_with("x:a<x:b Idle, x:b<x:c Idle, x:c< Idle")
+    }
+}
+
+test "guests write to all agents, also to one that comes later" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        let _ = seen(mut h, 0)
+        let _ = guest_says(mut h, "{\"key\":\"a\",\"to\":\"t1\",\"text\":\"one\"}", 0)
+        // A window knows the guest before it hears what it said.
+        let told = h.notices()
+        assert told.len() == 2 && told[0].line.contains("agents.guest") && told[1].line.contains("\"from\":\"x:a\",\"to\":\"t1\",\"text\":\"one\"")
+        let _ = guest_says(mut h, "{\"key\":\"a\",\"to\":\"b\",\"text\":\"two\"}", 0)
+        assert told_of(mut h, "agents.message").is_empty()
+        let _ = guest_says(mut h, "{\"key\":\"b\"}", 0)
+        assert told_of(mut h, "agents.message").len() == 1
+        let _ = guest_says(mut h, "{\"key\":\"b\",\"to\":\"b\",\"text\":\"three\"}", 0)
+        assert h.said.len() == 2 && h.said[1].message.to == "x:b"
+        let _ = guest_says(mut h, "{\"key\":\"b\",\"gone\":true}", 0)
+        assert h.said.len() == 1
+        // Nobody waits for ever for someone who never comes.
+        for i in 0..300 { let _ = guest_says(mut h, "{\"key\":\"a\",\"to\":\"nobody\",\"text\":\"m$i\"}", 0) }
+        assert h.guests.letters.len() == 100 && h.guests.letters[99].text == "m299"
+    }
+}
+
+test "guests stay when the thread above them is removed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/c", "echo ready"])
+        assert step_until(mut h, "thread.list", "t1", "Exited")
+        let _ = seen(mut h, 0)
+        let _ = guest_says(mut h, "{\"key\":\"a\",\"parent\":\"t1\",\"task\":\"Fix it\"}", 0)
+        let _ = h.notices()
+        assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", 0).contains("null")
+        h.step_guests(0)
+        assert guests_of(h) == "x:a< Idle" && told_of(mut h, "agents.guest").len() == 1
+        h.step_abouts(0)
+        assert h.about_now(0).len() == 1
+    }
+}
+
+test "there is room for 500, and those that have ended make room" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = seen(mut h, 0)
+        for i in 0..500 { let _ = guest_says(mut h, "{\"key\":\"g$i\",\"status\":\"${if i == 7 || i == 9 { "Exited" } else { "Working" }}\"}", if i == 7 { 5000 } else { 1000 }) }
+        let _ = h.notices()
+        assert guest_says(mut h, "{\"key\":\"new\"}", 6000).contains("null")
+        // The one that was silent longest.
+        let told = h.notices()
+        assert h.guests_now(0).len() == 500 && told[0].line.contains("agents.gone") && told[0].line.contains("\"x:g9\"")
+        assert guest_says(mut h, "{\"key\":\"new2\"}", 6000).contains("null") && guest_says(mut h, "{\"key\":\"new3\"}", 6000).contains("-32005")
+        assert guest_says(mut h, "{\"key\":\"g1\",\"status\":\"Idle\"}", 6000).contains("null") && h.guests_now(0).len() == 500
+    }
+}

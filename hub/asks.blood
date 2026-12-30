@@ -1,19 +1,310 @@
-/// The questions that agents have now, in chats and on the screens of terminals.
+/// The questions that agents have now, in chats and on the screens of terminals. What is on a screen can be
+/// anything, so a question there has choices only if all of it looks as the known programs draw it.
 namespace hub
 
-struct Asks { all: Vec<proto.Asking> }
+/// A question that says more than this is left to the terminal.
+priv const MOST_ASKED: u64 = 8000
+/// How many rows are shown of one that could not be read.
+priv const UNREAD_ROWS: u64 = 24
+const MORE_THERE: str = "There are more choices in the terminal."
+const IN_TERMINAL: str = "Vein cannot read this question for certain. Answer it in the terminal."
 
-fn Asks.new() -> Asks { Asks { all: [] } }
+/// The words with which a request is allowed, this one and only once, and with which it is declined.
+priv const ALLOWS: [str; 2] = ["Yes", "Yes, proceed (y)"]
+priv const DECLINES: [str; 3] = ["No", "No, and tell Claude what to do differently", "No, and tell Codex what to do differently (esc)"]
+/// What Claude Code says below a request, and below a question. Anything else there means that a key could do
+/// something else, or that not all is shown.
+priv const REQUEST_KEYS: [str; 4] = ["tab to amend", "enter to confirm", "ctrl+x r to report unwanted prompt", "esc to cancel"]
+priv const QUESTION_KEYS: [str; 3] = ["↑/↓ to navigate", "enter to select", "esc to cancel"]
+priv const OWN_WORDS: str = "Type something else"
+priv const CODEX_KEYS: str = "Press enter to confirm or esc to cancel"
+/// Only this request of Codex says itself what it is about. For files that is in the conversation above it.
+priv const CODEX_COMMAND: str = "Would you like to run the following command?"
+
+struct Asks {
+    /// What was told last, in the order in which the agents began to ask.
+    all: Vec<proto.Asking>,
+    seen: Vec<Seen>,
+}
+
+/// What is known of the screen of thread `id`.
+priv struct Seen {
+    id: str,
+    /// The output and the size with which it was read last.
+    output_ns: u64 = 0,
+    rows: u64 = 0,
+    cols: u64 = 0,
+    /// How many answers it was given. They are part of the ids, so that no id ever comes again.
+    given: u64 = 0,
+    /// The question that was answered last, and when. It stays on the screen for a moment.
+    done: str = "",
+    done_ns: u64 = 0,
+}
+
+/// A question on a screen. `keys` are those that choose `ask.choices`, and `whole` is all that it is made of,
+/// also the choices that are not offered.
+struct Reading { ask: proto.Ask, keys: Vec<str>, whole: str }
+
+priv enum Look { Same, Nothing, Is(proto.Ask) }
+
+fn Asks.new() -> Asks { Asks { all: [], seen: [] } }
 
 /// The open questions, for a window that opens.
-fn Hub.asks_now(h: Hub) -> Vec<proto.Asking> { [] }
+fn Hub.asks_now(h: Hub) -> Vec<proto.Asking> { h.asks.all.clone() }
 
 /// Tells `agents.ask` for every agent whose question has come, changed or gone.
-fn Hub.step_asks(mut h: Hub, now_ns: u64) {}
+fn Hub.step_asks(mut h: Hub, now_ns: u64) {
+    for i in 0..h.threads.len() {
+        let id = h.threads[i].info.id.clone()
+        match h.look_at(i, now_ns) { .Same => {}, .Nothing => h.tell_ask(id, .None), .Is(q) => h.tell_ask(id, .Some(q.clone())) }
+    }
+    for i in 0..h.chats.len() {
+        let id = h.chats[i].info.id.clone()
+        let q: Option<proto.Ask> = if h.chats[i].info.status == .Exited { .None } else { h.chats[i].talk.ask() }
+        h.tell_ask(id, q)
+    }
+}
+
+priv fn Hub.tell_ask(mut h: Hub, id: str, ask: Option<proto.Ask>) {
+    let at = h.asks.all.find_index({ a => a.id == id })
+    if at is .None && ask is .None { return }
+    if at is .Some(n) && ask is .Some(q) && h.asks.all[n].ask is .Some(was) && was.id == q.id { return }
+    let now = proto.Asking { id: id.clone(), ask: ask.clone() }
+    h.tell_agents(id, "agents.ask", now)
+    match at {
+        .Some(n) => if ask is .None { let _ = h.asks.all.try_remove(n) } else { h.asks.all[n] = move now }
+        .None => h.asks.all.push(move now)
+    }
+}
+
+/// What thread `at` asks. Its screen is read only if there is a question on it and it has changed.
+priv fn Hub.look_at(mut h: Hub, at: u64, now_ns: u64) -> Look {
+    if h.threads[at].info.status != .Blocked { return .Nothing }
+    let n = h.seen_of(h.threads[at].info.id)
+    let s = h.asks.seen[n]
+    let (output_ns, rows, cols) = (h.threads[at].last_output_ns, h.threads[at].term.rows(), h.threads[at].term.cols())
+    let known = h.asks.all.any({ a => a.id == s.id })
+    if known && s.output_ns == output_ns && s.rows == rows && s.cols == cols { return .Same }
+    let r = read_question(h.threads[at].info.agent, h.threads[at].term)
+    // The program still has to react to the answer.
+    if s.given > 0 && r.whole == s.done && ms_between(s.done_ns, now_ns) < REACT_MS { return .Nothing }
+    let id = r.id(s.given)
+    h.asks.seen[n].output_ns = output_ns
+    h.asks.seen[n].rows = rows
+    h.asks.seen[n].cols = cols
+    .Is(proto.Ask { id, ..r.ask.clone() })
+}
+
+priv fn Hub.seen_of(mut h: Hub, id: str) -> u64 {
+    if h.asks.seen.find_index({ s => s.id == id }) is .Some(n) { return n }
+    h.asks.seen.push(Seen { id: id.clone() })
+    h.asks.seen.len() - 1
+}
 
 /// Answers the question on the screen of a terminal, if it is still the one that was meant.
 fn Hub.answer_terminal(mut h: Hub, p: proto.AnswerParams, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
-    fail jsonrpc.RpcError.invalid_params("thread ${p.id} is a terminal; use vein send and vein keys")
+    let .Some(at) = h.find(p.id) else { fail no_thread(p.id) }
+    if h.threads[at].info.status == .Exited { fail exited(p.id) }
+    let stale = jsonrpc.RpcError.new(proto.ERR_STALE, "question ${p.ask} is not open, or does not allow that answer; see vein read ${p.id}")
+    // Another question may be waiting to be drawn. One that never stops drawing is not worth waiting for.
+    let left: u64 = 100
+    while left > 0 && h.threads[at].pump(now_ns) > 0 { left -= 1 }
+    if h.threads[at].info.status == .Exited { fail exited(p.id) }
+    if left == 0 || !h.threads[at].is_asking() { fail stale }
+    // What has just been typed may answer the question, and then this would answer the next one.
+    let t = h.threads[at]
+    let typed = t.sent_ns > t.last_output_ns && ms_between(t.sent_ns, now_ns) < REACT_MS
+    let typing = typed || !t.queue.is_empty() || (t.enter_due_ns is .Some(_))
+    let r = read_question(t.info.agent, t.term)
+    let n = h.seen_of(p.id)
+    if r.id(h.asks.seen[n].given) != p.ask || p.answer.len() != 1 { fail stale }
+    let .Some(c) = r.ask.choices.find_index({ c => c.id == p.answer[0] }) else { fail stale }
+    if typing { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "something was typed into ${p.id} a moment ago; look at the question again, then answer") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(r.keys[c])
+    try { h.threads[at].type_in(Input { bytes: move bytes, message: false }, now_ns)? } catch { std.sys.IoError { .. } => fail exited(p.id) }
+    h.asks.seen[n].given += 1
+    h.asks.seen[n].done = r.whole.clone()
+    h.asks.seen[n].done_ns = now_ns
+    h.tell_ask(p.id, .None)
 }
 
-fn Hub.forget_ask(mut h: Hub, id: str) {}
+fn Hub.forget_ask(mut h: Hub, id: str) {
+    h.asks.all.retain { a => a.id != id }
+    h.asks.seen.retain { s => s.id != id }
+}
+
+/// How the question of terminal `id` can be answered from outside, to go below its screen, or nothing.
+fn Hub.how_to_answer(h: Hub, id: str) -> str {
+    let .Some(at) = h.asks.all.find_index({ a => a.id == id }) else { return "" }
+    let .Some(q) = h.asks.all[at].ask else { return "" }
+    if q.choices.is_empty() { return "" }
+    let out = "\n\nQuestion ${q.id} can be answered with vein answer $id ${q.id} ${q.choices[0].id}\n"
+    for c in q.choices { out.push("  ${c.id}  ${c.label}\n") }
+    chat.visible(out.trim_end())
+}
+
+/// An id that only this very question has, after as many answers.
+fn Reading.id(r: Reading, given: u64) -> str {
+    let sum = std.hash.blake3(std.bytes.of_str("$given\n${r.whole}"))
+    let out = "s"
+    for i in 0..6 { out.push("${std.text.from_scalar(std.enc.hex_digit_lower((sum[i] >> 4).to_u64()).to_u32())}${std.text.from_scalar(std.enc.hex_digit_lower((sum[i] & 15).to_u64()).to_u32())}") }
+    out
+}
+
+/// What the program `agent` asks on its screen.
+fn read_question(agent: str, t: vt.Terminal) -> Reading {
+    let rows: Vec<str> = []
+    for i in 0..t.rows() { rows.push(t.row_text(i).trim_end().clone()) }
+    // Claude Code can have a line with the name of the session below everything.
+    while !rows.is_empty() && (rows[rows.len() - 1].is_empty() || rows[rows.len() - 1].starts_with("─")) { let _ = rows.pop() ?? "" }
+    let sure: Option<Reading> = match agent { "claude" => claude_question(rows.view_of(), t.cols()), "codex" => codex_question(rows.view_of(), t), _ => .None }
+    if sure is .Some(r) && r.ask.text.len() <= MOST_ASKED { return r.clone() }
+    let kept = tidy(rows.view_of())
+    let text = chat.visible(joined(kept.view_of()[kept.len() - std.num.min(kept.len(), UNREAD_ROWS)..kept.len()]))
+    let who = match chat.agent_of(agent) { .Some(a) => a.label(), .None => agent.clone() }
+    let shown = start_of(text, MOST_ASKED)
+    Reading { ask: proto.Ask { id: "", title: "$who asks something", text: "$shown\n\n$IN_TERMINAL", choices: [] }, keys: [], whole: text }
+}
+
+/// The choices at the end of a screen, from row `from` on. `on` is the one with the cursor, and `keys` is what
+/// the program says below them.
+priv struct Menu { from: u64, options: Vec<Numbered>, on: u64, keys: str }
+
+/// A choice that has a number, and what is written below it.
+@derive(Eq) priv struct Numbered { col: u64, n: u64, label: str, more: str = "", on: bool }
+
+priv fn menu_in(rows: [str]) -> Option<Menu> {
+    let at = rows.len
+    while at > 0 && !rows[at - 1].is_empty() { at -= 1 }
+    let keys = flowed(rows[at..rows.len])
+    while at > 0 && rows[at - 1].is_empty() { at -= 1 }
+    let end = at
+    let first = false
+    while at > 0 && !first && !rows[at - 1].is_empty() {
+        at -= 1
+        first = numbered(rows[at]) is .Some(o) && o.n == 1
+    }
+    if !first { return .None }
+    let options: Vec<Numbered> = []
+    for row in rows[at..end] {
+        let last = options.len()
+        if numbered(row) is .Some(o) && (last == 0 || o.col == options[0].col) {
+            // One that is left out, or comes twice, means that this is not what it looks like.
+            if o.n != last + 1 { return .None }
+            options.push(o.clone())
+        } else {
+            if last == 0 || indent(row) <= options[0].col { return .None }
+            let was = options[last - 1].more.clone()
+            options[last - 1].more = if was.is_empty() { row.trim().clone() } else { "$was ${row.trim()}" }
+        }
+    }
+    if options.len() > 9 || options.count({ o => o.on }) != 1 { return .None }
+    let on = options.find_index({ o => o.on }) ?? 0
+    .Some(Menu { from: at, options, on, keys })
+}
+
+/// Reads a row such as ` > 1. Yes`.
+priv fn numbered(row: str) -> Option<Numbered> {
+    let rest = row.trim().clone()
+    let col = indent(row)
+    let on = for sign in [">", "❯", "›"] {
+        if !rest.starts_with("$sign ") { continue }
+        let after = rest[sign.len()..rest.len()]
+        col += 1 + indent(after)
+        rest = after.trim().clone()
+        break true
+    } else { false }
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' { digits += 1 }
+    if digits == 0 || digits > 2 || !rest[digits..rest.len()].starts_with(". ") { return .None }
+    .Some(Numbered { col, n: std.num.parse_u64(rest[0..digits]) ?? 0, label: rest[digits + 2..rest.len()].trim().clone(), on })
+}
+
+priv fn indent(row: str) -> u64 {
+    let n: u64 = 0
+    while n < row.len() && row.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// Text that the program has broken into `rows`, in one line.
+priv fn flowed(rows: [str]) -> str { std.text.join([r.trim().clone() for r in rows], " ") }
+
+/// Whether `row` is a line of `sign` from one edge of the screen to the other, which nothing but the program
+/// itself draws: all that it quotes is further in.
+priv fn is_line(row: str, sign: str, cols: u64) -> bool { row == sign.repeat(cols) }
+
+/// Whether the program may have left something out of these rows.
+priv fn hides(rows: [str]) -> bool { rows.any({ r => r.contains("…") || r.contains("more line") || r.contains("view all") }) }
+
+/// Whether every part of `keys` is `known`.
+priv fn only_known(keys: str, known: [str]) -> bool { !keys.split(" · ").any({ k => !known.any({ x => x == k }) }) }
+
+priv fn claude_question(rows: [str], cols: u64) -> Option<Reading> {
+    let .Some(m) = menu_in(rows) else { return .None }
+    let top = m.from
+    while top > 0 && !is_line(rows[top - 1], "─", cols) { top -= 1 }
+    // Without that line, the start is not on the screen.
+    if top == 0 || top >= m.from { return .None }
+    let body = rows[top..m.from]
+    if hides(body) || body.any({ r => !r.is_empty() && !r.starts_with(" ") && !is_line(r, "╌", cols) }) { return .None }
+    if body[0].starts_with("  Ask · ") { return if hides(rows[m.from..rows.len]) { .None } else { claude_choice(body, m) } }
+    let keys = only_known(m.keys, REQUEST_KEYS) && m.keys.contains("esc to cancel") && (m.keys.contains("tab to amend") || m.keys.contains("enter to confirm"))
+    // What it wants to do stands between two dashed lines, and the words that ask for it below them.
+    let lines: Vec<u64> = [i for i in 0..body.len if is_line(body[i], "╌", cols)]
+    if !keys || lines.len() != 2 || flowed(body[lines[0] + 1..lines[1]]).trim().is_empty() { return .None }
+    let words = flowed(body[lines[1] + 1..body.len]).trim().clone()
+    if !words.starts_with("Do you want to ") || !words.ends_with("?") { return .None }
+    let text: Vec<str> = [if r.is_empty() { "" } else { r[1..r.len()].clone() } for r in body[1..body.len] if !is_line(r, "╌", cols)]
+    request(body[0].replace("ctrl+x r to report unwanted prompt", ""), text, m)
+}
+
+/// A question with one answer. The last choice can be a field, which takes a number for text.
+priv fn claude_choice(body: [str], m: Menu) -> Option<Reading> {
+    if !only_known(m.keys, QUESTION_KEYS) || !m.keys.contains("enter to select") || !m.keys.contains("esc to cancel") { return .None }
+    let n = m.options.len()
+    let own = m.options[n - 1].label == OWN_WORDS
+    let plain = if own { n - 1 } else { n }
+    if m.on >= plain || m.options.any({ o => o.label.starts_with("[") }) { return .None }
+    let choices: Vec<proto.Choice> = []
+    let keys: Vec<str> = []
+    for i in 0..plain {
+        let o = m.options[i]
+        choices.push(proto.Choice { id: "${o.n}", label: chat.visible(o.label), detail: chat.visible(o.more) })
+        keys.push("${o.n}")
+    }
+    let text: Vec<str> = [if r.len() < 2 { "" } else { r[2..r.len()].clone() } for r in body[1..body.len]]
+    .Some(reading(body[0].trim().replace("Ask · ", ""), text, choices, keys, m, own))
+}
+
+priv fn codex_question(rows: [str], t: vt.Terminal) -> Option<Reading> {
+    let .Some(m) = menu_in(rows) else { return .None }
+    let tops: Vec<u64> = [i for i in 0..m.from if rows[i].trim() == CODEX_COMMAND]
+    if tops.len() != 1 || m.keys != CODEX_KEYS { return .None }
+    // Codex writes this in bold, and nothing that it quotes.
+    let top = tops[0]
+    if indent(rows[top]) != 2 || !t.style_at(top, 2).has_attr(vt.ATTR_BOLD) { return .None }
+    let body = rows[top + 1..m.from]
+    if hides(body) || body.any({ r => !r.is_empty() && !r.starts_with("  ") }) || !body.any({ r => r.starts_with("  $$ ") }) { return .None }
+    let text: Vec<str> = [if r.is_empty() { "" } else { r[2..r.len()].clone() } for r in body]
+    request(rows[top], text, m)
+}
+
+/// A request for permission, if it is known how to allow it once and how to decline it.
+priv fn request(title: str, text: Vec<str>, m: Menu) -> Option<Reading> {
+    let labels: Vec<str> = [if o.more.is_empty() { o.label.clone() } else { "${o.label} ${o.more}" } for o in m.options]
+    let yes: Vec<u64> = [i for i in 0..labels.len() if ALLOWS.any({ a => a == labels[i] })]
+    let no: Vec<u64> = [i for i in 0..labels.len() if DECLINES.any({ d => d == labels[i] })]
+    if yes.len() != 1 || no.len() != 1 { return .None }
+    let choices: Vec<proto.Choice> = [proto.Choice { id: "allow", label: "Allow once" }, proto.Choice { id: "decline", label: "Decline" }]
+    .Some(reading(title, text, choices, ["${yes[0] + 1}", "${no[0] + 1}"], m, labels.len() > 2))
+}
+
+priv fn reading(title: str, text: Vec<str>, choices: Vec<proto.Choice>, keys: Vec<str>, m: Menu, more: bool) -> Reading {
+    let said = joined(text.view_of())
+    while said.starts_with("\n") { said = said[1..said.len()].clone() }
+    let whole = "$title\n$said"
+    for o in m.options { whole.push("\n${o.n}. ${o.label}\n${o.more}") }
+    let shown = chat.visible(said.trim_end())
+    Reading { ask: proto.Ask { id: "", title: chat.visible(title.trim()), text: if more { "$shown\n\n$MORE_THERE" } else { shown }, choices: choices.clone() }, keys: keys.clone(), whole }
+}

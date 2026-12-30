@@ -26,7 +26,7 @@ Today the diagram covers the panes, and closes when an agent is opened. A person
 
 ## What must not happen
 
-- A box moves because an agent changed its status. Boxes move only when agents come, go, get their first helper, or are folded, and when the width changes.
+- A box moves because an agent changed its status, except that finished helpers are gathered in one box, see below. Else boxes move only when agents come, go, get their first helper, or are folded, and when the width changes.
 - The sidebar makes a pane narrower than the smallest pane, or changes how the panes are arranged once it is closed.
 - An agent that needs the person is hidden without a sign of it.
 
