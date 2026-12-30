@@ -113,6 +113,48 @@ none of them. Only `vein sync` does, for what you say yes to.
 - Agents that talk through files or other programs have no line.
 - If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
 
+## Plans
+
+An agent that leads others can give Vein its tasks and say what each one waits for. Vein starts nothing and
+hands out nothing. It keeps the list, works out what can be begun, and wakes the lead once when a group of
+tasks is over, so that the lead does not have to ask each helper again and again.
+
+```text
+> vein plan set plan.txt          # or from stdin
+login: Fix the login
+tests: Write tests for it
+> vein plan start login --by t2
+> vein plan done login "The token is refreshed now"
+tests: Write tests for it
+> vein plan wait login tests
+login: done. The token is refreshed now
+tests: done. 12 tests
+```
+
+`plan.txt` has one task on each line, and `#` starts a line that is skipped:
+
+```text
+login: Fix the login
+tests: Write tests for it
+review after login tests: Review both
+```
+
+- A plan belongs to the thread that set it. A helper that was started from there needs no id: it says
+  `vein plan done login`, and Vein takes the plan of the nearest agent above it that has one. `--lead ID`
+  names another.
+- `vein plan set` again changes the plan. Tasks that are still in it stay as far as they are.
+- `set` and `done` print only what can be begun now, and `wait` only what is over. `wait` ends with 0 if
+  all of it is done, 1 if something failed or can never begin, and 124 when the time of `--timeout` ran out.
+  With `--any` it ends at the first task that is over.
+- A task whose agent ends before it is done has failed. The end of a turn means nothing. What waits for a
+  failed task cannot begin until that is begun again or taken out.
+- A result is what the agent says about its work. Vein does not check it.
+- Plans are only in memory: they end with the server, or when the thread that leads is removed.
+
+The window shows the plan of a lead beside the agents: its tasks in an order in which they can be done, who
+does each, what it waits for and what came of it. Click an agent there to open it. You cannot change the plan there.
+`vein guide` tells an agent in a few lines how to lead others this way.
+
 ## Chats
 
 Choose "Chat" when you start an agent, or use `vein run --chat`. The window then shows the messages,
@@ -273,6 +315,14 @@ vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
 vein rm <id> [--force | --keep]
+vein plan set [FILE]
+vein plan [show] [--json]
+vein plan start TASK [--by ID]
+vein plan done TASK [RESULT]
+vein plan fail TASK [REASON]
+vein plan wait [TASK...] [--any] [--timeout SECONDS]
+vein plan drop
+vein guide
 vein server status | stop [--force]
 ```
 
@@ -340,6 +390,7 @@ powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs bot
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\plan-smoke.ps1      # needs vein.exe
 ```
 
 ## Credits
