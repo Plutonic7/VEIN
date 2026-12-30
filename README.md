@@ -158,7 +158,8 @@ at your own setup, not at that of a project.
   does not use.
 - Plugins that come with an agent or an account are left out, and so are those of one project. A plugin
   from a marketplace on your own computer, or from one branch of a repository, only goes to Antigravity.
-  `--undo` removes a plugin again, but not its marketplace.
+  `--undo` removes a plugin again, but not its marketplace. What you entered in the settings of a plugin,
+  such as a key, is not carried over.
 - Servers of Claude Code are changed with its own command, which does not work inside one of its
   sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
   to sign in to a remote server again.
