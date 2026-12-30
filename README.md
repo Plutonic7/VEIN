@@ -100,9 +100,11 @@ the number to read the messages. They come from `vein send` inside a thread, and
 `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
-To hear of subagents, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own
-folder. They run `vein hook` in the background, so that Claude Code does not wait for them, and add
-nothing to what the model reads. Your own settings and hooks keep working, and starting a thread changes
+To hear of subagents, of what an agent was asked and of what it said at the end, Vein starts Claude Code with
+`--settings` and a file of hooks in Vein's own folder. They run `vein hook` in the background when you send
+a prompt, when a turn ends, when a subagent starts or ends, and after Claude Code has used its tools for
+starting and writing to agents. Claude Code does not wait for them, and they add nothing to what the model
+reads. The server keeps the start of a prompt, at most 200 characters, and of an answer in memory only. Your own settings and hooks keep working, and starting a thread changes
 none of them. Only `vein sync` does, for what you say yes to.
 
 - If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
@@ -112,6 +114,35 @@ none of them. Only `vein sync` does, for what you say yes to.
   web pages, because it does not announce itself.
 - Agents that talk through files or other programs have no line.
 - If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
+- In a terminal, only Claude Code tells what it was asked and what it said. Of other agents Vein knows what
+  `vein send` and `vein ask` sent them. A chat has both for every agent.
+
+### Agents from other tools
+
+`vein report` puts agents that Vein did not start into the tree, so that a script or another tool can show
+what its own agents do. The first word is a key that you choose for the agent. Report again with the same
+key whenever something changes; what you leave out stays as it was.
+
+```powershell
+vein report build --name "Build" --agent codex --status working --task "Make the tests pass"
+vein report build --to t3 "The tests pass"       # shown as a message, but not delivered to t3
+vein report build --status idle --result "42 tests pass"
+vein report build --gone                         # takes it out of the tree
+```
+
+- The status is `working`, `blocked`, `idle` or `exited`. A new agent without one counts as idle, because
+  nobody has said that it works. A new task, or going back to work, clears the old result.
+- `--parent` takes the id of a thread or the key of another agent, also one that is reported later. Without
+  it, a new agent hangs below the thread that the command runs in, if there is one.
+- `vein report --lines` reads one report as JSON from each line of stdin until it ends, over one connection.
+  The fields are `key`, `name`, `agent`, `parent`, `status`, `task`, `result`, `to`, `text` and `gone`, and a
+  status has a capital letter there: `{"key":"build","status":"Working"}`. A line that makes no sense is
+  named by its number on stderr. The others are still taken, and the exit code is 1.
+- Vein only shows these agents. It cannot open, stop or write to them, and it takes the word of whoever
+  reports.
+- There is room for 500. After that, the one that ended and was silent longest makes room for a new one,
+  and if none has ended, new ones are refused.
+- `vein report` starts no server. The agents are gone when the server stops.
 
 ## Chats
 
@@ -273,6 +304,11 @@ vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
 vein rm <id> [--force | --keep]
+vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
+            [--task T] [--result R]
+vein report <key> --to <id> <text>
+vein report <key> --gone
+vein report --lines
 vein server status | stop [--force]
 ```
 
