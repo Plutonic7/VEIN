@@ -25,7 +25,7 @@ fn Hub.plans_now(h: Hub) -> Vec<proto.Plan> { h.plans.all.clone() }
 /// Takes a new plan, or a longer one, and tells `agents.plan`. Answers it with what can be begun. Always
 /// that of `p.id` itself, so that a helper cannot replace the plan of its lead by mistake.
 fn Hub.set_plan(mut h: Hub, p: proto.Plan, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
-    if h.has_ended(p.id, now_ns) is .None { fail nobody(p.id) }
+    if h.has_ended(p.id) is .None { fail nobody(p.id) }
     if p.tasks.is_empty() { h.forget_plan(p.id); return p.clone() }
     try { proto.check_tasks(p.tasks)? } catch { proto.PlanFault { why, .. } => fail jsonrpc.RpcError.invalid_params(why) }
     let old: Vec<proto.PlanTask> = match h.plan_at(p.id) { .Some(i) => h.plans.all[i].tasks.clone(), .None => [] }
@@ -34,7 +34,7 @@ fn Hub.set_plan(mut h: Hub, p: proto.Plan, now_ns: u64) -> proto.Plan fails { js
         // Nobody has begun a task that is new, whatever it says.
         let kept = match old.find_index({ o => o.id == t.id }) { .Some(i) => old[i].clone(), .None => proto.PlanTask { id: t.id.clone(), after: [] } }
         if kept.by.is_empty() && !t.by.is_empty() {
-            if h.has_ended(t.by, now_ns) is .None { fail nobody(t.by) }
+            if h.has_ended(t.by) is .None { fail nobody(t.by) }
             kept.by = t.by.clone()
         }
         kept.title = proto.in_a_line(t.title, MOST_TITLE)
@@ -46,11 +46,11 @@ fn Hub.set_plan(mut h: Hub, p: proto.Plan, now_ns: u64) -> proto.Plan fails { js
 }
 
 fn Hub.change_plan(mut h: Hub, p: proto.PlanChange, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
-    let lead = h.lead_of(p.id, now_ns)?
+    let lead = h.lead_of(p.id)?
     let new = lead.clone()
     let .Some(at) = task_at(new, p.task) else { fail h.no_task(lead, p.task) }
     if p.by is .Some(by) {
-        if !by.is_empty() && (h.has_ended(by, now_ns) is .None) { fail nobody(by) }
+        if !by.is_empty() && (h.has_ended(by) is .None) { fail nobody(by) }
         new.tasks[at].by = by.clone()
     }
     if p.state is .Some(state) {
@@ -58,7 +58,7 @@ fn Hub.change_plan(mut h: Hub, p: proto.PlanChange, now_ns: u64) -> proto.Plan f
         if new.tasks[at].state == .Waiting && state != .Failed { fail too_early(new, at) }
         if state == .Working {
             let by = new.tasks[at].by.clone()
-            if h.has_ended(by, now_ns) ?? !by.is_empty() {
+            if h.has_ended(by) ?? !by.is_empty() {
                 if p.by is .Some(_) { fail jsonrpc.RpcError.new(proto.ERR_EXITED, "$by has ended, so it cannot do ${p.task}") }
                 new.tasks[at].by = ""
             }
@@ -70,12 +70,12 @@ fn Hub.change_plan(mut h: Hub, p: proto.PlanChange, now_ns: u64) -> proto.Plan f
     h.keep_plan(new)
 }
 
-fn Hub.plan_of(h: Hub, id: str) -> proto.Plan fails { jsonrpc.RpcError } { h.lead_of(id, 0)? }
+fn Hub.plan_of(h: Hub, id: str) -> proto.Plan fails { jsonrpc.RpcError } { h.lead_of(id)? }
 
 /// Answers at once if the tasks are over, and otherwise `.Later`, with the answer in `plans_due`.
 fn Hub.wait_for_plan(mut h: Hub, conn: u64, r: jsonrpc.Request, now_ns: u64) -> Reply fails { jsonrpc.RpcError } {
     let p = r.decode_params<proto.PlanWait>()?
-    let lead = h.lead_of(p.id, now_ns)?
+    let lead = h.lead_of(p.id)?
     for id in p.tasks { if task_at(lead, id) is .None { fail h.no_task(lead, id) } }
     let deadline: Option<u64> = if p.timeout_ms == 0 { .None } else { .Some(now_ns + std.num.min(p.timeout_ms, MAX_TIMEOUT_MS) * NS_PER_MS) }
     let w = PlanWaiter { conn, request: r.id.clone(), lead: lead.id.clone(), tasks: p.tasks.clone(), any: p.any, deadline_ns: deadline }
@@ -105,10 +105,10 @@ fn Hub.forget_plan_waits(mut h: Hub, key: u64) {
 
 /// Fails the tasks whose agent has ended, and forgets the plans of agents that are gone.
 fn Hub.step_plans(mut h: Hub, now_ns: u64) {
-    let gone: Vec<str> = [p.id.clone() for p in h.plans.all if h.has_ended(p.id, now_ns) is .None]
+    let gone: Vec<str> = [p.id.clone() for p in h.plans.all if h.has_ended(p.id) is .None]
     for id in gone { h.forget_plan(id) }
     for at in 0..h.plans.all.len() {
-        let lost: Vec<u64> = [i for i in 0..h.plans.all[at].tasks.len() if h.has_lost(h.plans.all[at].tasks[i], now_ns)]
+        let lost: Vec<u64> = [i for i in 0..h.plans.all[at].tasks.len() if h.has_lost(h.plans.all[at].tasks[i])]
         if lost.is_empty() { continue }
         let new = h.plans.all[at].clone()
         for i in lost {
@@ -120,7 +120,7 @@ fn Hub.step_plans(mut h: Hub, now_ns: u64) {
 }
 
 /// Whether the agent that works on `t` is over.
-priv fn Hub.has_lost(h: Hub, t: proto.PlanTask, now_ns: u64) -> bool { t.state == .Working && !t.by.is_empty() && (h.has_ended(t.by, now_ns) ?? true) }
+priv fn Hub.has_lost(h: Hub, t: proto.PlanTask) -> bool { t.state == .Working && !t.by.is_empty() && (h.has_ended(t.by) ?? true) }
 
 /// Forgets the plan of `id`, which has been removed, and those of its subagents.
 fn Hub.forget_plan(mut h: Hub, id: str) {
@@ -166,42 +166,42 @@ priv fn is_settled(p: proto.Plan, w: PlanWaiter) -> bool {
 }
 
 /// The plan that `id` means: its own, or that of the nearest agent above it that has one.
-priv fn Hub.lead_of(h: Hub, id: str, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
-    if h.has_ended(id, now_ns) is .None { fail nobody(id) }
-    if h.plan_from(id, "", now_ns) is .Some(at) { return h.plans.all[at].clone() }
+priv fn Hub.lead_of(h: Hub, id: str) -> proto.Plan fails { jsonrpc.RpcError } {
+    if h.has_ended(id) is .None { fail nobody(id) }
+    if h.plan_from(id, "") is .Some(at) { return h.plans.all[at].clone() }
     fail jsonrpc.RpcError.invalid_params("$id has no plan, and nor has an agent above it")
 }
 
 /// The first plan from `id` upwards, or with `task` the first one that has it.
-priv fn Hub.plan_from(h: Hub, id: str, task: str, now_ns: u64) -> Option<u64> {
+priv fn Hub.plan_from(h: Hub, id: str, task: str) -> Option<u64> {
     let seen: Vec<str> = []
     let who = id.clone()
     // Agents can name each other as parent.
     while !who.is_empty() && !seen.contains(who) {
         if h.plan_at(who) is .Some(at) { if task.is_empty() || (task_at(h.plans.all[at], task) is .Some(_)) { return .Some(at) } }
         seen.push(who.clone())
-        who = h.above(who, now_ns)
+        who = h.above(who)
     }
     .None
 }
 
 /// The agent that started `id`, or empty.
-priv fn Hub.above(h: Hub, id: str, now_ns: u64) -> str {
+priv fn Hub.above(h: Hub, id: str) -> str {
+    if h.guest(id) is .Some(at) { return h.guests.all[at].guest.parent.clone() }
     if h.sub(id) is .Some(at) {
         let s = h.subs[at].info
         return if h.sub(s.parent) is .Some(_) { s.parent.clone() } else { s.thread.clone() }
     }
-    if h.info_of(id) is .Some(t) { return t.parent ?? "" }
-    if id.starts_with(proto.GUEST) { for g in h.guests_now(now_ns) { if g.id == id { return g.parent.clone() } } }
-    ""
+    if h.info_of(id) is .Some(t) { t.parent ?? "" } else { "" }
 }
 
-/// Whether the program of agent `id` is over, or `.None` if there is no such agent.
-priv fn Hub.has_ended(h: Hub, id: str, now_ns: u64) -> Option<bool> {
+/// Whether the program of agent `id` is over, or `.None` if there is no such agent. Every step asks this for
+/// each task that is worked on, so nothing is copied here, and only the list that can have the agent is searched.
+priv fn Hub.has_ended(h: Hub, id: str) -> Option<bool> {
+    if id.starts_with(proto.GUEST) { return if h.guest(id) is .Some(at) { .Some(h.guests.all[at].guest.status == .Exited) } else { .None } }
     if h.sub(id) is .Some(at) { return .Some(h.subs[at].info.done) }
-    if h.info_of(id) is .Some(t) { return .Some(t.status == .Exited) }
-    if id.starts_with(proto.GUEST) { for g in h.guests_now(now_ns) { if g.id == id { return .Some(g.status == .Exited) } } }
-    .None
+    if h.find_chat(id) is .Some(at) { return .Some(h.chats[at].info.status == .Exited) }
+    if h.find(id) is .Some(at) { .Some(h.threads[at].info.status == .Exited) } else { .None }
 }
 
 priv fn task_at(p: proto.Plan, id: str) -> Option<u64> { p.tasks.find_index { t => t.id == id } }
@@ -210,7 +210,7 @@ priv fn nobody(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_NO_
 
 /// Says that plan `p` has no task `id`, and who has one: a helper can lead others itself.
 priv fn Hub.no_task(h: Hub, p: proto.Plan, id: str) -> jsonrpc.RpcError {
-    let other = match h.plan_from(p.id, id, 0) { .Some(at) => "; ${h.plans.all[at].id} has one, for which there is --lead ${h.plans.all[at].id}", .None => "" }
+    let other = match h.plan_from(p.id, id) { .Some(at) => "; ${h.plans.all[at].id} has one, for which there is --lead ${h.plans.all[at].id}", .None => "" }
     jsonrpc.RpcError.invalid_params("there is no task ${proto.in_a_line(id, MOST_NAMED)} in the plan of ${p.id}$other")
 }
 

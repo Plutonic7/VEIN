@@ -264,3 +264,55 @@ test "windows hear of a plan when it has changed, and only then" {
         assert h.notices().is_empty()
     }
 }
+
+/// How long a step takes for plans, in microseconds. The shortest of a few, because the computer does other things too.
+priv fn step_us(mut h: Hub) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..7 {
+        let from = std.perf.now_ns()
+        h.step_plans(0)
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    best / 1000
+}
+
+test "many tasks that many guests work on do not hold up the terminals" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        for i in 0..500 {
+            let guest = proto.Guest { id: "x:session-$i-of-the-other-tool", name: "A worker with a name of its own, number $i", agent: "claude", parent: "t1/lead", status: .Working }
+            h.guests.all.push(Visitor { guest, parent: "t1/lead", heard_ns: 0 })
+        }
+        for lead in ["lead", "a", "b"] {
+            let _ = plan_as(mut h, "t1/$lead", [a_task("n$i") for i in 0..200])
+            for at in 0..h.plans.all.len() { for i in 0..h.plans.all[at].tasks.len() { h.plans.all[at].tasks[i].state = .Working; h.plans.all[at].tasks[i].by = "x:session-${(at * 200 + i) % 500}-of-the-other-tool" } }
+        }
+        let us = step_us(mut h)
+        assert us < 3000
+        // It still sees which one has ended, and who is above a guest.
+        h.guests.all[7].guest.status = .Exited
+        h.step_plans(0)
+        assert [p.tasks.count({ t => t.state == .Failed }) for p in h.plans_now()] == [1, 0, 1]
+        assert ask(mut h, "plan.show", "{\"id\":\"x:session-9-of-the-other-tool\"}", 0).contains("{\"id\":\"t1/lead\"")
+        let _ = h.guests.all.try_remove(9)
+        h.step_plans(0)
+        assert h.plans_now()[0].tasks[9].state == .Failed && h.plans_now()[0].tasks[10].state == .Working
+    }
+}
+
+test "a chain in the worst order is taken quickly" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = planning()
+        defer Hub.close(move h)
+        let tasks: Vec<proto.PlanTask> = [a_task("n$i", if i == 199 { [] } else { ["n${i + 1}"] }) for i in 0..200]
+        let best = std.u64.MAX
+        for _ in 0..5 {
+            let from = std.perf.now_ns()
+            let _ = plan_as(mut h, "t1/lead", tasks)
+            best = std.num.min(best, std.perf.now_ns() - from)
+        }
+        assert h.plans_now()[0].tasks[199].state == .Ready
+        assert best / 1000 < 15000
+    }
+}

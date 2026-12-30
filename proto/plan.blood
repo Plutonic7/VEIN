@@ -37,21 +37,19 @@ priv fn is_task_id(id: str) -> bool {
     true
 }
 
-/// Takes away what could be done, again and again. What is left then waits for something that is left too.
+/// Whatever cannot be put in an order waits for a circle, or is in one.
 priv fn circle_in(tasks: Vec<PlanTask>) -> Option<PlanFault> {
-    let left: Vec<u64> = [i for i in 0..tasks.len()]
-    loop {
-        let still: Vec<u64> = [i for i in left if next_in(tasks, left, i) is .Some(_)]
-        if still.len() == left.len() { break }
-        left = move still
-    }
-    if left.is_empty() { return .None }
-    // Going from one to the next, this has to come to where it has been.
+    let before = before_each(tasks)
+    let (order, free) = ordered(before)
+    if free == tasks.len() { return .None }
+    let left: Vec<bool> = Vec.filled(tasks.len(), false)
+    for i in free..order.len() { left[order[i]] = true }
+    // Each one that is left waits for another one that is, so this has to come to where it has been.
     let way: Vec<u64> = []
-    let at = left[0]
+    let at = order[free]
     while !way.contains(at) {
         way.push(at)
-        at = next_in(tasks, left, at) ?? at
+        for b in before[at] { if left[b] { at = b; break } }
     }
     let from = way.find_index({ w => w == at }) ?? 0
     let names: Vec<str> = []
@@ -60,11 +58,45 @@ priv fn circle_in(tasks: Vec<PlanTask>) -> Option<PlanFault> {
     .Some(PlanFault { at, why: "these tasks wait for each other in a circle: ${std.text.join(names, ", ")}" })
 }
 
-/// The first of `left` that task `at` waits for.
-priv fn next_in(tasks: Vec<PlanTask>, left: Vec<u64>, at: u64) -> Option<u64> {
-    for i in left { if tasks[at].after.contains(tasks[i].id) { return .Some(i) } }
-    .None
+/// The places of the tasks that each one waits for, each of them once.
+priv fn before_each(tasks: Vec<PlanTask>) -> Vec<Vec<u64>> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..tasks.len() { places.insert(tasks[i].id.clone(), i) }
+    let out: Vec<Vec<u64>> = []
+    for t in tasks {
+        let mine: Vec<u64> = []
+        for id in t.after { if places.get_cloned(id) is .Some(i) && !mine.contains(i) { mine.push(i) } }
+        out.push(move mine)
+    }
+    out
 }
+
+/// An order in which each comes after the ones `before` it, and otherwise as they are. From the second number
+/// on they wait for a circle, and are only there so that none is missing.
+priv fn ordered(before: Vec<Vec<u64>>) -> (Vec<u64>, u64) {
+    let open: Vec<u64> = [b.len() for b in before]
+    let taken: Vec<bool> = Vec.filled(before.len(), false)
+    let out: Vec<u64> = []
+    let free = before.len()
+    while out.len() < before.len() {
+        let next: Option<u64> = .None
+        let first: Option<u64> = .None
+        for i in 0..before.len() {
+            if taken[i] { continue }
+            if first is .None { first = .Some(i) }
+            if open[i] == 0 { next = .Some(i); break }
+        }
+        if next is .None { free = std.num.min(free, out.len()) }
+        let at = next ?? first ?? 0
+        taken[at] = true
+        out.push(at)
+        for i in 0..before.len() { if !taken[i] && before[i].contains(at) { open[i] -= 1 } }
+    }
+    (out, free)
+}
+
+/// The places of the tasks in an order in which they can be done, and otherwise as the lead wrote them.
+pub fn Plan.order(p: Plan) -> Vec<u64> { ordered(before_each(p.tasks)).0 }
 
 /// `text` in one line of at most `most` characters.
 pub fn in_a_line(text: str, most: u64) -> str {
@@ -95,18 +127,22 @@ pub fn Plan.unfinished(p: Plan, at: u64) -> Vec<str> {
     [t.id.clone() for t in p.tasks if t.state != .Done && p.tasks[at].after.contains(t.id)]
 }
 
-/// For each task the failed one because of which it can never begin, or empty.
+/// For each task the failed one because of which it can never begin, or empty. Goes from the failed ones to
+/// those that wait for them, because going through all tasks until nothing changes takes too long for a chain.
 pub fn Plan.stuck(p: Plan) -> Vec<str> {
     let out: Vec<str> = ["" for _ in p.tasks]
-    let more = true
-    while more {
-        more = false
+    let next: Vec<u64> = [i for i in 0..p.tasks.len() if p.tasks[i].state == .Failed]
+    if next.is_empty() { return out }
+    let before = before_each(p.tasks)
+    let n: u64 = 0
+    while n < next.len() {
+        let at = next[n]
+        n += 1
+        let why = if p.tasks[at].state == .Failed { p.tasks[at].id.clone() } else { out[at].clone() }
         for i in 0..p.tasks.len() {
-            if p.tasks[i].state != .Waiting || !out[i].is_empty() { continue }
-            for j in 0..p.tasks.len() {
-                let why = if p.tasks[j].state == .Failed { p.tasks[j].id.clone() } else { out[j].clone() }
-                if !why.is_empty() && p.tasks[i].after.contains(p.tasks[j].id) { out[i] = move why; more = true; break }
-            }
+            if p.tasks[i].state != .Waiting || !out[i].is_empty() || !before[i].contains(at) { continue }
+            out[i] = why.clone()
+            next.push(i)
         }
     }
     out
