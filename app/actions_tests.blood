@@ -1,0 +1,328 @@
+namespace app
+
+/// What choosing it does, in short.
+priv fn deed_of(m: Msg) -> str {
+    match m {
+        .Review(.Open { id }) => "review $id"
+        .Talk { id, sub: .Copy { n } } => "copy $n of $id"
+        .Split { at, down } => "split $at ${if down { "down" } else { "right" }}"
+        .Alone { at } => "alone $at"
+        .OwnTab { at } => "own $at"
+        .ClosePane { at } => "close $at"
+        .MoveMenu { id } => "move $id"
+        .Remove { id } => "remove $id"
+        .AskStop { id } => "ask $id"
+        _ => "?"
+    }
+}
+
+/// The entries of the menu of pane `id`: a line above those that stand apart, the key, the words, the shortcut, and what it
+/// does. One in brackets cannot be done now.
+priv fn menu_lines(a: App, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.menu(id) {
+        if e.apart { out.push("--") }
+        let line = "${e.key}: ${e.label}, ${e.keys}, ${deed_of(e.m)}"
+        out.push(if e.on() { line } else { "($line)" })
+    }
+    out
+}
+
+test "the menu of a pane has the entries that it always had" {
+    let a = three()
+    a.update(.Open { id: "t1" }, S)
+    let single = ["review: Review, Ctrl+Shift+R, review t1", "--", "right: Split to the right, Ctrl+Shift+D, split 0 right", "down: Split downwards, Ctrl+Shift+S, split 0 down", "(alone: Show only this pane, Ctrl+Shift+Z, alone 0)", "(own: Move to a tab of its own, , own 0)", "close: Close pane, Ctrl+Shift+W, close 0", "move: Move to space…, , move t1", "--", "end: Stop thread…, , ask t1"]
+    assert menu_lines(a, "t1") == single && menu_lines(a, "t2").is_empty()
+    assert [e.sign.clone() for e in a.menu("t1")] == [SIGN_REVIEW, SIGN_SPLIT_RIGHT, SIGN_SPLIT_DOWN, SIGN_ZOOM, SIGN_NEW_THREAD, SIGN_CLOSE_PANE, SIGN_FOLDER, SIGN_ENDED]
+    a.threads[0].status = .Exited
+    assert menu_lines(a, "t1")[9] == "end: Remove from the list, , remove t1" && a.menu("t1")[7].sign == SIGN_CLOSE
+    // An empty pane beside it, which has the focus.
+    a.update(.Split { at: 0, down: false }, S)
+    let empty = a.panes[1].id.clone()
+    let others = ["right: Split to the right, Ctrl+Shift+D, split 1 right", "down: Split downwards, Ctrl+Shift+S, split 1 down", "alone: Show only this pane, Ctrl+Shift+Z, alone 1", "own: Move to a tab of its own, , own 1", "close: Close pane, Ctrl+Shift+W, close 1"]
+    assert menu_lines(a, empty) == others && menu_lines(a, "t1").contains("own: Move to a tab of its own, , own 0")
+    a.update(.Alone { at: 1 }, S)
+    assert menu_lines(a, empty).contains("alone: Show all panes, Ctrl+Shift+Z, alone 1") && a.menu(empty)[2].sign == SIGN_UNZOOM
+    // Too small for a second one.
+    let b = three()
+    b.resized(SIDE_W + 592.0, TOP_H + 300.0, S)
+    b.update(.Open { id: "t1" }, S)
+    assert menu_lines(b, "t1")[2..4].to_vec() == ["(${single[2]})", "(${single[3]})"]
+    // A subagent, and a conversation with an answer.
+    let c = family()
+    c.update(.Open { id: "t1/a2" }, S)
+    let at = c.pane_of("t1/a2") ?? 9
+    assert [e.key.clone() for e in c.menu("t1/a2")] == ["right", "down", "alone", "own", "close"] && !c.menu("t1/a2")[0].apart && at == 1
+    let d = chatting()
+    d.receive(note("chat.news", std.json.encode(news_for("t2", [proto.Entry { n: 1, kind: .Agent, text: "One." }]))), S)
+    assert menu_lines(d, "t2")[0..4].to_vec() == ["review: Review, Ctrl+Shift+R, review t2", "copy: Copy the last answer, , copy 1 of t2", "--", "right: Split to the right, Ctrl+Shift+D, split 0 right"] && d.menu("t2")[1].sign == SIGN_COPY
+}
+
+/// The shortcut after `s`. Whoever adds one has to say here where it stands.
+priv fn shortcut_after(s: Shortcut) -> Option<Shortcut> {
+    match s {
+        .NewThread => .Some(.NextTab)
+        .NextTab => .Some(.PrevTab)
+        .PrevTab => .Some(.NewTab)
+        .NewTab => .Some(.NextBlocked)
+        .NextBlocked => .Some(.ClosePane)
+        .ClosePane => .Some(.SplitRight)
+        .SplitRight => .Some(.SplitDown)
+        .SplitDown => .Some(.Alone)
+        .Alone => .Some(.Go(.Left))
+        .Go(.Left) => .Some(.Go(.Right))
+        .Go(.Right) => .Some(.Go(.Up))
+        .Go(.Up) => .Some(.Go(.Down))
+        .Go(.Down) => .Some(.NextSpace)
+        .NextSpace => .Some(.PrevSpace)
+        .PrevSpace => .Some(.Review)
+        .Review => .Some(.Tree)
+        .Tree => .Some(.Copy)
+        .Copy => .Some(.Paste)
+        .Paste => .Some(.Larger)
+        .Larger => .Some(.Smaller)
+        .Smaller => .Some(.Standard)
+        .Standard => .Some(.Settings)
+        .Settings => .Some(.Sync)
+        .Sync => .None
+    }
+}
+
+priv fn every_shortcut() -> Vec<Shortcut> {
+    let out: Vec<Shortcut> = [.NewThread]
+    while shortcut_after(out[out.len() - 1]) is .Some(next) { out.push(next) }
+    out
+}
+
+/// The key press that `text` describes, or nothing if it describes none.
+priv fn event_of(text: str) -> Option<ui.engine.HostEvent> {
+    let (rest, mods) = (text.clone(), 0u32)
+    for (word, bit) in [("Ctrl+", CTRL), ("Shift+", SHIFT), ("Alt+", ALT)] { if rest.starts_with(word) { rest = rest[word.len()..rest.len()].clone(); mods |= bit } }
+    for (name, code) in [("Tab", ui.engine.HOST_KEY_TAB), ("Left", ui.engine.HOST_KEY_LEFT), ("Right", ui.engine.HOST_KEY_RIGHT), ("Up", ui.engine.HOST_KEY_UP), ("Down", ui.engine.HOST_KEY_DOWN), ("Page Up", ui.engine.HOST_KEY_PAGE_UP), ("Page Down", ui.engine.HOST_KEY_PAGE_DOWN)] { if rest == name { return .Some(key(code, mods)) } }
+    if rest.len() == 1 { .Some(key(rest.byte(0).to_i32(), mods)) } else { .None }
+}
+
+test "the text for the keys of a shortcut describes the keys that press it" {
+    let seen: Vec<str> = []
+    for s in every_shortcut() {
+        let text = shortcut_keys(s)
+        assert !seen.contains(text)
+        assert event_of(text) is .Some(ev) && shortcut(ev, AtHand { panes: true, spaces: true }) == .Some(s)
+        seen.push(text)
+    }
+    assert seen.len() == 24
+}
+
+/// The README of Vein. Tests run in the folder that they are started from, which is somewhere in the repository.
+priv fn readme() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let up = ""
+    for _ in 0..8 {
+        if std.sys.Fs.exists("${up}workspace.blood")? { return std.sys.Fs.read_text("${up}README.md")? }
+        up.push("../")
+    }
+    ""
+}
+
+/// What stands in the first column of the README's table of keys, one by one.
+priv fn keys_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for l in text.lines() {
+        if l.starts_with("| Keys | ") { inside = true; continue }
+        if !l.starts_with("| ") { inside = false }
+        if !inside || l.starts_with("| --- ") { continue }
+        for one in l.split(" | ")[0].replace("| ", "").split(", ") { out.push(if one.starts_with("or ") { one[3..one.len()].clone() } else { one.clone() }) }
+    }
+    out
+}
+
+test "the README's table of keys has every shortcut once, and nothing else but what is named here" {
+    provide { std.sys.Host } {
+        // On a tab that has the keyboard, and the keys that belong to the program most of the time.
+        let others: Vec<str> = ["Left", "right", "F2", "Ctrl+C with text selected", "Ctrl+V with text on the clipboard"]
+        let told = keys_in(readme()?)
+        for o in others { assert told.count({ t => t == o }) == 1 }
+        let ours = [t.clone() for t in told if !others.contains(t)]
+        let want = [shortcut_keys(s) for s in every_shortcut()]
+        assert [k.clone() for k in want if ours.count({ t => t == k }) != 1] == []
+        assert [k.clone() for k in ours if !want.contains(k)] == []
+    }
+}
+
+priv fn action(a: App, key: str) -> Action {
+    let all = a.actions()
+    all[all.find_index({ x => x.key == key }) ?? 999].clone()
+}
+
+/// The windows that the tests below look at: `t1` alone, two panes, an empty one, a subagent, a chat, several spaces,
+/// a small window, one pane shown alone, the tree, nothing open, no agents, a review, the tree in all the room, and no server.
+priv const SCENES: u64 = 14
+priv fn scene_of(n: u64) -> App {
+    let a = match n { 1 | 7 | 11 => pair(), 3 => family(), 4 => chatting(), 5 => two_projects(), 10 => App.new(1240.0, 700.0), _ => three() }
+    match n {
+        0 => a.update(.Open { id: "t1" }, S)
+        2 => { a.update(.Open { id: "t1" }, S); a.update(.Split { at: 0, down: true }, S) }
+        3 => a.update(.Open { id: "t1/a2" }, S)
+        6 => { a.resized(SIDE_W + 592.0, TOP_H + 286.0, S); a.update(.Open { id: "t1" }, S) }
+        7 => a.update(.Alone { at: a.focus }, S)
+        8 => { a.update(.Open { id: "t1" }, S); a.update(.Tree(.Toggle), S); a.threads[1].status = .Blocked }
+        10 => a.link = .Live
+        11 => a.update(.Review(.Open { id: "t2" }), S)
+        12 => { a.update(.Open { id: "t1" }, S); a.update(.Tree(.Zoom), S) }
+        13 => a.lost("gone")
+        _ => {}
+    }
+    a.effects.clear()
+    a
+}
+
+test "no action is there twice, each has words and a sign, and each shortcut is one of them" {
+    for n in 0..SCENES {
+        let all = scene_of(n).actions()
+        for i in 0..all.len() {
+            assert !all[i].key.is_empty() && !all[i].label.is_empty() && all[i].sign.len() == 3
+            for j in 0..i { assert all[i].key != all[j].key && all[i].label != all[j].label && (all[i].keys.is_empty() || all[i].keys != all[j].keys) }
+        }
+        for s in every_shortcut() { assert all.any({ x => x.keys == shortcut_keys(s) }) }
+    }
+}
+
+/// What a person sees of the window, and what it wants from the server.
+priv fn seen_of(mut a: App) -> str {
+    let dialog = match a.dialog { .None => "none", .MoveMenu { .. } => "move", .New(_) => "new", .Stop { .. } => "stop", .Settings(_) => "settings", .Sync => "sync", _ => "other" }
+    "${laid(a)} ${a.panes.len()} ${a.focus} ${a.alone} ${a.chosen} ${a.spaces.len()} $dialog ${a.renaming} ${a.settings.size} ${a.tree is .Some(_)} ${a.is_large()} ${a.tree_has_keys()} ${a.review is .Some(_)} ${a.has_selection()} ${a.picking} ${done(mut a)}"
+}
+
+test "what can be done does something, and the keys of what cannot do nothing" {
+    let wrong: Vec<str> = []
+    for n in 0..SCENES {
+        for i in 0..scene_of(n).actions().len() {
+            let a = scene_of(n)
+            let all = a.actions()
+            let was = seen_of(mut a)
+            let x = all[i].clone()
+            if x.why.is_empty() {
+                a.update(x.m, 9 * S)
+                if seen_of(mut a) == was { wrong.push("${x.key} in $n does nothing") }
+                continue
+            }
+            // Behind a review some keys take that away. What is pasted where there is no terminal gets lost later, and
+            // without a server the tree is empty.
+            if a.is_covered() || x.key == "paste" || x.key == "tree" { continue }
+            for s in every_shortcut() { if shortcut_keys(s) == x.keys { a.shortcut(s, 9 * S) } }
+            if seen_of(mut a) != was { wrong.push("${x.key} in $n does something") }
+        }
+    }
+    assert wrong == []
+}
+
+test "an action says in a few words why it cannot be done now" {
+    let one = scene_of(0)
+    for key in ["alone", "own"] { assert action(one, key).why == "Only one pane here" }
+    assert action(one, "next tab").why == "Only one tab here" && action(one, "next space").why == "Only one space" && action(one, "next").why == "Nobody needs you"
+    assert action(one, "copy text").why == "No text is selected" && action(one, "go left").why == "No pane on that side" && action(one, "standard").why == "It has that size"
+    assert action(one, "drop space").why == "3 agents are in it" && action(one, "right").why.is_empty() && action(one, "paste").why.is_empty()
+    assert action(scene_of(2), "review").why == "No agent is in this pane" && action(scene_of(3), "review").why == "Not for a subagent" && action(scene_of(2), "paste").why == "Only in a terminal"
+    for key in ["review", "right", "down", "alone", "own", "close", "go right", "next tab", "copy text", "paste"] { assert action(scene_of(9), key).why == "Nothing is open" }
+    assert action(scene_of(10), "new tab").why == "No space yet"
+    for key in ["right", "down", "alone", "close", "copy text", "paste"] { assert action(scene_of(11), key).why == "The review covers it" && action(scene_of(12), key).why == "The tree covers it" }
+    for key in ["new thread", "new tab", "next", "next space", "add space", "tree", "sync"] { assert action(scene_of(13), key).why == "The server is not answering" }
+    assert action(scene_of(13), "settings").why.is_empty()
+    let a = scene_of(0)
+    a.settings.size = 140
+    assert action(a, "larger").why == "It cannot be larger" && action(a, "smaller").why.is_empty()
+    a.settings.size = 70
+    assert action(a, "smaller").why == "It cannot be smaller" && action(a, "standard").why.is_empty()
+}
+
+test "an action is called as in the menus, and says what it is about" {
+    let a = scene_of(1)
+    assert action(a, "new thread").label == "New thread" && action(a, "next tab").label == "Next tab" && action(a, "larger").label == "Everything larger"
+    // Of the tab that is shown, and of the space.
+    a.spaces[0].tabs[1].name = "shop"
+    assert action(a, "close tab").label == "Close tab · shop" && action(a, "rename tab").label == "Rename tab · shop" && action(a, "drop space").label == "Take code off the list"
+    // The entries are those of the pane with the focus.
+    assert focused(a) == "t2"
+    for e in a.menu("t2") { let x = action(a, e.key); assert x.label == e.label && x.sign == e.sign && x.keys == e.keys && x.why == e.why && deed_of(x.m) == deed_of(e.m) }
+    assert action(a, "go left").why.is_empty() && !action(a, "go right").why.is_empty()
+    a.update(.Tree(.Toggle), S)
+    assert action(a, "go right").label == "Go to the tree" && action(a, "tree").label == "Close the tree"
+    assert action(scene_of(11), "review").label == "Close the review"
+}
+
+test "the tips of the window's own buttons have the words and the keys of the table" {
+    let a = scene_of(0)
+    let side = ui.key("all").child("window").child("side")
+    let want: Vec<(ui.Id, str)> = [(side.child("title").child("sync"), "Sync skills, MCP servers and plugins · Ctrl+Shift+Y"), (side.child("title").child("settings"), "Settings · Ctrl+,"), (side.child("agents").child("new"), "New thread · Ctrl+Shift+N"), (side.child("places").child("add"), "Add a folder as a space"), (top_part("new"), "New tab · Ctrl+Shift+T")]
+    for (id, text) in want { assert tip_of(a, id) == text }
+}
+
+/// The number in "Needs 54 more points of width".
+priv fn points_in(why: str) -> u64 { let words = why.split(" "); if words.len() == 6 && words[0] == "Needs" { std.num.parse_u64(words[1]) ?? 0 } else { 0 } }
+
+test "a split that does not fit says how many points are missing" {
+    let a = scene_of(6)
+    assert action(a, "right").why == "Needs 54 more points of width" && action(a, "down").why == "Needs 40 more points of height"
+    // Part of a point is a whole one.
+    a.resized(SIDE_W + 645.3, TOP_H + 325.0, S)
+    assert action(a, "right").why == "Needs 1 more point of width" && action(a, "down").why == "Needs 1 more point of height"
+    // In any arrangement and beside the tree, the window has to grow by exactly that.
+    let wrong: Vec<str> = []
+    for tree in [false, true] {
+        for more in [[false, true], [true, false], [false, false], [true, true]] {
+            let base = three()
+            base.resized(1400.0, 900.0, S)
+            base.update(.Open { id: "t1" }, S)
+            for down in more { base.update(.Split { at: 0, down }, S) }
+            if tree { base.update(.Tree(.Toggle), S) }
+            for (w, h) in [(1400.0f32, 900.0f32), (980.0, 420.0), (905.5, 361.5)] {
+                for at in 0..base.panes.len() {
+                    for down in [false, true] {
+                        base.resized(w, h, S)
+                        if base.can_split(at, down) { continue }
+                        let n = points_in(base.split_why(at, down))
+                        for (by, fits) in [(n, true), (std.num.max(n, 1) - 1, false)] {
+                            let grown = by.to_f32()
+                            if down { base.resized(w, h + grown, S) } else { base.resized(w + grown, h, S) }
+                            if n == 0 || base.can_split(at, down) != fits { wrong.push("$at $down $w $h by $by, tree $tree") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert wrong == []
+}
+
+test "an entry that cannot be chosen has its reason as a tip, and a screen reader hears it" {
+    let a = scene_of(6)
+    a.update(.Menu { id: "t1" }, S)
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    let said = w.a11y.speak(menu_id().child("right").child("face"))
+    assert said.contains("Split to the right") && said.contains("Needs 54 more points of width") && said.contains("dimmed")
+    let tip = ui.key("all").child("tip").child("chip")
+    for (key, why) in [("right", "Needs 54 more points of width"), ("alone", "Only one pane here"), ("close", "")] {
+        let r = rect_of(w, menu_id().child(key))
+        a.point_at_signs(w, r.x + 40.0, r.y + 10.0, false, 2 * S)
+        a.tick(3 * S)
+        redraw_all(mut a, mut w, mut sh)
+        assert (if a.tip is .Some(t) { t.text.clone() } else { "" }) == why && (rect_of(w, tip).w > 20.0) == !why.is_empty()
+    }
+    // It goes with the menu, and one from before does not stand over the menu.
+    let r = rect_of(w, menu_id().child("down"))
+    a.point_at_signs(w, r.x + 40.0, r.y + 10.0, false, 4 * S)
+    a.tick(5 * S)
+    a.update(.CloseDialog, 5 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert rect_of(w, tip).w == 0.0
+    let more = rect_of(w, top_part("more"))
+    a.point_at_signs(w, more.x + 5.0, more.y + 5.0, false, 6 * S)
+    a.tick(7 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert rect_of(w, tip).w > 20.0
+    a.update(.Menu { id: "t1" }, 7 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert rect_of(w, tip).w == 0.0
+}

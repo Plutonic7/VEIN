@@ -81,10 +81,11 @@ The window has no title bar. Its top row has minimize, maximize and close at the
 can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
 for it.
 
-The "…" menu of a pane has all that you can do with it, and the keys for that. A pane that is alone in its tab has no
-header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
-a header each. The one with the focus shows its menu there, and the others when the pointer is over them, together with
-buttons to review the thread, to show only that pane and to close it.
+The "…" menu of a pane has all that you can do with it, and the keys for that. What cannot be done now is paler there, and
+says why when the pointer rests on it. A pane that is alone in its tab has no header, because the tab has its name and its
+sign. Its menu is in the top row, beside minimize. Panes next to each other have a header each. The one with the focus shows
+its menu there, and the others when the pointer is over them, together with buttons to review the thread, to show only that
+pane and to close it.
 
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
@@ -104,11 +105,11 @@ tabs, panes and closed folders unless the server was restarted; the size of the 
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
-| Ctrl+Alt+arrow | Go to the pane on that side, or to the tree at the right of the last one |
+| Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
-| Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
-| Ctrl+comma | Settings |
+| Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
+| Ctrl+, | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
 

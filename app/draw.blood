@@ -30,9 +30,10 @@ fn draw(a: App, mut v: ui.View<Msg>) {
             }
         }
         draw_top(a, mut v)
-        if a.tip is .Some(t) && t.shown && a.dialog == .None { draw_tip(a, t, mut v) }
         if a.dialog is .Menu { id } { draw_menu(a, id, mut v) }
         if a.dialog is .MoveMenu { id } { draw_menu(a, id, mut v) }
+        // That of an entry goes with its menu.
+        if a.tip is .Some(t) && t.shown && t.in_menu == a.has_menu() && (t.in_menu || a.dialog == .None) { draw_tip(a, t, mut v) }
         if a.dialog is .New(f) { draw_form(a, f, mut v) }
         if a.dialog is .Pr(p) { draw_pr(a, p, mut v) }
         if a.dialog is .Settings(b) { draw_settings(a, b, mut v) }
@@ -123,7 +124,7 @@ fn App.empty_words(a: App) -> (str, str) {
         .Lost { why } => ("Vein's server is not answering", sentence(why))
         .Live => {
             let place = match a.chosen { .Some(at) => " in ${space_names(a.spaces.view_of(), a.home)[at]}", .None => "" }
-            if a.is_bare() { return ("No agents$place yet", "Start one here, or with Ctrl+Shift+N.") }
+            if a.is_bare() { return ("No agents$place yet", "Start one here, or with ${shortcut_keys(.NewThread)}.") }
             if a.waiting() > 0 { return ("${counted(a.waiting(), "thread")} ${if a.waiting() == 1 { "needs" } else { "need" }} you", "Or pick a thread on the left.") }
             ("Nothing is open$place", "Pick a thread on the left, or start one here.")
         }
@@ -142,7 +143,7 @@ priv fn draw_empty(a: App, mut v: ui.View<Msg>) {
         let waits = a.waiting() > 0 && !a.is_bare()
         if a.link == .Live && waits {
             button(mut v, "next", "Open next", .Main, true, Msg.NextBlocked)
-            v.text("keys", "Ctrl+Shift+J", words(mut v, 12.0, a.dim()))
+            v.text("keys", shortcut_keys(.NextBlocked), words(mut v, 12.0, a.dim()))
         }
         if a.link == .Live && !waits { sign_button(mut v, "new", Sign { label: "New thread", sign: SIGN_NEW_THREAD, kind: .Main }, Msg.NewThread) }
     }
@@ -312,7 +313,7 @@ priv fn tools_width(a: App, wide: f32, t: Tools, mut v: ui.View<Msg>) -> f32 {
 fn menu_id() -> ui.Id { ui.key("all").child("menu").child("place").child("panel") }
 
 /// The number of what "Copy" in the menu of thread `id` copies.
-priv fn App.to_copy(a: App, id: str) -> Option<u64> {
+fn App.to_copy(a: App, id: str) -> Option<u64> {
     if a.pane_of(id) is .Some(at) && a.panes[at].talk is .Some(t) { t.last_answer() } else { .None }
 }
 
@@ -320,7 +321,10 @@ priv fn App.to_copy(a: App, id: str) -> Option<u64> {
 fn App.tips(a: App) -> Vec<(ui.Id, str)> {
     let window = ui.key("all").child("window")
     let title = window.child("side").child("title")
-    let out: Vec<(ui.Id, str)> = [(title.child("tree"), "All agents as a tree"), (title.child("sync"), "Sync skills, MCP servers and plugins · Ctrl+Shift+Y"), (title.child("settings"), "Settings · Ctrl+,"), (window.child("side").child("agents").child("new"), "New thread · Ctrl+Shift+N"), (window.child("side").child("places").child("add"), "Add a folder as a space")]
+    let out: Vec<(ui.Id, str)> = [(title.child("tree"), "All agents as a tree")]
+    let can = a.actions()
+    let side = window.child("side")
+    for (id, key) in [(title.child("sync"), "sync"), (title.child("settings"), "settings"), (side.child("agents").child("new"), "new thread"), (side.child("places").child("add"), "add space"), (top_part("new"), "new tab")] { out.push((id, tip_for(can.view_of(), key))) }
     for t in a.row_tips() { out.push((t.0, t.1.clone())) }
     for t in a.top_tips() { out.push((t.0, t.1.clone())) }
     for s in a.spaces { out.push((window.child("side").child("spaces").child(s.folder), s.folder.clone())) }
@@ -338,7 +342,7 @@ fn App.tips(a: App) -> Vec<(ui.Id, str)> {
     for p in a.panes {
         let head = body_id(p.id).child("head")
         let end = match a.thread(p.id) { .Some(at) => if a.threads[at].status == .Exited { "Close pane" } else { "Close pane · thread keeps running" }, .None => "Close pane" }
-        for (key, text) in [("alone", "Show only this pane · Ctrl+Shift+Z"), ("back", "Show all panes · Ctrl+Shift+Z"), ("more", "More"), ("close", end)] { out.push((head.child(key), text.clone())) }
+        for (key, text) in [("alone", "Show only this pane · ${shortcut_keys(.Alone)}"), ("back", "Show all panes · ${shortcut_keys(.Alone)}"), ("more", "More"), ("close", end)] { out.push((head.child(key), text.clone())) }
         for stop in [talk_id(p.id).child("foot").child("message").child("interrupt"), talk_id(p.id).child("ask").child("card").child("buttons").child("interrupt")] { out.push((stop, "Interrupt")) }
         if p.talk is .Some(t) && t.w < NARROW { out.push((talk_id(p.id).child("foot").child("message").child("send"), if a.thread(p.id) is .Some(at) && a.threads[at].status == .Working { "Queue" } else { "Send" })) }
     }
@@ -348,9 +352,10 @@ fn App.tips(a: App) -> Vec<(ui.Id, str)> {
 /// Remembers which of those the pointer rests on. A press hides its tip until the pointer has been elsewhere.
 fn App.point_at_signs(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, pressed: bool, now_ns: u64) {
     let found: Option<Tip> = .None
-    if a.dialog == .None {
-        for (id, text) in a.tips() {
-            if w.rect_of(id) is .Some(r) && holds(r, x, y) && !a.scrolled_away(w, id, x, y) { found = .Some(Tip { id, text: text.clone(), x: r.x + r.w / 2.0, y: r.y + r.h, since_ns: now_ns }) }
+    let in_menu = a.has_menu()
+    if in_menu || a.dialog == .None {
+        for (id, text) in if in_menu { a.menu_tips() } else { a.tips() } {
+            if w.rect_of(id) is .Some(r) && holds(r, x, y) && !a.scrolled_away(w, id, x, y) { found = .Some(Tip { id, text: text.clone(), x: r.x + r.w / 2.0, y: r.y + r.h, since_ns: now_ns, in_menu }) }
         }
     }
     let was = a.tip is .Some(t) && t.shown
@@ -360,14 +365,20 @@ fn App.point_at_signs(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, pressed: boo
     if was && !(a.tip is .Some(t) && t.shown) { a.stale = true }
 }
 
+/// Why the entries of the open menu that are only shown cannot be chosen.
+priv fn App.menu_tips(a: App) -> Vec<(ui.Id, str)> { [(menu_id().child(e.key), e.why.clone()) for e in a.open_menu() if !e.on()] }
+
+/// The first entry of the open menu that can be chosen.
 fn App.menu_start(a: App) -> Option<ui.Id> {
-    for e in a.open_menu() { if e.on { return .Some(menu_id().child(e.key).child("press")) } }
+    for e in a.open_menu() { if e.on() { return .Some(menu_id().child(e.key).child("press")) } }
     .None
 }
 
-/// Something that can be done with a pane or its thread. One that is not `on` cannot be done now, and is only
-/// shown. `apart` stands off from the entries above it.
-struct Entry { key: str, label: str, sign: str, keys: str = "", on: bool = true, apart: bool = false, m: Msg }
+/// A line of a menu. One with a reason in `why` cannot be chosen now, and is only shown. `apart` stands off from the
+/// entries above it.
+struct Entry { key: str, label: str, sign: str, keys: str = "", why: str = "", apart: bool = false, m: Msg }
+
+fn Entry.on(e: Entry) -> bool { e.why.is_empty() }
 
 /// What the menu that is open shows.
 fn App.open_menu(a: App) -> Vec<Entry> {
@@ -380,24 +391,15 @@ fn App.open_menu(a: App) -> Vec<Entry> {
     out
 }
 
-/// What can be done with the pane `id`. It has all that a header has, because a single pane has none, and a narrow one
-/// that is shown alone leaves some out.
+/// What can be done with the pane `id`.
 fn App.menu(a: App, id: str) -> Vec<Entry> {
     let out: Vec<Entry> = []
     let .Some(at) = a.pane_of(id) else { return out }
-    let thread = a.thread(id)
-    if thread is .Some(_) { out.push(Entry { key: "review", label: "Review", sign: SIGN_REVIEW, keys: "Ctrl+Shift+R", m: Msg.Review(.Open { id: id.clone() }) }) }
-    if a.to_copy(id) is .Some(n) { out.push(Entry { key: "copy", label: "Copy the last answer", sign: SIGN_COPY, m: about(id, .Copy { n }) }) }
-    let one = a.alone is .Some(_)
-    out.push(Entry { key: "right", label: "Split to the right", sign: SIGN_SPLIT_RIGHT, keys: "Ctrl+Shift+D", on: a.can_split(at, false), apart: !out.is_empty(), m: Msg.Split { at, down: false } })
-    out.push(Entry { key: "down", label: "Split downwards", sign: SIGN_SPLIT_DOWN, keys: "Ctrl+Shift+S", on: a.can_split(at, true), m: Msg.Split { at, down: true } })
-    out.push(Entry { key: "alone", label: if one { "Show all panes" } else { "Show only this pane" }, sign: if one { SIGN_UNZOOM } else { SIGN_ZOOM }, keys: "Ctrl+Shift+Z", on: a.panes.len() > 1, m: Msg.Alone { at } })
-    out.push(Entry { key: "own", label: "Move to a tab of its own", sign: SIGN_NEW_THREAD, on: a.panes.len() > 1, m: Msg.OwnTab { at } })
-    out.push(Entry { key: "close", label: "Close pane", sign: SIGN_CLOSE_PANE, keys: "Ctrl+Shift+W", m: Msg.ClosePane { at } })
-    if thread is .Some(t) {
-        out.push(Entry { key: "move", label: "Move to space…", sign: SIGN_FOLDER, m: Msg.MoveMenu { id: id.clone() } })
-        if a.threads[t].status == .Exited { out.push(Entry { key: "end", label: "Remove from the list", sign: SIGN_CLOSE, apart: true, m: Msg.Remove { id: id.clone() } }) }
-        else { out.push(Entry { key: "end", label: "Stop thread…", sign: SIGN_ENDED, apart: true, m: Msg.AskStop { id: id.clone() } }) }
+    for x in a.pane_actions(at) {
+        // Without a thread there is never anything to review.
+        if x.key == "review" && !x.why.is_empty() { continue }
+        let apart = !out.is_empty() && (x.key == "right" || x.key == "end")
+        out.push(Entry { key: x.key.clone(), label: x.label.clone(), sign: x.sign.clone(), keys: x.keys.clone(), why: x.why.clone(), apart, m: x.m.clone() })
     }
     out
 }
@@ -433,20 +435,20 @@ priv fn draw_menu(a: App, id: str, mut v: ui.View<Msg>) {
 
 priv fn draw_entry(a: App, e: Entry, mut v: ui.View<Msg>) {
     v.stack(e.key, ui.Box { w: .Fill, h: .Fixed { pt: ENTRY_H } }) { mut v =>
-        if e.on {
+        if e.on() {
             let look = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LINE)), radius: 4.0, focus_for: v.scope_id().child("press") })
             v.button_box("press", "", .Fill, .Fill, look, e.m.clone())
             v.describe_label(e.label)
         }
         v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 11.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
-            if e.on { v.decorative() } else { v.describe(ui.DISABLED, "") }
+            if e.on() { v.decorative() } else { v.describe(ui.DISABLED, e.why); v.describe_label(e.label) }
             let red = e.key == "end" && e.sign == SIGN_ENDED
-            draw_letter(mut v, "sign", e.sign, 16.0, if red { RED } else if e.on { a.grey() } else { FAINT })
+            draw_letter(mut v, "sign", e.sign, 16.0, if red { RED } else if e.on() { a.grey() } else { FAINT })
             // The paddings, the sign and its gap.
             let label = if e.keys.is_empty() { shortened(mut v, e.label, ui.Font.sized(13.0, SANS), MENU_W - 14.0 - 18.0 - 16.0 - 24.0, false) } else { e.label.clone() }
-            v.text("label", label, words(mut v, 13.0, if red { RED } else if e.on { TEXT } else { a.dim() }))
+            v.text("label", label, words(mut v, 13.0, if red { RED } else if e.on() { TEXT } else { a.dim() }))
             v.spacer("space", .Fill, .Fixed { pt: 1.0 })
-            if !e.keys.is_empty() { v.text("keys", e.keys, words(mut v, 12.0, if e.on { a.grey() } else { a.dim() })) }
+            if !e.keys.is_empty() { v.text("keys", e.keys, words(mut v, 12.0, if e.on() { a.grey() } else { a.dim() })) }
         }
     }
 }
