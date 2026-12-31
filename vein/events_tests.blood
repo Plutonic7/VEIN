@@ -1,0 +1,279 @@
+namespace vein
+
+priv fn story_of(agents: Vec<str>, kinds: Vec<str>) -> Story { Story.new(EventForm { agents: agents.clone(), kinds: kinds.clone() }) }
+
+priv fn thread_as(id: str, status: proto.Status, detail: proto.Detail, why: str) -> proto.ThreadInfo {
+    proto.ThreadInfo { id: id.clone(), name: "api", agent: "claude", cwd: "C:\\x", status, detail, why: why.clone() }
+}
+
+/// What `s` prints at 7 once the server has sent `method` with `params`.
+priv fn heard<P: std.Json>(mut s: Story, method: str, params: P) -> str {
+    try { s.hear(jsonrpc.Notification.with_params(method.clone(), params)?, 7)? } catch {
+        proto.ClientError.Broken { detail } => detail.clone()
+        proto.ClientError.NotRunning | proto.ClientError.Refused { .. } | jsonrpc.Error { .. } => "not sent"
+    }
+}
+
+priv fn asked(id: str, ask: str, title: str, choices: Vec<proto.Choice>) -> proto.Asking {
+    proto.Asking { id: id.clone(), ask: .Some(proto.Ask { id: ask.clone(), title: title.clone(), text: "rm -r build", choices: choices.clone() }) }
+}
+
+priv const NOBODY: proto.Agents = proto.Agents { subs: [], messages: [] }
+
+test "a state has its detail and why, and its code once it has exited" {
+    let s = story_of([], [])
+    assert heard(mut s, "thread.changed", thread_as("t2", .Working, .Plain, "")) == "{\"kind\":\"state\",\"at\":7,\"id\":\"t2\",\"name\":\"api\",\"state\":\"working\",\"detail\":\"plain\",\"why\":\"\"}\n"
+    assert heard(mut s, "thread.changed", thread_as("t2", .Blocked, .Plain, "Which one?")).ends_with(",\"state\":\"blocked\",\"detail\":\"plain\",\"why\":\"Which one?\"}\n")
+    assert heard(mut s, "thread.changed", thread_as("t2", .Idle, .Asks, "Shall I?")).ends_with(",\"state\":\"idle\",\"detail\":\"asks\",\"why\":\"Shall I?\"}\n")
+    assert heard(mut s, "thread.changed", thread_as("t2", .Idle, .Background, "1 command")).ends_with(",\"state\":\"idle\",\"detail\":\"background\",\"why\":\"1 command\"}\n")
+    let ended = thread_as("t2", .Exited, .Failed, "exit code 3")
+    ended.exit_code = .Some(3)
+    assert heard(mut s, "thread.changed", ended).ends_with(",\"state\":\"exited\",\"detail\":\"failed\",\"why\":\"exit code 3\",\"code\":3}\n")
+    // One that a person has ended has none.
+    assert heard(mut s, "thread.changed", thread_as("t3", .Exited, .Plain, "")).ends_with(",\"why\":\"\",\"code\":null}\n")
+}
+
+test "a question, a message and an end have their fields" {
+    let s = story_of([], [])
+    let _ = heard(mut s, "thread.changed", thread_as("t2", .Blocked, .Plain, ""))
+    let _ = heard(mut s, "thread.changed", proto.ThreadInfo { name: "web", ..thread_as("t3", .Idle, .Plain, "") })
+    let q = asked("t2", "q1", "Run a command", [proto.Choice { id: "allow", label: "Allow once" }, proto.Choice { id: "2", label: "Red", detail: "as blood" }])
+    assert heard(mut s, "agents.ask", q) == "{\"kind\":\"question\",\"at\":7,\"id\":\"t2\",\"name\":\"api\",\"title\":\"Run a command\",\"choices\":[{\"id\":\"allow\",\"label\":\"Allow once\",\"detail\":\"\"},{\"id\":\"2\",\"label\":\"Red\",\"detail\":\"as blood\"}]}\n"
+    let m = proto.Message { n: 1, from: "t3", to: "t2", text: "Done" }
+    assert heard(mut s, "agents.message", m) == "{\"kind\":\"message\",\"at\":7,\"id\":\"t3\",\"name\":\"web\",\"from\":\"t3\",\"to\":\"t2\",\"text\":\"Done\"}\n"
+    assert heard(mut s, "thread.removed", proto.IdParams { id: "t2" }) == "{\"kind\":\"end\",\"at\":7,\"id\":\"t2\",\"name\":\"api\"}\n"
+}
+
+test "the first lines say the state of every agent, and what is asked already" {
+    let s = story_of([], [])
+    let all = proto.Agents {
+        subs: [proto.SubInfo { id: "t1/a1", thread: "t1", parent: "t1", kind: "Explore", task: "Find it", done: false }, proto.SubInfo { id: "t1/a2", thread: "t1", parent: "t1", kind: "Explore", task: "", done: true }]
+        messages: [proto.Message { n: 4, from: "t1", to: "t1/a1", text: "old" }]
+        about: [proto.About { id: "t1", task: "Fix" }], guests: [proto.Guest { id: "x:w1", name: "Worker", parent: "t1", status: .Blocked }]
+        asks: [asked("t1", "q1", "Which one?", [])], plans: []
+    }
+    let lines = "${s.begin([thread_as("t1", .Blocked, .Plain, "")], 7)}${s.join(all, 7)}".trim().split("\n")
+    let short = [l.replace("{\"kind\":", "").replace(",\"at\":7,\"id\":", " ").replace(",\"name\":", " ").replace("\"", "") for l in lines]
+    assert short == [
+        "state t1 api,state:blocked,detail:plain,why:}"
+        "state t1/a1 Find it,state:working,detail:plain,why:}"
+        "state t1/a2 Explore,state:exited,detail:plain,why:,code:null}"
+        "state x:w1 Worker,state:blocked,detail:plain,why:}"
+        "question t1 api,title:Which one?,choices:[]}"
+    ]
+    // Those before it are over, and those after it are told once.
+    assert heard(mut s, "agents.message", all.messages[0]) == ""
+    let next = proto.Message { n: 5, from: "t1", to: "t1/a1", text: "new" }
+    assert heard(mut s, "agents.message", next).contains("new") && heard(mut s, "agents.message", next) == ""
+}
+
+test "what is told twice, or has no word in the table, prints nothing" {
+    let s = story_of([], [])
+    let t = thread_as("t2", .Idle, .Plain, "")
+    assert !heard(mut s, "thread.changed", t).is_empty() && heard(mut s, "thread.changed", t) == ""
+    // Another name, folder or agent.
+    assert heard(mut s, "thread.changed", proto.ThreadInfo { name: "new", cwd: "D:\\", agent: "codex", ..t.clone() }) == ""
+    let sub = proto.SubInfo { id: "t2/a1", thread: "t2", parent: "t2", kind: "", task: "", done: false }
+    assert heard(mut s, "agents.sub", sub).contains("\"name\":\"Subagent\"") && heard(mut s, "agents.sub", proto.SubInfo { task: "Find it", ..sub.clone() }) == ""
+    assert heard(mut s, "agents.about", proto.About { id: "t2", task: "Fix" }) == "" && heard(mut s, "agents.plan", proto.Plan { id: "t2", tasks: [] }) == ""
+    assert heard(mut s, "something.new", proto.NoParams {}) == ""
+    assert heard(mut s, "thread.removed", proto.IdParams { id: "t2" }).contains("\"name\":\"new\"") && heard(mut s, "thread.removed", proto.IdParams { id: "t2" }) == ""
+}
+
+test "a question is told once, also when it cannot be answered for a while" {
+    let s = story_of([], [])
+    let choices: Vec<proto.Choice> = [proto.Choice { id: "allow", label: "Allow once" }]
+    let q = asked("t2", "s1", "Bash command", choices)
+    assert heard(mut s, "agents.ask", q).contains("question") && heard(mut s, "agents.ask", q) == ""
+    // The window has another size, and then the program has drawn it again.
+    assert heard(mut s, "agents.ask", asked("t2", "s2", "Bash command", [])) == "" && heard(mut s, "agents.ask", q) == ""
+    // The next one can look the same, and so can one that comes later.
+    assert heard(mut s, "agents.ask", asked("t2", "s3", "Bash command", choices)).contains("question")
+    assert heard(mut s, "agents.ask", proto.Asking { id: "t2" }) == "" && heard(mut s, "agents.ask", asked("t2", "s4", "Bash command", [])).contains("question")
+}
+
+test "--agent takes in what belongs to the thread" {
+    let s = story_of(["t2"], [])
+    assert heard(mut s, "thread.changed", thread_as("t1", .Idle, .Plain, "")) == "" && heard(mut s, "thread.changed", thread_as("t20", .Idle, .Plain, "")) == ""
+    // A thread that it has started is another one.
+    assert heard(mut s, "thread.changed", proto.ThreadInfo { parent: .Some("t2"), ..thread_as("t3", .Idle, .Plain, "") }) == ""
+    assert heard(mut s, "thread.changed", thread_as("t2", .Idle, .Plain, "")).contains("t2")
+    for id in ["t2/a1", "t1/a1"] {
+        let line = heard(mut s, "agents.sub", proto.SubInfo { id: id.clone(), thread: "t2", parent: "t2", kind: "", task: "", done: false })
+        assert line.contains("t2/a1") == (id == "t2/a1")
+    }
+    // Agents of other tools below it, also those below its subagents and below each other.
+    for g in [("x:a", "t2", true), ("x:b", "t2/a1", true), ("x:c", "x:a", true), ("x:d", "t1", false), ("x:e", "x:d", false), ("x:f", "", false)] {
+        let line = heard(mut s, "agents.guest", proto.Guest { id: g.0.clone(), name: "w", parent: g.1.clone(), status: .Working })
+        assert "${g.0} ${!line.is_empty()}" == "${g.0} ${g.2}"
+    }
+    assert heard(mut s, "agents.gone", proto.IdParams { id: "x:d" }) == "" && heard(mut s, "agents.gone", proto.IdParams { id: "x:a" }).contains("\"end\"")
+    // A message belongs to both.
+    for m in [("t1", "t2", true), ("t2/a1", "t2", true), ("t2", "t1", true), ("t1", "t3", false)] {
+        let line = heard(mut s, "agents.message", proto.Message { n: s.said_n + 1, from: m.0.clone(), to: m.1.clone(), text: "x" })
+        assert !line.is_empty() == m.2
+    }
+    let two = story_of(["t2", "t3"], [])
+    assert heard(mut two, "thread.changed", thread_as("t3", .Idle, .Plain, "")).contains("t3")
+}
+
+test "one that is not there is found out" {
+    let s = story_of(["t2", "t9"], [])
+    let _ = s.begin([thread_as("t2", .Idle, .Plain, "")], 7)
+    assert s.missing() == .Some("t9")
+    let _ = heard(mut s, "thread.changed", thread_as("t9", .Idle, .Plain, ""))
+    assert s.missing() is .None
+}
+
+test "--kind narrows" {
+    let s = story_of([], ["question", "end"])
+    assert heard(mut s, "thread.changed", thread_as("t2", .Idle, .Plain, "")) == ""
+    assert heard(mut s, "agents.ask", asked("t2", "q1", "Which one?", [])).contains("\"name\":\"api\"")
+    assert heard(mut s, "agents.message", proto.Message { n: 1, from: "t2", to: "t3", text: "x" }) == "" && heard(mut s, "thread.removed", proto.IdParams { id: "t2" }).contains("end")
+}
+
+test "text of agents cannot break a line or a terminal" {
+    let s = story_of([], [])
+    let line = heard(mut s, "thread.changed", proto.ThreadInfo { name: "a\"b\\\n\u{1b}[2J\u{7f}\u{9b}\u{202e}\u{2028}ä😀", ..thread_as("t2", .Idle, .Plain, "") })
+    assert line.contains("\"name\":\"a\\\"b\\\\\\n\\u001b[2J\\u007f\\u009b\\u202e\\u2028\\u00e4\\ud83d\\ude00\"")
+    assert line.ends_with("}\n") && !line[0..line.len() - 1].contains("\n")
+    let _ = heard(mut s, "agents.ask", asked("t2", "q1", "\u{1b}]0;x\u{7}", [proto.Choice { id: "1", label: "\u{202e}", detail: "\r\n" }]))
+    for i in 0..line.len() - 1 { assert line.byte(i) >= 0x20 && line.byte(i) < 0x7f }
+}
+
+test "events takes agents and kinds" {
+    let .Ok(.Events(all)) = parse(["events"], "C:\\", .Some("t1")) else { assert false; return }
+    assert all.agents.is_empty() && all.kinds.is_empty()
+    let .Ok(.Events(f)) = parse(["events", "--agent", "t2", "--kind", "end", "--agent", "t3", "--kind", "state"], "C:\\", .None) else { assert false; return }
+    assert f.agents == ["t2", "t3"] && f.kinds == ["end", "state"]
+    for bad in [("--kind", "started", "there is no kind started; use state, question, message, end"), ("--kid", "end", "--kid")] {
+        let .Err(why) = parse(["events", bad.0.clone(), bad.1.clone()], "C:\\", .None) else { assert false; return }
+        assert why.contains(bad.2)
+    }
+    assert parse(["events", "t2"], "C:\\", .None) is .Err(_)
+}
+
+/// Connects once the server has published itself, or fails after 10 seconds.
+priv fn client_soon(home: str) -> proto.Client needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    loop {
+        match move try proto.Client.connect(home) {
+            .Ok(c) => return move c
+            .Err(e) => { if std.perf.now_ns() > until { fail e } }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn started(mut c: proto.Client, command: str) -> str needs { std.sys.Net } fails { proto.ClientError } {
+    let p = proto.RunParams { program: "C:\\Windows\\System32\\cmd.exe", args: ["/d", "/c", command.clone()], cwd: "C:\\", name: "job" }
+    c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id.clone()
+}
+
+/// Waits until `text` has been printed, for at most 10 seconds.
+priv fn printed(text: str) -> bool needs { std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        if (std.sys.Stdio.Capture.stdout_text() ?? "").contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Runs a program to its end while someone listens, forgets it, and stops the server in any case.
+priv fn play(home: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio.CaptureControl } fails { proto.ClientError } {
+    let c = client_soon(home)?
+    defer proto.Client.close(move c)
+    let got = try act(mut c)
+    c.tell("server.stop", proto.StopParams { force: true })?
+    got?
+}
+
+priv fn act(mut c: proto.Client) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio.CaptureControl } fails { proto.ClientError } {
+    let _ = started(mut c, "pause >nul")?
+    if !printed("\"id\":\"t1\"") { return false }
+    // It is quiet for longer than the two seconds after which it counts as idle.
+    let id = started(mut c, "ping -n 5 127.0.0.1 >nul & exit 3")?
+    let _ = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", proto.WaitParams { id: id.clone(), until: [.Exited], timeout_ms: 20000 })?
+    if !printed("\"code\":3") { return false }
+    c.tell("thread.remove", proto.IdParams { id })?
+    printed("\"kind\":\"end\"")
+}
+
+/// What `vein events` ends with. A failure to write that it did not expect is 9.
+priv fn told_code(move c: proto.Client, agents: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError } {
+    try { tell_events(move c, EventForm { agents: agents.clone(), kinds: [] })? } catch { std.sys.IoError { .. } => 9, _ => ? }
+}
+
+priv fn listen(home: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError } {
+    // The first thread is there already.
+    let c = client_soon(home)?
+    defer proto.Client.close(move c)
+    let until = std.perf.now_ns() + 10_000_000_000
+    while c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})?.is_empty() && std.perf.now_ns() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+    told_code(proto.Client.connect(home)?, [])?
+}
+
+test "a thread that starts, works and ends gives its lines in order, and the end of the server ends them" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, PipeSys } {
+        let dir = std.test.TempDir.with_prefix("vein-events")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        provide { std.sys.Stdio.Capture } {
+            scope {
+                let reader = fork { listen(home)? }
+                let player = fork { play(home)? }
+                let code = try hub.serve(dir.path(), "0.14.0")
+                let ended = std.tasks.Task.join(move reader)
+                let played = std.tasks.Task.join(move player)
+                assert played? && ended? == FAILED && code? == 0
+            }
+            let lines = std.sys.Stdio.Capture.stdout_text()?.trim().split("\n")
+            let told: Vec<str> = []
+            for l in lines {
+                let c = std.json.Cursor.new(std.bytes.of_str(l))
+                assert c.field("at")?.as_u64()? > 1_700_000_000_000 && c.str_or("name", "")? == "job"
+                if c.str_or("id", "")? == "t2" { told.push("${c.str_or("kind", "")?} ${c.str_or("state", "")?} ${c.str_or("detail", "")?} ${c.str_or("why", "")?}".trim().clone()) }
+            }
+            assert told == ["state working plain", "state idle plain", "state exited failed exit code 3", "end"]
+            assert std.sys.Stdio.Capture.stderr_text()?.trim().split("\n") == ["vein: the server has ended, or the connection to it was lost"]
+        }
+    }
+}
+
+/// Standard output that nobody reads any more, while problems are still kept.
+priv layer NobodyReads: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPIPE, "<stdout>") }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+}
+
+priv fn listen_in_vain(home: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError } {
+    let c = client_soon(home)?
+    defer proto.Client.close(move c)
+    let _ = started(mut c, "pause >nul")?
+    let got = try told_code(proto.Client.connect(home)?, [])
+    let unknown = told_code(proto.Client.connect(home)?, ["t9"])?
+    c.tell("server.stop", proto.StopParams { force: true })?
+    if unknown == FAILED { got? } else { 9 }
+}
+
+test "a reader that goes away ends it without a word, and an agent that is not there with one" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, PipeSys } {
+        let dir = std.test.TempDir.with_prefix("vein-events")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        provide { std.sys.Stdio.Capture } {
+            provide { NobodyReads } {
+                scope {
+                    let reader = fork { listen_in_vain(home)? }
+                    let code = try hub.serve(dir.path(), "0.14.0")
+                    assert std.tasks.Task.join(move reader)? == 0 && code? == 0
+                }
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "vein: there is no agent t9; vein ls shows the threads\n"
+        }
+    }
+}

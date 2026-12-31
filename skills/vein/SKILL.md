@@ -50,4 +50,5 @@ code 3 means that work would be lost: do not use `--force`. Never stop the serve
 
 - Several agents whose tasks wait for each other: read `vein guide`. If you were given a task of a plan, end with
   `vein plan done TASK "result in a line"`.
+- `vein events --agent t2` prints a line of JSON whenever something happens to `t2`, until you stop it.
 - `vein run --chat claude` opens a conversation without a terminal.

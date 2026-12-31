@@ -385,6 +385,7 @@ vein answer <id> <question> <answer>...
 vein interrupt <id>
 vein switch <id> <agent> [--force]
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+vein events [--agent ID]... [--kind state|question|message|end]...
 vein diff <id> [--json | --stat | FILE...]
 vein sync [--show [--json] | --again | --yes | --undo]
 vein commit <id> -m TEXT [--snapshot ID]
@@ -442,11 +443,24 @@ vein answer $id q1 allow
 vein ask $id                      # waits for the answer
 ```
 
+`vein events` prints a line of JSON for each thing that happens: an agent has another state, asks something,
+sends a message or is removed. It begins with the state of every agent and goes on until you stop it. This beeps
+and says who asks whenever an agent waits for a decision:
+
+```powershell
+vein events --kind question | ForEach-Object {
+    $e = $_ | ConvertFrom-Json
+    [console]::Beep(880, 200)
+    "$($e.name) asks: $($e.title)"
+}
+```
+
 Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 4 the agent that was asked has a
 question itself, 124 the time ran out.
 
 `vein help COMMAND` says more about one command. Inside a thread, `vein ls` marks which thread you are in, which
-ones you started, and who started the others.
+ones you started, and who started the others. At the end of a line it says if an agent has failed, asks you
+something or is busy in the background.
 
 A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
 from, that this is not the user, and how to reply. Programs that are no agents, and texts that start with `/`,

@@ -77,7 +77,13 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 | `message` | `from`, `to`, `text` |
 | `end` | nothing: the thread was removed |
 
-With `--agent t2` it has that thread and what belongs to it, such as its subagents. The end of the server ends it with exit code 1 and a line on stderr. Words that are not in the table are not printed, so the form can be relied on. `vein ls` shows the detail as a word after the state.
+- The questions that are open already come right after the first states.
+- `id` of a message is who sent it. Each of the `choices` has `id`, `label` and `detail`. `code` is null if the program has none, such as one that a person has ended.
+- Subagents are `working` or `exited`. Agents of other tools have what the tool says, and an `end` when it takes them back. The end of a thread is that of its subagents too.
+- Everything but plain ASCII is escaped, so that no text can break a line or a terminal, and PowerShell reads it right.
+- A line for a change comes once. A question that cannot be answered for a moment, such as after a change of the size, is not told again.
+
+With `--agent t2` it has that thread and what belongs to it, such as its subagents and the agents of other tools below it, but not other threads that it has started. If there is no such agent, it ends with exit code 1. When nobody reads its output any more, it ends without a word. The end of the server ends it with exit code 1 and a line on stderr. Words that are not in the table are not printed, so the form can be relied on. `vein ls` shows the detail in words at the end of the line, so that its columns stay as they are: "failed", "asks" or "busy in the background", and after a colon the reason.
 
 ## The window
 

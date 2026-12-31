@@ -1,0 +1,204 @@
+/// `vein events`: one line of JSON for each thing that happens to an agent. The kinds and their fields are a promise
+/// to scripts and stand in `docs/superpowers/specs/2026-12-30-agent-states-design.md`. What has no word there is not
+/// printed.
+namespace vein
+
+priv const KINDS: [str; 4] = ["state", "question", "message", "end"]
+/// How long it pauses when nothing has happened.
+priv const LISTEN_MS: i64 = 20
+/// No guest hangs below more others than this.
+priv const MOST_LEVELS: u64 = 100
+
+/// What someone wants to hear of: only these agents with what belongs to them, and only these kinds. None means all.
+pub struct EventForm { agents: Vec<str>, kinds: Vec<str> }
+
+/// The command line after `events`.
+fn event_form(args: [str]) -> EventForm fails { Usage } {
+    let o = options(args, ["--agent", "--kind"])?
+    no_words(o)?
+    let form = EventForm { agents: [], kinds: [] }
+    for f in o.found {
+        if f.0 == "--agent" { form.agents.push(f.1.clone()); continue }
+        if !KINDS.any({ k => k == f.1 }) { fail Usage { message: "there is no kind ${f.1}; use ${std.text.join(KINDS.to_vec(), ", ")}" } }
+        form.kinds.push(f.1.clone())
+    }
+    form
+}
+
+/// What is known of an agent. `parent` is only that of a guest. `state` is what was told of it last, `asked` the
+/// questions that were told since it had none, and `title` that of the last one.
+priv struct Known { name: str, parent: str = "", state: str = "", asked: Vec<str>, title: str = "" }
+
+/// Turns what the server tells into lines, each with its end, or into nothing.
+struct Story { priv form: EventForm, priv known: Map<str, Known>, said_n: u64 = 0 }
+
+fn Story.new(form: EventForm) -> Story { Story { form: form.clone(), known: Map.new() } }
+
+/// The lines for the threads that there are, at `at` milliseconds since 1970.
+fn Story.begin(mut s: Story, threads: Vec<proto.ThreadInfo>, at: u64) -> str { std.text.join([s.thread(t, at) for t in threads], "") }
+
+/// The lines for all the other agents that there are, and for what is asked already.
+fn Story.join(mut s: Story, all: proto.Agents, at: u64) -> str {
+    for m in all.messages { s.said_n = std.num.max(s.said_n, m.n) }
+    let out = ""
+    for x in all.subs { out.push(s.sub(x, at)) }
+    // One can hang below another that comes later.
+    for g in all.guests { s.know(g.id, g.name, g.parent) }
+    for g in all.guests { out.push(s.guest(g, at)) }
+    for a in all.asks { out.push(s.question(a, at)) }
+    out
+}
+
+/// The line for a message of the server that nobody asked for.
+fn Story.hear(mut s: Story, n: jsonrpc.Notification, at: u64) -> str fails { proto.ClientError } {
+    try {
+        match n.method {
+            "thread.changed" => s.thread(n.decode_params<proto.ThreadInfo>()?, at)
+            "agents.sub" => s.sub(n.decode_params<proto.SubInfo>()?, at)
+            "agents.guest" => s.guest(n.decode_params<proto.Guest>()?, at)
+            "agents.ask" => s.question(n.decode_params<proto.Asking>()?, at)
+            "agents.message" => s.message(n.decode_params<proto.Message>()?, at)
+            "thread.removed" | "agents.gone" => s.end(n.decode_params<proto.IdParams>()?.id, at)
+            _ => ""
+        }
+    } catch { jsonrpc.RpcError { .. } => fail .Broken { detail: "the server said something that this version of vein does not understand" } }
+}
+
+/// The first agent that was asked for and is not there.
+fn Story.missing(s: Story) -> Option<str> {
+    for a in s.form.agents { if !s.known.contains(a) { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn Story.thread(mut s: Story, t: proto.ThreadInfo, at: u64) -> str {
+    let code = if t.status != .Exited { "" } else if t.exit_code is .Some(n) { ",\"code\":$n" } else { ",\"code\":null" }
+    let detail = match t.detail { .Plain => "plain", .Failed => "failed", .Background => "background", .Asks => "asks" }
+    s.know(t.id, t.name, "")
+    s.state(t.id, "\"state\":\"${status_name(t.status)}\",\"detail\":\"$detail\",\"why\":${quoted(t.why)}$code", at)
+}
+
+/// A subagent works or has ended. It is called as in the window.
+priv fn Story.sub(mut s: Story, x: proto.SubInfo, at: u64) -> str {
+    s.know(x.id, if !x.task.is_empty() { x.task } else if !x.kind.is_empty() { x.kind } else { "Subagent" }, "")
+    s.state(x.id, plain_state(if x.done { .Exited } else { .Working }), at)
+}
+
+priv fn Story.guest(mut s: Story, g: proto.Guest, at: u64) -> str {
+    s.know(g.id, g.name, g.parent)
+    s.state(g.id, plain_state(g.status), at)
+}
+
+/// The state of an agent of which only the status is known.
+priv fn plain_state(status: proto.Status) -> str { "\"state\":\"${status_name(status)}\",\"detail\":\"plain\",\"why\":\"\"${if status == .Exited { ",\"code\":null" } else { "" }}" }
+
+priv fn Story.know(mut s: Story, id: str, name: str, parent: str) {
+    let k = s.known.remove(id) ?? Known { name: "", asked: [] }
+    k.name = name.clone()
+    k.parent = parent.clone()
+    s.known.insert(id.clone(), move k)
+}
+
+priv fn Story.state(mut s: Story, id: str, state: str, at: u64) -> str {
+    let k = s.known.remove(id) ?? Known { name: id.clone(), asked: [] }
+    let is_new = k.state != state
+    k.state = state.clone()
+    s.known.insert(id.clone(), move k)
+    if is_new && s.wants(id) { s.line("state", id, state, at) } else { "" }
+}
+
+/// While a question cannot be answered, such as after the window has got another size, the server tells it with
+/// another id and without its choices. That is nothing new.
+priv fn Story.question(mut s: Story, a: proto.Asking, at: u64) -> str {
+    let k = s.known.remove(a.id) ?? Known { name: a.id.clone(), asked: [] }
+    let told = ""
+    if a.ask is .Some(q) {
+        let is_known = k.asked.contains(q.id) || (!k.asked.is_empty() && q.choices.is_empty() && q.title == k.title)
+        if !is_known {
+            k.asked.push(q.id.clone())
+            k.title = q.title.clone()
+            let choices = std.text.join(["{\"id\":${quoted(c.id)},\"label\":${quoted(c.label)},\"detail\":${quoted(c.detail)}}" for c in q.choices], ",")
+            told = "\"title\":${quoted(q.title)},\"choices\":[$choices]"
+        }
+    } else { k.asked.clear() }
+    s.known.insert(a.id.clone(), move k)
+    if !told.is_empty() && s.wants(a.id) { s.line("question", a.id, told, at) } else { "" }
+}
+
+/// A message is an event of the agent that sends it.
+priv fn Story.message(mut s: Story, m: proto.Message, at: u64) -> str {
+    if m.n <= s.said_n { return "" }
+    s.said_n = m.n
+    if !s.wants(m.from) && !s.wants(m.to) { return "" }
+    s.line("message", m.from, "\"from\":${quoted(m.from)},\"to\":${quoted(m.to)},\"text\":${quoted(m.text)}", at)
+}
+
+/// The end of a thread is that of its subagents too.
+priv fn Story.end(mut s: Story, id: str, at: u64) -> str {
+    if !s.known.contains(id) { return "" }
+    let out = if s.wants(id) { s.line("end", id, "", at) } else { "" }
+    for k in s.known.keys() { if proto.is_part_of(k, id) { let _ = s.known.remove(k) } }
+    out
+}
+
+/// Whether someone wants to hear of agent `id`. A guest belongs to what it hangs below.
+priv fn Story.wants(s: Story, id: str) -> bool {
+    if s.form.agents.is_empty() { return true }
+    let at = id.clone()
+    for _level in 0..MOST_LEVELS {
+        if s.form.agents.any({ a => proto.is_part_of(at, a) }) { return true }
+        let above = if s.known.get_view(at) is .Some(k) { k.parent.clone() } else { "" }
+        if above.is_empty() { return false }
+        at = above
+    }
+    false
+}
+
+/// One event, unless nobody wants its kind. `fields` are those that only this kind has.
+priv fn Story.line(s: Story, kind: str, id: str, fields: str, at: u64) -> str {
+    if !s.form.kinds.is_empty() && !s.form.kinds.contains(kind) { return "" }
+    let name = if s.known.get_view(id) is .Some(k) { k.name.clone() } else { id.clone() }
+    "{\"kind\":\"$kind\",\"at\":$at,\"id\":${quoted(id)},\"name\":${quoted(name)}${if fields.is_empty() { "" } else { ",$fields" }}}\n"
+}
+
+/// `text` as JSON with nothing in it but plain ASCII, so that it breaks no line and no terminal, and arrives whole
+/// where another encoding is expected, as in PowerShell.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Prints what happens until the server ends or nobody reads it any more.
+fn tell_events(move c: proto.Client, form: EventForm) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError, std.sys.IoError } {
+    let s = proto.Session.start(move c)?
+    defer proto.Session.close(move s)
+    let threads = s.post("thread.watch", proto.NoParams {})?
+    let _ = s.post("agents.watch", proto.NoParams {})?
+    let story = Story.new(form)
+    let text = ""
+    let is_ready = false
+    loop {
+        let got = try s.poll()
+        let .Ok(events) = got else { return complain("the server has ended, or the connection to it was lost") }
+        let at = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        for e in events {
+            match e {
+                .Note(n) => text.push(story.hear(n, at)?)
+                .Answer { id, result } => {
+                    if result.error() is .Some(why) && why.code == NO_METHOD { return complain(OLD_SERVER) }
+                    if id == threads { text.push(story.begin(proto.result_of<Vec<proto.ThreadInfo>>(result)?, at)); continue }
+                    text.push(story.join(proto.result_of<proto.Agents>(result)?, at))
+                    if story.missing() is .Some(a) { return complain("there is no agent $a; vein ls shows the threads") }
+                    is_ready = true
+                }
+            }
+        }
+        if is_ready && !text.is_empty() {
+            try { say(text)? } catch { std.sys.IoError { kind: .BrokenPipe, .. } => return 0, _ => ? }
+            text = ""
+        }
+        if !events.is_empty() { continue }
+        if is_unread() { return 0 }
+        std.sys.Clock.sleep(std.time.millis(LISTEN_MS))
+    }
+}

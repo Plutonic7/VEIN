@@ -4,7 +4,7 @@ namespace vein
 priv const VERSION: str = "0.13.1"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
-priv const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
+const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
 const FAILED: u8 = 1
 priv const BAD_USAGE: u8 = 2
 priv const PROTECTED: u8 = 3
@@ -15,7 +15,7 @@ priv const TIMED_OUT: u8 = 124
 bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc, hub.HubSys }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, PipeSys } {
         try { command_line()? } catch {
             proto.ClientError.NotRunning => complain("the server is not running")
             proto.ClientError.Refused { message, .. } => complain(message)
@@ -34,7 +34,7 @@ fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
     FAILED
 }
 
-priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, sync.Problem, std.sys.IoError } {
+priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError, proto.StartError, work.Problem, sync.Problem, std.sys.IoError } {
     let cwd = std.sys.cwd()?
     let cmd = match parse(std.os.args(), cwd, std.sys.Env.var_non_empty("VEIN_THREAD")) {
         .Ok(c) => c
@@ -73,6 +73,7 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
             say("${info.id}\n")?
             0
         }
+        .Events(form) => tell_events(proto.Client.connect(home)?, form)?
         other => {
             let c = proto.Client.connect(home)?
             defer proto.Client.close(move c)
@@ -118,7 +119,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunInTree { .. } | .Events(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }
@@ -162,15 +163,22 @@ priv fn stopped(code: u8, why: str) -> u8 needs { std.sys.Stdio } {
     code
 }
 
-priv fn status_name(s: proto.Status) -> str {
+fn status_name(s: proto.Status) -> str {
     match s { .Working => "working", .Blocked => "blocked", .Idle => "idle", .Exited => "exited" }
 }
 
-/// One line of `vein ls`, as thread `self_id` sees it, which is empty for a person.
+/// One line of `vein ls`, as thread `self_id` sees it, which is empty for a person. What an agent has asked can hold
+/// anything, so it comes last.
 fn row(t: proto.ThreadInfo, self_id: str) -> str {
     let parent = t.parent ?? ""
     let whose = if t.id == self_id { "  (you)" } else if parent.is_empty() { "" } else if parent == self_id { "  (yours)" } else { "  (from $parent)" }
-    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose"
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}"
+}
+
+/// What the state of `t` leaves open, and why.
+priv fn detail_words(t: proto.ThreadInfo) -> str {
+    let word = match t.detail { .Plain => return "", .Failed => "failed", .Background => "busy in the background", .Asks => "asks" }
+    "  $word${if t.why.is_empty() { "" } else { ": ${t.why}" }}"
 }
 
 fn padded(s: str, width: u64) -> str {
