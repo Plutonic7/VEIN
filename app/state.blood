@@ -1,0 +1,91 @@
+/// How an agent is doing, for every place that shows it: how much that matters, its words and its sign.
+namespace app
+
+/// `Asks` is an agent whose last answer ended with a question, and `Background` one that only waits for what it has
+/// started. `Failed` is an agent whose turn stopped with an error, and `Broken` a program that has ended with one.
+@derive(Copy, Eq, Show) enum State { NeedsYou, Asks, Failed, Broken, Working, Background, Idle, Ended }
+
+fn plain_state(s: proto.Status) -> State { match s { .Blocked => .NeedsYou, .Working => .Working, .Idle => .Idle, .Exited => .Ended } }
+
+/// An older server tells no detail, and then there is only what the status says.
+fn state_of(t: proto.ThreadInfo) -> State {
+    match t.detail {
+        .Failed => if t.status == .Idle { .Failed } else if t.status == .Exited { .Broken } else { plain_state(t.status) }
+        .Asks => if t.status == .Idle { .Asks } else { plain_state(t.status) }
+        .Background => if t.status == .Idle { .Background } else { plain_state(t.status) }
+        .Plain => plain_state(t.status)
+    }
+}
+
+/// How much it matters to a person. Where one sign stands for several agents, it is that of the one with the most.
+fn State.weight(s: State) -> u64 { match s { .NeedsYou => 6, .Asks => 5, .Failed | .Broken => 4, .Working => 3, .Background => 2, .Idle => 1, .Ended => 0 } }
+
+/// Whether the person should see it although it is in something that is closed.
+fn State.stands_out(s: State) -> bool { s.weight() > State.Working.weight() }
+
+/// Whether its sign alone does not say enough, so that words are where otherwise there are none.
+fn State.needs_words(s: State) -> bool { match s { .Asks | .Failed | .Broken | .Background => true, _ => false } }
+
+fn State.words(s: State) -> str {
+    match s {
+        .NeedsYou => "needs you"
+        .Asks => "asks you something"
+        .Failed => "failed"
+        .Broken => "ended with an error"
+        .Working => "working"
+        .Background => "busy in the background"
+        .Idle => "idle"
+        .Ended => "ended"
+    }
+}
+
+/// The sign and its colour. Each can be told from the others without the colour: a full drop needs a person, a question
+/// mark over a drop asks, a slash is an error, a pulse is work, a drop that is half full waits for what still runs, an
+/// empty one for nothing, and a coffin has ended.
+fn State.mark(s: State) -> (str, u32) {
+    match s {
+        .NeedsYou => (SIGN_NEEDS_YOU, AMBER)
+        .Asks => (SIGN_ASKS, AMBER)
+        .Failed => (SIGN_FAILED, RED)
+        .Broken => (SIGN_ENDED_FAILED, RED)
+        .Working => (SIGN_WORKING, TEXT)
+        .Background => (SIGN_BACKGROUND, DIM)
+        .Idle => (SIGN_IDLE, DIM)
+        .Ended => (SIGN_ENDED, DIM)
+    }
+}
+
+/// The colour of its words: GREY unless they should catch the eye.
+fn State.ink(s: State) -> u32 { if s.stands_out() { s.mark().1 } else { GREY } }
+
+/// Its words with the reason, if there is one.
+fn State.said(s: State, why: str) -> str { if why.is_empty() { s.words() } else { "${s.words()}: ${clean(why)}" } }
+
+/// `text` with a large first letter.
+fn raised(text: str) -> str { if text.is_empty() { "" } else { let n = std.text.floor_char_boundary(text, 1); if n == 0 { text.clone() } else { "${text[0..n].upper()}${text[n..text.len()]}" } } }
+
+/// One or two words for a thread, as long as they take little room.
+fn word_of(t: proto.ThreadInfo) -> str {
+    if t.status != .Exited { return raised(state_of(t).words()) }
+    match t.exit_code {
+        .Some(0) => "Ended"
+        .Some(code) => "Ended ($code)"
+        .None => if state_of(t) == .Broken && !t.why.is_empty() { "Ended (${clean(t.why)})" } else { "Ended" }
+    }
+}
+
+/// The same for even less room.
+fn short_of(t: proto.ThreadInfo) -> str { match state_of(t) { .Asks => "Asks you", .Background => "Background", _ => word_of(t) } }
+
+/// All that is known of how a thread is doing.
+fn said_of(t: proto.ThreadInfo) -> str { if state_of(t) == .Ended { word_of(t) } else { raised(state_of(t).said(t.why)) } }
+
+/// How the thread or subagent `id` is doing and why, if it is known.
+fn App.state_at(a: App, id: str) -> Option<(State, str)> {
+    if a.thread(id) is .Some(t) { return .Some((state_of(a.threads[t]), a.threads[t].why.clone())) }
+    if a.sub(id) is .Some(s) { return .Some((if a.subs[s].done { .Ended } else { .Working }, "")) }
+    .None
+}
+
+/// Whether there is something of thread `id` that a person can put away. The server knows nothing else to do.
+fn App.can_put_away(a: App, id: str) -> bool { a.state_at(id) is .Some((s, _)) && (s == .Asks || s == .Failed) }

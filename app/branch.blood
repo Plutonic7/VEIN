@@ -19,12 +19,12 @@ fn Member.is_agent(m: Member) -> bool { match m.kind { .Task { .. } | .Done { ..
 /// So many finished helpers of one lead still have a box each.
 priv const MOST_FINISHED: u64 = 2
 
-/// How those below an agent are doing.
-@derive(Copy, Eq) struct Progress { all: u64 = 0, done: u64 = 0, needs: u64 = 0, failed: u64 = 0, working: u64 = 0 }
+/// How those below an agent are doing. `failed` counts tasks, and `broken` agents that have failed in no such task.
+@derive(Copy, Eq) struct Progress { all: u64 = 0, done: u64 = 0, needs: u64 = 0, asks: u64 = 0, failed: u64 = 0, broken: u64 = 0, working: u64 = 0 }
 
 /// What a box says below its title. `short` is for a `word` that does not fit. `line` is the task, the result or the question, and `more`
-/// what the question is about.
-struct BoxWords { word: str, short: str, detail: str, line: str = "", more: str = "", status: proto.Status, quiet: bool = false, failed: bool = false, asks: bool = false }
+/// what the question is about, or the whole answer that ends with it. `failed` is whether the task of a plan has failed.
+struct BoxWords { word: str, short: str, detail: str, line: str = "", more: str = "", state: State, quiet: bool = false, failed: bool = false, asks: bool = false }
 
 fn App.is_agent(a: App, id: str) -> bool { (a.thread(id) is .Some(_)) || (a.sub(id) is .Some(_)) || (a.guest(id) is .Some(_)) }
 
@@ -80,9 +80,12 @@ priv fn App.gather(a: App, all: [Member], below: Vec<Vec<u64>>, over: Vec<bool>,
 /// Whether an agent has ended as it should.
 fn App.is_finished(a: App, m: Member) -> bool {
     if !m.is_agent() || a.standing(m).0 != .Exited { return false }
-    if m.kind is .Thread { at } && (a.threads[at].exit_code ?? 0) != 0 { return false }
-    !(a.job_of(m.id) is .Some((p, i)) && a.plans[p].tasks[i].state == .Failed)
+    if m.kind is .Thread { at } && ((a.threads[at].exit_code ?? 0) != 0 || state_of(a.threads[at]) == .Broken) { return false }
+    !a.has_failed_job(m.id)
 }
+
+/// Whether the task of a plan that agent `id` does has failed.
+priv fn App.has_failed_job(a: App, id: str) -> bool { a.job_of(id) is .Some((p, i)) && a.plans[p].tasks[i].state == .Failed }
 
 /// Adds agent `id` and all that it started.
 priv fn App.hang(a: App, id: str, parent: Option<u64>, depth: u64, inside: Option<u64>, mut used: Set<str>, mut out: Vec<Member>) {
@@ -157,14 +160,18 @@ fn App.progress(a: App, all: [Member]) -> Vec<Progress> {
     for i in 0..all.len() {
         if !all[i].is_agent() { continue }
         let (status, known) = a.standing(all[i])
+        let state = a.state_in(all[i])
+        let broken = (state == .Failed || state == .Broken) && !a.has_failed_job(all[i].id)
         let up = all[i].parent
         while up is .Some(top) {
             if !jobs.any({ j => j.0 == i && is_above(all, top, j.1) }) {
                 out[top].all += 1
-                if status == .Exited { out[top].done += 1 }
+                if status == .Exited && state != .Broken { out[top].done += 1 }
             }
             if known && status == .Blocked { out[top].needs += 1 }
             if known && status == .Working { out[top].working += 1 }
+            if state == .Asks { out[top].asks += 1 }
+            if broken { out[top].broken += 1 }
             up = all[top].parent
         }
     }
@@ -181,6 +188,9 @@ priv fn App.standing(a: App, m: Member) -> (proto.Status, bool) {
         .Done { .. } => (proto.Status.Exited, true)
     }
 }
+
+/// The same with what a thread says beside its status.
+priv fn App.state_in(a: App, m: Member) -> State { if m.kind is .Thread { at } { state_of(a.threads[at]) } else { plain_state(a.standing(m).0) } }
 
 priv fn App.since(a: App, then_ns: u64) -> u64 { a.now_ns - std.num.min(then_ns, a.now_ns) }
 
@@ -216,7 +226,7 @@ fn in_a_line(text: str, most: u64 = MOST_IN_BOX) -> str {
 
 /// What the box of `m` says, with no more than `most` of each text.
 fn App.said_by(a: App, m: Member, most: u64 = MOST_IN_BOX) -> BoxWords {
-    if m.kind is .Done { .. } { return BoxWords { word: "", short: "", detail: "", status: .Exited, quiet: true } }
+    if m.kind is .Done { .. } { return BoxWords { word: "", short: "", detail: "", state: .Ended, quiet: true } }
     if m.kind is .Task { plan, at } { return waits_for(a.plans[plan], a.plans[plan].tasks[at]) }
     let (status, known) = a.standing(m)
     let over = status == .Exited
@@ -229,7 +239,9 @@ fn App.said_by(a: App, m: Member, most: u64 = MOST_IN_BOX) -> BoxWords {
         .Sub { at } => (if over { "Finished" } else { "Working" }, if a.subs[at].kind.is_empty() { "subagent" } else { "${a.subs[at].kind}, subagent" }, "")
         _ => (match status { .Working => "Working", .Blocked => "Needs you", .Idle => "Idle", .Exited => "Finished" }, "from another tool", "from another tool")
     }
-    let short = word.clone()
+    let state = a.state_in(m)
+    let why = if m.kind is .Thread { at } { in_a_line(a.threads[at].why, most) } else { "" }
+    let short = if m.kind is .Thread { at } { short_of(a.threads[at]) } else { word.clone() }
     if a.about(m.id) is .Some(k) {
         let time = a.since(a.abouts[k].since_ns)
         // The sign before it says already that it works.
@@ -241,7 +253,7 @@ fn App.said_by(a: App, m: Member, most: u64 = MOST_IN_BOX) -> BoxWords {
         word = "Last heard ${long_ago(time)}"
         short = "Heard ${lasted(time)}"
     }
-    let out = BoxWords { word, short, detail, status, quiet: over || !known }
+    let out = BoxWords { word, short, detail, state, quiet: over || !known }
     if status == .Blocked && known && a.ask_of(m.id) is .Some(i) && a.asks[i].ask is .Some(ask) {
         out.asks = true
         out.line = in_a_line(ask.title, most)
@@ -249,6 +261,8 @@ fn App.said_by(a: App, m: Member, most: u64 = MOST_IN_BOX) -> BoxWords {
         if out.more == out.line { out.more = "" }
         // One of the two is enough to see that it is a question.
         if out.line.is_empty() { out.line = out.more.clone(); out.more = "" }
+        // Of a question that could not be read, the program itself may say more.
+        if ask.card is .None && ask.choices.is_empty() && !ask.free && !why.is_empty() { out.line = why.clone() }
     } else {
         let job = a.job_of(m.id)
         let (task, result): (str, str) = match a.about(m.id) { .Some(k) => (a.abouts[k].about.task.clone(), a.abouts[k].about.result.clone()), .None => ("", "") }
@@ -262,7 +276,14 @@ fn App.said_by(a: App, m: Member, most: u64 = MOST_IN_BOX) -> BoxWords {
         out.line = in_a_line(if out.failed { "Failed: $task" } else if rests && !result.is_empty() { result } else { task }, most)
         // A subagent is called by its task.
         if out.line == in_a_line(a.name_of(m.id)) { out.line = "" }
+        if (state == .NeedsYou || state == .Asks || state == .Failed) && !why.is_empty() {
+            out.more = in_a_line(if state == .Asks && !result.is_empty() { result } else { "" }, most)
+            out.line = why.clone()
+            if out.more == out.line { out.more = "" }
+        }
     }
+    let behind = state == .Background && !why.is_empty()
+    if behind && out.line.is_empty() { out.line = why.clone() } else if behind { quiet = if quiet.is_empty() { why } else { "$why, $quiet" } }
     if !out.line.is_empty() { out.detail = quiet }
     out
 }
@@ -287,7 +308,7 @@ priv fn waits_for(p: proto.Plan, t: proto.PlanTask) -> BoxWords {
         .Failed => "Failed"
         .Waiting => if !lost.is_empty() { "Waits for $lost, which failed" } else if open.is_empty() { "Waiting" } else { "Waits for ${list_of_names(open)}" }
     }
-    BoxWords { word, short, detail: "", line: if t.state == .Failed { in_a_line(t.result) } else { "" }, status: if t.state == .Working { .Working } else { .Idle }, quiet: true, failed: t.state == .Failed }
+    BoxWords { word, short, detail: "", line: if t.state == .Failed { in_a_line(t.result) } else { "" }, state: if t.state == .Working { .Working } else { .Idle }, quiet: true, failed: t.state == .Failed }
 }
 
 /// The words for progress, and the colour of each.
@@ -295,7 +316,8 @@ fn Progress.parts(p: Progress) -> Vec<(str, u32)> {
     let out: Vec<(str, u32)> = []
     out.push(("${p.done} of ${p.all} done", GREY))
     if p.needs > 0 { out.push(("${p.needs} ${if p.needs == 1 { "needs" } else { "need" }} you", AMBER)) }
-    if p.failed > 0 { out.push(("${p.failed} failed", RED)) }
+    if p.asks > 0 { out.push(("${p.asks} ${if p.asks == 1 { "asks" } else { "ask" }} you something", AMBER)) }
+    if p.failed + p.broken > 0 { out.push(("${p.failed + p.broken} failed", RED)) }
     if p.working > 0 { out.push(("${p.working} working", GREY)) }
     out
 }

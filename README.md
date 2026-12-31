@@ -34,29 +34,38 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 ## The window
 
 Start `vein-app.exe`. On the left you choose a space, and below it are the agents of that space, whether they were
-started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
-drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
-happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
+started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is
+going, and wherever one sign stands for several agents, it is the first of these that one of them has:
+
+- A full amber drop with an exclamation mark needs you: the agent waits for your answer and cannot go on.
+- An amber question mark asks you something. The agent is done, but its last answer ended with a question.
+- A red drop with a slash has failed: an error stopped the turn. A red coffin with a slash has ended with an error.
+- A pulse is working.
+- A grey drop that is half full is busy in the background: the agent waits for what it has started.
+- An empty drop is idle.
+- A coffin has ended.
+
+A red star means that something has happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
 tab. Rest the pointer on it to read its whole name if that is cut, its folder, whether it is a terminal or a chat, and how
-it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
+it is going and why, such as "Asks you something: Shall I delete the old tests?". Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
 is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
 space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
-says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
+says how many agents need you, or else how many ask you something, have failed or are working. Each space has its own tabs, which are there again when you
 come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
 of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
 
 The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
 repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all of
 them are in the main folder, no folder is shown. Click a folder to close it. It then has the number of its agents that are
-not shown, and one that needs you, has news or has the focus still is. The plus that appears at a folder starts a new agent
+not shown, and one that needs you, asks you something, has failed, has news or has the focus still is. The plus that appears at a folder starts a new agent
 there.
 
 The top row has the tabs of the space that is shown. A tab has one agent, or several next to each other. It shows the
 name, the sign of the agent in it that matters most, and a red star if there is news. While another tab is shown, one in
-which an agent needs you is amber. If there are more tabs than fit, scroll them with the wheel or with the arrow at each
+which an agent needs you is amber. Rest the pointer on a tab to read what its sign leaves open. If there are more tabs than fit, scroll them with the wheel or with the arrow at each
 end.
 
 An agent that is not open goes into the empty pane that has the focus when you click it in the list or start it, or else
@@ -73,8 +82,8 @@ A tab is called by its agents until you give it a name: press twice on it, or F2
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads in
-the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news
-or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
+the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, asks you
+something, has failed, has news or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
 who started it.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
@@ -85,6 +94,9 @@ The "…" menu of a pane has all that you can do with it, and the keys for that.
 header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
 a header each. The one with the focus shows its menu there, and the others when the pointer is over them, together with
 buttons to review the thread, to show only that pane and to close it.
+
+"Put away" is in that menu while the agent asks you something or has failed. Its sign is that of an idle agent then, until it
+asks or fails again. The agent is not told.
 
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
@@ -146,11 +158,11 @@ write to.
 
 A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
 boxes there is also what it was asked, what came of it once it rests or has finished, or what it wants to know from
-you. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
+you, or why it failed. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
 only changes what it does.
 
 - The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
-  needs you. An idle thread is not counted as done, because it can go on.
+  needs you, asks you something or has failed. An idle thread is not counted as done, because it can go on.
 - More than two helpers of one lead that have finished are one box, "3 done". Click it to see them.
 - Agents that another tool started have nothing to open. When Vein has not heard of one for five minutes while it
   worked or waited, its box says how long ago it did, and it no longer counts as working.
