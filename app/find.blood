@@ -34,6 +34,9 @@ struct Find {
     /// Where the chosen line stood last, and since when lines have not gone by themselves.
     place: u64 = 0,
     since_ns: u64 = 0,
+    /// Whether the chosen line has gone by itself since something was typed. No line that stops or removes is chosen by
+    /// itself from then on.
+    went: bool = false,
     /// The first line that is in sight, and how far the wheel has gone towards the next one.
     top: u64 = 0,
     rest: f32 = 0.0,
@@ -155,6 +158,9 @@ priv fn Finding.beside(x: Finding, y: Finding) -> Ordering {
 /// Whether it stops an agent or takes it off the list.
 priv fn Finding.ends(x: Finding) -> bool { x.key == "do stop" || x.key == "do remove" }
 
+/// Lets those that stop or remove wait for an arrow or the pointer.
+priv fn hold_ends(mut all: Vec<Finding>) { for i in 0..all.len() { if all[i].ends() { all[i].waits = true } } }
+
 /// How a text fits that has a name in it: what is in the name counts more than all the rest.
 priv fn fits(words: [str], name: str, rest: str) -> Option<u64> {
     if fit_words(words, name) is .Some(n) { return .Some(IN_NAME + n) }
@@ -185,6 +191,7 @@ fn App.found(a: App) -> Vec<Finding> {
             if out[i].score >= least { out[i].score = least; out[i].used = std.u64.MAX; out[i].place = out.len() }
         }
     }
+    if f.went { hold_ends(mut out) }
     if !f.typed.trim().is_empty() || f.agents || f.narrow != .All { out.sort_by { x, y => x.beside(y) }; return out }
     // Before anything is typed, only the actions that were used last.
     let last: Vec<u64> = [x.used for x in out if x.status is .None && x.used != std.u64.MAX]
@@ -285,7 +292,7 @@ fn App.toggle_find(mut a: App, agents: bool) {
     if a.dialog is .Find(f) {
         if f.agents == agents { a.close_find(); return }
         // Back among the actions, the agents are not only some of them.
-        a.look_for(Find { agents, narrow: if agents { f.narrow } else { .All }, ..f.clone() })
+        a.look_for(Find { agents, narrow: if agents { f.narrow } else { .All }, went: a.has_lost(f), ..f.clone() })
         return
     }
     if a.dialog != .None { return }
@@ -319,6 +326,9 @@ priv fn lost(old: [str], now: [str]) -> bool {
     old.any { k => !there.contains(k) }
 }
 
+/// Whether the line that was chosen in `f` has gone by itself, before the last frame or since.
+priv fn App.has_lost(a: App, f: Find) -> bool { f.went || (!f.at.is_empty() && !a.found().any({ x => x.key == f.at })) }
+
 /// Finds anew for `f`, and chooses the first line that does not wait for more.
 priv fn App.look_for(mut a: App, f: Find) {
     a.tip = .None
@@ -334,12 +344,15 @@ fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
     let .Find(old) = a.dialog else { return }
     let f = old.clone()
     match m {
-        .Type(text) => if text != f.typed { a.look_for(Find { typed: text.clone(), ..f }) }
-        .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: f.narrow.next(back), ..f }) }
+        .Type(text) => if text != f.typed { a.look_for(Find { typed: text.clone(), went: false, ..f }) }
+        .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: f.narrow.next(back), went: a.has_lost(f), ..f }) }
         .Move { down } => {
-            a.finds = a.found()
+            let now = a.found()
+            // `finds` goes on having the lines of `f`, for the wheel.
+            if now.is_empty() { return }
+            a.finds = now
             let all = [x.key.clone() for x in a.finds]
-            if all.is_empty() { return }
+            if !all.contains(f.at) && !f.at.is_empty() { f.went = true }
             // For the pointer the others have moved up, also before the next frame.
             if lost(f.lines.view_of(), all.view_of()) { f.since_ns = now_ns }
             // From a line that has gone, the next one is the one in its place.
@@ -398,6 +411,7 @@ fn App.step_find(mut a: App, now_ns: u64) {
         f.lines = all.clone()
         a.tip = .None
     }
+    if !f.went && !f.at.is_empty() && !all.contains(f.at) { f.went = true; hold_ends(mut a.finds) }
     if all.find_index({ k => k == f.at }) is .Some(at) { f.place = at } else if now_ns >= f.since_ns + TOO_SOON_NS && a.by_itself(f.place) is .Some(at) {
         f.place = at
         f.at = all[at].clone()
@@ -471,12 +485,13 @@ fn Finding.spoken(x: Finding) -> str {
     std.text.join(parts, ", ")
 }
 
-/// What a screen reader says while the field is open: how many were found, and the chosen line.
+/// What a screen reader says while the field is open: how many were found, and the chosen line, or if none is and none will
+/// be by itself, how to choose one.
 @derive(Eq, Show) struct FindSays { count: str = "", line: str = "" }
 
 fn App.find_says(a: App) -> FindSays {
     let .Find(f) = a.dialog else { return FindSays {} }
-    let line = match a.finds.find_index({ x => x.key == f.at }) { .Some(at) => "${a.finds[at].spoken()}${if a.finds[at].why.is_empty() { "" } else { ", cannot be done now" }}", .None => "" }
+    let line = match a.finds.find_index({ x => x.key == f.at }) { .Some(at) => "${a.finds[at].spoken()}${if a.finds[at].why.is_empty() { "" } else { ", cannot be done now" }}", .None => if a.finds.is_empty() || (a.by_itself(f.place) is .Some(_)) { "" } else { "Press an arrow key to choose" } }
     FindSays { count: a.find_told(a.finds.len()), line }
 }
 
