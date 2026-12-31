@@ -323,7 +323,7 @@ review  -     not started claude opus, the leader suggests sonnet (reads)  Read 
 
 In a git repository with a commit, the leader works in a worktree of its own. So does each member directly below it
 that changes files, and a helper shares the one of the member above it unless the proposal says `own`. One that only
-reads works in the folder of the one above it. The leader merges finished branches into its own, and merging that into
+reads works in the folder of the one above it, and no member that changes files can be below it. The leader merges finished branches into its own, and merging that into
 yours is up to you. What you have not committed is not there. Without git, or before the first commit, all work in the
 folder itself.
 

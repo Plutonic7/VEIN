@@ -267,7 +267,8 @@ suggest review claude sonnet: Two small changes, no new logic
 ```
 
 A name, whom it is under, its kind of work, `reads` for one that is not to change files, and what it does. Vein refuses more
-levels than were set, a kind that is not in the list, names that are there twice, and circles. There may be more members than
+levels than were set, a kind that is not in the list, names that are there twice, circles, and a member that changes files under one with
+`reads`, because nobody in charge of its work could merge it. There may be more members than
 may run at the same time, up to 64; the leader is told that they have to take turns.
 
 **Suggesting another model (owner).** The person has set Opus for reviewing, and the leader thinks that Sonnet is enough: with a line `suggest
