@@ -80,11 +80,15 @@ behind it does not change its size.
 ## Bring back (49)
 
 - Closing a pane or a tab remembers it: name, panes, sizes, focus, and its place in the row. The last 20 for each space, in memory
-  only. "Move to a tab of its own", arranging, and removing an empty pane are remembered in the same way.
+  only. "Move to a tab of its own" and arranging are remembered in the same way.
+- Empty panes are never remembered: removing one, or moving one to a tab of its own, leaves nothing to bring back, and a tab comes back
+  without those that it had. An empty pane that is there now stays, and what comes back stands beside its old neighbour.
 - Ctrl+Shift+U undoes the last one of this space, several times in a row. "Bring back the closed tab" is in the menu of the plus and of the row.
-- An agent that is in another tab by now stays there. Its place gets an empty pane that says so, with a button that goes to it. If nothing
-  but such places would come back, that is passed over and the one before it comes back. One that has been removed leaves its place out.
-  If the window is too small for all panes, those that fit come back, and the others are named in a line.
+- An agent that is in another tab by now stays there. Its place gets an empty pane that says so, with a button that goes to it. That
+  is made anew each time, and is not remembered either. If nothing but such places would come back, that is passed over and the one
+  before it comes back. One that has been removed leaves its place out.
+- If the window is too small for all panes, those that fit come back, agents before the places of those that are elsewhere. The other
+  agents are named in a line, and come back once the window is larger.
 - If the arrangement has changed since then, a closed pane comes back beside its old neighbour, or else in a tab of its own. What is there now is never
   replaced.
 
