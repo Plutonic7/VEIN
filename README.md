@@ -90,8 +90,16 @@ pane and to close it.
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
-one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their
-tabs, panes and closed folders unless the server was restarted; the size of the window itself does not.
+one. Drag the gaps between panes to change the sizes.
+
+Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
+It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of each
+space until you close the window. "Bring back" is also in the menu that a press with the right button on the row of tabs
+opens. An agent that is in another tab or space by then stays there, and its old place says so, with "Go there". What has no
+room in a small window comes back once the window is larger.
+
+The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
+restarted; the size of the window itself does not.
 
 | Keys | What they do |
 | --- | --- |
@@ -100,6 +108,7 @@ tabs, panes and closed folders unless the server was restarted; the size of the 
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
+| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, and with more presses those before it |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
 | Ctrl+Shift+R | Review what the thread changed |

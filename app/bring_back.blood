@@ -1,0 +1,377 @@
+/// What was closed comes back: for each space the last tabs and panes that went out of sight, and how they looked. It is
+/// only in memory. Nothing here ends or starts an agent, and nothing takes the place of what is there now.
+namespace app
+
+/// How much is remembered for each space.
+priv const MOST_CLOSED: u64 = 20
+
+/// An empty pane: where a new agent would start, and whose place it holds, if that agent was elsewhere.
+@derive(Eq, Show) struct Vacant { folder: str, away: str = "" }
+
+/// Something that was closed in the space with this folder. `tab` is all of its tab as it was before, also with the empty
+/// panes, which are in `places` by their ids, and `at` is where that stood in the row. Without `was` the whole tab was closed.
+struct Closed { folder: str, tab: Tab, at: u64, places: Vec<(str, Vacant)>, was: Option<Out> = .None }
+
+/// Which panes went out of a tab, and what was left there. `own` is the mark of the tab that one was moved to.
+struct Out { gone: Vec<str>, left: Option<Tiles>, own: str = "" }
+
+/// A pane that can come back: its id, the one that it had, and what it is if it is empty.
+priv struct Comer { id: str, was: str, empty: Option<Vacant> = .None }
+
+/// What would come back from `bygone[n]`: into the tab `into`, or into a new one. `layout` is all of that tab then, and
+/// `short` who has no room in it.
+struct Coming { n: u64, into: Option<u64>, layout: Tiles, comers: Vec<Comer>, short: Vec<str> }
+
+/// What there is to bring back in this space. `short` are those from before it that have no room, and `dead` the places in
+/// `bygone` of which nothing is left.
+struct Found { coming: Option<Coming> = .None, short: Vec<str>, dead: Vec<u64> }
+
+/// Who is in an arrangement, from the left and the top.
+priv fn Tiles.ids(p: Tiles) -> Vec<str> { [e.0.clone() for e in p.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })] }
+priv fn ids_in(l: Option<Tiles>) -> Vec<str> { match l { .Some(p) => p.ids(), .None => [] } }
+
+/// The others around `id`, the one that would get its place first.
+priv fn Tiles.around(p: Tiles, id: str) -> Vec<str> {
+    let first = p.heir(id) ?? ""
+    let out: Vec<str> = [first.clone()]
+    for e in p.ids() { if e != id && e != first { out.push(e.clone()) } }
+    out
+}
+
+/// Whether `one` and `other` are above each other, or beside each other.
+priv fn Tiles.parts_down(p: Tiles, one: str, other: str) -> bool {
+    let .Split { down, parts } = p else { return false }
+    for e in parts { let ids = e.what.ids(); if ids.contains(one) && ids.contains(other) { return e.what.parts_down(one, other) } }
+    down
+}
+
+/// Whether both are the same arrangement, except for what rounding does to the shares.
+priv fn Tiles.is_like(p: Tiles, q: Tiles) -> bool {
+    match p {
+        .One { id } => q == .One { id: id.clone() }
+        .Split { down, parts } => {
+            let .Split { down: same, parts: others } = q else { return false }
+            if down != same || parts.len() != others.len() { return false }
+            for i in 0..parts.len() { if (parts[i].share - others[i].share).abs() > 0.001 || !parts[i].what.is_like(others[i].what) { return false } }
+            true
+        }
+    }
+}
+
+/// The arrangement with only these panes. If those are all, it is exactly this one.
+priv fn Tiles.only(p: Tiles, ids: [str]) -> Option<Tiles> {
+    if !p.ids().any({ e => !ids.any({ id => id == e }) }) { return .Some(p.clone()) }
+    let seen: Vec<str> = []
+    p.mended(ids, mut seen)
+}
+
+/// Tab `at` of the space that is shown with all that is in it now, and its empty panes.
+priv fn App.whole_tab(mut a: App, space: u64, at: u64) -> (Tab, Vec<(str, Vacant)>) {
+    a.mark_tab(space, at)
+    let t = a.spaces[space].tabs[at].clone()
+    let places: Vec<(str, Vacant)> = []
+    if at == a.spaces[space].shown && a.focus < a.panes.len() {
+        t.layout = a.layout.clone()
+        t.focus = a.panes[a.focus].id.clone()
+        t.alone = (a.alone ?? "").clone()
+        for p in a.panes { if p.empty is .Some(folder) { places.push((p.id.clone(), Vacant { folder: folder.clone(), away: p.away.clone() })) } }
+    } else if t.layout is .None {
+        // When it is shown, it has an empty pane.
+        let id = a.empty_id()
+        t.layout = .Some(.One { id: id.clone() })
+        t.focus = id.clone()
+        places.push((id, Vacant { folder: a.spaces[space].folder.clone() }))
+    }
+    (t, places)
+}
+
+/// Gives the tab a mark by which it is known again.
+priv fn App.mark_tab(mut a: App, space: u64, at: u64) {
+    if !a.spaces[space].tabs[at].mark.is_empty() { return }
+    a.marks += 1
+    a.spaces[space].tabs[at].mark = "${a.marks}"
+}
+
+/// Remembers something that is about to be closed, for `App.bring_back`. Whatever else takes panes away can use this too.
+priv fn App.remember(mut a: App, c: Closed) {
+    a.bygone.push(c.clone())
+    if a.bygone.count({ o => o.folder == c.folder }) > MOST_CLOSED && a.bygone.find_index({ o => o.folder == c.folder }) is .Some(first) { let _ = a.bygone.try_remove(first) }
+}
+
+/// Remembers tab `at` of this space, which is about to be closed.
+fn App.remember_tab(mut a: App, at: u64) {
+    let .Some(space) = a.chosen else { return }
+    if at >= a.spaces[space].tabs.len() { return }
+    let (tab, places) = a.whole_tab(space, at)
+    a.remember(Closed { folder: a.spaces[space].folder.clone(), tab: tab.clone(), at, places: places.clone() })
+}
+
+/// Remembers pane `at`, which is about to be closed. With the last one the tab goes.
+fn App.remember_pane(mut a: App, at: u64) {
+    let id = a.panes[at].id.clone()
+    if a.panes.len() < 2 { if a.shown_tab() is .Some(tab) { a.remember_tab(tab) } } else { a.remember_out([id], "") }
+}
+
+/// Remembers that these panes go out of the tab that is shown, to the tab with the mark `own` if one was moved.
+fn App.remember_out(mut a: App, gone: Vec<str>, own: str) {
+    let .Some(at) = a.shown_tab() else { return }
+    let space = a.chosen ?? 0
+    let (tab, places) = a.whole_tab(space, at)
+    let left = a.layout.clone()
+    for id in gone { left = match left { .Some(l) => l.without(id), .None => .None } }
+    a.remember(Closed { folder: a.spaces[space].folder.clone(), tab: tab.clone(), at, places: places.clone(), was: .Some(Out { gone: gone.clone(), left, own: own.clone() }) })
+}
+
+/// Who went, the one with the focus first, and then as they stood.
+priv fn Closed.gone(c: Closed) -> Vec<str> {
+    let all = ids_in(c.tab.layout)
+    let out: Vec<str> = []
+    if all.contains(c.tab.focus) { out.push(c.tab.focus.clone()) }
+    for id in all { if id != c.tab.focus { out.push(id.clone()) } }
+    if c.was is .Some(o) { out.retain { id => o.gone.contains(id) } }
+    out
+}
+
+/// What is in tab `at` of space `s`, which is the one that is shown, now, also its empty panes.
+priv fn App.now_in(a: App, s: Space, at: u64) -> Option<Tiles> { if at == s.shown && !a.panes.is_empty() { a.layout.clone() } else { s.tabs[at].layout.clone() } }
+
+/// The tab of `s` that has the nearest pane which was beside those that went.
+priv fn App.old_tab(a: App, s: Space, c: Closed) -> Option<u64> {
+    let gone = c.gone()
+    let .Some(l) = c.tab.layout else { return .None }
+    if gone.is_empty() { return .None }
+    let all = [ids_in(a.now_in(s, i)) for i in 0..s.tabs.len()]
+    for id in l.around(gone[0]) { if !gone.contains(id) && all.find_index({ ids => ids.contains(id) }) is .Some(at) { return .Some(at) } }
+    .None
+}
+
+/// The arrangement `l` in the room that there is now, beside the tree if that is possible.
+priv fn App.fitted(a: App, l: Tiles) -> Option<Tiles> {
+    let all = a.whole_room()
+    if a.tree is .Some(_) && l.fitted(ui.Rect { w: all.w - LEAST_TREE_W - GAP, ..all }) is .Some(p) { return .Some(p.clone()) }
+    l.fitted(all)
+}
+
+/// `now` with the pane `id` on the side of its nearest neighbour where it was in `old`, if there is room.
+priv fn App.beside_old(a: App, now: Tiles, old: Tiles, id: str) -> Option<Tiles> {
+    let here = now.ids()
+    let was = old.ids()
+    let around = old.around(id)
+    let .Some(i) = around.find_index({ n => here.contains(n) }) else { return .None }
+    let other = around[i].clone()
+    let down = old.parts_down(id, other)
+    let (own, its) = (was.find_index({ e => e == id }) ?? 0, was.find_index({ e => e == other }) ?? 0)
+    // Whether there is room is asked after that, because the others can give way too.
+    let wide = ui.Rect { x: 0.0, y: 0.0, w: 1_000_000.0, h: 1_000_000.0 }
+    for way in [down, !down] {
+        let .Some(two) = now.split(other, id, way, wide) else { continue }
+        // The new one is always the second.
+        let placed = if own < its { two.rename(id, "").rename(other, id).rename("", other) } else { two.clone() }
+        if a.fitted(placed) is .Some(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// What `bygone[n]` can bring back into space `s`, which is the one that is shown and is number `space`. Nothing if nothing of
+/// it is left.
+priv fn App.look_at_closed(a: App, s: Space, space: u64, n: u64) -> Option<Coming> {
+    let c = a.bygone[n]
+    let .Some(old) = c.tab.layout else { return .None }
+    let own = match c.was { .Some(o) => o.own.clone(), .None => "" }
+    let into: Option<u64> = if c.was is .Some(_) { a.old_tab(s, c) } else { .None }
+    let now: Option<Tiles> = match into { .Some(at) => a.now_in(s, at), .None => .None }
+    let there = ids_in(now)
+    let base = old.clone()
+    let comers: Vec<Comer> = []
+    for id in c.gone() {
+        if there.contains(id) { continue }
+        if c.places.find_index({ p => p.0 == id }) is .Some(i) {
+            // One that was moved has a tab already.
+            if own.is_empty() || (into is .Some(_)) { comers.push(Comer { id: id.clone(), was: id.clone(), empty: .Some(c.places[i].1.clone()) }) }
+            continue
+        }
+        let thread = id.split("/")[0].clone()
+        if a.thread(thread) is .None || (id != thread && a.sub(id) is .None) { continue }
+        let tab: Option<u64> = if a.space_of(thread) == .Some(space) { s.tab_of(id) } else { .None }
+        let moved = tab is .Some(at) && !own.is_empty() && s.tabs[at].mark == own && (into is .Some(_))
+        if a.space_of(thread) == .Some(space) && (tab is .None || moved) { comers.push(Comer { id: id.clone(), was: id.clone() }); continue }
+        // It stays where it is by now, and only a place that is still there needs a word about that.
+        let holder = "away $id"
+        if (c.was is .Some(_) && into is .None) || there.contains(holder) { continue }
+        base = base.rename(id, holder)
+        comers.push(Comer { id: holder, was: id.clone(), empty: .Some(Vacant { folder: c.folder.clone(), away: id.clone() }) })
+    }
+    if comers.is_empty() { return .None }
+    // As it was, if nobody has changed anything since. A tab that was shown again has lost its empty panes.
+    let known = base.ids()
+    let same = match now {
+        .Some(l) => c.was is .Some(o) && !there.any({ id => !known.contains(id) }) && o.left is .Some(left) && left.only(there.view_of()) is .Some(rest) && rest.is_like(l)
+        .None => true
+    }
+    let layout = now.clone()
+    let ids = there.clone()
+    let come: Vec<Comer> = []
+    let short: Vec<str> = []
+    for x in comers {
+        let more = ids.clone()
+        more.push(x.id.clone())
+        // The only pane of a tab always has room.
+        let next: Option<Tiles> = if layout is .None { .Some(.One { id: x.id.clone() }) } else if same { match base.only(more.view_of()) { .Some(l) => a.fitted(l), .None => .None } } else { match layout { .Some(l) => a.beside_old(l, base, x.id), .None => .None } }
+        if next is .Some(l) { layout = .Some(l.clone()); ids = more; come.push(x.clone()) } else { short.push(x.was.clone()) }
+    }
+    .Some(Coming { n, into, layout: layout ?? base, comers: come, short })
+}
+
+/// What comes back next in this space: the last thing that was closed of which something is left and has room.
+fn App.next_back(a: App) -> Found {
+    let out = Found { short: [], dead: [] }
+    let .Some(space) = a.chosen else { return out }
+    let s = a.with_shown(space)
+    let n = a.bygone.len()
+    while n > 0 {
+        n -= 1
+        if a.bygone[n].folder != s.folder { continue }
+        let .Some(c) = a.look_at_closed(s, space, n) else { out.dead.push(n); continue }
+        if !c.comers.is_empty() { out.coming = .Some(c.clone()); return out }
+        for id in c.short { out.short.push(a.closed_name(n, id)) }
+    }
+    out
+}
+
+/// What a person calls the pane `id` of `bygone[n]`.
+priv fn App.closed_name(a: App, n: u64, id: str) -> str { if a.bygone[n].places.any({ p => p.0 == id }) { "an empty pane" } else { a.name_of(id) } }
+
+/// What a person calls all that comes back.
+priv fn App.coming_name(a: App, c: Coming) -> str {
+    let old = a.bygone[c.n]
+    if old.was is .None && old.tab.named { return old.tab.name.clone() }
+    let named: Vec<(str, str)> = []
+    // From left to right, as the tab itself is named.
+    for id in c.layout.ids() { for x in c.comers { if x.id == id && (x.was != x.id || x.empty is .None) { named.push((x.was.clone(), a.name_of(x.was))) } } }
+    if named.is_empty() { return if old.was is .None { "New tab" } else { "Empty pane" } }
+    let ids = [e.0.clone() for e in named]
+    usual_name(ids.view_of(), named.view_of())
+}
+
+/// The action that brings back what was closed last, called by what that is.
+fn App.back_action(a: App, away: str) -> Action {
+    let out = Action { key: "bring back", label: "Bring back the closed tab", sign: SIGN_RESET, keys: shortcut_keys(.BringBack), why: away.clone(), m: Msg.BringBack }
+    if !away.is_empty() { return out }
+    let found = a.next_back()
+    if found.coming is .Some(c) { return Action { label: "Bring back · ${a.coming_name(c)}", own: if a.bygone[c.n].was is .None { out.label.clone() } else { "Bring back the closed pane" }, ..out } }
+    Action { why: if found.short.is_empty() { "Nothing was closed here" } else { "The window is too small for ${named_all(found.short.view_of())}" }, ..out }
+}
+
+/// Some names in a sentence: of more than three only the first two, and of a long one the start.
+priv fn named_all(names: [str]) -> str {
+    let few: Vec<str> = []
+    let most: u64 = if names.len > 3 { 2 } else { names.len }
+    for i in 0..most { few.push(if names[i].len() > 42 { "${names[i][0..names[i].floor_char_boundary(39)]}…" } else { names[i].clone() }) }
+    if names.len > most { few.push("${names.len - most} more") }
+    let out = ""
+    for i in 0..few.len() { out.push("${if i == 0 { "" } else if i + 1 == few.len() { " and " } else { ", " }}${few[i]}") }
+    out
+}
+
+/// Brings back what was closed last in this space, and gives it the keyboard. What has no room stays remembered, and a line
+/// names it.
+fn App.bring_back(mut a: App, now_ns: u64) {
+    if !a.makes_tabs() { return }
+    a.remark = .None
+    a.stale = true
+    let found = a.next_back()
+    // From the last one on, so that the others keep their places.
+    for n in found.dead { let _ = a.bygone.try_remove(n) }
+    let short = found.short.clone()
+    if found.coming is .Some(c) {
+        for id in c.short { short.push(a.closed_name(c.n, id)) }
+        a.put_back_in(c, now_ns)
+    } else if short.is_empty() { a.say("There is nothing to bring back here.", now_ns); return }
+    if !short.is_empty() { a.say("No room for ${named_all(short.view_of())}. ${shortcut_keys(.BringBack)} brings ${if short.len() == 1 { "it" } else { "them" }} back once the window is larger.", now_ns) }
+}
+
+/// Does what `c` says.
+priv fn App.put_back_in(mut a: App, c: Coming, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let .Some(old) = a.bygone.try_remove(c.n) else { return }
+    a.end_review()
+    a.pressed_tab = .None
+    let own = match old.was { .Some(o) => o.own.clone(), .None => "" }
+    let at = if c.into is .Some(to) { a.open_old(space, to, own, c) } else { a.make_old(space, old) }
+    a.spaces[space].shown = at
+    a.spaces[space].seen = true
+    a.moved = true
+    // The tab that the others are in may have been out of sight.
+    if (c.into is .Some(_)) && a.panes.is_empty() { a.show_stored(now_ns) }
+    a.add_panes(c, now_ns)
+    let first = c.comers[0].id.clone()
+    let focus = if c.comers.any({ x => x.was == old.tab.focus }) { first } else if old.was is .None && old.tab.layout is .Some(l) && l.heir(old.tab.focus) is .Some(heir) && a.pane_of(heir) is .Some(_) { heir.clone() } else { first }
+    if old.was is .None && !old.tab.alone.is_empty() && a.panes.len() > 1 && focus == old.tab.alone { a.alone = .Some(focus.clone()) }
+    a.set_focus(a.pane_of(focus) ?? 0, now_ns)
+    a.fit(now_ns)
+    if !c.short.is_empty() {
+        // Who is in another tab has given way to an empty pane.
+        let tab = old.tab.clone()
+        for x in c.comers { if x.id != x.was && tab.layout is .Some(l) { tab.layout = .Some(l.rename(x.was, x.id)) } }
+        a.bygone.insert(c.n, Closed { tab, was: .Some(Out { gone: c.short.clone(), left: a.layout.clone() }), ..old.clone() }) ?? ()
+    }
+    a.tidy()
+    a.show_panes(now_ns)
+    a.reveal = true
+}
+
+/// Makes room in tab `to` for one that was moved to the tab with the mark `own`, which goes if nothing else was ever in it.
+/// Returns where the tab is then. If it is not the one that is shown, no pane is.
+priv fn App.open_old(mut a: App, space: u64, to: u64, own: str, c: Coming) -> u64 {
+    let from: Option<u64> = if own.is_empty() { .None } else { a.spaces[space].tabs.find_index { t => t.mark == own } }
+    let bare = from is .Some(i) && ids_in(a.now_in(a.with_shown(space), i)).len() < 2
+    if a.spaces[space].shown != to { a.stow() }
+    let .Some(i) = from else { return to }
+    if i == to { return to }
+    let t = a.spaces[space].tabs[i].clone()
+    if t.layout is .Some(l) && c.comers.any({ x => l.ids().contains(x.id) }) {
+        for x in c.comers { if t.layout is .Some(now) { if t.focus == x.id { t.focus = now.heir(x.id) ?? "" }; t.layout = now.without(x.id) } }
+    }
+    a.spaces[space].tabs[i] = t.clone()
+    if (t.layout is .Some(_)) || t.named || !bare { return to }
+    let _ = a.spaces[space].tabs.try_remove(i)
+    if i < to { to - 1 } else { to }
+}
+
+/// Makes the tab for what comes back without one, and returns where it is. It is the old one again if that has gone, with
+/// the name that a person gave it, and else it stands right after that.
+priv fn App.make_old(mut a: App, space: u64, old: Closed) -> u64 {
+    a.stow()
+    let still = a.spaces[space].tabs.find_index { t => t.mark == old.tab.mark }
+    let at = match still { .Some(i) => i + 1, .None => std.num.min(old.at, a.spaces[space].tabs.len()) }
+    let named = old.tab.named && (still is .None)
+    a.spaces[space].tabs.insert(at, Tab { name: if named { old.tab.name.clone() } else { "" }, named, mark: if still is .None { old.tab.mark.clone() } else { "" } }) ?? ()
+    at
+}
+
+/// Shows the panes that come back in the tab that is shown, among those that are there.
+priv fn App.add_panes(mut a: App, c: Coming, now_ns: u64) {
+    if a.pressed is .Some(.Border { .. }) { a.pressed = .None }
+    a.layout = .Some(c.layout.clone())
+    a.alone = .None
+    let from = a.panes.len()
+    // As they stand, from the left.
+    for id in ids_in(a.layout) {
+        let .Some(i) = c.comers.find_index({ x => x.id == id }) else { continue }
+        let (folder, away): (Option<str>, str) = match c.comers[i].empty { .Some(p) => (.Some(p.folder.clone()), p.away.clone()), .None => (.None, "") }
+        a.panes.push(Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0, empty: folder, away })
+    }
+    for at in from..a.panes.len() { a.size_up(at, now_ns) }
+    for at in from..a.panes.len() { a.start(at) }
+}
+
+/// The agent whose place the empty pane `at` holds, and where that is. Nothing once it is in no other tab.
+fn App.away_words(a: App, at: u64) -> Option<(str, str)> {
+    let id = a.panes[at].away
+    if id.is_empty() || a.panes[at].empty is .None { return .None }
+    let thread = id.split("/")[0].clone()
+    if a.thread(thread) is .None || (id != thread && a.sub(id) is .None) || a.pane_of(id) is .Some(_) { return .None }
+    let .Some(space) = a.space_of(thread) else { return .None }
+    if a.chosen != .Some(space) { return .Some((a.name_of(id), " is in another space")) }
+    if a.spaces[space].tab_of(id) is .Some(_) { .Some((a.name_of(id), " is in another tab")) } else { .None }
+}

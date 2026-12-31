@@ -26,6 +26,8 @@ enum Msg {
     CloseTab { at: u64 },
     /// Moves pane `at` to a tab of its own.
     OwnTab { at: u64 },
+    /// Brings back the tab or pane of this space that was closed last.
+    BringBack,
     Rename { at: u64 },
     TabName(str),
     TakeName,
@@ -116,8 +118,9 @@ enum Effect {
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what else can be done with a pane, below its header, or below the top row if it is the only one.
-/// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
+/// `RowMenu` shows what can be done with the tabs, below the point `x` of the top row. `Discard` asks what to do with a removed
+/// thread's worktree when `why` it was kept is lost work.
+@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, RowMenu { x: f32 }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -132,6 +135,8 @@ struct Pane {
     started: bool = false,
     /// Set in a pane that shows no thread yet: the folder where a new agent would start.
     empty: Option<str> = .None,
+    /// Whose place that is, if the agent was in another tab when what was closed came back.
+    away: str = "",
     /// What it shows instead of a terminal.
     talk: Option<TalkView> = .None,
 }
@@ -176,8 +181,13 @@ struct App {
     /// An arrow has led to the tab that is shown, which keeps the keyboard until something else is done with it or its
     /// panes. A terminal gets it all the same.
     on_tab: bool = false,
-    /// How many empty panes there have been.
+    /// How many empty panes there have been, and how many tabs have got a mark.
     empties: u64 = 0,
+    marks: u64 = 0,
+    /// What was closed in each space, the last one at the end.
+    bygone: Vec<Closed>,
+    /// What the window says at its bottom for a while.
+    remark: Option<Remark> = .None,
     link: Link = .Starting,
     dialog: Dialog = .None,
     effects: Vec<Effect>,
@@ -296,7 +306,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], bygone: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -320,6 +330,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .NewTab => a.new_tab(now_ns)
         .CloseTab { at } => { let p = std.mem.take(mut a.down); if !a.is_for_name(p) { a.press_cross(at, p, now_ns) } }
         .OwnTab { at } => a.own_tab(at, now_ns)
+        .BringBack => a.bring_back(now_ns)
         .Rename { at } => a.rename_tab(at)
         .TabName(name) => if a.renaming is .Some((at, _)) { a.renaming = .Some((at, name.clone())) }
         .TakeName => a.take_name()
@@ -486,8 +497,8 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
     a.house(now_ns)
 }
 
-/// Whether the menu of a pane is open, or the spaces in its place.
-fn App.has_menu(a: App) -> bool { (a.dialog is .Menu { .. }) || (a.dialog is .MoveMenu { .. }) }
+/// Whether the menu of a pane is open, or the spaces in its place, or the menu of the top row.
+fn App.has_menu(a: App) -> bool { (a.dialog is .Menu { .. }) || (a.dialog is .MoveMenu { .. }) || (a.dialog is .RowMenu { .. }) }
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
@@ -513,6 +524,7 @@ fn App.lost(mut a: App, why: str) {
     a.box = SyncBox {}
     a.focus = 0
     a.dialog = .None
+    a.remark = .None
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
 }
@@ -667,6 +679,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.follow_focus(now_ns)
     a.step_asking(now_ns)
     if a.find_waits(now_ns) { a.stale = true }
+    a.end_remark(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
         let id = a.panes[i].id.clone()
@@ -802,6 +815,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .NextTab => a.step_tab(a.shown_tab() ?? 0, false, now_ns)
         .PrevTab => a.step_tab(a.shown_tab() ?? 0, true, now_ns)
         .NewTab => a.update(.NewTab, now_ns)
+        .BringBack => a.update(.BringBack, now_ns)
         .NextBlocked => a.step_blocked(now_ns)
         .NextSpace => a.step_space(false, now_ns)
         .PrevSpace => a.step_space(true, now_ns)
@@ -1003,7 +1017,7 @@ fn App.show_all(mut a: App, l: Tiles, ids: [str], tab: Tab, now_ns: u64) {
 }
 
 /// Gives a pane that is new the size that it has in the window.
-priv fn App.size_up(mut a: App, at: u64, now_ns: u64) {
+fn App.size_up(mut a: App, at: u64, now_ns: u64) {
     let r = a.screens()[at]
     let grid = a.metrics.grid_for(r.w, r.h)
     a.panes[at].term = a.terminal(grid.rows, grid.cols, false, now_ns)
@@ -1039,7 +1053,7 @@ fn App.leave(mut a: App, at: u64) {
 }
 
 /// Asks the server for what pane `at` shows, once it is known what kind of thread that is.
-priv fn App.start(mut a: App, at: u64) {
+fn App.start(mut a: App, at: u64) {
     let id = a.panes[at].id.clone()
     let is_sub = a.sub(id) is .Some(_)
     if a.panes[at].started || (a.thread(id) is .None && !is_sub) { return }
@@ -1109,7 +1123,7 @@ fn App.fit(mut a: App, now_ns: u64) {
     }
 }
 
-priv fn App.terminal(a: App, rows: u64, cols: u64, focused: bool, now_ns: u64) -> ui.terminal.PaneState {
+fn App.terminal(a: App, rows: u64, cols: u64, focused: bool, now_ns: u64) -> ui.terminal.PaneState {
     let t = ui.terminal.PaneState.new(rows, cols, .Dark)
     t.set_metrics(a.metrics, a.term_pt())
     t.set_custom_theme(ui.terminal.Theme { bg: rgb(MAIN_BG), cursor: rgb(ACCENT), cursor_text: rgb(MAIN_BG), ..ui.terminal.Theme.dark() }, .Dark)
