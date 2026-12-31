@@ -66,7 +66,7 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 ## Questions at the end of an answer
 
 - The last sentence of the last answer ends with `?`: the detail is `Asks`, and `why` is that sentence. White space, closing quotes, brackets and Markdown marks after the `?` do not count. A `?` inside code, also in an indented block, or in a link is none. `？` and `؟` ask too, and `。` ends a sentence. Chats follow the same rule with their last entry.
-- It goes when the agent gets a message or a prompt, when it works again, and when a person puts it away (`thread.dismiss`, which also takes away Failed of an idle agent).
+- It goes when the agent gets a message or a prompt, when it works again, and when a person puts it away (`thread.dismiss`, which also takes away Failed, of an idle agent and of a program that has ended with an error: that has only ended then, and keeps its exit code).
 - It makes no sound and does not count as "needs you". It stands after those that are blocked.
 
 ## `vein events`
@@ -91,7 +91,7 @@ With `--agent t2` it has that thread and what belongs to it, such as its subagen
 ## The window
 
 - Three new signs, each with its word in the tip and the label: **failed**, **busy in the background**, **asks you something**. An ended program with an error has its sign with a slash. Lists, tabs and the tree use them; a tab shows the state that matters most: needs you, asks, failed, working, background, done, ended.
-- The row of an agent that asks or has failed shows `why` in its second line or tip. A press on "Put away" in the menu calls `thread.dismiss`.
+- The row of an agent that asks or has failed shows `why` in its second line or tip. A press on "Put away" in the menu calls `thread.dismiss`. It is there while the agent asks or has failed, and for an ended program that has failed, whose row, space and tab say "ended" after it.
 - The taskbar and the sounds are as today.
 
 ## Not part of this
