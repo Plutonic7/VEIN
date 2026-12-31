@@ -155,8 +155,9 @@ priv fn action(a: App, key: str) -> Action {
 }
 
 /// The windows that the tests below look at: `t1` alone, two panes, an empty one, a subagent, a chat, several spaces,
-/// a small window, one pane shown alone, the tree, nothing open, no agents, a review, the tree in all the room, and no server.
-priv const SCENES: u64 = 14
+/// a small window, one pane shown alone, the tree, nothing open, no agents, a review, the tree in all the room, no server,
+/// the only one that waits in front, the tree with the keyboard, and the tree with nothing open.
+priv const SCENES: u64 = 17
 priv fn scene_of(n: u64) -> App {
     let a = match n { 1 | 7 | 11 => pair(), 3 => family(), 4 => chatting(), 5 => two_projects(), 10 => App.new(1240.0, 700.0), _ => three() }
     match n {
@@ -170,6 +171,9 @@ priv fn scene_of(n: u64) -> App {
         11 => a.update(.Review(.Open { id: "t2" }), S)
         12 => { a.update(.Open { id: "t1" }, S); a.update(.Tree(.Zoom), S) }
         13 => a.lost("gone")
+        14 => { a.update(.Open { id: "t1" }, S); a.threads[0].status = .Blocked }
+        15 => { a.update(.Open { id: "t1" }, S); a.update(.Tree(.Toggle), S); a.shortcut(.Go(.Right), S) }
+        16 => a.update(.Tree(.Toggle), S)
         _ => {}
     }
     a.effects.clear()
@@ -206,14 +210,16 @@ test "what can be done does something, and the keys of what cannot do nothing" {
                 if seen_of(mut a) == was { wrong.push("${x.key} in $n does nothing") }
                 continue
             }
-            // Behind a review some keys take that away. What is pasted where there is no terminal gets lost later, and
-            // without a server the tree is empty.
-            if a.is_covered() || x.key == "paste" || x.key == "tree" { continue }
+            // The key that closes a pane takes away what covers it, and the one that shows it alone brings the keyboard back
+            // from the tree. Those for the spaces are not the window's own while there is one. What is pasted where there is
+            // no terminal gets lost later, and without a server the tree is empty.
+            let other = a.is_covered() && x.key == "close" || a.tree_has_keys() && x.key == "alone" || a.spaces.len() < 2 && (x.key == "next space" || x.key == "previous space")
+            if other || x.key == "paste" || x.key == "tree" { continue }
             for s in every_shortcut() { if shortcut_keys(s) == x.keys { a.shortcut(s, 9 * S) } }
             if seen_of(mut a) != was { wrong.push("${x.key} in $n does something") }
         }
     }
-    assert wrong == []
+    assert std.text.join(wrong, ", ") == ""
 }
 
 test "an action says in a few words why it cannot be done now" {
@@ -222,7 +228,15 @@ test "an action says in a few words why it cannot be done now" {
     assert action(one, "next tab").why == "Only one tab here" && action(one, "next space").why == "Only one space" && action(one, "next").why == "Nobody needs you"
     assert action(one, "copy text").why == "No text is selected" && action(one, "go left").why == "No pane on that side" && action(one, "standard").why == "It has that size"
     assert action(one, "drop space").why == "3 agents are in it" && action(one, "right").why.is_empty() && action(one, "paste").why.is_empty()
-    assert action(scene_of(2), "review").why == "No agent is in this pane" && action(scene_of(3), "review").why == "Not for a subagent" && action(scene_of(2), "paste").why == "Only in a terminal"
+    assert action(scene_of(2), "review").why == "No agent is in this pane" && action(scene_of(3), "review").why == "Not for a subagent" && action(scene_of(2), "paste").why == "Nothing to paste into"
+    // The message of a chat has its own keys for that, and a subagent takes none.
+    assert action(scene_of(4), "paste").why == "Press Ctrl+V in the message" && action(scene_of(3), "paste").why == "Nothing to paste into"
+    // Whoever waits is in front already, unless something covers it or has the keyboard.
+    assert action(scene_of(14), "next").why == "Nobody else needs you"
+    let hidden = scene_of(14)
+    hidden.update(.Review(.Open { id: "t1" }), S)
+    assert action(hidden, "next").why.is_empty()
+    for n in [11u64, 12, 15] { assert action(scene_of(n), "next tab").why.is_empty() && action(scene_of(n), "previous tab").why.is_empty() }
     for key in ["review", "right", "down", "alone", "own", "close", "go right", "next tab", "copy text", "paste"] { assert action(scene_of(9), key).why == "Nothing is open" }
     assert action(scene_of(10), "new tab").why == "No space yet"
     for key in ["right", "down", "alone", "close", "copy text", "paste"] { assert action(scene_of(11), key).why == "The review covers it" && action(scene_of(12), key).why == "The tree covers it" }
@@ -248,6 +262,11 @@ test "an action is called as in the menus, and says what it is about" {
     a.update(.Tree(.Toggle), S)
     assert action(a, "go right").label == "Go to the tree" && action(a, "tree").label == "Close the tree"
     assert action(scene_of(11), "review").label == "Close the review"
+    // From the tree every one of those keys leads back, and without a pane every one leads there.
+    let (inside, bare) = (scene_of(15), scene_of(16))
+    assert inside.tree_has_keys()
+    for (key, label) in [("go left", "Go back from the tree"), ("go right", "Go back from the tree · right"), ("go up", "Go back from the tree · up"), ("go down", "Go back from the tree · down")] { assert action(inside, key).label == label }
+    for (key, label) in [("go right", "Go to the tree"), ("go left", "Go to the tree · left"), ("go up", "Go to the tree · up"), ("go down", "Go to the tree · down")] { assert action(bare, key).label == label }
 }
 
 test "the tips of the window's own buttons have the words and the keys of the table" {
@@ -255,7 +274,16 @@ test "the tips of the window's own buttons have the words and the keys of the ta
     let side = ui.key("all").child("window").child("side")
     let want: Vec<(ui.Id, str)> = [(side.child("title").child("sync"), "Sync skills, MCP servers and plugins · Ctrl+Shift+Y"), (side.child("title").child("settings"), "Settings · Ctrl+,"), (side.child("agents").child("new"), "New thread · Ctrl+Shift+N"), (side.child("places").child("add"), "Add a folder as a space"), (top_part("new"), "New tab · Ctrl+Shift+T")]
     for (id, text) in want { assert tip_of(a, id) == text }
+    assert tip_of(a, side.child("title").child("tree")) == "Show all agents as a tree · Ctrl+Shift+G"
+    a.update(.Tree(.Toggle), S)
+    assert tip_of(a, side.child("title").child("tree")) == "Close the tree · Ctrl+Shift+G" && tip_of(a, tree_part("head").child("close")) == "Close the tree · Ctrl+Shift+G"
+    let two = scene_of(1)
+    let head = body_id("t1").child("head")
+    assert tip_of(two, head.child("alone")) == "Show only this pane · Ctrl+Shift+Z" && tip_of(two, head.child("back")) == "Show all panes · Ctrl+Shift+Z" && tip_of(two, head.child("close")) == "Close pane · thread keeps running"
+    assert tip_of(scene_of(11), window_part("panes").child("review").child("head").child("close")) == "Close the review · Ctrl+Shift+R"
 }
+
+priv fn window_part(key: str) -> ui.Id { ui.key("all").child("window").child(key) }
 
 /// The number in "Needs 54 more points of width".
 priv fn points_in(why: str) -> u64 { let words = why.split(" "); if words.len() == 6 && words[0] == "Needs" { std.num.parse_u64(words[1]) ?? 0 } else { 0 } }
@@ -325,4 +353,12 @@ test "an entry that cannot be chosen has its reason as a tip, and a screen reade
     a.update(.Menu { id: "t1" }, 7 * S)
     redraw_all(mut a, mut w, mut sh)
     assert rect_of(w, tip).w == 0.0
+    // The spaces come in the place of the menu, while the pointer still rests on an entry of that.
+    let r = rect_of(w, menu_id().child("down"))
+    a.point_at_signs(w, r.x + 40.0, r.y + 10.0, false, 8 * S)
+    a.tick(9 * S)
+    assert a.tip is .Some(_)
+    a.update(.MoveMenu { id: "t1" }, 9 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert a.dialog is .MoveMenu { .. } && a.tip is .None && rect_of(w, tip).w == 0.0
 }
