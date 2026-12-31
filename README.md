@@ -151,6 +151,10 @@ Limits:
 - Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
+- In a terminal, only Claude Code tells that it has failed, asks you something or is busy in the background, and only if
+  Vein has started it itself, not in a shell. Any other program can say that it has failed or is busy, but no question
+  at the end of its answer is noticed. A chat tells all that its agent does, but commands in the background only of
+  Claude Code.
 
 ## The agent tree
 
@@ -193,15 +197,16 @@ question again after the terminal got another size; the list says so then. A req
 permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
 files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
 
-To hear of subagents, of what an agent was asked and of what it said at the end, Vein starts Claude Code with
-`--settings` and a file of hooks in Vein's own folder. They run `vein hook` in the background when you send
-a prompt, when a turn ends, when a subagent starts or ends, and after Claude Code has used its tools for
-starting and writing to agents. Claude Code does not wait for them, and they add nothing to what the model
-reads. The server keeps the start of a prompt, at most 200 characters, and of an answer in memory only. Your
-own settings and hooks keep working, and starting a thread changes
-none of them. Only `vein sync` does, for what you say yes to.
+To hear of subagents and commands in the background, of what an agent was asked, of what it said at the end and of
+errors, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own folder. They run `vein hook`
+in the background when you send a prompt, when a turn ends or fails, when a subagent starts or ends, and after
+Claude Code has used its tools for starting and writing to agents. Claude Code does not wait for them, and they add
+nothing to what the model reads. The server keeps the start of a prompt, at most 200 characters, and what was said
+last in memory only, and a message from `vein ask` or `vein send` until its answer is known. Your own settings and
+hooks keep working, and starting a thread changes none of them. Only `vein sync` does, for what you say yes to.
 
-- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
+- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown. Then nothing
+  tells either that the agent has failed, asks you something or is busy in the background.
   The same goes for threads from before this version, and where an administrator has forbidden hooks
   none appear either.
 - Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
@@ -328,7 +333,7 @@ not Cursor, for which there is `vein switch t1 cursor-agent`.
 - The new agent starts first. The old one only ends once the new one is ready, and stays if that does
   not happen within a minute. The conversation then says why.
 - What the old agent still does in the background ends with it. If Vein knows of subagents at work, the menu
-  says how many, and `vein switch` refuses without `--force`. It cannot know of commands in the background.
+  says how many, and `vein switch` refuses without `--force`. It does not count commands in the background there.
   If you allow the old agent something while the new one starts, the old one stays.
 - The new agent gets the conversation with your next message, so what was said before goes to its provider then.
   That is what everyone said, and for each tool its title and how it ended, but not what it printed. Of
@@ -467,7 +472,11 @@ an agent that asks another one two commands and most of the text it would have t
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
 after the message, which can include parts of their screen such as the line where you type. If the screen can
 also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
-prints no answer, says so and ends with code 1. `vein ask t1` without a text prints what the agent said last.
+prints no answer, says so and ends with code 1. `vein ask t1` without a text prints what the agent said last. When
+an error stops the turn, that is the answer, with code 0, and `vein ls` says that the agent has failed.
+
+What you have typed in a terminal and not sent yet stays in front of a message that comes from `vein ask` or `vein send`,
+and goes to the agent with it.
 
 If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
 as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
@@ -494,8 +503,8 @@ vein ask $id                      # waits for the answer
 ```
 
 `vein events` prints a line of JSON for each thing that happens: an agent has another state, asks something,
-sends a message or is removed. It begins with the state of every agent and goes on until you stop it. This beeps
-and says who asks whenever an agent waits for a decision, or ends its answer with a question:
+sends a message or is removed. It begins with the state of every agent and goes on until you stop it or the server
+ends, which is code 1. This beeps and says who asks whenever an agent waits for a decision, or ends its answer with a question:
 
 ```powershell
 vein events --kind question --kind state | ForEach-Object {
@@ -519,7 +528,7 @@ A message that an agent sends with `vein send` or `vein ask` begins with a line 
 from, that this is not the user, and how to reply. Programs that are no agents, and texts that start with `/`,
 get only the text. The line helps honest agents. It is no protection, because a program can type anything.
 
-`skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
+`skills/vein/SKILL.md` teaches an agent all this in about 650 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
 
 ## How it works
@@ -537,7 +546,9 @@ get only the text. The line helps honest agents. It is no protection, because a 
 - A chat is `claude -p` with JSON over its pipes, `codex app-server`, or for the other agents the
   [Agent Client Protocol](https://agentclientprotocol.com), version 1. These can change with an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
 - In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
-  update to either can change those. Any other program counts as idle after two quiet seconds.
+  update to either can change those. Claude Code also tells through its hooks when a turn begins and ends. A program
+  can say itself how it is going, with the Program Status Protocol (OSC 7501), and is believed. Any other counts as
+  idle after two quiet seconds.
 
 ## Test
 

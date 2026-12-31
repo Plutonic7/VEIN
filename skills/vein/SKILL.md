@@ -7,7 +7,7 @@ description: Use when VEIN_THREAD is set, when a message starts with "[Message f
 
 Vein runs agents and programs in threads such as `t2`. Only the `vein` command reaches them; your own tools for
 agents and sessions do not see them. Start with `vein ls`: `(you)` is yourself, and `(yours)` are those that you
-started.
+started. The end of a line says if an agent has failed, asks something or is busy in the background.
 
 Your user sees them in a window: a list of the agents by space (a project) and folder, and tabs with those that are
 open. One that you start with `vein run` is only in the list, and opens no tab. Closing a tab or a pane ends
@@ -40,7 +40,8 @@ user have open. `vein help COMMAND` says more.
 
 Give your own tool as much time as `--timeout`. Exit codes:
 
-- 0: the answer. It is a claim, so check work before you rely on it.
+- 0: the answer, or the error that stopped the agent; `vein ls` says `failed` then. An answer is a claim, so check work
+  before you rely on it.
 - 1: it failed. If the message says that the answer cannot be told from what it has said to others, look at
   `vein read t2`, or ask again.
 - 124: it still works. `vein ask t2` without a text waits on.
