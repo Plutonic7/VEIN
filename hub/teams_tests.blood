@@ -457,6 +457,10 @@ test "a member that starts again goes on where it was, as long as its old thread
         assert ask(mut h, "thread.remove", "{\"id\":\"t3\"}", 0).contains("null")
         let new = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "alone"))?
         assert new.make == "team-1-alone" && new.base == "vein/team-1-build" && new.tree is .None
+        // It is still its own the second time.
+        end_thread(mut h, "t4")
+        let third = result_of<proto.TeamPlace>(reserve_as(mut h, STRANGER, "t1", "build"))?
+        assert third.make.is_empty() && third.tree is .Some(t) && t.branch == "vein/team-1-build"
     }
 }
 
@@ -469,6 +473,72 @@ test "one that only read in the worktree of the leader gets its own when it is t
         let _ = propose_as(mut h, LEADER, "review [Reviewing]: Repairs")
         let _ = agree_to(mut h, 2)
         assert result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "review"))?.make == "team-1-review"
+    }
+}
+
+test "a member that has moved goes on in its old worktree only if that was its own" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let fixed = "build [Hard thinking]: Switch\ndesign [Design]: Look"
+        let before: Vec<str> = ["review [Reviewing] reads: Reads", "tests under build [Easier tasks]: Tests", "alone under build [Easier tasks] own: Alone"]
+        let h = led(6, "$fixed\n${std.text.join(before, "\n")}", .Some(tree_of("team-1")))
+        defer Hub.close(move h)
+        for (name, branch, cwd) in [("build", "team-1-build", "C:\\Windows"), ("design", "team-1-design", "C:\\Users"), ("review", "team-1", "C:\\"), ("tests", "team-1-build", "C:\\Windows"), ("alone", "team-1-alone", "C:\\Program Files")] {
+            let _ = bring_in(mut h, name, branch, cwd)?
+        }
+        for id in ["t4", "t5", "t6"] { end_thread(mut h, id) }
+        let n: u64 = 1
+        // The line of a member after the move, and then the worktree to make and its base, or the folder and branch to share.
+        for (at, line, make, base, folder, branch) in [
+            (0u64, "review under build [Reviewing] own: Repairs", "team-1-review", "vein/team-1-build", "C:\\Windows", "")
+            (0, "review under build [Reviewing]: Repairs", "", "", "C:\\Windows", "vein/team-1-build")
+            (1, "tests [Easier tasks]: Tests", "team-1-tests", "vein/team-1", "C:\\", "")
+            (1, "tests under design [Easier tasks]: Tests", "", "", "C:\\Users", "vein/team-1-design")
+            (2, "alone [Easier tasks]: Alone", "", "", "C:\\Program Files", "vein/team-1-alone")
+            (2, "alone under build [Easier tasks]: Alone", "", "", "C:\\Windows", "vein/team-1-build")
+            (2, "alone [Easier tasks] reads: Alone", "", "", "C:\\", "vein/team-1")
+        ] {
+            let lines = before.clone()
+            lines[at] = line.clone()
+            n += 1
+            let _ = propose_as(mut h, LEADER, "$fixed\n${std.text.join(lines, "\n")}")
+            let _ = agree_to(mut h, n)
+            let got = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", line.split(" ")[0]))?
+            assert got.make == make && got.base == base && got.folder == folder
+            assert (match got.tree { .Some(t) => t.branch.clone(), .None => "" }) == branch
+            h.forget(LEADER)
+        }
+    }
+}
+
+test "a member that is agreed to anew while its place is held is not started as it was" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let was = "build [Hard thinking]: Switch\nx [Easier tasks]: Little"
+        let h = led(6, was, .Some(tree_of("team-1")))
+        defer Hub.close(move h)
+        let _ = bring_in(mut h, "build", "team-1-build", "C:\\Windows")?
+        let n: u64 = 1
+        for line in ["x [Design]: Little", "x [Easier tasks] reads: Little", "x [Easier tasks] own: Little", "x under build [Easier tasks]: Little"] {
+            assert reserve_as(mut h, LEADER, "t1", "x").contains("result")
+            for text in ["build [Hard thinking]: Switch\n$line", was.clone()] {
+                n += 1
+                let _ = propose_as(mut h, STRANGER, text)
+                assert agree_to(mut h, n).contains("null")
+                if text == was { continue }
+                let got = started_as(mut h, LEADER, "t1", "x")
+                assert got.contains("-32008") && got.contains("x has changed; start it again")
+                assert started_as(mut h, LEADER, "t1", "x").contains("no place is held for x")
+            }
+        }
+        // The person can change the model alone.
+        let _ = reserve_as(mut h, LEADER, "t1", "x")
+        let _ = propose_as(mut h, STRANGER, was)
+        let _ = agree_to(mut h, n + 1, [proto.ModelFor { name: "x", model: claude_model("haiku") }])
+        assert started_as(mut h, LEADER, "t1", "x").contains("x has changed; start it again")
+        // Another text for the same work changes nothing about how it runs.
+        let _ = reserve_as(mut h, LEADER, "t1", "x")
+        let _ = propose_as(mut h, STRANGER, "Build [Hard thinking]: Switch\nX [Easier tasks]: Something else")
+        let _ = agree_to(mut h, n + 2)
+        assert started_as(mut h, LEADER, "t1", "x").contains("\"id\":\"t3\"")
     }
 }
 

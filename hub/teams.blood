@@ -12,14 +12,15 @@ struct Teams {
     places: Vec<Place>,
 }
 
-/// A team, and how many proposals there have been for it.
-struct Crew { team: proto.Team, proposed: u64 = 0 }
+/// A team, how many proposals there have been for it, and the threads of members that got a worktree of their own.
+struct Crew { team: proto.Team, proposed: u64 = 0, own: Vec<str> = [] }
 
 /// An unanswered `team.propose` for the open proposal of `team`.
 struct TeamWaiter { conn: u64, request: jsonrpc.Id, team: str, deadline_ns: Option<u64> }
 
-/// A place in `team` that connection `conn` holds for a member, while a worktree is made for it.
-struct Place { conn: u64, team: str, name: str, text: str }
+/// A place in `team` that connection `conn` holds for `member` as it is now, while a worktree is made for it.
+/// `own` is whether it gets one that no other member has.
+struct Place { conn: u64, team: str, member: proto.Member, own: bool }
 
 fn Teams.new() -> Teams { Teams { all: [], waits: [], over: [], places: [] } }
 
@@ -150,16 +151,16 @@ fn Hub.reserve(mut h: Hub, conn: u64, p: proto.TeamStart) -> proto.TeamPlace fai
     let _ = h.plan_with(above.id, m.name)?
     new.members[i].text = proto.in_a_line(p.text, proto.MOST_MEMBER_TASK)
     check_length(new)?
-    h.teams.places.push(Place { conn, team: new.id.clone(), name: m.name.clone(), text: new.members[i].text.clone() })
     let out = proto.TeamPlace { agent: m.model.agent.clone(), args: team_args(new, .Some(m.clone())), folder: above.cwd.clone() }
-    let shares = m.reads || (!m.under.is_empty() && !m.own)
-    // What it did before it ended may not be merged yet. One that shared the worktree of `above` had none of its own.
-    if h.info_of(m.thread) is .Some(old) && (old.tree is .Some(_)) && (shares || old.tree != above.tree) {
+    let own = !m.reads && (m.under.is_empty() || m.own) && (new.tree is .Some(_))
+    h.teams.places.push(Place { conn, team: new.id.clone(), member: new.members[i].clone(), own })
+    // What it did in its own worktree before it ended may not be merged yet.
+    if own && h.teams.all[at].own.contains(m.thread) && h.info_of(m.thread) is .Some(old) {
         out.folder = old.cwd.clone()
         out.tree = old.tree.clone()
         return out
     }
-    if !shares && new.tree is .Some(t) {
+    if own && new.tree is .Some(t) {
         out.make = "${if t.branch.starts_with("vein/") { t.branch[5..t.branch.len()] } else { t.branch }}-${m.name}"
         out.base = (above.tree ?? t).branch.clone()
     } else { out.tree = above.tree.clone() }
@@ -171,15 +172,18 @@ fn Hub.start_member(mut h: Hub, conn: u64, p: proto.TeamStarted, now_ns: u64) ->
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     let at = h.led_team(p.id)?
     let new = h.teams.all[at].team.clone()
-    let held = h.teams.places.find_index { o => o.conn == conn && o.team == new.id && is_called(o.name, p.name) }
+    let held = h.teams.places.find_index { o => o.conn == conn && o.team == new.id && is_called(o.member.name, p.name) }
     let place: Option<Place> = if held is .Some(n) { h.teams.places.try_remove(n) } else { .None }
     let (.Some(got), .Some(i)) = (place, named(new.members, p.name)) else { fail refused("no place is held for ${proto.in_a_line(p.name, MOST_NAMED)}; vein team start does that") }
     let m = new.members[i].clone()
+    // The person can have agreed to another proposal since, and then its program and folder are wrong.
+    if m.model != got.member.model || m.reads != got.member.reads || m.own != got.member.own || !is_called(m.under, got.member.under) { fail refused("${m.name} has changed; start it again") }
     let above = h.above_member(new, m)?
     let plan = h.plan_with(above.id, m.name)?
     let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(new, .Some(m.clone())), cwd: p.cwd.clone(), name: m.name.clone(), parent: .Some(above.id), tree: p.tree.clone() }, now_ns)?
     new.members[i].thread = info.id.clone()
-    new.members[i].text = got.text.clone()
+    new.members[i].text = got.member.text.clone()
+    if got.own && p.tree is .Some(_) { h.teams.all[at].own.push(info.id.clone()) }
     h.keep_team(at, new)
     if plan is .Some(lead) {
         // It can begin, as was seen above. If not, the member runs all the same, and the plan stays as it was.
@@ -306,7 +310,7 @@ priv fn Hub.has_place(h: Hub, team: str, m: proto.Member) -> bool { h.is_running
 
 priv fn Hub.is_running(h: Hub, m: proto.Member) -> bool { !m.thread.is_empty() && h.has_ended(m.thread) == .Some(false) }
 
-priv fn Hub.is_held(h: Hub, team: str, name: str) -> bool { h.teams.places.any({ p => p.team == team && is_called(p.name, name) }) }
+priv fn Hub.is_held(h: Hub, team: str, name: str) -> bool { h.teams.places.any({ p => p.team == team && is_called(p.member.name, name) }) }
 
 priv fn named(members: [proto.Member], name: str) -> Option<u64> { members.find_index({ m => is_called(m.name, name) }) }
 
