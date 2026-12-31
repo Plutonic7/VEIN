@@ -206,7 +206,7 @@ the person points it at, and write a file in Vein's form with `vein team import`
 ## The leader
 
 It starts like any agent, as a terminal or, if chosen, as a chat. Its first message is
-one line: `Run "vein team brief" and do what it says.` The brief is not in the command line, because it is long and could not
+one line that comes with the start of its program: `Run this command and do what it says: C:/.../vein.exe team brief`. The brief is not in the command line, because it is long and could not
 go through `cmd.exe`, and because the leader can read it again after its conversation was summarized.
 
 `vein team brief` prints, for the thread that calls it:
@@ -227,17 +227,19 @@ there are any. Without git, all work in the folder itself, the setup warns of th
 safe commands" are off and cannot be switched on. Questions about the work still go to the leader.
 
 **`vein` in a thread.** Today a thread only finds `vein` if the person has put it on `PATH`. From now on every thread gets the
-folder of the running `vein` at the end of its `PATH`.
+folder of the running `vein` at the end of its `PATH`. A trial showed that the shell which Claude Code uses can still miss it, so the first
+message and the briefs name the whole path, as long as it has no spaces.
 
 **Its own rights.** So that Claude Code does not ask for every step, the file of settings that Vein already gives it with
 `--settings` allows the leader and leads `vein team`, `vein plan`, `vein ls`, `vein read`, `vein diff` and `vein send`, and
 helpers `vein team brief`, `vein team report`, `vein plan done`, `vein plan fail` and `vein send`. The server knows who is what and refuses the rest. Not among them are `vein run`, `vein keys`,
-`vein commit`, `vein push`, `vein pr` and `vein rm`. 
+`vein push`, `vein pr` and `vein rm`. 
 
 **Editing and committing.** With the switch "Edit and commit in the team's own worktrees" on, members start so that they can change files
 there and commit them without a question: Claude Code with `--permission-mode acceptEdits` and with `git add`, `git commit`,
 `git status`, `git diff` and `git log` allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `--mode accept-edits`. The
-leader may in addition `git merge` in its own worktree. Each member commits its own work before it ends its task. With the switch off,
+leader may in addition `git merge` in its own worktree. Each member commits its own work before it ends its task, but not one of Codex: a trial showed that its
+sandbox lets it change files and not `.git`. The brief of whoever is above it says to commit that work with `vein commit`, which is allowed there for this. With the switch off,
 no such argument is given, and each agent asks as the person has it set. Every other setting of the person stays.
 
 ## The team
@@ -272,9 +274,10 @@ In the window, the proposal stands at the right of the leader: the tree, for eac
 model, which can be changed. Below are "Start this team" and "Not yet", with a line to say why. As with questions, a
 press counts only once the proposal has been shown for half a second. It counts as something that needs the person.
 
-**Starting.** `vein team start NAME [TEXT]` starts an agreed member with its agent, model, worktree and parent, waits until it is
-ready, sends its short brief with `TEXT`, and marks the task of the same name in the plan as begun. It prints the id. If the agent first asks whether to trust the folder, that question goes to the person, because agreeing to a team
-does not answer it. `start` then ends with 4 and says so, and the text is sent once the person has answered. One command
+**Starting.** `vein team start NAME [TEXT]` starts an agreed member with its agent, model, worktree and parent, marks the task of the same
+name in the plan as begun, and prints the id. The server keeps `TEXT` and gives it out in the member's brief. The member's program starts with the
+same first message as the leader's, so nothing has to be typed into a terminal that may not be ready. If the agent first asks whether to trust
+the folder, that question goes to the person, because agreeing to a team does not answer it, and the member goes on by itself afterwards. One command
 instead of four saves the leader steps and tokens. A lead starts those below it, and the leader anyone.
 
 The server refuses, with exit code 3 and the reason in a line:
@@ -292,8 +295,8 @@ that has ended can be started again without asking.
 Code without its tools for editing, Codex with `--sandbox read-only`, Antigravity with `--mode plan`), and its brief says so. The brief tells leads to give helpers in one worktree different files.
 
 **Waiting.** `vein team wait [--timeout S]` ends as soon as something needs the caller and prints it: a task that is over, a
-question for it, a member that ended or failed, a change by the person
-(see below). What happened between two calls is not lost. Claude Code runs it in the
+question for it, a member that ended or failed, one that rests for 10 seconds
+although its task is not over, a change by the person (see below). What happened between two calls is not lost. Claude Code runs it in the
 background and is woken by its end; others wait in the foreground.
 
 **Reporting.** `vein team report TEXT` is for members: a line to the one above. `vein plan done` stays the way to end a task.
@@ -403,11 +406,12 @@ for members of a team, because the person has agreed to these.
   server and the window need alike.
 - New methods: `team.new`, `team.propose`, `team.decide`, `team.start`, `team.wait`, `team.answer`, `team.change`, `team.show`, `team.end`, `team.offer` for an import from a thread, and
   `agents.team` as news to windows. An older window ignores it, and a newer one with an older server does not offer orchestration.
-- Only a window calls `team.new`, `team.decide`, `team.change` and `team.end`. The command line has neither, so that a leader does not agree to its own
-  team by mistake. This is no protection either.
+- `vein team new` starts a leader and `vein team decide` agrees to a team or not. The window uses them, and so can a person in a terminal of
+  their own. Inside a thread both are refused, like `team.change` and `team.end`, so that a leader does not agree to its own team by mistake. This is no
+  protection either.
 - The command line makes the worktrees, as for `vein run --worktree`.
 
-Commands, in all: `vein team brief`, `propose`, `start`, `wait`, `allow`, `decline`, `answer`, `ask-person`, `report`,
+Commands, in all: `vein team new`, `decide`, `brief`, `propose`, `start`, `wait`, `allow`, `decline`, `answer`, `ask-person`, `report`,
 `stop`, `show [--json]`, `presets`, `import`, `export`. The Vein skill gets two lines on them, because the brief says the rest.
 
 ## What it needs first
