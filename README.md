@@ -44,7 +44,8 @@ is shown. Closing the window leaves the threads running; "Stop thread" in the "â
 A thread that you stop goes on for 6 seconds, with a red stop sign, a square in a circle. Until then you can use it as before,
 and "Undo" in the line at the bottom keeps it running, as does "Undo stopping" in its menu or in the field that finds things.
 "Stop now" does not wait. If you close the window in these seconds, the thread is stopped at once. If the window crashes, the
-thread runs on. If the window loses its server, the thread runs on until the same server answers again.
+thread runs on. If the window loses its server, the thread runs on too, and is stopped only if the same server answers again
+while the window is open.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the

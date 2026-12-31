@@ -16,15 +16,21 @@ priv fn busy_projects() -> App {
     all[2].cwd = TREE
     all[5] = in_tree("t6", OWN)
     all[3].chat = true
+    a.meet_server("s1", S)
     a.set_threads(all, S)
-    for id in ["t4", "t1"] {
-        a.update(.Open { id: id.clone() }, S)
-        a.update(.Talk { id: id.clone(), sub: .Line("for $id") }, S)
-        a.update(.Review(.Open { id: id.clone() }), S)
-        a.update(.Review(.Message("commit $id")), S)
-        a.update(.Review(.Close), S)
-    }
+    write_to_both(mut a, S)
     a
+}
+
+/// Writes something to both chats, and as the messages of their commits.
+priv fn write_to_both(mut a: App, now_ns: u64) {
+    for id in ["t4", "t1"] {
+        a.update(.Open { id: id.clone() }, now_ns)
+        a.update(.Talk { id: id.clone(), sub: .Line("for $id") }, now_ns)
+        a.update(.Review(.Open { id: id.clone() }), now_ns)
+        a.update(.Review(.Message("commit $id")), now_ns)
+        a.update(.Review(.Close), now_ns)
+    }
 }
 
 /// A worktree made with git, and one that Vein made.
@@ -360,35 +366,34 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
 }
 
 /// What a person has decided about agents, kept beside the window: until when each of them can be saved, and whom the server has
-/// to be told to stop since the last look. Those that it was told are `sent` until it says that they have ended.
-priv struct Fates { until: Vec<(str, u64)>, due: Vec<str>, sent: Vec<(str, u64)> }
+/// to be told to stop since the last look. Those that it was told are `sent` until it says that they have ended at the first
+/// time, or, if it never does, until the second one. While somebody `holds` a way back down, the time ends nobody. `last` is
+/// when the window looked at the clock.
+priv struct Fates { until: Vec<(str, u64)>, due: Vec<str>, sent: Vec<(str, u64, u64)>, holds: bool = false, last: u64 = S }
 
 /// Stops somebody, saves somebody or everybody, does not wait, or somebody ends by themselves.
 priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
     // Who was removed or has ended is not in the line any more.
     f.until.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
     f.sent.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
-    let n = dice(mut seed, 24)
+    let n = dice(mut seed, 32)
     let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
-    if n < 7 {
+    if n < 9 {
         if a.dialog != .None { return "" }
         a.update(.AskStop { id: id.clone() }, now_ns)
         // Not everybody says yes.
         if n == 0 { a.update(.CloseDialog, now_ns); return "ask $id" }
         a.update(.Stop, now_ns)
+        // With nobody in the line, the window looks at the clock from this answer on.
+        if a.threads[a.thread(id) ?? 0].status != .Exited && !f.sent.any({ u => u.0 == id }) && f.until.is_empty() { f.last = now_ns }
         // One that has ended cannot be stopped, nor one of which the server knows already.
         if a.threads[a.thread(id) ?? 0].status != .Exited && !f.sent.any({ u => u.0 == id }) && !f.until.any({ u => u.0 == id }) { f.until.push((id.clone(), now_ns + 6 * S)) }
         return "stop $id"
     }
-    if n == 7 { a.update(.SaveStopped, now_ns); f.until.clear(); return "save all" }
-    if n == 8 || n == 9 { a.update(.KeepRunning { id: id.clone() }, now_ns); f.until.retain { u => u.0 != id }; return "save $id" }
-    if n == 10 {
-        a.update(.StopNow, now_ns)
-        for u in f.until { f.due.push(u.0.clone()) }
-        f.until.clear()
-        return "stop now"
-    }
-    if n == 11 {
+    if n == 9 { a.update(.SaveStopped, now_ns); f.until.clear(); return "save all" }
+    if n == 10 { a.update(.KeepRunning { id: id.clone() }, now_ns); f.until.retain { u => u.0 != id }; return "save $id" }
+    if n == 11 { a.update(.StopNow, now_ns); f.hurry(); return "stop now" }
+    if n == 12 {
         // It ends by itself, and another one starts in its place.
         f.sent.retain { u => u.0 != id }
         a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Exited, ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
@@ -396,14 +401,41 @@ priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
         a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
         return "$id ends"
     }
+    if n < 17 { return a.hand_on_undo(mut f, n, now_ns) }
     ""
 }
 
-/// Whether the window has told the server to stop exactly those that it should. The server does so at once or two steps later.
+priv fn Fates.hurry(mut f: Fates) { for u in f.until { f.due.push(u.0.clone()) }; f.until.clear() }
+
+/// Presses "Undo" and keeps it down, or lets it go there, elsewhere or never.
+priv fn App.hand_on_undo(mut a: App, mut f: Fates, n: u64, now_ns: u64) -> str {
+    if !f.holds {
+        if a.stop_says().is_empty() { return "" }
+        a.watch_press(ui.engine.EV_DOWN, stop_part("undo"))
+        f.holds = true
+        return "hold undo"
+    }
+    f.holds = false
+    if n == 13 { a.lose_press(); return "lose undo" }
+    if n < 15 { a.update(.SaveStopped, now_ns); f.until.clear() }
+    a.watch_press(ui.engine.EV_UP, stop_part("undo"))
+    if n < 15 { "save by hand" } else { "let undo go elsewhere" }
+}
+
+/// The time passes until `now_ns`, and the window looks at the clock. Returns whether it has told the server to stop exactly those
+/// that it should. The server does so at once, some steps later or not at all.
 priv fn wrong_fate(mut a: App, mut f: Fates, now_ns: u64) -> str {
-    a.end_due(now_ns)
-    for u in f.until { if u.1 <= now_ns { f.due.push(u.0.clone()) } }
-    f.until.retain { u => u.1 > now_ns }
+    a.tick(now_ns)
+    // Nobody could save anything in a gap.
+    if now_ns > f.last + 2 * S {
+        f.until = [(u.0.clone(), now_ns + 6 * S) for u in f.until]
+        f.sent = [(u.0.clone(), if u.1 == std.u64.MAX { u.1 } else { now_ns }, now_ns + 6 * S) for u in f.sent]
+    }
+    f.last = now_ns
+    if a.link == .Live && !f.holds {
+        for u in f.until { if u.1 <= now_ns { f.due.push(u.0.clone()) } }
+        f.until.retain { u => u.1 > now_ns }
+    }
     let told: Vec<str> = []
     for e in a.effects { if e is .Kill { id } { told.push(id.clone()) } }
     a.effects.retain { e => !(e is .Kill { .. }) }
@@ -411,8 +443,11 @@ priv fn wrong_fate(mut a: App, mut f: Fates, now_ns: u64) -> str {
     told.sort()
     due.sort()
     if told != due { return "$told were stopped, and it should be $due" }
-    for id in told { f.sent.push((id.clone(), now_ns + now_ns / S % 3 * S)) }
-    for (id, at_ns) in f.sent {
+    let silent = [u.0.clone() for u in f.sent if u.2 <= now_ns]
+    for id in silent { if !told_now(a).starts_with("The server has not said whether ") || a.is_stopping(id) { return "nothing is said about $id" } }
+    f.sent.retain { u => u.2 > now_ns }
+    for id in told { f.sent.push((id.clone(), if now_ns / S % 4 == 3 { std.u64.MAX } else { now_ns + now_ns / S % 4 * S }, now_ns + 6 * S)) }
+    for (id, at_ns, _) in f.sent {
         if at_ns > now_ns { continue }
         let .Some(at) = a.thread(id) else { return "$id was stopped and is not there" }
         for status in [proto.Status.Exited, .Idle] { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status, ..a.threads[at].clone() })), now_ns) }
@@ -422,6 +457,55 @@ priv fn wrong_fate(mut a: App, mut f: Fates, now_ns: u64) -> str {
     if line.len() != f.until.len() || f.until.any({ u => !line.contains(u.0) }) { return "$line are in the line, and it should be ${f.until}" }
     if a.stopping.len() != line.len() + f.sent.len() || f.sent.any({ u => !a.is_stopping(u.0) }) { return "${f.sent} do not have the sign" }
     if a.stop_says().is_empty() != line.is_empty() { return "the line says ${a.stop_says()}" }
+    ""
+}
+
+/// Whom the window stops if it closes now, in a copy, is not whom it should.
+priv fn wrong_at_close(a: App, f: Fates) -> str {
+    let b = a.clone()
+    b.effects.clear()
+    b.stop_at_close()
+    b.stop_at_close()
+    let told: Vec<str> = []
+    for e in b.effects { if e is .Kill { id } { told.push(id.clone()) } }
+    let due = if f.holds { [] } else { [u.0.clone() for u in f.until] }
+    told.sort()
+    due.sort()
+    if told == due { "" } else { "$told were stopped at the end, and it should be $due" }
+}
+
+/// The connection is lost for up to 9 seconds, and then the same server answers, or another one. `now_ns` is when it is
+/// over. Returns what is wrong, or nothing.
+priv fn connection_goes(mut a: App, mut f: Fates, mut seed: u64, mut now_ns: u64) -> str {
+    let (all, subs, kept) = (a.threads.clone(), a.subs.clone(), a.to_save())
+    a.lost("gone")
+    // Nobody knows whether these were stopped.
+    for u in f.sent { f.until.push((u.0.clone(), f.last)) }
+    for id in f.due { f.until.push((id.clone(), f.last)) }
+    f.sent.clear()
+    f.due.clear()
+    for _ in 0..dice(mut seed, 10) {
+        now_ns += S
+        let n = dice(mut seed, 12)
+        if n == 0 { a.update(.SaveStopped, now_ns); f.until.clear() }
+        if n == 1 { a.update(.StopNow, now_ns) }
+        if n > 7 { let _ = a.hand_on_undo(mut f, n + 5, now_ns) }
+        let wrong = wrong_fate(mut a, mut f, now_ns)
+        if !wrong.is_empty() { return "without a server $wrong" }
+    }
+    let other = dice(mut seed, 3) == 0
+    let forgets = other && !f.until.is_empty()
+    a.saved = kept
+    a.meet_server(if other { "s$now_ns" } else { a.server_id.clone() }, now_ns)
+    if other { f.until.clear() }
+    if (told_now(a) == "This is another server, so nothing was stopped.") != forgets { return "it says ${told_now(a)}" }
+    // Some of them have ended meanwhile.
+    let gone = if dice(mut seed, 3) == 0 && !f.until.is_empty() { f.until[0].0.clone() } else { "" }
+    f.until.retain { u => u.0 != gone }
+    a.set_threads([proto.ThreadInfo { status: if t.id == gone { .Exited } else { t.status }, ..t.clone() } for t in all], now_ns)
+    a.set_agents(proto.Agents { subs, messages: [] }, now_ns)
+    if !gone.is_empty() { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, ..a.threads[a.thread(gone) ?? 0].clone() })), now_ns) }
+    write_to_both(mut a, now_ns)
     ""
 }
 
@@ -438,6 +522,8 @@ test "anything in any order leaves every agent in one space, below one folder an
     let promises: u64 = 0
     // Agents that were saved, or stopped without waiting, and steps with several in the line.
     let (saves, hurries, together): (u64, u64, u64) = (0, 0, 0)
+    // Steps with somebody whose time is over while "Undo" is held down, lost connections, and gaps with somebody in the line.
+    let (straddles, breaks, gaps): (u64, u64, u64) = (0, 0, 0)
     for first in 0..120 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
@@ -445,16 +531,32 @@ test "anything in any order leaves every agent in one space, below one folder an
         let promise = Promise { who: [], space: "", until_ns: 0 }
         let fates = Fates { until: [], due: [], sent: [] }
         let luck: u64 = first * 6121 + 3
-        for step in 0..60 {
-            let did = anything(mut a, mut seed, (step + 2) * S)
-            let chosen = fate(mut a, mut fates, mut luck, (step + 2) * S)
+        let now_ns = S
+        for _ in 0..60 {
+            now_ns += S
+            let did = anything(mut a, mut seed, now_ns)
+            let chosen = fate(mut a, mut fates, mut luck, now_ns)
             if !chosen.is_empty() { story.push(" $chosen,") }
             if chosen.starts_with("save") { saves += 1 }
             if chosen == "stop now" { hurries += 1 }
-            let unfair = wrong_fate(mut a, mut fates, (step + 2) * S)
+            let unfair = ""
+            match dice(mut luck, 40) {
+                0 => {
+                    story.push(" the connection goes,")
+                    unfair = connection_goes(mut a, mut fates, mut luck, mut now_ns)
+                    // Its line has gone with what it was about.
+                    promise = Promise { who: [], ..promise.clone() }
+                    breaks += 1
+                }
+                1 => { now_ns += (2 + dice(mut luck, 300)) * S; story.push(" a gap,"); if !fates.until.is_empty() { gaps += 1 } }
+                _ => {}
+            }
+            if unfair.is_empty() { unfair = wrong_fate(mut a, mut fates, now_ns) }
+            if unfair.is_empty() { unfair = wrong_at_close(a, fates) }
             assert (if unfair.is_empty() { "" } else { "$unfair $story" }) == ""
 
             if a.savable().len() > 1 { together += 1 }
+            if fates.holds && fates.until.any({ u => u.1 <= now_ns }) { straddles += 1 }
             story.push(" $did,")
             if did.starts_with("back [") { backs += 1 }
             if did.starts_with("back") && a.panes.any({ p => !p.away.is_empty() }) { places += 1 }
@@ -462,7 +564,7 @@ test "anything in any order leaves every agent in one space, below one folder an
             let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
             assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
 
-            promise = promise.kept(a, (step + 2) * S)
+            promise = promise.kept(a, now_ns)
             if !promise.who.is_empty() { promises += 1 }
             let broken = broken_promise(a, promise)
             assert (if broken.is_empty() { "" } else { "$broken $story" }) == ""
@@ -477,7 +579,7 @@ test "anything in any order leaves every agent in one space, below one folder an
     }
     assert none > 25 && many > 250 && subs > 250 && seen > 150 && folders > 2500
     assert backs > 50 && places > 25 && doubles > 3 && promises > 25
-    assert saves > 500 && hurries > 100 && together > 500
+    assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
 
 test "what is closed and brought back at once is as it was, in any order of things" {

@@ -14,6 +14,8 @@ priv const BAR_NS: u64 = 33_000_000
 /// other one.
 priv const STOP_LINE_W: f32 = 560.0
 priv const STOP_LINE_H: f32 = 54.0
+/// How high a line of its words is.
+priv const STOP_TEXT_H: f32 = 17.0
 /// Below this width its words take two lines.
 priv const ONE_LINE_FROM: f32 = 500.0
 /// How far it is from the bottom of the window.
@@ -76,20 +78,36 @@ priv fn App.end_until(mut a: App, until_ns: u64, now_ns: u64) {
 /// Stops them without waiting any longer.
 fn App.stop_now(mut a: App, now_ns: u64) { if a.link == .Live { a.end_until(std.u64.MAX, now_ns) } }
 
-/// The window closes and could not do it later.
-fn App.stop_at_close(mut a: App) { a.end_until(std.u64.MAX, a.now_ns) }
+/// Whether a press on `id` lets somebody go on: in the line, in a menu or in the field.
+priv fn saves(id: ui.Id) -> bool {
+    id == stop_part("undo") || id == menu_id().child("undo stop").child("press") || ["do undo stop", "do undo stops"].any({ key => id == find_line(key).child("press") })
+}
+
+/// The left button of the pointer was pressed or let go, and `pressed` is the control that the press began on. It does
+/// something only when it is let go, so until then nobody is ended by the clock.
+fn App.watch_press(mut a: App, kind: u32, pressed: ui.Id) { a.saving = kind == ui.engine.EV_DOWN && saves(pressed) }
+
+/// Another window has taken the pointer, so nobody will say that it was let go.
+fn App.lose_press(mut a: App) { a.saving = false }
+
+/// The window closes and could not do it later. Who is being saved at this moment runs on.
+fn App.stop_at_close(mut a: App) { if !a.saving { a.end_until(std.u64.MAX, a.now_ns) } }
 
 /// Ends those whose time is over. It is the clock that counts, and not what is drawn.
 fn App.end_due(mut a: App, now_ns: u64) {
     let slept = now_ns > a.counted_ns + GAP_NS
     a.counted_ns = now_ns
     if a.stopping.is_empty() { return }
-    if slept { for i in 0..a.stopping.len() { if !a.stopping[i].sent { a.stopping[i].until_ns = now_ns + SAVE_NS } } }
-    if a.link == .Live { a.end_until(now_ns, now_ns) }
+    // The server may not have had any time either.
+    if slept { for i in 0..a.stopping.len() { a.stopping[i].until_ns = now_ns + SAVE_NS } }
+    if a.link == .Live && !a.saving { a.end_until(now_ns, now_ns) }
     // The server has said nothing about these, so they may be asked for again.
-    let n = a.stopping.len()
-    a.stopping.retain { s => !s.sent || s.until_ns > now_ns }
-    if a.stopping.len() < n { a.stale = true }
+    let silent = [s.name.clone() for s in a.stopping if s.sent && s.until_ns <= now_ns]
+    if !silent.is_empty() {
+        a.stopping.retain { s => !s.sent || s.until_ns > now_ns }
+        let were = if silent.len() == 1 { "was" } else { "were" }
+        a.say("The server has not said whether ${list_of_names(silent)} $were stopped.", now_ns)
+    }
     let step = if a.calm { 0 } else { a.time_to_save(now_ns) / BAR_NS }
     if step != a.stop_step { a.stop_step = step; a.stale = true }
 }
@@ -136,11 +154,12 @@ fn App.not_stopped(mut a: App, id: str, why: str, now_ns: u64) {
     a.forget_stopping(id)
 }
 
-/// What the line says: the first sentence with `name` in it, and the second one.
+/// What the line says: the first sentence with `name` in it, and the second one. Without the server it says that it depends on
+/// this window, because nobody else knows of it.
 priv fn App.stop_words(a: App, name: str) -> (str, str) {
     let n = a.savable().len()
     let who = if n == 1 { name.clone() } else { "$n agents" }
-    if a.link != .Live { return ("$who ${if n == 1 { "is" } else { "are" }} stopped once the server answers again.", "") }
+    if a.link != .Live { return if n == 1 { ("$who runs on.", "It is stopped if the server answers while Vein is open.") } else { ("$who run on.", "They are stopped if the server answers while Vein is open.") } }
     ("Stopping $who.", if n == 1 { "It still works until then." } else { "They still work until then." })
 }
 
@@ -149,7 +168,7 @@ fn App.stop_says(a: App) -> str {
     let all = a.savable()
     if all.is_empty() { return "" }
     let (first, second) = a.stop_words(all[0].name)
-    if second.is_empty() { first } else { "$first $second" }
+    "$first $second"
 }
 
 fn stop_line_id() -> ui.Id { ui.key("all").child("stopping").child("line") }
@@ -167,7 +186,50 @@ fn App.take_stop_line(mut a: App, w: ui.Scene<Msg>) { a.stop_rect = if a.savable
 fn App.on_stop_line(a: App, x: f32, y: f32) -> bool { a.dialog == .None && a.stop_rect is .Some(r) && holds(r, x, y) }
 
 /// How far from the bottom of the window something has to be that stands above the line.
-fn App.above_stop_line(a: App) -> f32 { STOP_LINE_UP + if a.savable().is_empty() { 0.0 } else { STOP_LINE_H + 8.0 } }
+fn App.above_stop_line(a: App, mut v: ui.View<Msg>) -> f32 { STOP_LINE_UP + if a.savable().is_empty() { 0.0 } else { a.stop_line_h(mut v) + 8.0 } }
+
+/// Whether it leaves the list free.
+priv fn App.is_beside_list(a: App) -> bool { a.w - SIDE_W - 24.0 >= ONE_LINE_FROM }
+
+/// How wide it is, and how much of that its words have.
+priv fn App.stop_line_w(a: App) -> f32 { std.num.min<f32>(STOP_LINE_W, a.w - 24.0 - if a.is_beside_list() { SIDE_W } else { 0.0 }) }
+priv fn App.stop_room(a: App, mut v: ui.View<Msg>) -> f32 {
+    // The paddings, the sign, the gaps and the buttons, whose words never change.
+    let medium = ui.Font.sized(13.0, SANS_MEDIUM)
+    a.stop_line_w() - 28.0 - 16.0 - 24.0 - v.measure_text("Undo", medium).ceil() - v.measure_text("Stop now", medium).ceil() - 58.0
+}
+
+/// How high it is. Only what it says without the server can need more than two lines.
+priv fn App.stop_line_h(a: App, mut v: ui.View<Msg>) -> f32 {
+    if a.link == .Live { return STOP_LINE_H }
+    let font = ui.Font.sized(13.0, SANS)
+    let room = a.stop_room(mut v)
+    let (all, name) = (a.savable(), a.stop_name(room, mut v))
+    if all.is_empty() { return STOP_LINE_H }
+    let (first, second) = a.stop_words(name)
+    std.num.max<f32>(STOP_LINE_H, lines_in(mut v, "$first $second", font, room) * STOP_TEXT_H + 10.0)
+}
+
+/// How many lines `text` takes where there are `room` points.
+fn lines_in(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> f32 {
+    let (lines, used): (f32, f32) = (1.0, 0.0)
+    for word in text.split(" ") {
+        let w = v.measure_text("$word ", font)
+        if used > 0.0 && used + w > room - 2.0 { lines += 1.0; used = 0.0 }
+        used += w
+    }
+    lines
+}
+
+/// The name of the first of them, cut if its sentence does not fit into `room` points.
+priv fn App.stop_name(a: App, room: f32, mut v: ui.View<Msg>) -> str {
+    let all = a.savable()
+    if all.is_empty() { return "" }
+    let font = ui.Font.sized(13.0, SANS)
+    let (rest, second) = a.stop_words("")
+    let around = v.measure_text(rest, font).ceil() + if a.link == .Live && a.stop_line_w() >= ONE_LINE_FROM { v.measure_text(" $second", font).ceil() } else { 0.0 }
+    shortened(mut v, all[0].name, font, std.num.max<f32>(room - around - 4.0, 20.0), false)
+}
 
 /// The names of those in the line, in the tip of its words if they are not all there.
 fn App.stop_tip(a: App) -> str { list_of_names([s.name.clone() for s in a.savable()]) }
@@ -176,17 +238,13 @@ fn App.stop_tip(a: App) -> str { list_of_names([s.name.clone() for s in a.savabl
 fn draw_stopping(a: App, mut v: ui.View<Msg>) {
     let all = a.savable()
     if all.is_empty() { return }
-    let beside = a.w - SIDE_W - 24.0 >= ONE_LINE_FROM
-    let w = std.num.min<f32>(STOP_LINE_W, a.w - 24.0 - if beside { SIDE_W } else { 0.0 })
+    let (beside, w, h) = (a.is_beside_list(), a.stop_line_w(), a.stop_line_h(mut v))
     v.col("stopping", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: if beside { SIDE_W } else { 0.0 }, bottom: STOP_LINE_UP }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
         let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: 1.0, border: .Some(color(EDGE)), radius: 5.0, clip_children: true })
-        v.stack("line", ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: STOP_LINE_H } }) { mut v =>
+        v.stack("line", ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
             v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
                 draw_letter(mut v, "sign", SIGN_INTERRUPT, 16.0, RED)
-                // The paddings, the sign, the gaps and the buttons, whose words never change.
-                let medium = ui.Font.sized(13.0, SANS_MEDIUM)
-                let room = w - 28.0 - 16.0 - 24.0 - v.measure_text("Undo", medium).ceil() - v.measure_text("Stop now", medium).ceil() - 58.0
-                draw_stop_words(a, all, w >= ONE_LINE_FROM, room, mut v)
+                draw_stop_words(a, all, mut v)
                 button(mut v, "undo", "Undo", .Plain, true, Msg.SaveStopped)
                 v.describe_label("Undo stopping ${a.stop_tip()}")
                 button(mut v, "now", "Stop now", .Plain, a.link == .Live, Msg.StopNow)
@@ -196,20 +254,21 @@ fn draw_stopping(a: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// What the line says, in `room` points: in one line, or each sentence in its own.
-priv fn draw_stop_words(a: App, all: Vec<Stopping>, one: bool, room: f32, mut v: ui.View<Msg>) {
-    let font = ui.Font.sized(13.0, SANS)
-    let (rest, second) = a.stop_words("")
-    let around = v.measure_text(rest, font).ceil() + if one && !second.is_empty() { v.measure_text(" $second", font).ceil() } else { 0.0 }
-    let name = shortened(mut v, all[0].name, font, std.num.max<f32>(room - around - 4.0, 20.0), false)
-    let (said, _) = a.stop_words(name)
+/// What the line says: in one line, or each sentence in its own. Without the server it takes as many as it needs.
+priv fn draw_stop_words(a: App, all: Vec<Stopping>, mut v: ui.View<Msg>) {
+    let room = a.stop_room(mut v)
+    let name = a.stop_name(room, mut v)
+    let (said, second) = a.stop_words(name)
+    let one = a.stop_line_w() >= ONE_LINE_FROM
     // A name that is cut has its dots already.
     let first = said.replace("….", "…")
     let whole = all.len() == 1 && name == all[0].name
     v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        v.text(if whole { "text" } else { "cut" }, if one && !second.is_empty() { "$first $second" } else { first }, words(mut v, 13.0, TEXT))
+        let key = if whole { "text" } else { "cut" }
+        if a.link != .Live { v.text_box(key, "$first $second", .Fill, .Hug, words(mut v, 13.0, TEXT)); v.describe_label(a.stop_says()); return }
+        v.text(key, if one { "$first $second" } else { first }, words(mut v, 13.0, TEXT))
         v.describe_label(a.stop_says())
-        if !one && !second.is_empty() { v.text("second", second, words(mut v, 12.0, a.grey())); v.decorative() }
+        if !one { v.text("second", second, words(mut v, 12.0, a.grey())); v.decorative() }
     }
 }
 

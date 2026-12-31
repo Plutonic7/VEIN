@@ -98,8 +98,20 @@ window for 6 seconds: "Stopping fix login. It still works until then." with "Und
 
 - Several at once are one line with a number, and "Undo" saves all of them.
 - Until then its sign shows that it is about to be stopped, everywhere in the window. What it asks can still be answered.
-- When the window closes in these seconds, the agent is stopped at once and the window waits for that. If the window crashes, the agent
-  runs on: the safe side.
+- Each has 6 seconds of its own. The bar in the line shows how long the first of them still has. "Undo" saves all that are left, and
+  "Stop now" ends all that are left.
+- While a press on "Undo" or "Undo stopping" is down, the time ends nobody. Let go on it, it saves; let go elsewhere, or if another window
+  takes the pointer, the time counts again.
+- When the window has not looked at the clock for more than 2 seconds, because the computer slept or the window hung, all of them get
+  6 new seconds.
+- When the window closes in these seconds, the agent is stopped at once and the window waits for that, at most 2 seconds. If the window
+  crashes, the agent runs on: the safe side.
+- When the connection is lost, the time goes on, but nobody is stopped: "fix login runs on. It is stopped if the server answers while
+  Vein is open." If the same server answers, those whose time is over are stopped then, and the others when it is. If the window closes
+  before that, they run on. The line never covers "Start again".
+- When another server answers, they are forgotten: "This is another server, so nothing was stopped."
+- When the server refuses, a line says so with its reason. When it says nothing for 6 seconds, a line says that it has not said whether
+  the agent was stopped. In both cases the sign goes, and the agent can be stopped again.
 - "Remove from the list" of an ended agent has no such line. It asks when work would be lost, as today.
 
 ## Right click (75)
