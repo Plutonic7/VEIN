@@ -67,7 +67,7 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 - `settle` stays: an agent that was just sent something is not called idle before it has had time to react.
 - The texts come from the program. They are only shown, in one line, without control characters and without marks that turn the direction of the text, and nothing is ever done because of them.
 - This also works for an agent that a person started inside a shell.
-- The name that someone gives a thread is made fit to be shown by the server too: one line of at most 100 characters, with hidden marks written out. If nothing is left of it, the thread is called after its program, as without a name.
+- The name that someone gives a thread is made fit to be shown by the server too: one line of at most 80 characters, with hidden marks written out. If nothing is left of it, the thread is called after its program, as without a name.
 
 ## Questions at the end of an answer
 

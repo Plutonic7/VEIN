@@ -127,6 +127,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let told: Vec<(i64, str, Sent)> = []
     // Agents that the server was told to stop, until it has answered.
     let kills: Vec<(i64, str)> = []
+    // Those that it was told to rename.
+    let names: Vec<(i64, str)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -147,6 +149,10 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                     if kills.find_index({ r => r.0 == id }) is .Some(at) {
                         if result.error() is .Some(e) { w.app.not_stopped(kills[at].1, e.message, std.perf.now_ns()) }
                         let _ = kills.try_remove(at)
+                    }
+                    if names.find_index({ r => r.0 == id }) is .Some(at) {
+                        if result.error() is .Some(e) { w.app.not_renamed(names[at].1, e.message, std.perf.now_ns()) }
+                        let _ = names.try_remove(at)
                     }
                     if shells.find_index({ r => r.0 == id }) is .Some(at) {
                         w.app.shell_ran(match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }, shells[at].1, std.perf.now_ns())
@@ -182,6 +188,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                 told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer))
             } else if e is .Kill { id } {
                 kills.push((s.post("thread.kill", proto.IdParams { id: id.clone() })?, id.clone()))
+            } else if e is .Rename { id, name } {
+                names.push((s.post("thread.rename", proto.RenameParams { id: id.clone(), name: name.clone() })?, id.clone()))
             } else if e is .Interrupt { id } {
                 told.push((s.post("chat.interrupt", proto.IdParams { id: id.clone() })?, id.clone(), Sent.Interrupt))
             } else if e is .Switch { id, program, force } {
@@ -299,10 +307,11 @@ priv fn Win.hear(mut w: Win) {
     }
 }
 
-/// Selects the number of a size, or the name of a tab, that has just got the keyboard, so that typing replaces it. A press with the mouse has
+/// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
 /// to be over, and the number to be drawn.
 priv fn Win.select_number(mut w: Win) {
-    let named = w.app.select_name && w.app.renaming is .Some((at, _)) && w.scene.focused() == name_field(at)
+    let field: Option<ui.Id> = if w.app.renaming is .Some((at, _)) { .Some(name_field(at)) } else { w.app.agent_name_field() }
+    let named = w.app.select_name && field == .Some(w.scene.focused())
     if !(w.app.dialog is .Settings(b) && b.select) && !named || !(w.app.pressed is .None) || w.app.stale || w.dirty { return }
     w.scene.input_with(mut w.app, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on_msg)
     w.app.number_selected()
@@ -361,7 +370,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -467,6 +476,18 @@ priv fn Win.ready_find(mut w: Win) needs { ui.WindowHost } {
     if w.scene.rect_of(find_field()) is .None { w.draw_frame() }
     w.scene.input_with(mut w.app, .Focus { id: find_field() }, draw, on_msg)
     w.dirty = true
+}
+
+/// The same for the field with the name of an agent. That is selected, so that the first letter takes its place.
+priv fn Win.ready_name(mut w: Win) needs { ui.WindowHost } {
+    if !w.app.select_name { return }
+    let .Some(id) = w.app.agent_name_field() else { return }
+    if w.scene.focused() != id {
+        if w.scene.rect_of(id) is .None { w.draw_frame() }
+        w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+    }
+    w.draw_frame()
+    w.select_number()
 }
 
 /// Tells a screen reader how many were found and which line is chosen, when that has changed. (The library's live regions
@@ -608,6 +629,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
     // A key can only lead to a cross that has been drawn.
     if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
     w.ready_find()
+    w.ready_name()
     w.end_step()
     w.app.leave_from(w.scene.focused())
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
@@ -656,6 +678,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     // After a button of a conversation, what is typed is the message again.
     let types = match does { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     let names = (does is .Rename { .. }) || (does is .ShowTab { .. })
+    let names_agent = does is .RenameAgent { .. }
     // Enter on the tab or the agent that is shown changes nothing else, so nothing else would bring the keyboard into its
     // pane.
     let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. })
@@ -667,6 +690,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     if !part.is_empty() && (a.dialog is .Settings(_)) { cmds.focus(settings_part(part)) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
+    if names_agent && a.agent_name_field() is .Some(id) { cmds.focus(id) }
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }

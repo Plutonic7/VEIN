@@ -90,6 +90,13 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
+To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
+finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
+Enter takes the name. Escape or a press elsewhere leaves the old one. A name is one line of at most 80 characters, and
+without one the agent is called by its program. All windows and `vein ls` have the new name. For `vein` and for other
+agents nothing changes, because they know an agent by its id, such as `t2`. A server older than 0.18.0 cannot rename,
+and then "Rename" is not there.
+
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads
 in the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you,
 asks you something, has failed, has news or has the focus is shown in any case. A thread in another folder stands below

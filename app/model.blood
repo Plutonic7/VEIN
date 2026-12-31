@@ -37,6 +37,11 @@ enum Msg {
     TabName(str),
     TakeName,
     LeaveName,
+    /// Another name for a thread, which the server gives it.
+    RenameAgent { id: str },
+    AgentName(str),
+    TakeAgentName,
+    LeaveAgentName,
     /// Scrolls the tabs in the top row.
     ScrollTabs { back: bool },
     /// Makes an empty pane beside pane `at`, or below it.
@@ -130,6 +135,7 @@ enum Effect {
     Kill { id: str },
     Remove { id: str },
     Dismiss { id: str },
+    Rename { id: str, name: str },
     Copy { text: str },
     /// Give the terminal of this thread what is on the clipboard.
     Paste { id: str },
@@ -158,7 +164,7 @@ enum Effect {
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
 /// when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -190,6 +196,8 @@ struct App {
     /// The tab that is being named, and what has been typed. All of it is selected at first, if `select_name`.
     renaming: Option<(u64, str)> = .None,
     select_name: bool = false,
+    /// The agent that gets another name. Without a row in the list it has the dialog `Naming`.
+    naming: Option<Naming> = .None,
     /// The same tab, once its field has had the keyboard.
     typed_in: Option<u64> = .None,
     /// The tab that was pressed last and when, and how soon the second press of a double press has to come.
@@ -394,6 +402,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // And so has the name of a tab, unless this is about it.
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
+    // The name of an agent is only taken with Enter.
+    if !(m is .AgentName(_)) && m != .TakeAgentName { a.leave_agent_name() }
     match m {
         .Open { id } => { a.note_used("agent $id"); a.open(id, false, now_ns); a.show_opened(id, now_ns) }
         .OpenBeside { id } => { a.note_used("agent $id"); a.open(id, true, now_ns); a.show_opened(id, now_ns) }
@@ -410,6 +420,10 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .TabName(name) => if a.renaming is .Some((at, _)) { a.renaming = .Some((at, name.clone())) }
         .TakeName => a.take_name()
         .LeaveName => a.renaming = .None
+        .RenameAgent { id } => a.start_naming(id)
+        .AgentName(name) => a.type_agent_name(name, now_ns)
+        .TakeAgentName => a.take_agent_name()
+        .LeaveAgentName => {}
         .ScrollTabs { back } => a.step_tabs(back)
         .Space { at } => a.show_space(at, now_ns)
         .Fold { id } => a.toggle_fold(id)
@@ -448,7 +462,10 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
         .Folder(t) => a.fill({ mut f => f.folder = t.clone() })
-        .Name(t) => a.fill({ mut f => f.name = t.clone() })
+        .Name(t) => if a.dialog is .New(old) {
+            let (name, whole) = typed_name(old.name, t)
+            a.dialog = .New(Form { name, problem: if whole { "" } else { too_long() }, ..old.clone() })
+        }
         .Chat { on } => a.fill({ mut f => f.chat = on })
         .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
         .Browse => a.pick_for(.Form)
@@ -608,6 +625,7 @@ fn App.lost(mut a: App, why: str) {
     a.layout = .None
     a.alone = .None
     a.renaming = .None
+    a.naming = .None
     a.moved = false
     a.threads.clear()
     a.empty_spaces()
@@ -692,6 +710,7 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
 /// ignored.
 fn App.receive(mut a: App, n: jsonrpc.Notification, now_ns: u64) {
     try { a.take(n, now_ns)? } catch { jsonrpc.RpcError { .. } => return }
+    a.keep_naming()
 }
 
 priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonrpc.RpcError } {
@@ -783,6 +802,7 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 fn App.tick(mut a: App, now_ns: u64) {
     a.house(now_ns)
     a.close_lost_menu()
+    a.keep_naming()
     a.keep_held()
     a.look_for_sync(now_ns)
     a.fade(now_ns)
@@ -892,7 +912,7 @@ priv fn App.point_at(mut a: App, x: f32, y: f32) {
 }
 
 /// The pane that gets what is typed, unless something covers it.
-fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.renaming is .Some(_)) || a.keys_elsewhere() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
+fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.renaming is .Some(_)) || (a.naming is .Some(_)) || a.keys_elsewhere() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
 
 /// Where the caret of the terminal in pane `at` is, or its top left corner if there is none.
 fn App.caret_rect(a: App, at: u64) -> ui.Rect {
@@ -932,6 +952,10 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         // The field has them of its own.
         if s == .Copy || s == .Paste { return }
         a.take_name()
+    }
+    if a.naming is .Some(_) {
+        if s == .Copy || s == .Paste { return }
+        a.leave_agent_name()
     }
     if a.is_covered() {
         // Copying and pasting are for the message, which has them of its own.

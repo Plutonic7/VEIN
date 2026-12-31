@@ -60,8 +60,51 @@ test "a thread's name is one line without hidden marks" {
             p.name = "x".repeat(300)
             let _ = ask(mut h, "thread.run", std.json.encode(p), std.perf.now_ns())
             let infos = h.infos()
-            assert infos[infos.len() - 1].name.len() < 110
+            // As many characters as a person can type.
+            assert infos[infos.len() - 1].name == "${"x".repeat(79)}…"
         }
+    }
+}
+
+test "a thread gets another name, by the same rules as when it is started" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-rename")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.18.0")
+        defer Hub.close(move h)
+        // A terminal and a chat.
+        for p in [(CMD, false), (stand_in(tmp.path())?, true)] { assert ask(mut h, "thread.run", std.json.encode(proto.RunParams { program: p.0.clone(), args: [], cwd: "C:\\", name: "first", chat: p.1 }), 0).contains("\"result\"") }
+        for (id, usual) in [("t1", "cmd"), ("t2", "claude")] {
+            let cases: Vec<(str, str)> = [("fix the login", "fix the login"), ("fix\n the\tlogin ", "fix the login"), ("a\u{1b}[2J\u{202e}b", "a␛[2J\\u{202e}b"), ("a\u{200e}\u{200f}\u{61c}\u{2066}\u{2069}b", "a\\u{200e}\\u{200f}\\u{61c}\\u{2066}\\u{2069}b"), ("ä".repeat(80), "ä".repeat(80)), ("ä".repeat(81), "${"ä".repeat(79)}…"), ("", usual.clone()), ("x", "x"), (" \r\n\t", usual.clone())]
+            for (typed, name) in cases {
+                assert ask(mut h, "thread.rename", std.json.encode(proto.RenameParams { id: id.clone(), name: typed.clone() }), 0).contains("\"result\":null")
+                // Its program still has the same id, and `vein ls` the new name.
+                assert (h.info_of(id) is .Some(info) && info.name == name) && ask(mut h, "thread.list", "{}", 0).contains("\"id\":\"$id\",\"name\":${std.json.encode(name)}")
+            }
+        }
+        // A subagent has no name of its own, and what is not there has none.
+        for id in ["t9", "t1/a1", "", "first", "claude"] { assert ask(mut h, "thread.rename", std.json.encode(proto.RenameParams { id: id.clone(), name: "x" }), 0).contains("-32002") }
+        assert ask(mut h, "thread.rename", "{\"id\":\"t1\"}", 0).contains("-32602")
+    }
+}
+
+test "every window hears of a new name, also of a thread that has ended" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.18.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/c", "exit"])
+        assert step_until(mut h, "thread.list", "t1", "Exited")
+        for key in [1u64, 2] { let c = Conn { key, authed: true }; let _ = h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"thread.watch\",\"params\":{}}", std.perf.now_ns()) }
+        let _ = h.step(std.perf.now_ns() + 100 * MS)
+        let _ = h.notices()
+        assert ask(mut h, "thread.rename", "{\"id\":\"t1\",\"name\":\"done with\"}", std.perf.now_ns()).contains("null")
+        let _ = h.step(std.perf.now_ns() + 200 * MS)
+        let told = h.notices()
+        assert [n.conn for n in told] == [1u64, 2] && told.all({ n => n.line.contains("thread.changed") && n.line.contains("\"name\":\"done with\"") })
+        // The same name again is no news.
+        let _ = ask(mut h, "thread.rename", "{\"id\":\"t1\",\"name\":\"done with\"}", std.perf.now_ns())
+        let _ = h.step(std.perf.now_ns() + 300 * MS)
+        assert h.notices().is_empty()
     }
 }
 

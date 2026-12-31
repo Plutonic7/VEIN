@@ -16,6 +16,7 @@ priv fn busy_projects() -> App {
     all[2].cwd = TREE
     all[5] = in_tree("t6", OWN)
     all[3].chat = true
+    a.server = "0.18.0"
     a.meet_server("s1", S)
     a.set_threads(all, S)
     a.editors = [vs_code()]
@@ -417,11 +418,9 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
 /// when the window looked at the clock.
 priv struct Fates { until: Vec<(str, u64)>, due: Vec<str>, sent: Vec<(str, u64, u64)>, holds: bool = false, last: u64 = S }
 
-/// Stops somebody, saves somebody or everybody, does not wait, or somebody ends by themselves.
+/// Stops somebody, saves somebody or everybody, does not wait, or somebody ends by themselves. Or somebody is put away or renamed.
 priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
-    // Who was removed or has ended is not in the line any more.
-    f.until.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
-    f.sent.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
+    f.forget_over(a)
     let n = dice(mut seed, 32)
     let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
     if n < 9 {
@@ -468,7 +467,53 @@ priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
         a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, detail, why: "x", ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
         return "$id is ${state_of(a.threads[a.thread(id) ?? 0])}"
     }
+    if n < 29 {
+        if a.dialog != .None { return "" }
+        a.update(.RenameAgent { id: id.clone() }, now_ns)
+        // All in the moment of the last look, so that nobody's time ends in between.
+        let (last, w, h) = (f.last, a.w, a.h)
+        let said = names_somebody(mut a, mut f, mut seed, id, last)
+        // The window is as small as it was, or hardly anything would have no room in it.
+        a.resized(w, h, last)
+        return said
+    }
     ""
+}
+
+/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or something else ends that. Only with Enter
+/// and only while the agent is there, the server hears of it, and only of this agent. It gives the name then.
+priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns: u64) -> str {
+    let story = "name $id"
+    let was = a.effects.len()
+    let name = "N${now_ns / S} $id"
+    let gone = false
+    for step in 0..3 {
+        for _ in 0..dice(mut seed, 3) { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},"); a.tick(now_ns); f.forget_over(a) }
+        // The same id can come again, but it is another agent then.
+        gone = gone || a.naming is .None
+        if gone != (a.naming is .None) { return "$story WRONG: a name is typed again" }
+        if !gone && a.thread(id) is .None { return "$story WRONG: there is a field for nobody" }
+        if !gone && ((a.typing_in() is .Some(_)) || a.key_target() is .None) { return "$story WRONG: a terminal gets what is typed" }
+        if !gone && (a.dialog == .Naming) == a.is_named_in_row(id) { return "$story WRONG: there are two fields, or none" }
+        if !gone && a.dialog == .None && !a.rows().any({ r => r.id == id }) { return "$story WRONG: the field has no row" }
+        if step == 1 { a.update(.AgentName(name.clone()), now_ns) }
+    }
+    let takes = dice(mut seed, 4) > 0
+    let old = if a.thread(id) is .Some(at) { a.threads[at].name.clone() } else { "" }
+    a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns)
+    let told: Vec<str> = []
+    for i in was..a.effects.len() { if a.effects[i] is .Rename { id: who, name: text } { told.push("$who $text") } }
+    a.effects.retain { e => !(e is .Rename { .. }) }
+    if (a.naming is .Some(_)) || a.dialog == .Naming { return "$story WRONG: it does not end" }
+    if told != if takes && !gone { ["$id $name"] } else { [] } { return "$story WRONG: the server was told $told" }
+    if told.is_empty() { return if a.thread(id) is .Some(at) && a.threads[at].name != old { "$story WRONG: it has another name" } else { "leaves the name of $id" } }
+    let ids = [(open_ids(a)), [t.id.clone() for t in a.threads]]
+    let named = [t.name.clone() for t in a.with_shown(a.chosen ?? 0).tabs if t.named]
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { name: name.clone(), ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+    // Nothing but its name is new, and who has a tab of that name has it still.
+    if a.threads[a.thread(id) ?? 0].name != name || ids != [(open_ids(a)), [t.id.clone() for t in a.threads]] || named != [t.name.clone() for t in a.with_shown(a.chosen ?? 0).tabs if t.named] { return "$story WRONG: more than the name has changed" }
+    for t in a.with_shown(a.chosen ?? 0).tabs { if !t.named && t.threads() == [id.clone()] && t.name != name { return "$story WRONG: its tab is called ${t.name}" } }
+    "names $id"
 }
 
 /// Whether the words for somebody leave out that they need the person, ask something or have failed, or that they are about to be
@@ -481,6 +526,12 @@ priv fn wrong_words(a: App) -> str {
         for u in a.threads { if s.stands_out() && !state_of(u).stands_out() && a.urgency(u) >= a.urgency(t) { return "${u.id} is as urgent as ${t.id}" } }
     }
     ""
+}
+
+/// Who was removed or has ended is not in the line any more.
+priv fn Fates.forget_over(mut f: Fates, a: App) {
+    f.until.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
+    f.sent.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
 }
 
 priv fn Fates.hurry(mut f: Fates) { for u in f.until { f.due.push(u.0.clone()) }; f.until.clear() }
@@ -594,6 +645,8 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
     // What was put away, and steps with somebody in the line who asks something or has failed.
     let (cleared, both): (u64, u64) = (0, 0)
+    // New names, and names that were left as they were because the person or the agent went.
+    let (given, left): (u64, u64) = (0, 0)
     // What came back, and how often an agent was elsewhere by then.
     let (backs, places): (u64, u64) = (0, 0)
     // Closed tabs with an agent and the place that it had left.
@@ -604,13 +657,13 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (saves, hurries, together): (u64, u64, u64) = (0, 0, 0)
     // Steps with somebody whose time is over while "Undo" is held down, lost connections, and gaps with somebody in the line.
     let (straddles, breaks, gaps): (u64, u64, u64) = (0, 0, 0)
-    for first in 0..120 {
+    for first in 0..300 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
         let story = "$first:"
         let promise = Promise { who: [], space: "", until_ns: 0 }
         let fates = Fates { until: [], due: [], sent: [] }
-        let luck: u64 = first * 6121 + 3
+        let luck: u64 = first * 6121 + 1_000_006
         let now_ns = S
         for _ in 0..60 {
             now_ns += S
@@ -620,6 +673,8 @@ test "anything in any order leaves every agent in one space, below one folder an
             if chosen.starts_with("save") { saves += 1 }
             if chosen == "stop now" { hurries += 1 }
             if chosen.starts_with("put away") { cleared += 1 }
+            if chosen.starts_with("names ") { given += 1 }
+            if chosen.starts_with("leaves the name") { left += 1 }
             let unfair = ""
             match dice(mut luck, 40) {
                 0 => {
@@ -664,9 +719,10 @@ test "anything in any order leaves every agent in one space, below one folder an
             if a.panes.any({ p => a.sub(p.id) is .Some(_) }) { subs += 1 }
         }
     }
-    assert none > 25 && many > 250 && subs > 250 && seen > 150 && folders > 2500
+    assert (if none > 100 && many > 1000 && subs > 1000 && seen > 400 && folders > 10000 { "" } else { "$none $many $subs $seen $folders" }) == ""
     assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
-    assert backs > 50 && places > 25 && doubles > 3 && promises > 25
+    assert (if given > 400 && left > 150 { "" } else { "$given $left" }) == ""
+    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 25 { "" } else { "$backs $places $doubles $promises" }) == ""
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
 
@@ -770,7 +826,7 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
     let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
     if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
     match m {
-        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
         .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
         // What starts a program is only ever for the folder that the menu named.
         .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
@@ -826,6 +882,9 @@ priv fn disk_answers(mut a: App, mut seed: u64, folder: str, now_ns: u64) -> str
 test "a menu that stays open while anything happens is for what it was opened for, or it closes" {
     // How often a folder was opened in another program, and that from the menu in the place of another one.
     let (starts, second): (u64, u64) = (0, 0)
+    // How often somebody was renamed from a menu.
+    let renames: u64 = 0
+    let nobody = Fates { until: [], due: [], sent: [] }
     // How often one has opened, outlived something, gone with what it was for, had an entry that no longer held, and was chosen from.
     let (opened, stayed, went, faded, chosen): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
     for first in 0..150 {
@@ -877,6 +936,11 @@ test "a menu that stays open while anything happens is for what it was opened fo
                     starts += 1
                     second += turn
                 }
+                if e.key == "rename" {
+                    let named = names_somebody(mut a, mut nobody, mut seed, m.about.id() ?? "", now_ns)
+                    assert (if named.contains("WRONG") { "$named $story" } else { "" }) == ""
+                    renames += 1
+                }
                 if turn == 0 && e.key == "folder" { assert a.dialog is .FolderMenu(_) } else if turn == 0 && e.key == "move" { assert a.dialog is .MoveMenu(_) } else { assert !a.has_menu() }
             }
             a.update(.CloseDialog, now_ns)
@@ -885,7 +949,7 @@ test "a menu that stays open while anything happens is for what it was opened fo
             assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
         }
     }
-    assert (if starts > 300 && second > 30 { "" } else { "$starts $second" }) == ""
+    assert (if starts > 300 && second > 30 && renames > 100 { "" } else { "$starts $second $renames" }) == ""
     // All of this has to have happened often, or the test looks at nothing.
     assert (if opened > 4000 && stayed > 4000 && went > 100 && faded > 100 && chosen > 3000 { "" } else { "$opened $stayed $went $faded $chosen" }) == ""
 }

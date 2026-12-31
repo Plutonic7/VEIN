@@ -1,0 +1,272 @@
+namespace app
+
+/// Three agents of one project, with a server that can rename them. `t1` is shown.
+priv fn can_name() -> App {
+    let a = three()
+    a.server = "0.18.0"
+    a.update(.Open { id: "t1" }, S)
+    a.effects.clear()
+    a
+}
+
+priv fn starts_naming(mut a: App, id: str) { a.update(.RenameAgent { id: id.clone() }, S) }
+
+/// What is being typed as the name of whom, or nothing.
+priv fn name_typed(a: App) -> str { if a.naming is .Some(n) { "${n.id} ${n.text}" } else { "" } }
+
+priv fn renamed(id: str, name: str) -> jsonrpc.Notification { note("thread.changed", std.json.encode(proto.ThreadInfo { name: name.clone(), ..info(id, .Working) })) }
+
+priv fn in_row(id: str) -> ui.Id { side_id().child("rows").child(id).child("row").child("face").child("title").child("field") }
+
+test "an agent is renamed in its row, and only Enter takes the name" {
+    let a = can_name()
+    starts_naming(mut a, "t2")
+    assert name_typed(a) == "t2 name-t2" && a.dialog == .None && a.typing_in() is .None && a.key_target() == .Some(in_row("t2")) && a.select_name
+    a.update(.AgentName(" fix login "), S)
+    // The server has the names, so the window waits for it.
+    a.update(.TakeAgentName, S)
+    assert done(mut a) == ["rename t2 fix login"] && a.naming is .None && a.threads[1].name == "name-t2" && a.typing_in() is .Some(_)
+    a.receive(renamed("t2", "fix login"), S)
+    assert row_named(a, "t2").title == "fix login"
+    // Escape, and whatever else is done, leaves it as it was.
+    for m in [Msg.LeaveAgentName, .ShowTab { at: 0 }, .Fold { id: "t3" }, .CloseDialog, .Rename { at: 0 }] {
+        starts_naming(mut a, "t2")
+        a.update(.AgentName("other"), S)
+        a.update(m.clone(), S)
+        assert a.naming is .None && !done(mut a).any({ d => d.starts_with("rename") }) && a.select_name == (m is .Rename { .. })
+    }
+    a.update(.LeaveName, S)
+    starts_naming(mut a, "t2")
+    // The field has these of its own.
+    a.shortcut(.Copy, S)
+    a.shortcut(.Paste, S)
+    assert a.naming is .Some(_) && done(mut a).is_empty()
+    a.shortcut(.NextTab, S)
+    assert a.naming is .None
+    starts_naming(mut a, "t2")
+    a.shortcut(.Find, S)
+    assert a.naming is .None && (a.dialog is .Find(_))
+    a.update(.CloseDialog, S)
+    // The same name is no new one, and an empty one is for the server, which knows the usual one.
+    starts_naming(mut a, "t2")
+    a.update(.TakeAgentName, S)
+    assert done(mut a).is_empty()
+    starts_naming(mut a, "t2")
+    a.update(.AgentName("  "), S)
+    a.update(.TakeAgentName, S)
+    assert done(mut a) == ["rename t2 "]
+}
+
+test "a press in the field goes on with the name, and one elsewhere leaves it" {
+    let a = can_name()
+    starts_naming(mut a, "t2")
+    a.update(.AgentName("other"), S)
+    let (w, _) = row_scene(mut a)
+    let r = rect_of(w, in_row("t2"))
+    assert r.w > 120.0 && r.h > 20.0
+    a.press_beside_name(w, r.x + 5.0, r.y + 5.0)
+    assert name_typed(a) == "t2 other"
+    a.press_beside_name(w, 800.0, 400.0)
+    assert a.naming is .None && done(mut a).is_empty() && a.threads[1].name == "name-t2"
+}
+
+test "what is typed goes into the field and to no terminal" {
+    let a = can_name()
+    let (w, sh) = row_scene(mut a)
+    starts_naming(mut a, "t1")
+    row_again(mut a, mut w, mut sh)
+    a.watch_name(w.focused())
+    // Before the field has the keyboard, nothing is lost.
+    assert a.naming is .Some(_) && a.next_focus(.None, w.focused(), false) == .Some(in_row("t1"))
+    w.input_with(mut a, .Focus { id: in_row("t1") }, draw, on)
+    a.watch_name(w.focused())
+    w.input_with(mut a, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on)
+    w.input_with(mut a, .Commit { text: "Login" }, draw, on)
+    assert name_typed(a) == "t1 Login" && w.a11y.speak(in_row("t1")).contains("Name of name-t1")
+    // More than fits is not taken, and what is there stays whole.
+    w.input_with(mut a, .Commit { text: "x".repeat(75) }, draw, on)
+    row_again(mut a, mut w, mut sh)
+    let full = "t1 Login${"x".repeat(75)}"
+    assert name_typed(a) == full && a.remark is .None
+    w.input_with(mut a, .Commit { text: "y" }, draw, on)
+    row_again(mut a, mut w, mut sh)
+    assert name_typed(a) == full && told_now(a) == "A name has at most 80 characters."
+    w.input_with(mut a, .Key { key: .Backspace, mods: ui.Mods {} }, draw, on)
+    row_again(mut a, mut w, mut sh)
+    assert name_typed(a) == "t1 Login${"x".repeat(74)}"
+    w.input_with(mut a, .Commit { text: "z" }, draw, on)
+    assert name_typed(a) == "t1 Login${"x".repeat(74)}z"
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods {} }, draw, on)
+    assert done(mut a) == ["rename t1 Login${"x".repeat(74)}z"] && a.naming is .None
+    // The Tab key leaves the field, and so the name.
+    starts_naming(mut a, "t1")
+    row_again(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: in_row("t1") }, draw, on)
+    a.watch_name(w.focused())
+    a.watch_name(tab_button(0))
+    assert a.naming is .None && done(mut a).is_empty()
+}
+
+test "the window makes a name fit by the rules of the server" {
+    for (was, text, name, whole) in [("", "a\nb\tc\r", "a b c ", true), ("", "a\u{202e}\u{200f}\u{61c}\u{2066}b", "a\\u{202e}\\u{200f}\\u{61c}\\u{2066}b", true), ("", "\u{1b}[2J", "␛[2J", true), ("", "ä".repeat(80), "ä".repeat(80), true), ("", "ä".repeat(90), "ä".repeat(80), false), ("b".repeat(80), "a${"b".repeat(80)}", "b".repeat(80), false)] {
+        assert typed_name(was, text) == (name.clone(), whole)
+    }
+    // The form for a new agent has the same rules.
+    let a = can_name()
+    a.update(.NewThread, S)
+    a.update(.Name("x".repeat(90)), S)
+    assert (a.dialog is .New(f)) && f.name == "x".repeat(80) && f.problem == "A name has at most 80 characters."
+    a.update(.Name("a\u{202e}b"), S)
+    assert (a.dialog is .New(g)) && g.name == "a\\u{202e}b" && g.problem.is_empty()
+}
+
+test "one without a row is renamed in a box, also if it loses its row meanwhile" {
+    let a = busy_projects()
+    a.server = "0.18.0"
+    a.update(.Space { at: 0 }, S)
+    let far = [t.id.clone() for t in a.threads if a.space_of(t.id) != .Some(0)][0].clone()
+    starts_naming(mut a, far)
+    let field = ui.key("all").child("naming").child("center").child("middle").child("panel").child("field")
+    assert a.dialog == .Naming && a.key_target() == .Some(field) && a.typing_in() is .None
+    a.update(.AgentName("far away"), S)
+    let (w, _) = row_scene(mut a)
+    let r = rect_of(w, field)
+    assert r.w > 200.0
+    // The box is closed like any other.
+    a.press_beside_name(w, 5.0, 300.0)
+    assert a.naming is .Some(_)
+    a.update(.CloseDialog, S)
+    assert a.naming is .None && a.dialog == .None
+    starts_naming(mut a, far)
+    a.update(.AgentName("far away"), S)
+    a.effects.clear()
+    a.update(.TakeAgentName, S)
+    assert done(mut a) == ["rename $far far away"] && a.dialog == .None
+    // Another space comes by itself, with an agent that was started late. The row is not there any more, but the name goes on.
+    let near = [t.id.clone() for t in a.threads if a.space_of(t.id) == .Some(0)][0].clone()
+    starts_naming(mut a, near)
+    a.update(.AgentName("ne"), S)
+    assert a.dialog == .None
+    a.show_space(1, S)
+    a.tick(S)
+    assert a.dialog == .Naming && name_typed(a) == "$near ne" && !a.rows().any({ x => x.id == near })
+    a.update(.AgentName("near"), S)
+    a.effects.clear()
+    a.update(.TakeAgentName, S)
+    assert done(mut a) == ["rename $near near"]
+}
+
+test "a name goes to its own agent whatever comes and goes, and its field goes with it" {
+    for box in [false, true] {
+        let a = can_name()
+        if box { a.spaces.push(Space { folder: "C:\\other", tabs: [] }); a.homes[1].folder = "C:\\other" }
+        starts_naming(mut a, "t2")
+        assert (a.dialog == .Naming) == box
+        a.update(.AgentName("mine"), S)
+        a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+        a.receive(note("thread.changed", std.json.encode(info("t0", .Working))), S)
+        a.receive(renamed("t2", "somebody was faster"), S)
+        a.tick(S)
+        assert name_typed(a) == "t2 mine"
+        let b = a.clone()
+        a.effects.clear()
+        a.update(.TakeAgentName, S)
+        assert done(mut a) == ["rename t2 mine"]
+        b.effects.clear()
+        b.receive(note("thread.removed", "{\"id\":\"t2\"}"), S)
+        assert b.naming is .None && b.dialog == .None
+        b.update(.TakeAgentName, S)
+        assert !done(mut b).any({ d => d.starts_with("rename") })
+        // The connection takes everything with it.
+        let c = can_name()
+        starts_naming(mut c, "t2")
+        c.lost("gone")
+        assert c.naming is .None && c.dialog == .None
+    }
+}
+
+test "Rename is in the menus of an agent and a pane, and in the field, if the server can do it" {
+    for (server, count) in [("0.18.0", 1u64), ("0.17.0", 0), ("", 0)] {
+        let a = can_name()
+        a.server = server.clone()
+        a.update(.OpenBeside { id: "t2" }, S)
+        for what in [About.Thread { id: "t3" }, .Thread { id: "t2" }, .Pane { id: "t2" }] {
+            let id = what.id() ?? ""
+            let all = a.menu_for(what)
+            assert all.count({ e => e.key == "rename" && e.on() && e.label == "Rename" && e.m == Msg.RenameAgent { id: id.clone() } }) == count && all.len() <= 12
+        }
+        assert [x.label.clone() for x in a.actions() if x.key == "rename"] == if count == 1 { ["Rename agent · name-t2"] } else { [] }
+        // An entry that was chosen all the same does nothing then.
+        starts_naming(mut a, "t2")
+        assert (a.naming is .Some(_)) == (count == 1)
+    }
+    // One that has ended can be renamed, but a subagent has no name of its own.
+    let a = can_name()
+    a.threads[2].status = .Exited
+    a.know_sub(sub("t1/a", "t1"))
+    assert a.menu_for(.Thread { id: "t3" }).any({ e => e.key == "rename" }) && !a.menu_for(.Thread { id: "t1/a" }).any({ e => e.key == "rename" })
+    a.update(.Open { id: "t1/a" }, S)
+    assert !a.menu_for(.Pane { id: "t1/a" }).any({ e => e.key == "rename" }) && !a.actions().any({ x => x.key == "rename" })
+    starts_naming(mut a, "t1/a")
+    assert a.naming is .None
+}
+
+test "no menu has more than twelve entries, also with a name, something to put away and an answer to copy" {
+    let a = can_name()
+    a.threads[0].chat = true
+    a.update(.CloseTab { at: 0 }, S)
+    a.update(.Open { id: "t1" }, S)
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t1", first: 1, entries: [proto.Entry { n: 1, kind: .Agent, text: "Shall I?" }], queued: [], whole: true })), S)
+    for asks in [false, true] {
+        a.threads[0].status = .Idle
+        a.threads[0].detail = if asks { .Asks } else { .Plain }
+        for single in [true, false] {
+            if !single { a.update(.OpenBeside { id: "t2" }, S); a.update(.Focus { at: a.pane_of("t1") ?? 9 }, S) }
+            for what in [About.Thread { id: "t1" }, .Pane { id: "t1" }, .Tab { at: 0, of: a.with_shown(0).tabs[0].threads(), mark: "" }] {
+                let all = [e.key.clone() for e in a.menu_for(what)]
+                assert all.len() <= 12
+                if what is .Pane { .. } { assert all.contains("copy") && all.contains("rename") && all.contains("put away") == asks && all.contains("close") && (!single || all.contains("bring back")) && (asks && single || all.contains("own")) }
+            }
+        }
+        a.update(.ClosePane { at: a.pane_of("t2") ?? 9 }, S)
+    }
+}
+
+test "a tab that is called by its agent follows the new name, and one with a name of its own does not" {
+    let a = can_name()
+    a.update(.Open { id: "t2" }, S)
+    a.update(.Rename { at: 1 }, S)
+    a.update(.TabName("Mine"), S)
+    a.update(.TakeName, S)
+    a.receive(renamed("t1", "one"), S)
+    a.receive(renamed("t2", "two"), S)
+    assert row_names(a) == ["one", "Mine"]
+    // What was closed comes back by its id, with the name that it has then.
+    a.update(.CloseTab { at: 0 }, S)
+    a.receive(renamed("t1", "t2"), S)
+    a.shortcut(.BringBack, S)
+    assert row_names(a) == ["t2", "Mine"] && a.pane_of("t1") is .Some(_)
+}
+
+test "a name that the server does not take is said" {
+    let a = can_name()
+    a.not_renamed("t2", "there is no thread t2", S)
+    assert told_now(a) == "name-t2 could not be renamed: there is no thread t2"
+}
+
+test "the row that gets a name comes into view" {
+    let a = App.new(1240.0, 700.0)
+    a.link = .Live
+    a.server = "0.18.0"
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }]
+    a.chosen = .Some(0)
+    for n in 1..41 { a.threads.push(info("t$n", .Working)); a.homes.push(Home { thread: "t$n", folder: "C:\\code" }) }
+    a.update(.Open { id: "t1" }, S)
+    let (w, sh) = row_scene(mut a)
+    a.reveal = false
+    starts_naming(mut a, "t40")
+    for _ in 0..6 { row_again(mut a, mut w, mut sh); if !a.brings_row(mut w) { break } }
+    row_again(mut a, mut w, mut sh)
+    let (r, list) = (rect_of(w, in_row("t40")), rect_of(w, side_id().child("rows")))
+    assert r.w > 10.0 && r.y >= list.y && r.y + r.h <= list.y + list.h
+}
