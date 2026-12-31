@@ -27,7 +27,7 @@ priv const LATE: [u64; 8] = [0, 20, 50, 200, 700, 1500, 1950, 4000]
 
 /// Round `round`: some callers send messages, a person types, commands run that no prompt is told of, and the agent
 /// gives itself turns. Some turns end twice, some without a word and some with a question or an error, and some are
-/// stopped. In each third round some hooks are lost.
+/// stopped. In each third round some hooks are lost. Two others wait without a message, as connections 5 and 6.
 priv fn a_story(mut seed: u64, round: u64) -> Story {
     let s = Story { events: [], turn_of: [] }
     let loses = round % 3 == 2
@@ -60,8 +60,10 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
             }
         }
         s.turns += 1
-        let ends = begins + 700 + dice(mut seed, 12) * 200
         let is_twice = dice(mut seed, 4) == 0
+        // Who has stopped a turn takes a moment to type the next thing.
+        if is_other && s.last_stopped { begins += [0u64, 300, 900][dice(mut seed, 3)] }
+        let ends = begins + 700 + dice(mut seed, 12) * 200
         if is_other {
             others -= 1
             let kind = dice(mut seed, 3)
@@ -108,6 +110,7 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         now = ends
     }
     s.events.push(Happens { ms: now + 100, what: "Looks", text: CALM })
+    for key in [5u64, 6] { s.events.push(Happens { ms: dice(mut seed, now + 5000), what: "Wait", key }) }
     s.events.sort_by({ a, b => a.ms.cmp(b.ms) })
     s
 }
@@ -124,10 +127,30 @@ priv fn state_after(e: Happens) -> str { if e.what == "Failed" { "Idle Failed ${
 /// What is told of turn `n`.
 priv fn Story.told_of(s: Story, round: u64, n: u64) -> Vec<Happens> { [e.clone() for e in s.events if e.turn == "r${round}t$n"] }
 
+/// Whether turn `n` has ended, or the screen shows before `end_ms`, after all of its prompts were told, that it does not
+/// run: the agent works again after a rest, or rests for long. If a prompt is told only when it rests already, that does
+/// not count. Vein does not look at the screen right after a message.
+priv fn Story.is_seen_stopped(s: Story, round: u64, n: u64, end_ms: u64) -> bool {
+    let told = s.told_of(round, n)
+    if told.is_empty() || told[told.len() - 1].what != "Asked" { return !told.is_empty() }
+    let from = told[told.len() - 1].ms
+    let looks = [e.text.starts_with(BUSY) for e in s.events if e.ms <= from && e.text.starts_with("\x1b")]
+    if looks.is_empty() || !looks[looks.len() - 1] { return false }
+    for i in 0..s.events.len() {
+        let e = s.events[i].clone()
+        if e.ms <= from || !e.text.starts_with(CALM) { continue }
+        let until = e.ms + 150
+        if !s.events.any({ x => (x.ms >= e.ms && x.ms < until && x.text.starts_with(BUSY)) || (x.what == "Send" && x.ms + 1600 > e.ms && x.ms < until) }) && (e.ms + 2050 < end_ms || s.events.any({ x => x.ms > e.ms && x.ms + 50 < end_ms && x.text.starts_with(BUSY) })) { return true }
+    }
+    false
+}
+
 /// The state in which `s` has to end, if what is told of its last turn says so. `was_over` is whether the turn before
 /// the first one had ended.
 priv fn certain_state(s: Story, round: u64, was_over: bool) -> Option<str> {
     if s.turns == 0 || s.last_lost { return .None }
+    // Vein does not see for a while that the agent works if that shows at the moment of a message.
+    if s.events.any({ e => e.what == "Send" && s.events.any({ x => x.text.starts_with(BUSY) && x.ms <= e.ms + 50 && e.ms <= x.ms + 50 }) }) { return .None }
     let last = s.told_of(round, s.turns)
     if last.is_empty() { return .None }
     let ends = [e.clone() for e in last if e.what != "Asked"]
@@ -135,8 +158,9 @@ priv fn certain_state(s: Story, round: u64, was_over: bool) -> Option<str> {
     let is_begun = first.what == "Asked"
     let rests_ms: u64 = 0
     for e in s.events { if e.text == CALM { rests_ms = e.ms } }
-    // An end without a prompt is that of the last turn only if none runs.
-    if !is_begun && (!was_over || s.lost > 0 || s.stopped > 0) { return .None }
+    // An end without a prompt is that of the last turn only if none runs. One that was stopped has to be seen so.
+    if !is_begun && (!was_over || s.lost > 0) { return .None }
+    if !is_begun { for n in 1..s.turns { if !s.is_seen_stopped(round, n, first.ms) { return .None } } }
     for n in 1..s.turns {
         let told = s.told_of(round, n)
         if told.is_empty() { continue }
@@ -153,6 +177,32 @@ priv fn certain_state(s: Story, round: u64, was_over: bool) -> Option<str> {
     .Some(state_after(end))
 }
 
+/// Added to the number of a turn that no message has begun.
+priv const OTHERS: u64 = 100
+
+/// What was said to message number `last`, as `words_for` has it, or in turn `last - OTHERS`.
+priv fn what_for(last: u64, round: u64, words_for: Vec<Option<str>>, ended: Vec<Happens>) -> Option<str> {
+    if last == 0 { return .None }
+    if last < OTHERS { return words_for[last - 1].clone() }
+    let out: Option<str> = .None
+    for e in ended { if e.turn == "r${round}t${last - OTHERS}" && !e.text.is_empty() { out = .Some(e.text.clone()) } }
+    out
+}
+
+/// Whether `text` is right for someone who waits without a message. `own` is what was said to the message or in the turn
+/// that was the last one when they began to, and `ended` are the ends that were told since the last message was sent. What
+/// was said last is that of the turn that was told of last, or what was told last.
+priv fn is_said_last(text: str, round: u64, own: Option<str>, ended: Vec<Happens>, heard: Vec<u64>, idle: bool) -> bool {
+    if own is .Some(said) { return text == said }
+    if !idle || text == "?" { return false }
+    let said = [e.clone() for e in ended if !e.text.is_empty()]
+    if said.is_empty() { return true }
+    let last = said[said.len() - 1].clone()
+    text == last.text || said.any({ e => e.text == text && place_of(e.turn, round, heard) > place_of(last.turn, round, heard) })
+}
+
+priv fn place_of(turn: str, round: u64, heard: Vec<u64>) -> u64 { heard.find_index({ n => "r${round}t$n" == turn }) ?? 0 }
+
 /// Whether all of `rounds` rounds go right. If not, prints what had happened in the first that did not. Without `ids`,
 /// only that nobody is answered before the agent is idle counts.
 priv fn all_right(move seed: u64, rounds: u64, ids: bool) -> bool
@@ -162,7 +212,7 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
     let h = Hub.new("s", "0.14.0")
     defer Hub.close(move h)
     let at = start_agent(mut h, tmp)?
-    let (shared, swapped, lost, slashes, stopped, twice, unclear, certain): (u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0)
+    let (shared, swapped, lost, slashes, stopped, twice, unclear, certain, textless, bangs): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     for round in 0..rounds {
         let story = a_story(mut seed, round)
         shared += story.shared
@@ -180,6 +230,11 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
         let heard: Vec<u64> = []
         // The messages, and how many ends and turns had been told of before each.
         let sent: Vec<(str, u64, u64)> = []
+        // The turns that no message has begun. And the last message, or `OTHERS` and the last of these, now and when each of
+        // those who wait without a message began to, or 0 if it had its answer already.
+        let others: Vec<u64> = []
+        let last: u64 = 0
+        let aims = [0u64, 0].to_vec()
         let next: u64 = 0
         let end = story.events[story.events.len() - 1].ms + 4000
         let tick: u64 = 0
@@ -187,32 +242,47 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
             let ms = tick * 50
             // One thing at a time, because each can answer someone.
             let more = next < story.events.len() && story.events[next].ms <= ms
+            let got: Vec<str> = []
+            let waits_as: u64 = 0
+            let was_idle = false
             if more {
                 let e = story.events[next].clone()
                 next += 1
                 log.push("\n${e.ms} ${e.what} ${if e.what == "Looks" { e.text.replace("\x1b]2;", "").replace("\x07", ": ").replace("\r\n", " / ") } else { "${e.key} ${e.turn} ${e.text}" }}")
+                if e.what == "Wait" { waits_as = e.key; open.push(e.key) }
+                if e.what == "Send" { last = sent.len() + 1 }
                 if e.what == "Send" { sent.push((e.text.clone(), ended.len(), heard.len())) }
                 if e.what == "Asked" { for i in 0..sent.len() { if sent[i].0 != "/cost" && e.text.replace("\\n", "\n").split("\n").contains(sent[i].0) { begun[i] = true } } }
                 if !e.turn.is_empty() {
                     let n = std.num.parse_u64(e.turn.split("t")[1]) ?? 0
                     if !heard.contains(n) { heard.push(n) }
+                    if e.what == "Asked" && !others.contains(n) && ![story.turn_of[i] for i in 0..sent.len() if begun[i]].contains(n) { others.push(n); last = OTHERS + n }
                     if e.what != "Asked" { ended.push(e.clone()) }
                 }
                 if !ids { e.turn = "" }
-                happens(mut h, at, Happens { ms, ..e })
+                // Who begins to wait can have an answer at once, before the screen is looked at again.
+                was_idle = h.threads[0].info.status == .Idle
+                got = happens(mut h, at, Happens { ms, ..e })
             }
             let _ = h.step((at + ms) * MS)
+            for a in answered(mut h, at + ms) { got.push(a.clone()) }
             let idle = h.threads[0].info.status == .Idle
             // What was said in the turn of each message after that was sent, as far as both were told.
-            let said_to: Vec<Option<str>> = [.None for _ in story.turn_of]
-            for i in 0..sent.len() { if begun[i] { for j in sent[i].1..ended.len() { if ended[j].turn == "r${round}t${story.turn_of[i]}" && !ended[j].text.is_empty() { said_to[i] = .Some(ended[j].text.clone()) } } } }
-            for a in answered(mut h, at + ms) {
+            let words_for: Vec<Option<str>> = [.None for _ in story.turn_of]
+            for i in 0..sent.len() { if begun[i] { for j in sent[i].1..ended.len() { if ended[j].turn == "r${round}t${story.turn_of[i]}" && !ended[j].text.is_empty() { words_for[i] = .Some(ended[j].text.clone()) } } } }
+            if waits_as > 0 && what_for(last, round, words_for, ended) is .None { aims[waits_as - 5] = last }
+            for a in got {
                 log.push("\n$ms answered $a")
                 let key = std.num.parse_u64(a[0..1]) ?? 0
                 open.retain { k => k != key }
+                if key > OLDER {
+                    textless += 1
+                    if !(if ids { is_said_last(a[2..a.len()], round, what_for(aims[key - 5], round, words_for, ended), ended.view_of()[sent[sent.len() - 1].1..ended.len()].to_vec(), heard, idle || was_idle) } else { (idle || was_idle) && a != "$key ?" }) { std.sys.Stdio.eprintln(log); return false }
+                    continue
+                }
                 let (i, text) = (key - 1, a[2..a.len()].clone())
                 let own = story.turn_of[i]
-                let right = if !ids || (key == OLDER && !idle) { idle } else if said_to[i] is .Some(said) { text == said } else if !idle { false } else if text == "?" {
+                let right = if !ids || (key == OLDER && !idle) { idle } else if words_for[i] is .Some(said) { text == said } else if !idle { false } else if text == "?" {
                     unclear += 1
                     key < sent.len() || heard.view_of()[sent[i].2..heard.len()].to_vec().any({ n => n != own || !begun[i] })
                 } else {
@@ -222,7 +292,8 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
                 if !right { std.sys.Stdio.eprintln(log); return false }
             }
             // Nobody waits any longer than for both.
-            if ids && open.any({ k => (k != OLDER || idle) && (said_to[k - 1] is .Some(_)) }) { std.sys.Stdio.eprintln("$log\n$ms: not answered"); return false }
+            if ids && open.any({ k => k > OLDER && (what_for(aims[k - 5], round, words_for, ended) is .Some(_)) }) { std.sys.Stdio.eprintln("$log\n$ms: a wait without a message is not answered"); return false }
+            if ids && open.any({ k => k <= OLDER && (k != OLDER || idle) && (words_for[k - 1] is .Some(_)) }) { std.sys.Stdio.eprintln("$log\n$ms: not answered"); return false }
             if !more { tick += 1 }
         }
         if ids && was_over && story.lost + story.stopped == 0 && !ended.is_empty() && !h.threads[0].turn.over { std.sys.Stdio.eprintln("$log\nthe turn is not over"); return false }
@@ -230,6 +301,7 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
         if ids {
             let want = certain_state(story, round, was_over)
             if want is .Some(_) { certain += 1 }
+            if want is .Some(_) && story.stopped > 0 && !story.last_stopped && story.told_of(round, story.turns)[0].what != "Asked" { bangs += 1 }
             let fits = if want is .Some(w) { state == w } else { state == "Idle Plain" || state == state_before || ended.any({ e => state_after(e) == state }) }
             if !fits { std.sys.Stdio.eprintln("$log\nat rest: $state, and not ${want ?? "that"}"); return false }
         }
@@ -238,8 +310,8 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
         at += end + 5000
     }
     // So that this does not become a test of nothing.
-    let often = [shared, swapped, slashes, stopped, twice].to_vec().all { n => n > rounds / 4 } && lost > rounds / 8 && (!ids || (unclear > rounds / 8 && certain > rounds / 4))
-    if !often { std.sys.Stdio.eprintln("shared $shared, swapped $swapped, slashes $slashes, stopped $stopped, twice $twice, lost $lost, unclear $unclear, certain $certain") }
+    let often = [shared, swapped, slashes, stopped, twice].to_vec().all { n => n > rounds / 4 } && lost > rounds / 8 && (!ids || (unclear > rounds / 8 && certain > rounds / 4 && textless > rounds && bangs > rounds / 100))
+    if !often { std.sys.Stdio.eprintln("shared $shared, swapped $swapped, slashes $slashes, stopped $stopped, twice $twice, lost $lost, unclear $unclear, certain $certain, textless $textless, bangs $bangs") }
     often
 }
 

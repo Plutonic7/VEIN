@@ -6,11 +6,16 @@ priv struct Happens { ms: u64, what: str, turn: str = "", text: str = "", key: u
 /// The connection of an older `vein ask`, which does not take an answer from an agent that has gone on.
 priv const OLDER: u64 = 4
 
-/// Does what `e` says, at `at` and so many milliseconds. Whoever sends a message waits for its answer at once.
-priv fn happens(mut h: Hub, at: u64, e: Happens) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+/// Does what `e` says, at `at` and so many milliseconds. Whoever sends a message waits for its answer at once, and with
+/// `Wait` someone waits who has sent none. Gives what is answered at once.
+priv fn happens(mut h: Hub, at: u64, e: Happens) -> Vec<str> needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
     let ms = at + e.ms
     match e.what {
         "Looks" => { let _ = says(mut h, e.text, ms) }
+        "Wait" => { 
+            let got = ask_over(mut h, e.key, "thread.wait", WAIT_GONE_ON, ms)
+            if got != "later" { return [said_to(e.key, got)] }
+        }
         "Send" => {
             assert ask_over(mut h, e.key, "thread.send", "{\"id\":\"t1\",\"text\":\"${e.text}\"}", ms).contains("null")
             assert ask_over(mut h, e.key, "thread.wait", if e.key == OLDER { WAIT_IDLE } else { WAIT_GONE_ON }, ms) == "later"
@@ -20,6 +25,7 @@ priv fn happens(mut h: Hub, at: u64, e: Happens) needs { pty.PtySys, std.os.Libc
             let _ = hooked(mut h, what, "\"text\":\"${e.text}\",\"turn\":\"${e.turn}\",\"commands\":${e.commands}", ms)
         }
     }
+    []
 }
 
 /// Lets all of `events` happen, and 3 seconds pass. Gives who was answered with what, and each new state that is not
@@ -37,7 +43,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     let next: u64 = 0
     for tick in 0..events[events.len - 1].ms / 10 + 300 {
         let ms = tick * 10
-        while next < events.len && events[next].ms <= ms { happens(mut h, at, events[next]); next += 1 }
+        while next < events.len && events[next].ms <= ms { for a in happens(mut h, at, events[next]) { out.push("$ms: $a") }; next += 1 }
         let _ = h.step((at + ms) * MS)
         for a in answered(mut h, at + ms) { out.push("$ms: $a") }
         if state_now(h) != state { state = state_now(h); if state != "Working Plain" { out.push("$ms: $state") } }
@@ -214,5 +220,61 @@ test "the end of a command that is told after the next prompt does not end that 
             Happens { ms: 4500, what: "Resting", turn: "cccc", text: "Shall I ping again?" }, Happens { ms: 4510, what: "Looks", text: CALM }
         ]
         assert played(stopped)? == "3000: Idle Plain\n4550: Idle Asks Shall I ping again?"
+    }
+}
+
+test "who waits without a text gets what was said last in words, also after a turn that ended without a word" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // A command runs on after the turn. Claude Code tells its agent when it ends, who has nothing to say to that.
+        for (wait_ms, answer_ms) in [(1000u64, 3000u64), (3500, 3500), (4500, 7050), (9000, 9000)] {
+            let events: Vec<Happens> = [
+                Happens { ms: 0, what: "Send", key: 1, text: "Start a ping" }, Happens { ms: 60, what: "Looks", text: "$BUSY> Start a ping\r\n" }
+                Happens { ms: 200, what: "Asked", turn: "aaaa", text: "Start a ping" }
+                Happens { ms: 3000, what: "Resting", turn: "aaaa", text: "It runs.", commands: 1 }, Happens { ms: 3010, what: "Looks", text: "$CALM Ping\r\n" }
+                Happens { ms: 4000, what: "Asked", turn: "bbbb" }, Happens { ms: 4010, what: "Looks", text: "$BUSY> It has ended\r\n" }
+                Happens { ms: 5000, what: "Resting", turn: "bbbb" }, Happens { ms: 5010, what: "Looks", text: CALM }
+                Happens { ms: 9500, what: "Looks" }
+            ]
+            events.push(Happens { ms: wait_ms, what: "Wait", key: 5 })
+            events.sort_by({ a, b => a.ms.cmp(b.ms) })
+            assert played(events)?.split("\n").any({ l => l == "$answer_ms: 5 It runs." })
+        }
+        // Something else was sent since, and nothing was said to that.
+        let slash = [
+            Happens { ms: 0, what: "Looks", text: BUSY }, Happens { ms: 100, what: "Asked", turn: "aaaa", text: "by hand" }
+            Happens { ms: 3000, what: "Resting", turn: "aaaa", text: "Before." }, Happens { ms: 3010, what: "Looks", text: CALM }
+            Happens { ms: 5000, what: "Send", key: 1, text: "/cost" }, Happens { ms: 5100, what: "Looks", text: "> /cost\r\nNot much\r\n" }
+            Happens { ms: 9500, what: "Wait", key: 5 }
+        ]
+        assert played(slash)?.ends_with("9500: 5 Not much")
+        // A late end of an earlier turn is not what was said last.
+        let late = [
+            Happens { ms: 0, what: "Looks", text: BUSY }, Happens { ms: 100, what: "Asked", turn: "aaaa", text: "by hand" }
+            Happens { ms: 200, what: "Asked", turn: "bbbb", text: "by hand" }, Happens { ms: 3000, what: "Resting", turn: "bbbb", text: "New." }
+            Happens { ms: 3100, what: "Asked", turn: "cccc" }, Happens { ms: 3200, what: "Resting", turn: "aaaa", text: "Old." }
+            Happens { ms: 4000, what: "Resting", turn: "cccc" }, Happens { ms: 4010, what: "Looks", text: CALM }, Happens { ms: 9000, what: "Wait", key: 5 }
+        ]
+        assert played(late)?.ends_with("9000: 5 New.")
+        // Neither is the end of a command that is told while the next turn runs.
+        let command = [
+            Happens { ms: 0, what: "Looks", text: BUSY }, Happens { ms: 100, what: "Asked", turn: "bbbb", text: "by hand" }
+            Happens { ms: 200, what: "Resting", turn: "cccc", text: "All came back." }, Happens { ms: 3000, what: "Resting", turn: "bbbb", text: "Fine." }
+            Happens { ms: 3010, what: "Looks", text: CALM }, Happens { ms: 3100, what: "Asked", turn: "dddd" }
+            Happens { ms: 3200, what: "Resting", turn: "dddd" }, Happens { ms: 9000, what: "Wait", key: 5 }
+        ]
+        assert played(command)?.ends_with("9000: 5 Fine.")
+    }
+}
+
+test "the end of a command counts after a stopped turn, also if it is told as soon as the agent rests" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (text, commands, want) in [("Shall I ping again?", 0u64, "Asks Shall I ping again?"), ("It runs.", 1, "Background 1 command")] {
+            let events = [
+                Happens { ms: 0, what: "Looks", text: BUSY }, Happens { ms: 100, what: "Asked", turn: "bbbb", text: "by hand" }
+                Happens { ms: 5000, what: "Looks", text: CALM }, Happens { ms: 6500, what: "Looks", text: BUSY }, Happens { ms: 9000, what: "Looks", text: CALM }
+                Happens { ms: 9120, what: "Resting", turn: "cccc", text: text.clone(), commands }
+            ]
+            assert played(events)? == "5000: Idle Plain\n9000: Idle Plain\n9120: Idle $want"
+        }
     }
 }
