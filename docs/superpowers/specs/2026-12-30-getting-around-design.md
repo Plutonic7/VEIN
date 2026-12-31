@@ -89,8 +89,9 @@ behind it does not change its size.
   before it comes back. One that has been removed leaves its place out.
 - If the window is too small for all panes, those that fit come back, agents before the places of those that are elsewhere. The other
   agents are named in a line, and come back once the window is larger.
-- If the arrangement has changed since then, a closed pane comes back beside its old neighbour, or else in a tab of its own. What is there now is never
-  replaced.
+- If the arrangement has changed since then, a closed pane comes back beside its old neighbour, or else in a tab of its own. If its old tab is
+  still there and has no agent or program in it, it comes back into that, in the place of an empty pane, and the tab keeps its name. Nothing else that
+  is there now is ever replaced.
 
 **Stopping an agent.** "Stop thread…" still asks, because work can depend on it. After that a line stands at the bottom of the
 window for 6 seconds: "Stopping fix login. It still works until then." with "Undo" and "Stop now". Then the window tells the server.

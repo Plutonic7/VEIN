@@ -1,5 +1,5 @@
 /// What was closed comes back: for each space the last tabs and panes that went out of sight, and how they looked. It is
-/// only in memory. Nothing here ends or starts an agent, and nothing takes the place of what is there now. Empty panes are not
+/// only in memory. Nothing here ends or starts an agent, and nothing but an empty pane gives way. Empty panes are not
 /// remembered.
 namespace app
 
@@ -19,8 +19,8 @@ priv struct Comer { id: str, was: str }
 
 /// What would come back from `bygone[n]`: into the tab `into`, or into a new one. `layout` is all of that tab then, and
 /// `short` who has no room in it. With those, `rest` has the places that wait for them. `same` says that nobody has changed the
-/// tab since.
-struct Coming { n: u64, into: Option<u64>, layout: Tiles, comers: Vec<Comer>, short: Vec<str>, rest: Vec<str>, same: bool }
+/// tab since. The first of them takes the place of the empty pane `over`, if there is one with that id.
+struct Coming { n: u64, into: Option<u64>, layout: Tiles, comers: Vec<Comer>, short: Vec<str>, rest: Vec<str>, same: bool, over: str = "" }
 
 /// What there is to bring back in this space. `short` are those from before it that have no room, and `dead` the places in
 /// `bygone` of which nothing is left.
@@ -164,7 +164,11 @@ priv fn App.look_at_closed(a: App, s: Space, space: u64, n: u64) -> Option<Comin
     let c = a.bygone[n]
     let .Some(old) = c.tab.layout else { return .None }
     let own = match c.was { .Some(o) => o.own.clone(), .None => "" }
-    let into: Option<u64> = if c.was is .Some(_) { a.old_tab(s, c) } else { .None }
+    // Its old tab, if nobody is left there, is where it belongs.
+    let bare: Option<u64> = if c.was is .Some(_) { s.tabs.find_index { t => !t.mark.is_empty() && t.mark == c.tab.mark && t.layout is .None } } else { .None }
+    let into: Option<u64> = if bare is .Some(_) { bare } else if c.was is .Some(_) { a.old_tab(s, c) } else { .None }
+    // An empty pane that is in sight there gives way, as when an agent is opened in it.
+    let over = if bare is .Some(at) && at == s.shown && a.is_empty(a.focus) { a.panes[a.focus].id.clone() } else { "" }
     let now: Option<Tiles> = match into { .Some(at) => a.now_in(s, at), .None => .None }
     let there = ids_in(now)
     let comers: Vec<Comer> = []
@@ -200,11 +204,12 @@ priv fn App.look_at_closed(a: App, s: Space, space: u64, n: u64) -> Option<Comin
         let next: Option<Tiles> = match layout {
             // The only pane of a tab always has room.
             .None => .Some(.One { id: x.id.clone() })
+            .Some(l) if come.is_empty() && !over.is_empty() => .Some(l.rename(over, x.id))
             .Some(l) => if as_it_was is .Some(p) && p.ids().len() == more.len() { if stood { .Some(p.clone()) } else { a.fitted(p) } } else { a.beside_old(l, base, x.id) }
         }
         if next is .Some(l) { layout = .Some(l.clone()); ids = more; come.push(x.clone()) } else if x.id == x.was { short.push(x.was.clone()); rest.push(x.was.clone()) }
     }
-    .Some(Coming { n, into, layout: layout ?? base, comers: come, short, rest, same })
+    .Some(Coming { n, into, layout: layout ?? base, comers: come, short, rest, same, over })
 }
 
 /// What comes back next in this space: the last thing that was closed of which something is left and has room, or only what
@@ -220,10 +225,13 @@ fn App.next_back(a: App, entry: u64) -> Found {
         if a.bygone[n].folder != s.folder || (entry != 0 && a.bygone[n].entry != entry) { continue }
         let .Some(c) = a.look_at_closed(s, space, n) else { out.dead.push(n); continue }
         if !c.comers.is_empty() { out.coming = .Some(c.clone()); return out }
-        for id in c.short { out.short.push(a.name_of(id)) }
+        for id in c.short { a.add_name(id, mut out.short) }
     }
     out
 }
+
+/// Adds what a person calls the agent `id`, which can have been closed more than once.
+priv fn App.add_name(a: App, id: str, mut names: Vec<str>) { let name = a.name_of(id); if !names.contains(name) { names.push(name) } }
 
 /// A menu or the field opens. As long as it is open, it is about what would come back now.
 fn App.hold_back(mut a: App) { a.held_back = match a.next_back(0).coming { .Some(c) => a.bygone[c.n].entry, .None => 0 } }
@@ -272,7 +280,7 @@ fn App.bring_back(mut a: App, entry: u64, now_ns: u64) {
     for n in found.dead { let _ = a.bygone.try_remove(n) }
     let short = found.short.clone()
     if found.coming is .Some(c) {
-        for id in c.short { short.push(a.name_of(id)) }
+        for id in c.short { a.add_name(id, mut short) }
         a.put_back_in(c, now_ns)
     } else if short.is_empty() { a.say("There is nothing to bring back here.", now_ns); return }
     if !short.is_empty() { a.say("No room for ${named_all(short.view_of())}. ${shortcut_keys(.BringBack)} brings ${if short.len() == 1 { "it" } else { "them" }} back once the window is larger.", now_ns) }
@@ -289,8 +297,8 @@ priv fn App.put_back_in(mut a: App, c: Coming, now_ns: u64) {
     a.spaces[space].shown = at
     a.spaces[space].seen = true
     a.moved = true
-    // The tab that the others are in may have been out of sight.
-    if (c.into is .Some(_)) && a.panes.is_empty() { a.show_stored(now_ns) }
+    // The tab that the others are in may have been out of sight. Without others there is nothing to show yet.
+    if (a.spaces[space].tabs[at].layout is .Some(_)) && a.panes.is_empty() { a.show_stored(now_ns) }
     a.add_panes(c, old.folder, now_ns)
     let focus = c.comers[0].id.clone()
     if c.comers.find_index({ x => x.was == old.tab.focus }) is .Some(i) { focus = c.comers[i].id.clone() } else if old.was is .None && old.tab.layout is .Some(l) && l.heir(old.tab.focus) is .Some(heir) && a.pane_of(heir) is .Some(_) { focus = heir.clone() }
@@ -340,6 +348,7 @@ priv fn App.add_panes(mut a: App, c: Coming, folder: str, now_ns: u64) {
     if a.pressed is .Some(.Border { .. }) { a.pressed = .None }
     a.layout = .Some(c.layout.clone())
     a.alone = .None
+    if a.pane_of(c.over) is .Some(over) { let _ = a.panes.try_remove(over) }
     let from = a.panes.len()
     // As they stand, from the left.
     for id in ids_in(a.layout) {
