@@ -371,7 +371,8 @@ chat as leader.
   about a command.
 
 The leader is not yet told what a member asks in its text, or that it ran into an error: it hears what members report,
-which tasks of its plan are done or failed, and which member has ended or rests.
+which tasks of its plan are done or failed, and which member has ended or rests. If you have stopped one, it hears
+that too.
 
 `vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
 with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread" in the

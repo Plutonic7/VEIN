@@ -243,7 +243,7 @@ try {
     $read = Vein 0 $lead 'team start read'
     $wait = Begin $lead 'team wait'
     Vein 0 '' "kill $read" | Out-Null
-    Check ((News $wait $lead) -eq "read ($read) has ended before its task was done") 'the leader did not hear of a stop'
+    Check ((News $wait $lead) -eq "read ($read) was stopped by the person before its task was done") 'the leader does not know who stopped a member'
     $of = @{ lead = (Join-Path $trees 'parts'); look = (Join-Path $trees 'parts-look') }
     Check ((Vein 0 '' "rm $read") -eq "the worktree $($of.lead) stays, because $lead has it too") 'a reader took the worktree of its leader along'
     Set-Content -Encoding ascii (Join-Path $of.look 'look.css') 'dark'

@@ -307,7 +307,7 @@ that has ended can be started again without asking.
 Code without its tools for editing, Codex with `--sandbox read-only`, Antigravity with `--mode plan`), and its brief says so. The brief tells leads to give helpers in one worktree different files.
 
 **Waiting.** `vein team wait [--timeout S]` ends as soon as something needs the caller and prints it: a task that is over, a
-question for it, a member that ended or failed, one that rests for 10 seconds
+question for it, a member that ended or failed, also whether the person has stopped it, one that rests for 10 seconds
 although its task is not over, a change by the person (see below). What happened between two calls is not lost. Claude Code runs it in the
 background and is woken by its end; others wait in the foreground.
 
