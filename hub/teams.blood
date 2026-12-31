@@ -4,6 +4,9 @@ namespace hub
 /// In bytes of JSON. A window hears of a team in one line, and of all that there is when it opens.
 priv const MOST_TEAM: u64 = 262144
 
+/// What an agent is in its team. A lead is a member that others are under, and outside of teams there is no role.
+@derive(Copy, Eq, Show) pub enum Role { None, Leader, Lead, Helper }
+
 struct Teams {
     all: Vec<Crew>,
     waits: Vec<TeamWaiter>,
@@ -35,14 +38,30 @@ fn Hub.team_of(h: Hub, id: str) -> Option<u64> {
 /// Whether `id` is member `m` or a subagent of it.
 priv fn is_in(id: str, m: proto.Member) -> bool { !m.thread.is_empty() && proto.is_part_of(id, m.thread) }
 
-/// What an agent of a team is told first. All else is in what the command prints, with `exe` for `vein`.
-fn first_message(exe: str) -> str { "Run this command and do what it says: $exe team brief" }
+/// What thread `thread` is in `t`. A subagent is what its agent is.
+fn role_of(t: proto.Team, thread: str) -> Role {
+    if proto.is_part_of(thread, t.id) { return .Leader }
+    for m in t.members { if is_in(thread, m) { return role_in(t, m) } }
+    .None
+}
 
-/// The arguments of member `m` of `t`, or of its leader. This is the only place where a team makes any.
-priv fn team_args(t: proto.Team, m: Option<proto.Member>) -> Vec<str> {
-    let access: proto.Access = if t.setup.may.edit && (t.tree is .Some(_)) { .Edit } else { .Ask }
-    let first = first_message("vein")
-    if m is .Some(x) { return proto.agent_args(x.model, t.setup.effort, if x.reads { .Read } else { access }, first) }
+priv fn role_in(t: proto.Team, m: proto.Member) -> Role { if t.members.any({ o => is_called(o.under, m.name) }) { .Lead } else { .Helper } }
+
+/// What an agent of a team is told first, where `exe` is the program that is `vein`. All else is in what the
+/// command prints.
+fn first_message(exe: str) -> str { "Run this command and do what it says: ${vein_path(exe)} team brief" }
+
+/// What member `m` of `t`, or its leader, may do with files.
+priv fn access_of(t: proto.Team, m: Option<proto.Member>) -> proto.Access {
+    if m is .Some(x) && x.reads { .Read } else if t.setup.may.edit && (t.tree is .Some(_)) { .Edit } else { .Ask }
+}
+
+/// The arguments of member `m` of `t`, or of its leader, where `exe` is the program that is `vein`. This is the
+/// only place where a team makes any.
+priv fn team_args(t: proto.Team, m: Option<proto.Member>, exe: str) -> Vec<str> {
+    let access = access_of(t, m)
+    let first = first_message(exe)
+    if m is .Some(x) { return proto.agent_args(x.model, t.setup.effort, access, first) }
     // A chat takes its messages from the conversation.
     proto.agent_args(t.setup.leader, t.setup.effort, access, if t.setup.chat { "" } else { first })
 }
@@ -54,9 +73,9 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     if p.setup.chat && p.setup.leader.agent != "claude" { fail refused("a leader in a chat can only be Claude Code for now") }
     let team = proto.Team { id: "", setup: p.setup.clone(), tree: p.tree.clone(), members: [] }
     check_length(team)?
-    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(team, .None), cwd: p.cwd.clone(), name: "Leader", tree: p.tree.clone(), chat: p.setup.chat }, now_ns)?
+    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(team, .None, own_path()), cwd: p.cwd.clone(), name: "Leader", tree: p.tree.clone(), chat: p.setup.chat }, now_ns, .Leader, access_of(team, .None))?
     if h.find_chat(info.id) is .Some(at) {
-        h.chats[at].talk.say(first_message("vein"))
+        h.chats[at].talk.say(first_message(own_path()))
         h.chats[at].info.status = h.chats[at].talk.status()
     }
     team.id = info.id.clone()
@@ -137,7 +156,7 @@ priv fn Hub.check_kept(h: Hub, t: proto.Team, new: Vec<proto.Member>) fails { js
 }
 
 /// Holds a place for a member until `start_member` is called over the same connection, or that closes.
-fn Hub.reserve(mut h: Hub, conn: u64, p: proto.TeamStart) -> proto.TeamPlace fails { jsonrpc.RpcError } {
+fn Hub.reserve(mut h: Hub, conn: u64, p: proto.TeamStart) -> proto.TeamPlace needs { std.sys.Process } fails { jsonrpc.RpcError } {
     let at = h.led_team(p.id)?
     let new = h.teams.all[at].team.clone()
     let .Some(i) = named(new.members, p.name) else { fail refused("${proto.in_a_line(p.name, MOST_NAMED)} is not in the team that the person agreed to; change it with vein team propose") }
@@ -151,7 +170,7 @@ fn Hub.reserve(mut h: Hub, conn: u64, p: proto.TeamStart) -> proto.TeamPlace fai
     let _ = h.plan_with(above.id, m.name)?
     new.members[i].text = proto.in_a_line(p.text, proto.MOST_MEMBER_TASK)
     check_length(new)?
-    let out = proto.TeamPlace { agent: m.model.agent.clone(), args: team_args(new, .Some(m.clone())), folder: above.cwd.clone() }
+    let out = proto.TeamPlace { agent: m.model.agent.clone(), args: team_args(new, .Some(m.clone()), own_path()), folder: above.cwd.clone() }
     let own = !m.reads && (m.under.is_empty() || m.own) && (new.tree is .Some(_))
     h.teams.places.push(Place { conn, team: new.id.clone(), member: new.members[i].clone(), own })
     // What it did in its own worktree before it ended may not be merged yet.
@@ -180,7 +199,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     if m.model != got.member.model || m.reads != got.member.reads || m.own != got.member.own || !is_called(m.under, got.member.under) { fail refused("${m.name} has changed; start it again") }
     let above = h.above_member(new, m)?
     let plan = h.plan_with(above.id, m.name)?
-    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(new, .Some(m.clone())), cwd: p.cwd.clone(), name: m.name.clone(), parent: .Some(above.id), tree: p.tree.clone() }, now_ns)?
+    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(new, .Some(m.clone()), own_path()), cwd: p.cwd.clone(), name: m.name.clone(), parent: .Some(above.id), tree: p.tree.clone() }, now_ns, role_in(new, m), access_of(new, .Some(m.clone())))?
     new.members[i].thread = info.id.clone()
     new.members[i].text = got.member.text.clone()
     if got.own && p.tree is .Some(_) { h.teams.all[at].own.push(info.id.clone()) }

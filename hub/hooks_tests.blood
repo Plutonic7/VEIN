@@ -35,6 +35,75 @@ test "the hooks are a file in Vein's own folder" {
     }
 }
 
+test "vein can be named in every shell, or it is found by its name" {
+    assert vein_path("C:\\Users\\Quinn\\vein\\vein.exe") == "C:/Users/Quinn/vein/vein.exe"
+    for exe in ["C:\\my folder\\vein.exe", "C:\\a&b\\vein.exe", "C:\\100%\\vein.exe", ""] { assert vein_path(exe) == "vein" }
+    assert first_message("C:\\v\\vein.exe") == "Run this command and do what it says: C:/v/vein.exe team brief"
+    assert first_message("C:\\a b\\vein.exe") == "Run this command and do what it says: vein team brief"
+}
+
+/// What the file for `role` allows, without the hooks before it.
+priv fn allowed_text(exe: str, role: Role, access: proto.Access) -> str {
+    let (text, hooks) = (hooks_text(exe, role, access), hooks_text(exe))
+    assert text.starts_with("${hooks[0..hooks.len() - 1]},")
+    text[hooks.len()..text.len() - 1].clone()
+}
+
+/// The commands after `start` that `role` may run in Bash.
+priv fn commands_of(role: Role, access: proto.Access, start: str) -> str fails { std.json.Bad } {
+    let allow = std.json.Cursor.new(std.bytes.of_str(hooks_text("C:\\v\\vein.exe", role, access))).field("permissions")?.field("allow")?
+    let out: Vec<str> = []
+    while allow.next_elem()? is .Some(e) {
+        let rule = e.as_str()?
+        // PowerShell gets the same.
+        assert allow.next_elem()? is .Some(other) && other.as_str()? == rule.replace("Bash(", "PowerShell(")
+        if rule.starts_with("Bash($start ") { out.push(rule["Bash($start ".len()..rule.len() - ":*)".len()].clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+test "a helper that asks before it edits may only use vein" {
+    let rules = "\"Bash(vein team brief:*)\",\"PowerShell(vein team brief:*)\",\"Bash(C:/v/vein.exe team brief:*)\",\"PowerShell(C:/v/vein.exe team brief:*)\",\"Bash(vein team report:*)\",\"PowerShell(vein team report:*)\",\"Bash(C:/v/vein.exe team report:*)\",\"PowerShell(C:/v/vein.exe team report:*)\",\"Bash(vein plan done:*)\",\"PowerShell(vein plan done:*)\",\"Bash(C:/v/vein.exe plan done:*)\",\"PowerShell(C:/v/vein.exe plan done:*)\",\"Bash(vein plan fail:*)\",\"PowerShell(vein plan fail:*)\",\"Bash(C:/v/vein.exe plan fail:*)\",\"PowerShell(C:/v/vein.exe plan fail:*)\",\"Bash(vein diff:*)\",\"PowerShell(vein diff:*)\",\"Bash(C:/v/vein.exe diff:*)\",\"PowerShell(C:/v/vein.exe diff:*)\",\"Bash(vein send:*)\",\"PowerShell(vein send:*)\",\"Bash(C:/v/vein.exe send:*)\",\"PowerShell(C:/v/vein.exe send:*)\""
+    assert allowed_text("C:\\v\\vein.exe", .Helper, .Ask) == "\"permissions\":{\"allow\":[$rules]}"
+    // A rule that would stand there twice stands there once.
+    assert allowed_text("C:\\a b\\vein.exe", .Helper, .Ask) == "\"permissions\":{\"allow\":[\"Bash(vein team brief:*)\",\"PowerShell(vein team brief:*)\",\"Bash(vein team report:*)\",\"PowerShell(vein team report:*)\",\"Bash(vein plan done:*)\",\"PowerShell(vein plan done:*)\",\"Bash(vein plan fail:*)\",\"PowerShell(vein plan fail:*)\",\"Bash(vein diff:*)\",\"PowerShell(vein diff:*)\",\"Bash(vein send:*)\",\"PowerShell(vein send:*)\"]}"
+}
+
+test "each role may run what its work needs" {
+    let lead = "team, plan, ls, read, diff, send, commit"
+    let helper = "team brief, team report, plan done, plan fail, diff, send"
+    let edits = "add, commit, status, diff, log"
+    let looks = "status, diff, log"
+    for (role, access, vein, git) in [
+        (Role.Leader, proto.Access.Ask, lead.clone(), "")
+        (.Leader, .Edit, lead.clone(), "add, commit, status, diff, log, merge")
+        (.Lead, .Ask, lead.clone(), "")
+        (.Lead, .Edit, lead.clone(), edits.clone())
+        (.Lead, .Read, lead, looks.clone())
+        (.Helper, .Edit, helper.clone(), edits)
+        (.Helper, .Read, helper, looks)
+    ] {
+        assert commands_of(role, access, "vein")? == vein && commands_of(role, access, "C:/v/vein.exe")? == vein
+        assert commands_of(role, access, "git")? == git
+    }
+}
+
+test "each role has a file of its own, and without one it is the old file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein hooks")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let paths: Vec<str> = []
+        for (role, access) in [(Role.Leader, proto.Access.Ask), (.Leader, .Edit), (.Lead, .Ask), (.Lead, .Edit), (.Lead, .Read), (.Helper, .Ask), (.Helper, .Edit), (.Helper, .Read), (.None, .Ask)] {
+            let args = hook_args("claude", [], dir.path(), role, access)
+            assert args.len() == 2 && args[0] == "--settings" && !paths.contains(args[1])
+            paths.push(args[1].clone())
+            assert std.sys.Fs.read_text(args[1])? == hooks_text(own_path(), role, access)
+        }
+        assert paths[8] == std.path.join(dir.path(), "claude-hooks.json") && !std.sys.Fs.read_text(paths[8])?.contains("permissions")
+        assert hook_args("codex", [], dir.path(), .Leader, .Edit).is_empty()
+    }
+}
+
 test "a thread says whether it tells about its subagents" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let tmp = std.test.TempDir.with_prefix("vein-hooked")?
