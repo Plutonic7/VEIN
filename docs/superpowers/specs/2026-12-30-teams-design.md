@@ -245,6 +245,10 @@ allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `
 leader may in addition `git merge` in its own worktree. Each member commits its own work before it ends its task, but not one of Codex: a trial showed that its
 sandbox lets it change files and not `.git`. The brief of whoever is above it says to commit that work with `vein commit`, which a leader or lead may run for this. With the switch off,
 no such argument is given, and each agent asks as the person has it set. Every other setting of the person stays.
+That is also so for a member of Claude Code with `reads`: Vein gives it no permission mode, so the person's own decides, also when it is `auto`.
+
+**A known limit.** The server knows an agent by `VEIN_THREAD`. A program without it counts as the person, so an agent that takes it
+away could do what only the person may, such as agreeing to a proposal. What stands against that is the agent's own check of commands.
 
 ## The team
 
