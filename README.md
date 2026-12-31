@@ -37,9 +37,9 @@ Start `vein-app.exe`. On the left you choose a space, and below it are the agent
 started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
 drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
 happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
-tab. Rest the pointer on it to read its folder, whether it is a terminal or a chat, and how it is going. Click a thread to
-show it in its tab, or the button that appears in place of the logo to put it next to what is shown. Closing the window
-leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
+tab. Rest the pointer on it to read its whole name if that is cut, its folder, whether it is a terminal or a chat, and how
+it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
+is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
@@ -74,8 +74,8 @@ name, and Escape leaves the old one. Without a name it is called by its agents a
 
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads in
 the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news
-or has the focus is shown in any case. A thread in another folder stands below that one, and the agent tree says who
-started it.
+or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
+who started it.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
 can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows

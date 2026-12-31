@@ -9,8 +9,9 @@ Vein runs agents and programs in threads such as `t2`. Only the `vein` command r
 agents and sessions do not see them. Start with `vein ls`: `(you)` is yourself, and `(yours)` are those that you
 started.
 
-Your user sees them in a window: a list of the agents by project and folder, and tabs with those that are open. One
-that you start with `vein run` is only in the list, and opens no tab. Closing a tab or a pane ends nobody.
+Your user sees them in a window: a list of the agents by space (a project) and folder, and tabs with those that are
+open. One that you start with `vein run` is only in the list, and opens no tab. Closing a tab or a pane ends
+nobody.
 
 | To | Run |
 |---|---|
