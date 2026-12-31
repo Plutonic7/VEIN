@@ -477,11 +477,30 @@ priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
         a.resized(w, h, last)
         return said
     }
+    if n == 29 { return no_room(mut a, now_ns) }
     ""
 }
 
-/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or something else ends that. Only with Enter
-/// and only while the agent is there, the server hears of it, and only of this agent. It gives the name then.
+/// Closes a tab with two agents, and wants it back in a window that has room for one of them. The window is as large as before then.
+priv fn no_room(mut a: App, now_ns: u64) -> str {
+    let .Some(space) = a.chosen else { return "" }
+    let ids = [id.clone() for id in a.agents_in(space) if a.pane_of(id) is .None]
+    if a.dialog != .None || ids.len() < 2 { return "" }
+    let (w, h) = (a.w, a.h)
+    a.resized(1900.0, 1100.0, now_ns)
+    a.update(.OpenInTab { id: ids[0].clone() }, now_ns)
+    a.update(.OpenBeside { id: ids[1].clone() }, now_ns)
+    a.update(.CloseTab { at: a.shown_tab() ?? 0 }, now_ns)
+    a.resized(SIDE_W + 1.5 * MIN_PANE_W, 1.5 * MIN_PANE_H, now_ns)
+    a.shortcut(.BringBack, now_ns)
+    let said = told_now(a)
+    a.resized(w, h, now_ns)
+    if said.starts_with("No room for ") { "no room" } else { "" }
+}
+
+/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or Escape ends that, or a press elsewhere, which
+/// takes the name too. Only while the agent is there, the server hears of it, and only of this agent. It gives the name then. If the
+/// agent goes, a box says so, and until that is closed no terminal has the keyboard.
 priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns: u64) -> str {
     let story = "name $id"
     let was = a.effects.len()
@@ -491,16 +510,18 @@ priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns:
         for _ in 0..dice(mut seed, 3) { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},"); a.tick(now_ns); f.forget_over(a) }
         // The same id can come again, but it is another agent then.
         gone = gone || a.naming is .None
-        if gone != (a.naming is .None) { return "$story WRONG: a name is typed again" }
+        if gone != (a.naming is .None) || gone != (a.dialog is .Notice { .. }) { return "$story WRONG: a name is typed again, or nothing says that the agent has gone" }
         if !gone && a.thread(id) is .None { return "$story WRONG: there is a field for nobody" }
-        if !gone && ((a.typing_in() is .Some(_)) || a.key_target() is .None) { return "$story WRONG: a terminal gets what is typed" }
+        if (a.typing_in() is .Some(_)) || gone != (a.key_target() is .None) || !gone && a.key_target() == a.message_field() { return "$story WRONG: a terminal gets what is typed" }
         if !gone && (a.dialog == .Naming) == a.is_named_in_row(id) { return "$story WRONG: there are two fields, or none" }
         if !gone && a.dialog == .None && !a.rows().any({ r => r.id == id }) { return "$story WRONG: the field has no row" }
         if step == 1 { a.update(.AgentName(name.clone()), now_ns) }
     }
     let takes = dice(mut seed, 4) > 0
     let old = if a.thread(id) is .Some(at) { a.threads[at].name.clone() } else { "" }
-    a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns)
+    if takes && dice(mut seed, 3) == 0 && !gone && a.dialog == .None { a.press_beside_agent(ui.Scene.open<Msg>(16, 10.0, 10.0), 5.0, 5.0) } else { a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns) }
+    if gone != (a.dialog is .Notice { .. }) || gone && (a.typing_in() is .Some(_)) { return "$story WRONG: Enter has closed the box, or there is one for nothing" }
+    if gone { a.update(.CloseDialog, now_ns) }
     let told: Vec<str> = []
     for i in was..a.effects.len() { if a.effects[i] is .Rename { id: who, name: text } { told.push("$who $text") } }
     a.effects.retain { e => !(e is .Rename { .. }) }
@@ -645,6 +666,8 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
     // What was put away, and steps with somebody in the line who asks something or has failed.
     let (cleared, both): (u64, u64) = (0, 0)
+    // Tabs for which there was no room.
+    let refusals: u64 = 0
     // New names, and names that were left as they were because the person or the agent went.
     let (given, left): (u64, u64) = (0, 0)
     // What came back, and how often an agent was elsewhere by then.
@@ -663,7 +686,7 @@ test "anything in any order leaves every agent in one space, below one folder an
         let story = "$first:"
         let promise = Promise { who: [], space: "", until_ns: 0 }
         let fates = Fates { until: [], due: [], sent: [] }
-        let luck: u64 = first * 6121 + 1_000_006
+        let luck: u64 = first * 6121 + 3
         let now_ns = S
         for _ in 0..60 {
             now_ns += S
@@ -708,7 +731,8 @@ test "anything in any order leaves every agent in one space, below one folder an
             let broken = broken_promise(a, promise)
             assert (if broken.is_empty() { "" } else { "$broken $story" }) == ""
 
-            if told_now(a).contains("No room for ") && did.starts_with("back") { promise = promised(a) }
+            if chosen == "no room" { refusals += 1 }
+            if told_now(a).contains("No room for ") && (did.starts_with("back") || chosen == "no room") { promise = promised(a) }
             for t in a.threads {
                 if !state_of(t).stands_out() || a.space_of(t.id) != a.chosen || !a.shut.contains(folder_key(a.checkout_of(t.id))) { continue }
                 if t.status == .Blocked { seen += 1 } else { told += 1 }
@@ -722,7 +746,7 @@ test "anything in any order leaves every agent in one space, below one folder an
     assert (if none > 100 && many > 1000 && subs > 1000 && seen > 400 && folders > 10000 { "" } else { "$none $many $subs $seen $folders" }) == ""
     assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
     assert (if given > 400 && left > 150 { "" } else { "$given $left" }) == ""
-    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 25 { "" } else { "$backs $places $doubles $promises" }) == ""
+    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 300 && refusals > 100 { "" } else { "$backs $places $doubles $promises $refusals" }) == ""
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
 

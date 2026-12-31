@@ -92,7 +92,7 @@ name, and Escape leaves the old one. Without a name it is called by its agents a
 
 To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
 finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
-Enter takes the name. Escape or a press elsewhere leaves the old one. A name is one line of at most 80 characters, and
+Enter or a press elsewhere takes the name, and Escape leaves the old one. It is one line of at most 80 characters, and
 without one the agent is called by its program. All windows and `vein ls` have the new name. For `vein` and for other
 agents nothing changes, because they know an agent by its id, such as `t2`. A server older than 0.18.0 cannot rename,
 and then "Rename" is not there.
