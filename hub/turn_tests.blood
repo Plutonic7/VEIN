@@ -243,6 +243,8 @@ test "the end of a turn can be told before and after the program says that it is
         assert says(mut h, osc("state=working"), at + 4000) == "Working Plain"
         assert hooked(mut h, "Asked", "", at + 4200) == "Working Plain"
         assert hooked(mut h, "Resting", "\"text\":\"Shall I?\",\"commands\":1", at + 4300) == "Working Plain"
+        // Nothing shows that it works, so its turn is over after all, but that question was the one before.
+        assert says(mut h, "", at + 7200) == "Working Plain" && says(mut h, "", at + 7300) == "Idle Background commands"
     }
 }
 
@@ -353,6 +355,11 @@ test "a chat asks with its last entry, and has commands, subagents and an end to
         assert put_away(mut h, later) == "Idle Background 1 command"
         let _ = h.step((later + 100) * MS)
         assert state_now(h) == "Idle Background 1 command"
+        // An end that is told too soon counts here too, and leaves the question to the conversation.
+        let _ = hooked(mut h, "Asked", "", later + 200)
+        let _ = hooked(mut h, "Resting", "\"text\":\"Fine?\",\"commands\":2", later + 300)
+        for ms in [3200u64, 3300] { let _ = h.step((later + ms) * MS); assert state_now(h) == if ms == 3200 { "Idle Background commands" } else { "Idle Background 2 commands" } }
+        assert hooked(mut h, "Resting", "\"commands\":1", later + 4000) == "Idle Background 1 command"
         let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"please ask\"}", std.perf.now_ns())
         assert state_until(mut h, "Blocked Plain")
         let _ = ask(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}", std.perf.now_ns())
@@ -382,6 +389,148 @@ priv fn child(id: str, state: str) -> str { osc("state=$state:app=claude-code:id
 priv fn foot(text: str) -> str { "\x1b[2J\x1b[H  manual mode on · $text" }
 priv const WORKS: str = "1 shell · esc to interrupt · ↓ to manage"
 priv const RESTS: str = "1 shell · ↓ to manage"
+/// The title of Claude Code between two turns.
+priv const CALM: str = "\x1b]2;✳ Fix login\x07"
+
+test "the end of a turn that is told right after a late beginning counts once the agent rests" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        assert says(mut h, "${root("working")}${child("shell1", "working")}", at) == "Working Plain"
+        assert ask(mut h, "thread.wait", WAIT_IDLE, at * MS) == "later"
+        assert hooked(mut h, "Asked", "\"text\":\"Test it\"", at + 1200) == "Working Plain"
+        assert hooked(mut h, "Resting", "\"text\":\"It runs. Fine?\",\"commands\":1", at + 1500) == "Working Plain"
+        assert says(mut h, "", at + 4400) == "Working Plain" && h.due((at + 4400) * MS).is_empty()
+        assert says(mut h, "", at + 4500) == "Idle Asks Fine?" && h.due((at + 4500) * MS).len() == 1
+        assert put_away(mut h, at + 4500) == "Idle Background 1 command" && says(mut h, "", at + 90000) == "Idle Background 1 command"
+        // It counts from when the agent last looked at work, and a menu is no rest.
+        let _ = says(mut h, BUSY, at + 100000)
+        let _ = hooked(mut h, "Asked", "", at + 101000)
+        assert hooked(mut h, "Resting", "\"commands\":2", at + 101100) == "Working Plain"
+        assert says(mut h, CALM, at + 101400) == "Working Plain" && says(mut h, "", at + 104000) == "Working Plain"
+        assert says(mut h, "\x1b[2J\x1b[H$TRUST_MENU", at + 104050) == "Blocked Plain" && says(mut h, "", at + 110000) == "Blocked Plain"
+        assert says(mut h, "\x1b[2J\x1b[Hready", at + 110100) == "Working Plain" && says(mut h, "", at + 112900) == "Working Plain"
+        assert says(mut h, "", at + 113000) == "Idle Background commands"
+    }
+}
+
+test "the answer of the turn before is never taken for that of the new one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let old = "\"text\":\"Shall I?\""
+        let _ = says(mut h, BUSY, at)
+        let _ = says(mut h, CALM, at + 5000)
+        // A person has typed the next prompt before the end was told, and stops that turn later.
+        let _ = hooked(mut h, "Asked", "", at + 5100)
+        assert hooked(mut h, "Answered", old, at + 5200) == "Idle Plain"
+        assert says(mut h, BUSY, at + 5300) == "Working Plain" && says(mut h, "", at + 60000) == "Working Plain"
+        for ms in [60100u64, 63100, 70000] { assert says(mut h, CALM, at + ms) == "Idle Plain" }
+        // The turn shows before its hook tells of it.
+        let _ = says(mut h, BUSY, at + 80000)
+        let _ = hooked(mut h, "Asked", "", at + 80100)
+        let _ = hooked(mut h, "Answered", old, at + 80300)
+        for ms in [80400u64, 83500, 90000] { assert says(mut h, CALM, at + ms) == "Idle Plain" }
+        // The next beginning drops the end, and so does a message, also one with which no turn begins.
+        let _ = says(mut h, BUSY, at + 100000)
+        let _ = hooked(mut h, "Asked", "", at + 101000)
+        let _ = hooked(mut h, "Answered", old, at + 101100)
+        let _ = says(mut h, CALM, at + 101200)
+        let _ = hooked(mut h, "Asked", "", at + 103000)
+        for ms in [104200u64, 110000] { assert says(mut h, "", at + ms) == "Idle Plain" }
+        let _ = says(mut h, BUSY, at + 120000)
+        let _ = says(mut h, CALM, at + 125000)
+        send_at(mut h, "/clear", at + 125100)
+        let _ = hooked(mut h, "Answered", old, at + 125300)
+        for ms in [127000u64, 128400, 140000] { assert says(mut h, "cleared", at + ms) == "Idle Plain" }
+    }
+}
+
+test "what a program said before a turn does not end it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-late")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let _ = hooked(mut h, "Asked", "", at)
+        let _ = says(mut h, "${root("working")}${child("shell1", "working")}", at + 100)
+        // Escape, and then the next prompt.
+        assert says(mut h, root("idle"), at + 5000) == "Idle Background commands"
+        let _ = hooked(mut h, "Asked", "", at + 9000)
+        // It can say the same again.
+        let _ = says(mut h, root("idle"), at + 9100)
+        for ms in [9200u64, 20000, 90000] { assert says(mut h, root("working"), at + ms) == "Working Plain" }
+        assert hooked(mut h, "Resting", "\"commands\":1", at + 91000) == "Idle Background 1 command"
+    }
+}
+
+test "new work takes a question away, also right after a key" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-keys")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let _ = says(mut h, CALM, at)
+        for end in [("\"text\":\"Shall I?\"", "Idle Asks Shall I?"), ("\"text\":\"$REFUSED\",\"failed\":true", "Idle Failed $REFUSED")] {
+            assert hooked(mut h, "Answered", end.0, at + 1000) == end.1
+            // A key alone changes nothing.
+            assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"left\"]}", (at + 2000) * MS).contains("null")
+            assert says(mut h, "x", at + 5000) == end.1
+            assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", (at + 6000) * MS).contains("null")
+            assert says(mut h, BUSY, at + 6200) == "Working Plain" && says(mut h, CALM, at + 9000) == "Idle Plain"
+            at += 10000
+        }
+    }
+}
+
+test "after a turn that was stopped or failed nobody knows how many commands run" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-count")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let two = "\"commands\":2"
+        let _ = says(mut h, CALM, at)
+        assert hooked(mut h, "Resting", two, at + 1000) == "Idle Background 2 commands"
+        // A turn that a hook tells of, and then one that only the screen shows. Escape ends both.
+        let _ = hooked(mut h, "Asked", "", at + 2000)
+        assert says(mut h, BUSY, at + 2100) == "Working Plain" && says(mut h, CALM, at + 4000) == "Idle Background commands"
+        assert hooked(mut h, "Resting", two, at + 5000) == "Idle Background 2 commands"
+        assert says(mut h, BUSY, at + 6000) == "Working Plain" && says(mut h, CALM, at + 8000) == "Idle Background commands"
+        // The title can stop a moment after the end was told.
+        assert says(mut h, BUSY, at + 9000) == "Working Plain" && hooked(mut h, "Resting", two, at + 10000) == "Working Plain"
+        assert says(mut h, CALM, at + 10100) == "Idle Background 2 commands"
+        let _ = hooked(mut h, "Started", "\"agent\":\"a1\"", at + 11000)
+        assert hooked(mut h, "Answered", "\"text\":\"$REFUSED\",\"failed\":true", at + 11000) == "Idle Failed $REFUSED"
+        assert put_away(mut h, at + 11100) == "Idle Background commands, 1 subagent"
+        assert hooked(mut h, "Resting", "", at + 12000) == "Idle Plain"
+    }
+}
+
+test "a program that ends by Ctrl+C has not failed" {
+    for code in [0xC000013Au32, 130, 0] { assert with_end(ended_with(code)).detail == .Plain }
+    for code in [1u32, 129, 131, 0xC0000005] { assert with_end(ended_with(code)).detail == .Failed }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // The first is how Windows ends one, and the second what the shell of Git says of it.
+        for code in ["-1073741510", "130"] {
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            start(mut h, CMD, ["/d", "/c", "exit $code"])
+            assert step_until(mut h, "thread.list", "t1", "Exited") && state_now(h) == "Exited Plain"
+        }
+    }
+}
+
+priv fn ended_with(code: u32) -> proto.ThreadInfo { proto.ThreadInfo { id: "t1", name: "", agent: "", cwd: "", status: .Exited, exit_code: .Some(code) } }
 
 test "a turn that ends with an API error has failed, also if only a hook tells it" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
@@ -418,15 +567,16 @@ test "a turn that a person stops ends without a hook, also beside what runs in t
         defer Hub.close(move h)
         let at = start_agent(mut h, dir)?
         let _ = hooked(mut h, "Asked", "\"text\":\"both\"", at)
-        assert says(mut h, "${root("working")}${child("b2gph6i5x", "working")}${child("b3numrh69", "working")}", at + 200) == "Working Plain"
+        assert says(mut h, "${root("working")}${child("shell1", "working")}${child("shell2", "working")}", at + 200) == "Working Plain"
         assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"esc\"]}", (at + 5000) * MS).contains("null")
-        let ended = "${root("idle")}${osc("state=clear:id=b3numrh69")}"
-        assert says(mut h, ended, at + 6600) == "Idle Background 1 command"
-        assert says(mut h, osc("state=clear:id=b2gph6i5x"), at + 60000) == "Idle Plain"
+        let ended = "${root("idle")}${osc("state=clear:id=shell2")}"
+        // How many it has started before that is not certain.
+        assert says(mut h, ended, at + 6600) == "Idle Background commands"
+        assert says(mut h, osc("state=clear:id=shell1"), at + 60000) == "Idle Plain"
         // A subagent that goes on asks for permission. Then the program works again, but only waits for it.
         let _ = hooked(mut h, "Asked", "", at + 61000)
-        let _ = hooked(mut h, "Started", "\"agent\":\"ac889cf5530bcf71d\"", at + 61100)
-        assert says(mut h, "${root("working")}${child("ac889cf5530bcf71d", "working")}", at + 61200) == "Working Plain"
+        let _ = hooked(mut h, "Started", "\"agent\":\"a1\"", at + 61100)
+        assert says(mut h, "${root("working")}${child("a1", "working")}", at + 61200) == "Working Plain"
         assert says(mut h, root("idle"), at + 63000) == "Idle Background 1 subagent"
         assert says(mut h, root("blocked", "approve PowerShell: ping"), at + 64000) == "Blocked Plain approve PowerShell: ping"
         assert says(mut h, root("working"), at + 65000) == "Idle Background 1 subagent"
@@ -441,7 +591,7 @@ test "a turn that no hook tells of shows on the screen, also beside what runs in
         defer Hub.close(move h)
         let at = start_agent(mut h, dir)?
         let _ = hooked(mut h, "Asked", "\"text\":\"ping\"", at)
-        assert says(mut h, "${foot(WORKS)}${root("working")}${child("bfuyui4ty", "working")}", at + 200) == "Working Plain"
+        assert says(mut h, "${foot(WORKS)}${root("working")}${child("shell1", "working")}", at + 200) == "Working Plain"
         let _ = says(mut h, "${root("working", "1 shell still running")}${foot(RESTS)}", at + 6700)
         assert hooked(mut h, "Resting", "\"text\":\"started\",\"commands\":1", at + 6800) == "Idle Background 1 command"
         // Someone types `!ping`.

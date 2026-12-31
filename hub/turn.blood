@@ -7,6 +7,13 @@ namespace hub
 
 /// How long Claude Code may take to tell that a message has begun a turn. Not every message does, such as `/clear`.
 priv const BEGIN_MS: u64 = 5000
+/// An end that was told too soon counts once the agent has rested for so long.
+priv const REST_MS: u64 = 3000
+/// An agent that has worked for so long when an end is told has not just begun, however late the hooks are.
+priv const SURE_MS: u64 = 1000
+/// How Windows ends a program at Ctrl+C, and what a shell such as that of Git says of it.
+priv const CTRL_C: u32 = 0xC000013A
+priv const CTRL_C_SHELL: u32 = 130
 
 /// What is known of the turn of an agent.
 struct Turn {
@@ -16,18 +23,27 @@ struct Turn {
     began_ns: u64 = 0,
     /// When it was sent a message, until it tells that a turn has begun.
     sent_ns: Option<u64> = .None,
-    /// How many commands ran in the background at the end of the turn, and whether the program has listed since then
-    /// what it runs there.
+    /// How many commands ran in the background at the end of the turn, whether that was counted at the end of the last
+    /// one, and whether the program has listed since then what it runs there.
     commands: u64 = 0,
+    counted: bool = false,
     listed: bool = false,
+    /// When the agent was last seen to begin to work.
+    works_ns: u64 = 0,
+    /// The end of a turn that was told too soon after the beginning of one.
+    early: Option<Early> = .None,
     /// The question at the end of its answer, or empty.
     asks: str = "",
     /// The error with which it ended, unless a person has put it away.
     problem: Option<str> = .None,
 }
 
+/// An end that may be that of the turn before. `busy_ns` is when the agent was last seen to work or to ask since.
+priv struct Early { commands: u64, asks: str, told_ns: u64, busy_ns: u64 }
+
 /// To be called when Vein sends the agent a message.
 fn Turn.was_sent(mut t: Turn, now_ns: u64) {
+    t.early = .None
     t.sent_ns = .Some(now_ns)
     t.began_ns = now_ns
     t.goes_on()
@@ -44,19 +60,41 @@ fn Turn.begins(mut t: Turn, now_ns: u64) {
     t.was_sent(now_ns)
     t.sent_ns = .None
     t.over = false
+    t.counted = false
 }
 
 /// Takes what the agent tells at the end of its turn.
 fn Turn.ends(mut t: Turn, p: proto.Report, now_ns: u64) {
-    // An answer so soon is that of the turn before. An error can come at once.
-    if !p.failed && ms_between(t.began_ns, now_ns) < LEAST_TURN_MS { return }
+    // That of a long answer comes beside it, and is made fit to be shown here too.
+    let asks = if p.failed { "" } else if p.question.is_empty() { last_question(p.text) ?? "" } else { gist(p.question, QUESTION_CHARS) }
+    // An answer so soon is most likely that of the turn before. But each hook is a program of its own, and what tells
+    // of the beginning can be late. An error can come at once.
+    if !p.failed && ms_between(t.began_ns, now_ns) < LEAST_TURN_MS {
+        t.early = .Some(Early { commands: p.commands, asks, told_ns: now_ns, busy_ns: now_ns })
+        t.listed = false
+        return
+    }
+    t.early = .None
     t.over = true
     t.goes_on()
+    t.counted = !p.failed
     if p.failed { t.problem = .Some(gist(p.text, WHY_CHARS)); return }
     t.commands = p.commands
     t.listed = false
-    // That of a long answer comes beside it, and is made fit to be shown here too.
-    t.asks = if p.question.is_empty() { last_question(p.text) ?? "" } else { gist(p.question, QUESTION_CHARS) }
+    t.asks = asks
+}
+
+/// Takes the end that was told too soon, once the agent has rested for a while: no turn goes on then. What it said
+/// counts only if it had worked for some time and stopped when the end was told. Otherwise it may be the answer of the
+/// turn before.
+fn Turn.rests(mut t: Turn, is_busy: bool, now_ns: u64) {
+    let .Some(e) = std.mem.replace(mut t.early, .None) else { return }
+    if is_busy { e.busy_ns = now_ns }
+    if ms_between(e.busy_ns, now_ns) < REST_MS { t.early = .Some(e.clone()); return }
+    t.over = true
+    t.commands = e.commands
+    t.counted = t.sent_ns is .None && ms_between(t.works_ns, e.told_ns) >= SURE_MS && ms_between(e.told_ns, e.busy_ns) < LEAST_TURN_MS
+    if t.counted && !e.asks.is_empty() { t.asks = e.asks.clone() }
 }
 
 /// Whether no turn has begun since the last one ended.
@@ -69,8 +107,10 @@ priv fn Turn.is_over(t: Turn, now_ns: u64) -> bool { t.over && !(t.sent_ns is .S
 fn Thread.is_waiting(mut t: Thread, subs: u64, now_ns: u64) -> bool {
     let listed = t.reports.at_work()
     t.turn.listed = t.turn.listed || listed > 0
-    // No hook tells that a person has stopped a turn, but the program says that it is idle, also beside a command.
-    if t.info.subagents && listed > 0 && t.reports.state() is .Some(.Idle | .Done) {
+    if t.turn.early is .Some(_) { t.turn.rests(t.is_asking() || t.is_seen_working(), now_ns) }
+    // No hook tells that a person has stopped a turn, but the program says that it is idle, also beside a command. What
+    // it said before the turn is no sign, and neither is it after an end that was told.
+    if t.info.subagents && listed > 0 && !t.turn.counted && t.reports.state() is .Some(.Idle | .Done) && t.reports.since_ns > t.turn.began_ns {
         t.turn.over = true
         t.turn.commands = listed - std.num.min(listed, subs)
     }
@@ -104,18 +144,27 @@ priv fn Chat.shown(c: Chat, subs: u64) -> proto.ThreadInfo {
 
 priv fn beside(info: proto.ThreadInfo, detail: proto.Detail, why: str) -> proto.ThreadInfo { proto.ThreadInfo { detail, why: why.clone(), ..info.clone() } }
 
-/// A program that a person has ended has no exit code.
+/// A program that a person has ended has no exit code, or that of Ctrl+C.
 priv fn with_end(info: proto.ThreadInfo) -> proto.ThreadInfo {
-    if info.exit_code is .Some(code) && code != 0 { beside(info, .Failed, "exit code $code") } else { info.clone() }
+    if info.exit_code is .Some(code) && code != 0 && code != CTRL_C && code != CTRL_C_SHELL { beside(info, .Failed, "exit code $code") } else { info.clone() }
 }
 
 priv fn at_rest(info: proto.ThreadInfo, turn: Turn, commands: u64, subs: u64) -> proto.ThreadInfo {
     if turn.problem is .Some(why) { return beside(info, .Failed, why) }
     if !turn.asks.is_empty() { return beside(info, .Asks, turn.asks) }
     let parts: Vec<str> = []
-    if commands > 0 { parts.push(if commands == 1 { "1 command" } else { "$commands commands" }) }
+    // After a turn that was stopped or has failed, only the next end tells how many there are.
+    if commands > 0 { parts.push(if !turn.counted { "commands" } else if commands == 1 { "1 command" } else { "$commands commands" }) }
     if subs > 0 { parts.push(if subs == 1 { "1 subagent" } else { "$subs subagents" }) }
     if parts.is_empty() { info.clone() } else { beside(info, .Background, std.text.join(parts, ", ")) }
+}
+
+/// The agent of `t` begins to work, as its program or its screen shows.
+fn Thread.begins_work(mut t: Thread, now_ns: u64) {
+    t.turn.works_ns = now_ns
+    t.turn.goes_on()
+    // A turn that no hook tells of can start commands too.
+    if t.is_seen_working() { t.turn.counted = false }
 }
 
 /// Takes the question at the end of what the agent has said last, once it has nothing to do. An entry counts once, so
@@ -168,8 +217,8 @@ fn Hub.turn_ends(mut h: Hub, p: proto.Report, now_ns: u64) {
     if h.find(p.thread) is .Some(at) { h.threads[at].turn.ends(p, now_ns) }
     if h.find_chat(p.thread) is .Some(at) {
         let asks = h.chats[at].turn.asks.clone()
-        h.chats[at].turn.ends(p, now_ns)
         // What a chat has said and why it has failed stands in the conversation.
+        h.chats[at].turn.ends(proto.Report { text: "", question: "", ..p.clone() }, now_ns)
         h.chats[at].turn.asks = asks
         h.chats[at].turn.problem = .None
     }

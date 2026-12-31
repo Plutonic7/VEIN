@@ -33,7 +33,7 @@ Every list, sound and wait in Vein rests on what an agent does just now. Vein re
 | Idle | Background | its turn is over, and commands or subagents that it started still run | such as "2 commands, 1 subagent" |
 | Idle | Asks | its last answer ended with a question | the question |
 | Blocked | Plain | needs a person, as today | the program's message, if it gives one |
-| Exited | Failed | the program ended with a code other than 0 | "exit code 1" |
+| Exited | Failed | the program ended with a code other than 0, and not by Ctrl+C (`0xC000013A`, or 130 from a shell such as that of Git) | "exit code 1" |
 
 If several hold, the first of Failed, Asks, Background counts. Whether a person has looked at what is done stays a matter of the window.
 
@@ -45,7 +45,9 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 - Some turns begin without a hook, such as one with `!command`. Title and screen show those (`esc to interrupt` stands there only during a turn), so an agent that looks at work is Working also beside something in the background.
 - A message that Vein sends begins a turn, but not every message does, such as `/clear`. If no hook has told of a turn after 5 seconds, the last one is still over.
 - No hook tells that a person has stopped a turn. Claude Code reports `idle` then, also beside something in the background, and what it lists as working still runs.
-- The number of commands comes from the hook. Once the program has listed what it runs and lists nothing more, there are none.
+- The number of commands comes from the hook. Once the program has listed what it runs and lists nothing more, there are none. After a turn that was stopped or has failed the number is not certain, so `why` says "commands" without one until the next `Stop`.
+- Each hook is a program of its own, so they do not always come in order. An end that is told within 500 ms after a beginning is most likely that of the turn before. It is kept, and counts once the agent has neither looked at work nor asked anything for 3 seconds, unless the next turn or a message came. Its question counts only if the agent had worked for a second before and stopped then, because the answer of the turn before must never be taken for the new one.
+- What a program said of itself before a turn began does not end that turn.
 
 ## Reports of programs
 
@@ -60,7 +62,7 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 
 ## Questions at the end of an answer
 
-- The last sentence of the last answer ends with `?`: the detail is `Asks`, and `why` is that sentence. White space, closing quotes, brackets and Markdown marks after the `?` do not count. A `?` inside code or a link is none. Chats follow the same rule with their last entry.
+- The last sentence of the last answer ends with `?`: the detail is `Asks`, and `why` is that sentence. White space, closing quotes, brackets and Markdown marks after the `?` do not count. A `?` inside code, also in an indented block, or in a link is none. `？` and `؟` ask too, and `。` ends a sentence. Chats follow the same rule with their last entry.
 - It goes when the agent gets a message or a prompt, when it works again, and when a person puts it away (`thread.dismiss`, which also takes away Failed of an idle agent).
 - It makes no sound and does not count as "needs you". It stands after those that are blocked.
 
