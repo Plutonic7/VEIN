@@ -1,0 +1,223 @@
+/// An agent that a person stops goes on for a few seconds, in which they can save it. Only this file ends agents: one that
+/// was saved is never ended, and one that was not is ended once. Whenever that is in doubt, it runs on.
+namespace app
+
+/// How long an agent can be saved after the question was answered.
+priv const SAVE_NS: u64 = 6_000_000_000
+/// If the window has not looked at the clock for so long, the computer has slept or the window hung, and nobody could
+/// save anything.
+priv const GAP_NS: u64 = 2_000_000_000
+/// How often the bar gets shorter.
+priv const BAR_NS: u64 = 33_000_000
+
+/// How wide the line is. It never depends on the words, so that no button comes below the pointer while somebody aims at the
+/// other one.
+priv const STOP_LINE_W: f32 = 560.0
+priv const STOP_LINE_H: f32 = 54.0
+/// Below this width its words take two lines.
+priv const ONE_LINE_FROM: f32 = 500.0
+/// How far it is from the bottom of the window.
+priv const STOP_LINE_UP: f32 = 16.0
+
+/// An agent that is about to be stopped at `until_ns`. Once the server has been told, it is `sent` and cannot be saved any
+/// more. Until the server says that it has ended, it keeps its sign, but for no longer than that time once more.
+struct Stopping { id: str, name: str, until_ns: u64, sent: bool = false }
+
+/// What a person reads about it: in full, and where there is little room.
+const STOPS_WORD: str = "Is about to be stopped"
+const STOPS_SHORT: str = "Stopping"
+
+fn App.is_stopping(a: App, id: str) -> bool { a.stopping.any({ s => s.id == id }) }
+
+/// Whether it can still be saved.
+fn App.can_save(a: App, id: str) -> bool { a.stopping.any({ s => s.id == id && !s.sent }) }
+
+/// Those that can still be saved, except for `but`.
+fn App.savable(a: App, but: str = "") -> Vec<Stopping> { [s.clone() for s in a.stopping if !s.sent && s.id != but] }
+
+/// How it is going with a thread, in words.
+fn App.word_for(a: App, t: proto.ThreadInfo) -> str {
+    if !a.is_stopping(t.id) { return word_of(t) }
+    if t.status == .Blocked { "Needs you, is about to be stopped" } else { STOPS_WORD.clone() }
+}
+
+/// Asks whether `id` is to be stopped, unless that has been answered.
+fn App.ask_stop(mut a: App, id: str) { if !a.is_stopping(id) { a.dialog = .Stop { id: id.clone() } } }
+
+/// The person has said yes for `id`.
+fn App.stop_later(mut a: App, id: str, now_ns: u64) {
+    if a.is_stopping(id) || !(a.thread(id) is .Some(t) && a.threads[t].status != .Exited) { return }
+    // Nobody had to look at the clock before.
+    if a.savable().is_empty() { a.counted_ns = now_ns }
+    a.stopping.push(Stopping { id: id.clone(), name: a.name_of(id), until_ns: now_ns + SAVE_NS })
+    a.stale = true
+}
+
+/// Lets `id` go on, or all of them if that is empty.
+fn App.save_stopped(mut a: App, id: str = "") {
+    a.stopping.retain { s => s.sent || (!id.is_empty() && s.id != id) }
+    a.stale = true
+}
+
+/// Tells the server to end those that can still be saved, if their time is over at `until_ns`.
+priv fn App.end_until(mut a: App, until_ns: u64, now_ns: u64) {
+    for i in 0..a.stopping.len() {
+        if a.stopping[i].sent || a.stopping[i].until_ns > until_ns { continue }
+        let id = a.stopping[i].id.clone()
+        a.stopping[i].sent = true
+        a.stopping[i].until_ns = now_ns + SAVE_NS
+        // Where it had "Undo stopping" there would be something else below the pointer.
+        if a.dialog is .Menu { id: open } && open == id { a.dialog = .None; a.tip = .None }
+        a.effects.push(.Kill { id })
+        a.stale = true
+    }
+}
+
+/// Stops them without waiting any longer.
+fn App.stop_now(mut a: App, now_ns: u64) { if a.link == .Live { a.end_until(std.u64.MAX, now_ns) } }
+
+/// The window closes and could not do it later.
+fn App.stop_at_close(mut a: App) { a.end_until(std.u64.MAX, a.now_ns) }
+
+/// Ends those whose time is over. It is the clock that counts, and not what is drawn.
+fn App.end_due(mut a: App, now_ns: u64) {
+    let slept = now_ns > a.counted_ns + GAP_NS
+    a.counted_ns = now_ns
+    if a.stopping.is_empty() { return }
+    if slept { for i in 0..a.stopping.len() { if !a.stopping[i].sent { a.stopping[i].until_ns = now_ns + SAVE_NS } } }
+    if a.link == .Live { a.end_until(now_ns, now_ns) }
+    // The server has said nothing about these, so they may be asked for again.
+    let n = a.stopping.len()
+    a.stopping.retain { s => !s.sent || s.until_ns > now_ns }
+    if a.stopping.len() < n { a.stale = true }
+    let step = if a.calm { 0 } else { a.time_to_save(now_ns) / BAR_NS }
+    if step != a.stop_step { a.stop_step = step; a.stale = true }
+}
+
+/// How long the first of them can still be saved.
+priv fn App.time_to_save(a: App, now_ns: u64) -> u64 {
+    let first = std.u64.MAX
+    for s in a.savable() { first = std.num.min(first, s.until_ns) }
+    if first == std.u64.MAX || first < now_ns { 0 } else { std.num.min(first - now_ns, SAVE_NS) }
+}
+
+/// Takes `id` out of the line: it has ended, or it is no longer there.
+fn App.forget_stopping(mut a: App, id: str) {
+    if !a.is_stopping(id) { return }
+    a.stopping.retain { s => s.id != id }
+    if a.dialog is .Menu { id: open } && open == id { a.dialog = .None; a.tip = .None }
+    a.stale = true
+}
+
+/// The server has said something about `id`.
+fn App.heard_of_stopping(mut a: App, id: str) {
+    let .Some(t) = a.thread(id) else { a.forget_stopping(id); return }
+    if a.threads[t].status == .Exited { a.forget_stopping(id); return }
+    for i in 0..a.stopping.len() { if a.stopping[i].id == id { a.stopping[i].name = a.threads[t].name.clone() } }
+}
+
+/// The connection has ended. Nobody knows whether what was sent has arrived, so it is due again once the server is back.
+fn App.hold_stopping(mut a: App) {
+    for i in 0..a.stopping.len() { if a.stopping[i].sent { a.stopping[i].sent = false; a.stopping[i].until_ns = a.now_ns } }
+    a.effects.retain { e => !(e is .Kill { .. }) }
+}
+
+/// The window talks to another server, which has other agents with the same ids.
+fn App.drop_stopping(mut a: App, now_ns: u64) {
+    if a.stopping.is_empty() { return }
+    a.stopping.clear()
+    a.say("This is another server, so nothing was stopped.", now_ns)
+}
+
+/// The server has refused to end `id`.
+fn App.not_stopped(mut a: App, id: str, why: str, now_ns: u64) {
+    if !a.is_stopping(id) { return }
+    a.say("${a.name_of(id)} was not stopped. ${sentence(why)}", now_ns)
+    a.forget_stopping(id)
+}
+
+/// What the line says: the first sentence with `name` in it, and the second one.
+priv fn App.stop_words(a: App, name: str) -> (str, str) {
+    let n = a.savable().len()
+    let who = if n == 1 { name.clone() } else { "$n agents" }
+    if a.link != .Live { return ("$who ${if n == 1 { "is" } else { "are" }} stopped once the server answers again.", "") }
+    ("Stopping $who.", if n == 1 { "It still works until then." } else { "They still work until then." })
+}
+
+/// All that the line says, or nothing without one.
+fn App.stop_says(a: App) -> str {
+    let all = a.savable()
+    if all.is_empty() { return "" }
+    let (first, second) = a.stop_words(all[0].name)
+    if second.is_empty() { first } else { "$first $second" }
+}
+
+fn stop_line_id() -> ui.Id { ui.key("all").child("stopping").child("line") }
+
+/// "words", or the button "undo" or "now".
+fn stop_part(key: str) -> ui.Id { stop_line_id().child("face").child(key) }
+
+/// Whether `id` is a button of the line.
+fn in_stop_line(id: ui.Id) -> bool { id == stop_part("undo") || id == stop_part("now") }
+
+/// Remembers where the last frame had the line.
+fn App.take_stop_line(mut a: App, w: ui.Scene<Msg>) { a.stop_rect = if a.savable().is_empty() { .None } else { w.rect_of(stop_line_id()) } }
+
+/// Whether the line is there. Nothing below it is under the pointer then.
+fn App.on_stop_line(a: App, x: f32, y: f32) -> bool { a.dialog == .None && a.stop_rect is .Some(r) && holds(r, x, y) }
+
+/// How far from the bottom of the window something has to be that stands above the line.
+fn App.above_stop_line(a: App) -> f32 { STOP_LINE_UP + if a.savable().is_empty() { 0.0 } else { STOP_LINE_H + 8.0 } }
+
+/// The names of those in the line, in the tip of its words if they are not all there.
+fn App.stop_tip(a: App) -> str { list_of_names([s.name.clone() for s in a.savable()]) }
+
+/// It lies over the bottom of the panes, or in a narrow window over the list too.
+fn draw_stopping(a: App, mut v: ui.View<Msg>) {
+    let all = a.savable()
+    if all.is_empty() { return }
+    let beside = a.w - SIDE_W - 24.0 >= ONE_LINE_FROM
+    let w = std.num.min<f32>(STOP_LINE_W, a.w - 24.0 - if beside { SIDE_W } else { 0.0 })
+    v.col("stopping", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: if beside { SIDE_W } else { 0.0 }, bottom: STOP_LINE_UP }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: 1.0, border: .Some(color(EDGE)), radius: 5.0, clip_children: true })
+        v.stack("line", ui.Box { style: look, w: .Fixed { pt: w }, h: .Fixed { pt: STOP_LINE_H } }) { mut v =>
+            v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                draw_letter(mut v, "sign", SIGN_INTERRUPT, 16.0, RED)
+                // The paddings, the sign, the gaps and the buttons, whose words never change.
+                let medium = ui.Font.sized(13.0, SANS_MEDIUM)
+                let room = w - 28.0 - 16.0 - 24.0 - v.measure_text("Undo", medium).ceil() - v.measure_text("Stop now", medium).ceil() - 58.0
+                draw_stop_words(a, all, w >= ONE_LINE_FROM, room, mut v)
+                button(mut v, "undo", "Undo", .Plain, true, Msg.SaveStopped)
+                v.describe_label("Undo stopping ${a.stop_tip()}")
+                button(mut v, "now", "Stop now", .Plain, a.link == .Live, Msg.StopNow)
+            }
+            draw_stop_bar(a, w - 2.0, mut v)
+        }
+    }
+}
+
+/// What the line says, in `room` points: in one line, or each sentence in its own.
+priv fn draw_stop_words(a: App, all: Vec<Stopping>, one: bool, room: f32, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(13.0, SANS)
+    let (rest, second) = a.stop_words("")
+    let around = v.measure_text(rest, font).ceil() + if one && !second.is_empty() { v.measure_text(" $second", font).ceil() } else { 0.0 }
+    let name = shortened(mut v, all[0].name, font, std.num.max<f32>(room - around - 4.0, 20.0), false)
+    let (said, _) = a.stop_words(name)
+    // A name that is cut has its dots already.
+    let first = said.replace("….", "…")
+    let whole = all.len() == 1 && name == all[0].name
+    v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug, gap: 1.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.text(if whole { "text" } else { "cut" }, if one && !second.is_empty() { "$first $second" } else { first }, words(mut v, 13.0, TEXT))
+        v.describe_label(a.stop_says())
+        if !one && !second.is_empty() { v.text("second", second, words(mut v, 12.0, a.grey())); v.decorative() }
+    }
+}
+
+/// How much time is left for the first of them, along the bottom of the line.
+priv fn draw_stop_bar(a: App, w: f32, mut v: ui.View<Msg>) {
+    let left = if a.calm { w } else { (w * a.time_to_save(a.now_ns).to_f32() / SAVE_NS.to_f32()).round() }
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 1.0, bottom: 1.0 } }) { mut v =>
+        v.decorative()
+        v.rect("left", ui.Box { w: .Fixed { pt: left }, h: .Fixed { pt: 2.0 }, style: v.style(ui.Style { bg: .Some(color(RED)) }) })
+    }
+}

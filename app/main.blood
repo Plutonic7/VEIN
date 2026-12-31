@@ -12,6 +12,8 @@ priv const IDLE_MS: u64 = 5
 priv const EVENTS: u64 = 64
 /// How often a frame is laid out again at most, because rows turned out to be higher or lower.
 priv const LAYOUTS: u64 = 4
+/// How long closing the window waits until the server has been told whom to stop.
+priv const LAST_WORDS_NS: u64 = 2_000_000_000
 /// How long closing the window waits for a commit or a push.
 priv const CLOSING_NS: u64 = 10_000_000_000
 
@@ -44,6 +46,8 @@ struct Win {
     said: FindSays = FindSays {},
     /// The same about the line at the bottom.
     remarked: str = "",
+    /// And about the one of those that are about to be stopped.
+    stop_said: str = "",
     /// How many pixels wide the logos are that the window has.
     logo_px: u32 = 0,
 }
@@ -95,7 +99,7 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let c = proto.ensure_server(home, server_exe())?
     w.app.server = c.version.clone()
-    w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" })
+    w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }, std.perf.now_ns())
     w.app.saved = Saved.load(home)
     let s = proto.Session.start(move c)?
     defer proto.Session.close(move s)
@@ -108,6 +112,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let sizes: Vec<(i64, str)> = []
     // Messages and answers of which the server has not said yet whether it took them.
     let told: Vec<(i64, str, Sent)> = []
+    // Agents that the server was told to stop, until it has answered.
+    let kills: Vec<(i64, str)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -124,6 +130,10 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                         let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(e.message.clone()), .None => .Ok(()) }
                         w.app.said(told[at].1, told[at].2, r)
                         let _ = told.try_remove(at)
+                    }
+                    if kills.find_index({ r => r.0 == id }) is .Some(at) {
+                        if result.error() is .Some(e) { w.app.not_stopped(kills[at].1, e.message, std.perf.now_ns()) }
+                        let _ = kills.try_remove(at)
                     }
                     if id == started {
                         let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
@@ -151,6 +161,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Message { text: text.clone() }))
             } else if e is .Answer { id, ask, answer } {
                 told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer))
+            } else if e is .Kill { id } {
+                kills.push((s.post("thread.kill", proto.IdParams { id: id.clone() })?, id.clone()))
             } else if e is .Interrupt { id } {
                 told.push((s.post("chat.interrupt", proto.IdParams { id: id.clone() })?, id.clone(), Sent.Interrupt))
             } else if e is .Switch { id, program, force } {
@@ -165,6 +177,15 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 try { jobs.write_sync(exe, answers)? } catch { e => w.app.finished(.SyncWrite, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else { send(mut s, e)? }
         }
+    }
+    // Whom the person has stopped does not outlive the window, also if that was in its last moment.
+    w.app.stop_at_close()
+    for e in w.take_effects() { if e is .Kill { id } { kills.push((s.post("thread.kill", proto.IdParams { id: id.clone() })?, id.clone())) } }
+    let until = std.perf.now_ns() + LAST_WORDS_NS
+    while !kills.is_empty() && std.perf.now_ns() < until {
+        let last = s.poll()?
+        for e in last { if e is .Answer { id, .. } { kills.retain { r => r.0 != id } } }
+        if last.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
     }
     ""
 }
@@ -284,9 +305,8 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Follow { id } => { let _ = s.post("chat.follow", proto.IdParams { id: id.clone() })? }
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
-        .Kill { id } => { let _ = s.post("thread.kill", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -337,6 +357,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     // Windows wakes the window when the pointer comes to one of its buttons, but does not say so when it moves away
     // as the window itself changes.
     if (n > 0 || (w.app.corner.over is .Some(_))) && w.app.set_corner(window_corner(w.sh.host_handle())) { w.dirty = true }
+    if !w.app.stopping.is_empty() { w.app.calm = !shows_motion() }
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
@@ -345,7 +366,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     // Before anything is drawn, because the box is drawn for the size that is set.
     w.apply()
     w.ready_fonts()
-    if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark() }
+    if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark(); w.tell_stopping() }
     w.select_number()
     w.focus_sync()
     if !w.app.stale && !w.dirty && w.app.brings_row(mut w.scene) { w.dirty = true }
@@ -396,6 +417,14 @@ priv fn Win.tell_remark(mut w: Win) needs { ui.WindowHost } {
     let now = match w.app.remark { .Some(r) => r.text.clone(), .None => "" }
     if now == w.remarked { return }
     w.remarked = now.clone()
+    if !now.is_empty() { let _ = w.sh.a11y_announce(now, false) }
+}
+
+/// The same for the line of those that are about to be stopped.
+priv fn Win.tell_stopping(mut w: Win) needs { ui.WindowHost } {
+    let now = w.app.stop_says()
+    if now == w.stop_said { return }
+    w.stop_said = now.clone()
     if !now.is_empty() { let _ = w.sh.a11y_announce(now, false) }
 }
 
@@ -572,6 +601,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
         kind = w.scene.step_host_with(w.app, mut w.sh, draw)
     }
     w.app.take_row(w.scene)
+    w.app.take_stop_line(w.scene)
     let more = w.scene.wants_frame()
     let _ = w.sh.present(mut w.scene, kind, more)
     for i in 0..w.app.panes.len() { w.app.panes[i].term.mark_presented() }

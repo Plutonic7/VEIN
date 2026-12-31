@@ -41,6 +41,11 @@ tab. Rest the pointer on it to read its whole name if that is cut, its folder, w
 it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
 is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
 
+A thread that you stop goes on for 6 seconds, with a red stop sign, a square in a circle. Until then you can use it as before,
+and "Undo" in the line at the bottom keeps it running, as does "Undo stopping" in its menu or in the field that finds things.
+"Stop now" does not wait. If you close the window in these seconds, the thread is stopped at once. If the window crashes, the
+thread runs on. If the window loses its server, the thread runs on until the same server answers again.
+
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
 space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it

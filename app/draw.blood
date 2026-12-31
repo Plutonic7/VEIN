@@ -29,6 +29,8 @@ fn draw(a: App, mut v: ui.View<Msg>) {
                 }
             }
         }
+        // Before the top row, so that the key that goes from one control to the next one comes to it in time.
+        draw_stopping(a, mut v)
         draw_top(a, mut v)
         if a.remark is .Some(r) { draw_remark(a, r, mut v) }
         if a.dialog is .Menu { id } { draw_pane_menu(a, id, mut v) }
@@ -44,7 +46,7 @@ fn draw(a: App, mut v: ui.View<Msg>) {
         if a.dialog is .Stop { id } {
             let name = match a.thread(id) { .Some(at) => a.threads[at].name.clone(), .None => id.clone() }
             dialog(mut v, "stop", "Stop $name?", 420.0) { mut v =>
-                v.text("why", "The program ends now, and work it has not saved is lost.", words(mut v, 13.0, a.grey()))
+                v.text_box("why", "You can undo this for 6 seconds. Then the program ends, and work it has not saved is lost.", .Fill, .Hug, words(mut v, 13.0, a.grey()))
                 v.row("buttons", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
                     button(mut v, "yes", "Stop", .Danger, true, Msg.Stop)
                     button(mut v, "no", "Keep running", .Plain, true, Msg.CloseDialog)
@@ -284,20 +286,29 @@ priv fn draw_pane_head(a: App, at: u64, r: ui.Rect, mut v: ui.View<Msg>) {
     let status: Option<proto.Status> = if a.thread(id) is .Some(t) { .Some(a.threads[t].status) } else if a.sub(id) is .Some(s) { .Some(if a.subs[s].done { .Exited } else { .Working }) } else { .None }
     let focus = at == a.focus
     let waits = status == .Some(.Blocked)
+    let stops = a.is_stopping(id)
     let bar = head_look(mut v, if focus { FOCUS_HEAD } else if waits { WAIT_HEAD } else { MAIN_BG })
     v.row("head", ui.Box { style: bar, w: .Fixed { pt: r.w }, h: .Fixed { pt: std.num.min<f32>(HEAD_H, r.h) }, gap: 2.0, align: .Center, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
         let tools = a.tools(at)
         // Only the name gets shorter when there is little room.
         v.row("title", ui.Box { w: .Fill, h: .Fill, gap: 9.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             if a.sub(id) is .Some(s) { draw_letter(mut v, "mark", SIGN_SUBAGENT, 16.0, if a.subs[s].done { a.dim() } else { TEXT }) }
-            else if status is .Some(s) { draw_mark(mut v, s) } else if a.panes[at].empty is .Some(_) { draw_letter(mut v, "mark", SIGN_SPLIT_RIGHT, 16.0, a.dim()) }
-            let word = if a.thread(id) is .Some(t) && (waits || status == .Some(.Exited)) { word_of(a.threads[t]) } else if status == .Some(.Exited) { "Finished" } else { "" }
+            else if status is .Some(s) { draw_mark(mut v, s, stops) } else if a.panes[at].empty is .Some(_) { draw_letter(mut v, "mark", SIGN_SPLIT_RIGHT, 16.0, a.dim()) }
+            let state = if a.thread(id) is .Some(t) && (waits || stops || status == .Some(.Exited)) { a.word_for(a.threads[t]) } else if status == .Some(.Exited) { "Finished" } else { "" }
             let name = if a.panes[at].empty is .Some(_) { "Empty pane" } else { a.name_of(id) }
             let small = ui.Font.sized(12.0, SANS)
-            let room = r.w - 12.0 - 25.0 - 14.0 - 6.0 - tools_width(a, r.w, tools, mut v) - if word.is_empty() { 0.0 } else { v.measure_text(word, small) + 9.0 }
+            let free = r.w - 12.0 - 25.0 - 14.0 - 6.0 - tools_width(a, r.w, tools, mut v)
+            // That it stops is said in fewer words before the name has no room, and in the narrowest header only by the sign.
+            let word = state.clone()
+            if stops {
+                let left = free - 9.0 - std.num.min<f32>(v.measure_text(name, ui.Font.sized(13.0, SANS_BOLD)), 90.0)
+                word = ""
+                for w in [state.clone(), STOPS_WORD.clone(), STOPS_SHORT.clone()] { if word.is_empty() && v.measure_text(w, small) <= left { word = w.clone() } }
+            }
+            let room = free - if word.is_empty() { 0.0 } else { v.measure_text(word, small) + 9.0 }
             v.text("name", shortened(mut v, name, ui.Font.sized(13.0, SANS_BOLD), room, false), written(mut v, 13.0, SANS_BOLD, if focus || waits { TEXT } else { a.grey() }))
-            v.describe_label(name)
-            if !word.is_empty() { v.text("word", word, words(mut v, 12.0, if waits { AMBER } else { a.grey() })) }
+            v.describe_label(if word == state { name.clone() } else { "$name, $state" })
+            if !word.is_empty() { v.text("word", word, words(mut v, 12.0, if stops { RED } else if waits { AMBER } else { a.grey() })); v.describe_label(state) }
         }
         if tools.back { head_button(mut v, "back", Sign { label: called("back").label, sign: SIGN_UNZOOM, text: a.alone_text(r.w) }, Msg.Alone { at }) }
         if tools.review { head_button(mut v, "review", Sign { label: "Review", sign: SIGN_REVIEW, text: "Review" }, Msg.Review(.Open { id: id.clone() })) }
@@ -345,9 +356,10 @@ fn App.tips(a: App) -> Vec<(ui.Id, str)> {
         if t.large { return out }
     }
     for i in 0..a.panes.len() { if a.away_words(i) is .Some((name, where)) { out.push((body_id(a.panes[i].id).child("screen").child("offer").child("where").child("cut"), "$name$where")) } }
+    if !a.savable().is_empty() { out.push((stop_part("words").child("cut"), a.stop_tip())) }
     for p in a.panes {
         let head = body_id(p.id).child("head")
-        let end = match a.thread(p.id) { .Some(at) => if a.threads[at].status == .Exited { tip_for("close") } else { "${called("close").label} · thread keeps running" }, .None => tip_for("close") }
+        let end = match a.thread(p.id) { .Some(at) => if a.threads[at].status == .Exited || a.is_stopping(p.id) { tip_for("close") } else { "${called("close").label} · thread keeps running" }, .None => tip_for("close") }
         for (key, text) in [("alone", tip_for("alone")), ("back", tip_for("back")), ("more", "More"), ("close", end)] { out.push((head.child(key), text.clone())) }
         for stop in [talk_id(p.id).child("foot").child("message").child("interrupt"), talk_id(p.id).child("ask").child("card").child("buttons").child("interrupt")] { out.push((stop, "Interrupt")) }
         if p.talk is .Some(t) && t.w < NARROW { out.push((talk_id(p.id).child("foot").child("message").child("send"), if a.thread(p.id) is .Some(at) && a.threads[at].status == .Working { "Queue" } else { "Send" })) }
@@ -360,9 +372,11 @@ fn App.point_at_signs(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, pressed: boo
     let found: Option<Tip> = .None
     let in_menu = a.has_menu()
     let in_field = a.dialog is .Find(_)
+    // What is below that line is not under the pointer, and a tip below it would be outside the window.
+    let on_line = a.on_stop_line(x, y)
     if in_menu || in_field || a.dialog == .None {
         for (id, text) in if in_menu { a.menu_tips() } else if in_field { a.find_tips() } else { a.tips() } {
-            if w.rect_of(id) is .Some(r) && holds(r, x, y) && !a.scrolled_away(w, id, x, y) { found = .Some(Tip { id, text: text.clone(), x: r.x + r.w / 2.0, y: r.y + r.h, since_ns: now_ns, in_menu }) }
+            if w.rect_of(id) is .Some(r) && holds(r, x, y) && on_line == (id == stop_part("words").child("cut")) && !a.scrolled_away(w, id, x, y) { found = .Some(Tip { id, text: text.clone(), x: r.x + r.w / 2.0, y: if on_line { r.y - 52.0 } else { r.y + r.h }, since_ns: now_ns, in_menu }) }
         }
     }
     let was = a.tip is .Some(t) && t.shown
@@ -414,7 +428,7 @@ fn App.menu(a: App, id: str) -> Vec<Entry> {
         if x.key == "review" && !x.why.is_empty() { continue }
         // An action that takes the place of another one here has the same key, so that the keyboard stays on it.
         let key = match x.key { "stop" | "remove" => "end", "back" => "alone", _ => x.key.clone() }
-        let apart = !out.is_empty() && (key == "right" || key == "end")
+        let apart = !out.is_empty() && (key == "right" || key == "end" || key == "undo stop")
         out.push(Entry { key: key.clone(), apart, ..entry_of(x) })
         if key == "close" && a.panes.len() == 1 { out.push(entry_of(a.back_action(a.server_why()))) }
     }
@@ -516,11 +530,12 @@ priv fn draw_offer(a: App, at: u64, h: f32, mut v: ui.View<Msg>) {
                 v.stack(t.id, ui.Box { w: .Fill, h: .Fixed { pt: 32.0 } }) { mut v =>
                     let id = v.scope_id().child("open")
                     v.button_box("open", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(HEAD_BG)), radius: 4.0, focus_for: id }), Msg.OpenBeside { id: t.id.clone() })
-                    v.describe_label("${t.name}, ${word_of(t)}")
+                    let stops = a.is_stopping(t.id)
+                    v.describe_label("${t.name}, ${a.word_for(t)}")
                     v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                        draw_mark(mut v, t.status)
+                        draw_mark(mut v, t.status, stops)
                         v.row("title", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("name", t.name, words(mut v, 13.0, TEXT)) }
-                        v.text("word", word_of(t), words(mut v, 12.0, status_rgb(a, t.status)))
+                        v.text("word", if stops { STOPS_WORD.clone() } else { word_of(t) }, words(mut v, 12.0, if stops { RED } else { status_rgb(a, t.status) }))
                         draw_agent(a, mut v, t.agent, a.dim())
                     }
                 }
