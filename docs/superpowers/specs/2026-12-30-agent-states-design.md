@@ -1,0 +1,77 @@
+# What agents do: design
+
+Group A of `docs/superpowers/2026-12-30-roadmap.md`: changes 19, 22, 18 and 168.
+
+## Why
+
+Every list, sound and wait in Vein rests on what an agent does just now. Vein reads that from the title and the last lines of the screen, and knows only Claude Code and Codex. When it is wrong, a person waits for nothing or misses a question. It also says "idle" for four different things: done, failed, still busy in the background, and "I have asked you something".
+
+## What is known
+
+- Programs can say their state themselves, with OSC 7501 (Program Status Protocol, revision 0.4). Claude Code does since a while; 2.1.358 also lists its background commands there. `vt` parses these reports as `Event.OscExt(.ProgramStatus { .. })` and answers the question whether they are understood, so Claude Code sends them to Vein already, and `Thread.pump` drops them.
+- No such report of Codex is known. It keeps the reading of the screen, as does every program that reports nothing.
+- The `Stop` hook of Claude Code has the whole last answer (up to 80,000 bytes) and the list of background tasks, of which Vein keeps only the subagents.
+
+## Approaches
+
+1. **New values of `proto.Status`.** Clear, but an older window or an older `vein` cannot read a value it does not know, and every wait, plan and message rule would have to say what the new ones mean.
+2. **`Status` stays, and a thread gets a detail beside it.** All rules about waiting and sending go on as they are, and an older window just does not see the detail. Chosen.
+3. **Only in the window, from the texts.** Then `vein ls`, `vein events` and a second window know nothing of it.
+
+## States
+
+`Status` stays `Working`, `Blocked`, `Idle`, `Exited`. `ThreadInfo` gets two fields with defaults:
+
+- `detail: Detail = .Plain`, one of `Plain`, `Failed`, `Background`, `Asks`
+- `why: str = ""`, one line of at most 200 characters
+
+| Status | Detail | Meaning | `why` |
+|---|---|---|---|
+| Idle | Plain | done, or never asked anything | empty |
+| Idle | Failed | its turn stopped with an error | the program's message |
+| Idle | Background | its turn is over, and commands or subagents that it started still run | such as "2 commands, 1 subagent" |
+| Idle | Asks | its last answer ended with a question | the question |
+| Blocked | Plain | needs a person, as today | the program's message, if it gives one |
+| Exited | Failed | the program ended with a code other than 0 | "exit code 1" |
+
+If several hold, the first of Failed, Asks, Background counts. Whether a person has looked at what is done stays a matter of the window.
+
+An agent whose turn is over is `Idle` also while its background commands run, although Claude Code reports `working` then. Otherwise `vein ask` and `vein wait` would wait for a development server for ever.
+
+## Reports of programs
+
+- The server keeps the records of each terminal as the protocol says: one for each id, replaced as a whole, removed with everything below it by `clear`, at most 64, the one that was changed longest ago goes first. `ESC c` removes all. The end of the program and a new prompt of a shell (OSC 133 A) remove `working` and `blocked`.
+- While there is a root record, it decides: `working` is Working, `blocked` is Blocked, `idle` and `done` are Idle, `error` is Idle with Failed. The title and the phrases on the screen are not asked. One exception: a question on the screen that Vein can read for certain, with its choices, is Blocked in any case.
+- Without a root record all is as today.
+- `settle` stays: an agent that was just sent something is not called idle before it has had time to react.
+- The texts come from the program. They are only shown, in one line, without control characters and without marks that turn the direction of the text, and nothing is ever done because of them.
+- This also works for an agent that a person started inside a shell.
+
+## Questions at the end of an answer
+
+- The last sentence of the last answer ends with `?`: the detail is `Asks`, and `why` is that sentence. White space, closing quotes, brackets and Markdown marks after the `?` do not count. A `?` inside code or a link is none. Chats follow the same rule with their last entry.
+- It goes when the agent gets a message or a prompt, when it works again, and when a person puts it away (`thread.dismiss`, which also takes away Failed of an idle agent).
+- It makes no sound and does not count as "needs you". It stands after those that are blocked.
+
+## `vein events`
+
+`vein events [--agent ID]... [--kind KIND]...` prints one JSON object on a line for each thing that happens, first the state of every agent as it is, and goes on until it is stopped or the server ends.
+
+| Kind | Fields besides `kind`, `at` (milliseconds since 1970), `id`, `name` |
+|---|---|
+| `state` | `state` (working, blocked, idle, exited), `detail` (plain, failed, background, asks), `why`, `code` if it has exited |
+| `question` | `title`, `choices`; when it is gone, `state` says so |
+| `message` | `from`, `to`, `text` |
+| `end` | nothing: the thread was removed |
+
+With `--agent t2` it has that thread and what belongs to it, such as its subagents. The end of the server ends it with exit code 1 and a line on stderr. Words that are not in the table are not printed, so the form can be relied on. `vein ls` shows the detail as a word after the state.
+
+## The window
+
+- Three new signs, each with its word in the tip and the label: **failed**, **busy in the background**, **asks you something**. An ended program with an error has its sign with a slash. Lists, tabs and the tree use them; a tab shows the state that matters most: needs you, asks, failed, working, background, done, ended.
+- The row of an agent that asks or has failed shows `why` in its second line or tip. A press on "Put away" in the menu calls `thread.dismiss`.
+- The taskbar and the sounds are as today.
+
+## Not part of this
+
+Windows notifications, rules for sounds, a list by urgency and answering from the list. The last two are group C.
