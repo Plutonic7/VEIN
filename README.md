@@ -61,6 +61,7 @@ you.
 
 The cross on a tab closes it, and so does the middle mouse button. Its agents keep running, in no tab, and a click in the
 list opens them again. When the last tab is closed, Vein says that nothing is open and offers a new thread.
+If a thread in any space needs you, it says that instead, and "Open next" opens it.
 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
@@ -70,8 +71,8 @@ subagents of Claude Code, and one line for the subagents that have finished. One
 focus is shown in any case.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
-can drag the window, or press twice to make it as large as the screen and back. A part of it stays free for that,
-however many tabs there are. Alt+Space opens the menu of Windows for the window.
+can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
+for it.
 
 The "…" menu of a pane has all that you can do with it, and the keys for that. A pane that is alone in its tab has no
 header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
