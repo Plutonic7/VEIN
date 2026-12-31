@@ -396,6 +396,10 @@ Branch vein/team-report: report
 A branch does not have what was never committed, such as the work of Codex until somebody commits it: that is only in
 the worktree. The list has only members whose threads are still there.
 
+You can remove the thread of a member that has ended also while others go on. A worktree that others of the team have too
+stays until the last of them is removed. A member that starts again without its old worktree gets a new one, and if the old
+branch has commits that are not in it, `vein team start` names that branch.
+
 If the leader's program ends, the members go on and nobody can start more. End the team before you remove the leader's
 thread: `vein team end` needs it, and without it Vein forgets the team and holds no limit for members that still run.
 A team is only in memory and is gone when the server stops.

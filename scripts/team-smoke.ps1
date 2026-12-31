@@ -1,6 +1,6 @@
 # Checks a team from the outside: a leader, its proposal, members with worktrees, and what each may do.
 #
-# The agents are batch files that only stay open and write down their arguments, and `PATH` has no others. Uses
+# The agents are batch files that write down their arguments and stay open, and `PATH` has no others. Uses
 # repositories and a server of its own in a temporary folder, and leaves nothing running and nothing behind.
 param([string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'))
 $ErrorActionPreference = 'Stop'
@@ -231,6 +231,33 @@ try {
     Check ((Vein 0 $quick 'team show') -match ', 2 of 2 agents run') 'there are not two members'
     Git $plain 'init -q' | Out-Null
     Check ((Vein 0 '' "team new --cwd `"$plain`"") -match 'has no commit yet, so all of the team work in the folder itself') 'new did not say that there is no commit'
+
+    # A thread goes, and its worktree only with the last one that has it.
+    $lead = (Vein 0 '' "team new --cwd `"$repo`" --name parts") -split "`n" | Select-Object -First 1
+    $ask = Propose $lead "look [Easier tasks]: Colours`nicons under look [Easier tasks]: Icons`nread [Reviewing] reads: Reads`n"
+    Vein 0 '' "team decide $lead 1 yes" | Out-Null
+    Finish $ask 0 'team propose' | Out-Null
+    $look = Vein 0 $lead 'team start look'
+    $icons = Vein 0 $look 'team start icons'
+    $read = Vein 0 $lead 'team start read'
+    $wait = Begin $lead 'team wait'
+    Vein 0 '' "kill $read" | Out-Null
+    Check ((News $wait $lead) -eq "read ($read) has ended before its task was done") 'the leader did not hear of a stop'
+    $of = @{ lead = (Join-Path $trees 'parts'); look = (Join-Path $trees 'parts-look') }
+    Check ((Vein 0 '' "rm $read") -eq "the worktree $($of.lead) stays, because $lead has it too") 'a reader took the worktree of its leader along'
+    Set-Content -Encoding ascii (Join-Path $of.look 'look.css') 'dark'
+    Vein 0 $lead "commit $look -m Look" | Out-Null
+    foreach ($name in 'icons', 'look') { Vein 0 $lead "team stop $name" | Out-Null }
+    Check ((Vein 0 '' "rm $icons --force") -eq "the worktree $($of.look) stays, because $look has it too") 'a helper took the worktree of its lead along'
+    $again = Vein 0 $lead 'team start look'
+    Check ((Get-Thread $again).cwd -eq $of.look -and (Test-Path $of.lead)) 'look did not go on in its worktree'
+    Vein 0 $lead 'team stop look' | Out-Null
+    Vein 0 '' "rm $look" | Out-Null
+    Check ((Vein 0 '' "rm $again") -eq '' -and -not (Test-Path $of.look)) 'the last thread left its worktree behind'
+    $said = Vein 0 $lead 'team start look'
+    Check ($said -match '^(t\d+)\nvein: branch vein/parts-look has commits ') "a start left commits behind without a word: $said"
+    $look = $Matches[1]
+    Check ((Get-Thread $look).tree.branch -eq 'vein/parts-look-2') 'look is not in a new worktree'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
@@ -243,5 +270,5 @@ try {
     foreach ($i in 1..20) { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue; if (-not (Test-Path $root)) { break }; Start-Sleep -Milliseconds 100 }
     if (Test-Path $root) { Write-Output "FAILED: $root is still there"; $code = 1 }
 }
-if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop, show and end' }
+if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop, show, end and rm' }
 exit $code

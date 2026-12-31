@@ -320,7 +320,7 @@ a new one in the same worktree, whose brief also has the team, the plan and what
 **Ending.** The leader may stop its members with `vein team stop NAME`, when their work is accepted. "End the team" in the window stops all of
 them after a confirmation that names those still at work. It removes no
 thread and no worktree, and lists the branches that are not merged into the leader's. Removing them is as today: work that is not
-committed is protected, and a branch stays when its worktree goes.
+committed is protected, and a branch stays when its worktree goes. A worktree that several threads share goes with the last of them.
 
 **What Vein cannot hold back.** Agents can start subagents inside their own program, and any program can run any command. The limits
 stop a leader that forgets, not one that wants around them. The README says this, as it does for messages between agents.
