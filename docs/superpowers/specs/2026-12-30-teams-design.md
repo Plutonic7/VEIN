@@ -228,7 +228,7 @@ safe commands" are off and cannot be switched on. Questions about the work still
 
 **`vein` in a thread.** Today a thread only finds `vein` if the person has put it on `PATH`. From now on every thread gets the
 folder of the running `vein` at the end of its `PATH`. A trial showed that the shell which Claude Code uses can still miss it, so the first
-message and the briefs name the whole path, as long as it has no spaces.
+message and the briefs name the whole path, as long as no shell needs quotes for it.
 
 **Its own rights.** So that Claude Code does not ask for every step, the file of settings that Vein already gives it with
 `--settings` allows the leader and leads `vein team`, `vein plan`, `vein ls`, `vein read`, `vein diff` and `vein send`, and
@@ -237,7 +237,8 @@ helpers `vein team brief`, `vein team report`, `vein plan done`, `vein plan fail
 
 **Editing and committing.** With the switch "Edit and commit in the team's own worktrees" on, members start so that they can change files
 there and commit them without a question: Claude Code with `--permission-mode acceptEdits` and with `git add`, `git commit`,
-`git status`, `git diff` and `git log` allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `--mode accept-edits`. The
+`git status`, `git diff` and `git log` allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `--mode accept-edits`. A member with
+`reads` gets no line of git in that file, because `git diff` and `git log` can write files with `--output`; Claude Code runs what only reads without one. The
 leader may in addition `git merge` in its own worktree. Each member commits its own work before it ends its task, but not one of Codex: a trial showed that its
 sandbox lets it change files and not `.git`. The brief of whoever is above it says to commit that work with `vein commit`, which is allowed there for this. With the switch off,
 no such argument is given, and each agent asks as the person has it set. Every other setting of the person stays.
