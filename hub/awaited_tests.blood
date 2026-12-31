@@ -1,0 +1,137 @@
+namespace hub
+
+/// Which of `texts`, by number, have a turn once `prompt` was told.
+priv fn begun(texts: Vec<str>, prompt: str) -> Vec<u64> {
+    let a = Awaited {}
+    for i in 0..texts.len() { a.was_sent(i, texts[i]) }
+    a.begins("x", prompt)
+    [s.n for s in a.sent if s.turn == "x" && s.n <= texts.len()]
+}
+
+test "a prompt is known by the message that was sent, and nothing else is" {
+    let long = "word ".repeat(2000)
+    assert begun(["one", "two"], "one") == [1] && begun(["one", "two"], "two") == [2]
+    assert begun(["a\nb  c"], " a\r\nb c\n") == [1]
+    assert begun(["[Message from t2 \"x\", another agent and not the user.] go"], "[Message from t2 \"x\", another agent and not the user.] go") == [1]
+    // `vein hook` passes on the start of a long one.
+    assert begun([long.clone(), "two"], "${long[0..3999]}…") == [1]
+    for prompt in ["", " ", "on", "one more", "two one", "ones", "o…"] { assert begun(["one", "two"], prompt).is_empty() }
+}
+
+test "messages that become one prompt begin together, and of those that are alike the first one does" {
+    assert begun(["one", "two", "three"], "one\ntwo") == [1, 2] && begun(["one", "two", "three"], "two\n\nthree") == [2, 3]
+    let a = Awaited {}
+    for i in 0..3 { a.was_sent(i, "go on") }
+    a.begins("x", "go on")
+    a.begins("y", "go on")
+    assert [a.turn_of(n) for n in 1..4] == ["x", "y", ""]
+}
+
+test "a message has its answer once its prompt and the end of that turn were told, whichever comes first" {
+    for end_first in [true, false] {
+        let a = Awaited {}
+        a.was_sent(1, "one")
+        a.was_sent(2, "two")
+        if end_first { a.ends("y", "Two."); assert a.answer(2) is .None }
+        a.begins("y", "two")
+        if !end_first { assert a.answer(2) is .None; a.ends("y", "Two.") }
+        assert a.answer(2) == .Some("Two.") && (a.answer(1) is .None) && (a.answer(0) is .None)
+        // Something of the person's own makes the agent go on, and then the turn ends again.
+        a.ends("y", "Two, and more.")
+        assert a.answer(2) == .Some("Two, and more.")
+        // Without ids nothing is known.
+        a.begins("", "one")
+        a.ends("", "One.")
+        assert a.answer(1) is .None
+    }
+}
+
+test "who begins to wait does so for the last message of their own, or for the last one of all" {
+    let a = Awaited {}
+    assert a.wanted_by(1, false) == 0 && a.wanted_by(3, true) == 0
+    a.was_sent(1, "one")
+    a.was_sent(2, "two")
+    assert a.wanted_by(1, false) == 1 && a.wanted_by(2, false) == 2 && a.wanted_by(3, false) == 0 && a.wanted_by(3, true) == 2
+    a.was_sent(1, "three")
+    assert a.wanted_by(1, false) == 3
+    a.forgets(1)
+    // A turn that a person has begun.
+    a.begins("x", "by hand")
+    assert a.wanted_by(1, false) == 0 && a.wanted_by(2, false) == 2 && a.wanted_by(3, true) == 4
+    a.ends("x", "Fine.")
+    assert a.wanted_by(3, true) == 0
+}
+
+test "what nobody can wait for any more goes, and the rest has a limit" {
+    let a = Awaited {}
+    for i in 1..=40 { a.was_sent(i, "m$i ${"x".repeat(9000)}") }
+    assert a.sent.count({ s => !s.text.is_empty() }) == 32 && !a.sent.any({ s => s.text.len() > 4000 })
+    a.begins("x", "m1 ${"x".repeat(9000)}")
+    a.ends("x", "One.")
+    for i in 0..20 { a.ends("e$i", "Early.") }
+    assert a.answers.len() == 9 && a.answer(1) == .Some("One.")
+    // Those with an open connection stay, and so do those whose prompt can still come.
+    a.tidy([], false)
+    assert a.sent.len() == 40
+    for i in 1..=40 { a.forgets(i) }
+    a.tidy([3], false)
+    assert a.sent.len() == 32 && a.answers.len() == 9
+    a.tidy([3], true)
+    assert [s.n for s in a.sent] == [3, 40] && a.answers.is_empty()
+}
+
+/// Messages 1 to 3, of which the second and the third have come during turn `x` of the first.
+priv fn crowded() -> Awaited {
+    let a = Awaited {}
+    for (n, text) in [(1u64, "one"), (2, "two"), (3, "three")] {
+        a.was_sent(n, text)
+        a.begins("x", text)
+    }
+    a
+}
+
+/// What each of `n` messages is answered.
+priv fn all_said(a: Awaited, n: u64) -> Vec<str> { [a.answer(i) ?? "-" for i in 1..=n] }
+
+test "a message that has joined a turn waits for the end of another one, and then has the answer of that" {
+    let a = crowded()
+    a.ends("x", "X.")
+    assert all_said(a, 3) == ["X.", "-", "-"]
+    let taken_in = a.clone()
+    a.ends("y", "Y.")
+    assert all_said(a, 3) == ["X.", "Y.", "Y."]
+    // No other end comes.
+    taken_in.tidy([1, 2, 3], true)
+    assert all_said(taken_in, 3) == ["X.", "X.", "X."]
+    // The turn itself never ends.
+    let b = crowded()
+    b.ends("y", "Y.")
+    assert all_said(b, 3) == ["Y.", "Y.", "Y."]
+}
+
+test "if it can be that of several messages, nobody gets an answer" {
+    // A message comes while it is open which turn answers the ones before.
+    for has_rested in [false, true] {
+        let a = crowded()
+        a.ends("x", "X.")
+        a.was_sent(4, "four")
+        a.has_rested = has_rested
+        a.begins("y", "four")
+        a.ends("y", "Y.")
+        a.ends("z", "Z.")
+        // Once the agent has rested, no turn runs that nobody knows of, and only the end of that is late.
+        assert all_said(a, 4) == (if has_rested { ["X.", "Z.", "Z.", "Y."] } else { ["X.", "-", "-", "-"] })
+        a.tidy([1, 2, 3, 4], true)
+        assert a.joined.is_empty() && !a.is_tangled && a.answer(2) != .Some("X.")
+    }
+    // The prompt of a message is still to be told when an end comes.
+    let b = crowded()
+    b.was_sent(4, "four")
+    b.ends("y", "Y.")
+    assert all_said(b, 4) == ["-", "-", "-", "-"]
+    let c = b.clone()
+    b.begins("y", "four")
+    assert b.answer(1) is .None
+    c.tidy([1, 2, 3, 4], true)
+    assert all_said(c, 4) == ["-", "-", "-", "-"]
+}

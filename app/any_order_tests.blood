@@ -44,7 +44,7 @@ priv fn wrong_in_list(mut a: App) -> str {
     let all = a.rows()
     for t in own {
         let n = all.count { r => r.id == t.id }
-        if n > 1 || (n == 0 && (t.status == .Blocked || a.unseen.contains(t.id) || a.pane_of(t.id) == .Some(a.focus))) { return "${t.id} is in $n rows" }
+        if n > 1 || (n == 0 && (state_of(t).stands_out() || a.unseen.contains(t.id) || a.pane_of(t.id) == .Some(a.focus))) { return "${t.id} is in $n rows" }
     }
     // With everything open each of them is there once, below its own folder, and in the order of the keys.
     let shut = std.mem.replace(mut a.shut, [])
@@ -359,8 +359,9 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
         17 => { a.update(.Fold { id: id.clone() }, now_ns); "fold $id" }
         18 | 19 => {
             let at = a.thread(id) ?? 0
-            a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][pane], ..a.threads[at].clone() })), now_ns)
-            "$id is ${a.threads[at].status}"
+            let detail = [proto.Detail.Plain, .Failed, .Background, .Asks][tab % 4]
+            a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][pane], detail, ..a.threads[at].clone() })), now_ns)
+            "$id is ${state_of(a.threads[at])}"
         }
         20 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
         21 => { a.update(.Review(.Close), now_ns); "end the review" }
@@ -447,6 +448,38 @@ priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
         return "$id ends"
     }
     if n < 17 { return a.hand_on_undo(mut f, n, now_ns) }
+    if n < 21 {
+        // What an agent asks or that it has failed is put away, which stops nobody and saves nobody.
+        if a.threads.find_index({ t => a.can_put_away(t.id) }) is .Some(at) && n > 17 { id = a.threads[at].id.clone() }
+        let (can, stops) = (a.can_put_away(id), a.is_stopping(id))
+        a.update(.PutAway { id: id.clone() }, now_ns)
+        let asked = a.effects.count { e => e is .Dismiss { id: who } && who == id }
+        a.effects.retain { e => !(e is .Dismiss { .. }) }
+        if asked != (if can { 1u64 } else { 0u64 }) { return "put away $id WRONG: the server was asked $asked times" }
+        if !can { return "" }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { detail: .Plain, why: "", ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        if a.can_put_away(id) || a.is_stopping(id) != stops { return "put away $id WRONG: something is left, or it stops otherwise than before" }
+        return "put away $id"
+    }
+    if n < 25 {
+        // More of those than the steps above give. Who needs the person goes on doing so.
+        if a.threads[a.thread(id) ?? 0].status == .Blocked { return "" }
+        let detail: proto.Detail = if n < 23 { .Asks } else { .Failed }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, detail, why: "x", ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        return "$id is ${state_of(a.threads[a.thread(id) ?? 0])}"
+    }
+    ""
+}
+
+/// Whether the words for somebody leave out that they need the person, ask something or have failed, or that they are about to be
+/// stopped. Nobody who works comes before them in the order of urgency.
+priv fn wrong_words(a: App) -> str {
+    for t in a.threads {
+        let (s, said) = (state_of(t), a.said_for(t).lower())
+        if s.stands_out() && !said.starts_with(s.words()) && !said.starts_with("ended (") { return "${t.id} is $s and says $said" }
+        if a.is_stopping(t.id) != said.contains(STOPS_SAID) { return "${t.id} is about to be stopped: ${a.is_stopping(t.id)}, and says $said" }
+        for u in a.threads { if s.stands_out() && !state_of(u).stands_out() && a.urgency(u) >= a.urgency(t) { return "${u.id} is as urgent as ${t.id}" } }
+    }
     ""
 }
 
@@ -557,8 +590,10 @@ priv fn connection_goes(mut a: App, mut f: Fates, mut seed: u64, mut now_ns: u64
 test "anything in any order leaves every agent in one space, below one folder and in at most one tab" {
     // How often the things that matter most were there, so that this does not become a test of nothing.
     let (none, many, subs): (u64, u64, u64) = (0, 0, 0)
-    // Agents that wait in a closed folder, and rows of folders.
-    let (seen, folders): (u64, u64) = (0, 0)
+    // Agents that wait in a closed folder, those that ask or have failed there, and rows of folders.
+    let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
+    // What was put away, and steps with somebody in the line who asks something or has failed.
+    let (cleared, both): (u64, u64) = (0, 0)
     // What came back, and how often an agent was elsewhere by then.
     let (backs, places): (u64, u64) = (0, 0)
     // Closed tabs with an agent and the place that it had left.
@@ -584,6 +619,7 @@ test "anything in any order leaves every agent in one space, below one folder an
             if !chosen.is_empty() { story.push(" $chosen,") }
             if chosen.starts_with("save") { saves += 1 }
             if chosen == "stop now" { hurries += 1 }
+            if chosen.starts_with("put away") { cleared += 1 }
             let unfair = ""
             match dice(mut luck, 40) {
                 0 => {
@@ -598,9 +634,11 @@ test "anything in any order leaves every agent in one space, below one folder an
             }
             if unfair.is_empty() { unfair = wrong_fate(mut a, mut fates, now_ns) }
             if unfair.is_empty() { unfair = wrong_at_close(a, fates) }
+            if unfair.is_empty() { unfair = if chosen.contains("WRONG") { chosen } else { wrong_words(a) } }
             assert (if unfair.is_empty() { "" } else { "$unfair $story" }) == ""
 
             if a.savable().len() > 1 { together += 1 }
+            if a.threads.any({ t => a.is_stopping(t.id) && a.can_put_away(t.id) }) { both += 1 }
             if fates.holds && fates.until.any({ u => u.1 <= now_ns }) { straddles += 1 }
             story.push(" $did,")
             if did.starts_with("back [") { backs += 1 }
@@ -616,7 +654,10 @@ test "anything in any order leaves every agent in one space, below one folder an
             assert (if broken.is_empty() { "" } else { "$broken $story" }) == ""
 
             if told_now(a).contains("No room for ") && did.starts_with("back") { promise = promised(a) }
-            for t in a.threads { if t.status == .Blocked && a.space_of(t.id) == a.chosen && a.shut.contains(folder_key(a.checkout_of(t.id))) { seen += 1 } }
+            for t in a.threads {
+                if !state_of(t).stands_out() || a.space_of(t.id) != a.chosen || !a.shut.contains(folder_key(a.checkout_of(t.id))) { continue }
+                if t.status == .Blocked { seen += 1 } else { told += 1 }
+            }
             folders += a.rows().count { r => r.kind is .Folder { .. } }
             if a.panes.is_empty() { none += 1 }
             if a.spaces[a.chosen ?? 0].tabs.len() > 2 { many += 1 }
@@ -624,6 +665,7 @@ test "anything in any order leaves every agent in one space, below one folder an
         }
     }
     assert none > 25 && many > 250 && subs > 250 && seen > 150 && folders > 2500
+    assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
     assert backs > 50 && places > 25 && doubles > 3 && promises > 25
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
@@ -708,7 +750,7 @@ priv fn by_itself_now(mut a: App, mut seed: u64, now_ns: u64) -> str {
             "$id is removed"
         }
         2 => { let at = [APP, WEB, TREE, OWN][n].clone(); a.receive(note("thread.changed", std.json.encode(if at == OWN { in_tree("m${now_ns / S}", at) } else { works_in("m${now_ns / S}", at) })), now_ns); "m${now_ns / S} starts in $at" }
-        3 => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][n], ..a.threads[a.thread(id) ?? 0].clone() })), now_ns); "$id changes" }
+        3 => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][n], detail: [proto.Detail.Plain, .Failed, .Asks, .Background][(now_ns / S) % 4], ..a.threads[a.thread(id) ?? 0].clone() })), now_ns); "$id changes" }
         4 => { a.know_sub(sub("$id/s$n", id)); "$id/s$n starts" }
         5 => { a.set_agents(proto.Agents { subs: [s.clone() for s in a.subs if s.thread != id], messages: [] }, now_ns); "the subagents of $id go" }
         _ => { a.resized([660.0f32, 850.0, 1240.0, 2600.0][n], 700.0, now_ns); "another size" }
@@ -728,7 +770,7 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
     let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
     if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
     match m {
-        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
         .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
         // What starts a program is only ever for the folder that the menu named.
         .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {

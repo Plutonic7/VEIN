@@ -3,6 +3,11 @@ namespace hub
 
 /// The most rows a caller can read at once.
 priv const MAX_READ_LINES: u64 = 1000
+/// The terminal is given this many bytes at a time. It keeps at most 768 events until they are taken, and a report
+/// that comes after more bells and titles than that would be lost.
+priv const PIECE: u64 = 512
+/// How many questions to the terminal are answered of one read, because writing takes long and holds up the others.
+priv const MOST_REPLIES: u64 = 256
 
 pub linear struct Thread {
     pub info: proto.ThreadInfo,
@@ -16,17 +21,37 @@ pub linear struct Thread {
     pub queue: Vec<Input>,
     /// The message that it was sent last.
     asked: str = "",
-    /// What the agent said at the end of its turn, if it tells that. Until it does, it is `replying`.
+    /// What the agent said last at the end of a turn, if it tells that. Until its last turn has ended, it is `replying`.
     reply: Option<str> = .None,
+    /// What it said last in words since Vein sent it a message, to whomever, and in which turn. A turn that ends without
+    /// a word does not take that away.
+    words: Option<str> = .None,
+    words_of: str = "",
     replying: bool = false,
+    /// Which answer is for which of its messages.
+    awaited: Awaited = Awaited {},
     /// When it was last seen to become idle.
     idle_ns: u64 = 0,
     /// What has happened to the question on its screen.
     asks: OnScreen = OnScreen {},
+    /// What its program says about its own state.
+    reports: Reports,
+    turn: Turn = Turn {},
+    /// What it was last seen to do. `info.status` is `Working` as soon as something is sent.
+    looked: proto.Status = .Working,
+    /// When the first key was typed after which it has not reported anything.
+    typed_ns: Option<u64> = .None,
+    /// How many questions to the terminal were answered of the last read.
+    answered: u64 = 0,
     /// What the program has printed since `take_fresh`.
     priv fresh: std.bytes.Bytes,
     /// Whether it has left a full-screen program since then, which brings back a screen no window has.
     priv uncovered: bool = false,
+    /// Whether Vein has ended its program, and whether that has crashed.
+    priv killed: bool = false,
+    crashed: bool = false,
+    /// Whether a person has put away that its program ended with an error.
+    end_put_away: bool = false,
     priv child: pty.Pty,
 }
 
@@ -47,11 +72,11 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fail
     })?
     Thread {
         info: proto.ThreadInfo {
-            id: id.clone(), name: if p.name.is_empty() { agent.clone() } else { p.name.clone() }
+            id: id.clone(), name: name_for(p.name, agent)
             agent, cwd: p.cwd.clone(), status: .Working, parent: p.parent.clone(), tree: p.tree.clone(), subagents
         }
         term: vt.Terminal.new(p.rows.to_u64(), p.cols.to_u64())
-        last_output_ns: now_ns, sent_ns: now_ns, started_ns: now_ns, queue: [], fresh: std.bytes.Bytes.new(), child: move child
+        last_output_ns: now_ns, sent_ns: now_ns, started_ns: now_ns, queue: [], reports: Reports.new(), fresh: std.bytes.Bytes.new(), child: move child
     }
 }
 
@@ -63,26 +88,66 @@ pub fn Thread.pump(mut t: Thread, now_ns: u64) -> u64 needs { pty.PtySys, std.os
     let buf = std.bytes.Bytes.new()
     // A read error other than "nothing yet" means the pipe has gone; `try_wait` below settles it.
     let n = t.child.read_within(mut buf, std.time.millis(0)) ?? 0
-    if n > 0 {
-        let was_full = t.term.is_alt_screen()
-        t.term.feed(buf.view_of())
-        t.fresh.push_bytes(buf.view_of())
-        t.uncovered = t.uncovered || (was_full && !t.term.is_alt_screen())
-        t.last_output_ns = now_ns
-        let events: Vec<vt.Event> = []
-        t.term.drain_events(mut events)
-        // The program may have exited since asking, and then nobody needs the reply.
-        for e in events { if e is .Reply(reply) { t.child.write_all(reply.view_of()) ?? () } }
-        t.has_drawn()
-        return n
-    }
+    if n > 0 { t.print(buf.view_of(), now_ns); return n }
     if t.child.try_wait() is .Some(exit) && t.child.is_eof() {
         t.info.status = .Exited
+        t.reports.over()
         t.info.exit_code = exit.code()
+        t.crashed = !t.killed && match exit { .Exited(_) => false, .Signaled(n) => is_crash(.Some(n)), .Unknown => is_crash(.None) }
         t.enter_due_ns = .None
         t.queue.clear()
     }
     0
+}
+
+/// Puts what the program has printed on the screen, and does what it asks of the terminal.
+fn Thread.print(mut t: Thread, bytes: [u8], now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let was_full = t.term.is_alt_screen()
+    t.answered = 0
+    let from: u64 = 0
+    while from < bytes.len {
+        let to = from + piece_of(bytes[from..bytes.len], t.term.parser.state is .Escape | .DcsEsc | .SosPmApcEsc)
+        // Nothing else that a program prints counts this up, and the terminal tells of a reset in no other way.
+        let resets = t.term.primary.reflow_gen
+        t.term.feed(bytes[from..to])
+        t.take_events(now_ns)
+        if t.term.primary.reflow_gen != resets { t.reports.reset() }
+        from = to
+    }
+    t.fresh.push_bytes(bytes)
+    t.uncovered = t.uncovered || (was_full && !t.term.is_alt_screen())
+    t.last_output_ns = now_ns
+    t.has_drawn()
+}
+
+/// How many of `bytes` the terminal is given at once. A full reset, `ESC c`, ends a piece, so that what was reported
+/// before it can be told from what comes after. `escaped` is whether the last byte before them may have begun one,
+/// also as the end of a string for the terminal.
+priv fn piece_of(bytes: [u8], escaped: bool) -> u64 {
+    let most = std.num.min(bytes.len, PIECE)
+    let open = escaped
+    for i in 0..most {
+        let b = bytes[i]
+        if open && b == 'c' { return i + 1 }
+        // Control characters inside a sequence do not end it.
+        open = b == 27 || (open && (b < 32 || b == 127))
+    }
+    most
+}
+
+/// Does what the last piece asks for.
+priv fn Thread.take_events(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let events: Vec<vt.Event> = []
+    t.term.drain_events(mut events)
+    for e in events {
+        match e {
+            // The program may have exited since asking, and then nobody needs the reply.
+            .Reply(reply) => if t.answered < MOST_REPLIES { t.answered += 1; t.child.write_all(reply.view_of()) ?? () }
+            .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) => { t.reports.take(state, fields.view_of(), now_ns); t.typed_ns = .None }
+            .PromptMark(.PromptStart) => t.reports.at_prompt()
+            _ => {}
+        }
+    }
 }
 
 /// Takes what has been printed since the last time, and whether windows need the whole screen.
@@ -132,7 +197,8 @@ priv fn Thread.row(t: Thread, i: u64) -> str {
 /// Ends the program and everything it started. The thread stays readable.
 pub fn Thread.kill(mut t: Thread) needs { pty.PtySys } {
     // Failing means it has already ended.
-    t.child.signal(.Kill) ?? ()
+    let .Ok(_) = try t.child.signal(.Kill) else { return }
+    t.killed = true
 }
 
 pub fn Thread.close(move t: Thread) needs { pty.PtySys, std.os.Libc } {

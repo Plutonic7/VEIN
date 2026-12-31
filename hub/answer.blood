@@ -2,9 +2,7 @@
 namespace hub
 
 /// How long Claude Code may take to tell what it said, once its screen says that it is done.
-priv const TELL_MS: u64 = 2000
-/// No turn is this short. What is told sooner after a message belongs to the turn before.
-priv const LEAST_TURN_MS: u64 = 500
+const TELL_MS: u64 = 2000
 /// How much of an answer is kept.
 priv const MAX_REPLY: u64 = 100_000
 /// How many rows of a screen are looked at for an answer, how many of them are passed on, and how many
@@ -18,33 +16,84 @@ priv const SHORT: u64 = 8
 /// A row that holds at least this much of the start of a message is taken for it.
 priv const PART: u64 = 20
 
-/// Takes what the agent in thread `id` said at the end of its turn.
-fn Hub.replied(mut h: Hub, id: str, text: str, now_ns: u64) {
-    let .Some(at) = h.find(id) else { return }
-    if text.trim().is_empty() || ms_between(h.threads[at].sent_ns, now_ns) < LEAST_TURN_MS { return }
-    h.threads[at].reply = .Some(chat.visible(start_of(text.trim(), MAX_REPLY)))
-    h.threads[at].replying = false
+/// To be called with each prompt and each end, before anything else takes them.
+fn Hub.hears_of_turn(mut h: Hub, p: proto.Report, now_ns: u64) {
+    let .Some(at) = h.find(p.thread) else { return }
+    h.threads[at].sees_rest(now_ns)
+    h.threads[at].awaited.has_rested = h.threads[at].turn.has_rested
+    if !h.threads[at].turn.knows(p.turn) { h.threads[at].awaited.hears_of(p.turn) }
 }
 
-/// Whether thread `id` looks done, but should first tell what it said.
-fn Hub.is_telling(h: Hub, id: str, now_ns: u64) -> bool {
-    let .Some(at) = h.find(id) else { return false }
-    h.threads[at].info.status == .Idle && h.threads[at].replying && ms_between(h.threads[at].idle_ns, now_ns) < TELL_MS
+/// Takes the prompt with which a turn begins, after `Hub.turn_begins`.
+fn Hub.takes_prompt(mut h: Hub, p: proto.Report) {
+    let .Some(at) = h.find(p.thread) else { return }
+    h.threads[at].awaited.begins(p.turn, p.text)
+    // If the end was told before it, that is what was said last.
+    if !h.threads[at].turn.over { h.threads[at].expects_reply() }
 }
 
-/// What thread `id` has said since it was last sent a message, or what it asks now.
-fn Hub.answer_of(h: Hub, id: str) -> str {
-    if h.find_chat(id) is .Some(at) { return h.chats[at].talk.latest() }
-    let .Some(at) = h.find(id) else { return "" }
+/// Takes what an agent said at the end of its turn. `is_last` is what `Turn.ends` gives.
+fn Hub.replied(mut h: Hub, p: proto.Report, is_last: bool) {
+    let .Some(at) = h.find(p.thread) else { return }
+    if p.text.trim().is_empty() { h.threads[at].awaited.ends(p.turn, ""); return }
+    let said = chat.visible(start_of(p.text.trim(), MAX_REPLY))
+    h.threads[at].awaited.ends(p.turn, said)
+    // One that is told late does not take the place of a newer one.
+    if is_last || h.threads[at].replying { h.threads[at].reply = .Some(said.clone()) }
+    if is_last { h.threads[at].replying = false }
+    if is_last || h.threads[at].words is .None || !h.threads[at].turn.is_before(p.turn, h.threads[at].words_of) {
+        h.threads[at].words = .Some(said)
+        h.threads[at].words_of = p.turn.clone()
+    }
+}
+
+/// To be called when a turn has begun: what was said until now is not said in that.
+fn Thread.expects_reply(mut t: Thread) {
+    t.reply = .None
+    t.replying = t.info.subagents
+}
+
+/// Whether the thread of `w` looks done, but should first tell what it said.
+fn Hub.is_telling(h: Hub, w: Wait, now_ns: u64) -> bool {
+    let .Some(at) = h.find(w.thread) else { return false }
+    let t = h.threads[at]
+    if t.info.status != .Idle || t.is_told(now_ns) || (t.awaited.answer(w.message) is .Some(_)) { return false }
+    // Without ids nothing is ever told of a single message.
+    t.replying || !t.awaited.joined.is_empty() || (w.message > 0 && !t.turn.id.is_empty())
+}
+
+/// Whether the agent has been idle for so long that no hook is expected any more, or its program has ended.
+priv fn Thread.is_told(t: Thread, now_ns: u64) -> bool { t.info.status == .Exited || (t.info.status == .Idle && ms_between(t.idle_ns, now_ns) >= TELL_MS) }
+
+/// Lets go of the messages and answers of thread `at` that nobody can wait for any more.
+fn Hub.tidy_awaited(mut h: Hub, at: u64, now_ns: u64) {
+    let id = h.threads[at].info.id.clone()
+    let waited = [w.message for w in h.waits if w.thread == id]
+    // Which turn answers those who joined one is told by then, also if the agent has worked again since.
+    if h.threads[at].awaited.rests_ns is .Some(from_ns) && ms_between(from_ns, now_ns) >= TELL_MS { h.threads[at].awaited.settle(true) }
+    h.threads[at].awaited.tidy(waited, h.threads[at].is_told(now_ns))
+}
+
+/// The answer that `w` waits for if it is there, or what the agent asks now, or else what it has said since it was last
+/// sent a message. `.None` if that can be the answer to something else, but only for who has sent a message: others get
+/// what it said last in words, to whomever.
+fn Hub.answer_of(h: Hub, w: Wait) -> Option<str> {
+    if h.find_chat(w.thread) is .Some(at) { return .Some(h.chats[at].talk.latest()) }
+    let .Some(at) = h.find(w.thread) else { return .None }
+    let t = h.threads[at]
+    let blocked = t.info.status == .Blocked
+    if (w.gone_on || !blocked) && t.awaited.answer(w.message) is .Some(said) { return .Some(said.clone()) }
     // What someone answers they should have seen whole.
-    if h.threads[at].info.status == .Blocked { return "${joined(h.threads[at].tidied(1).view_of())}${h.how_to_answer(id)}" }
-    if !h.threads[at].replying && h.threads[at].reply is .Some(said) { return said.clone() }
-    let rows = rows_of(h.threads[at].text(MAX_LOOKED))
-    let new = after_message(rows.view_of(), h.threads[at].asked)
+    if blocked { return .Some("${joined(t.tidied(1).view_of())}${h.how_to_answer(w.thread)}") }
+    if !w.is_own && t.words is .Some(said) { return .Some(said.clone()) }
+    // What was said in another turn is no answer to a message whose turn is known.
+    if t.awaited.turn_of(w.message).is_empty() && t.reply is .Some(said) { return .Some(said.clone()) }
+    if w.is_own && !t.awaited.is_newest(w.message) { return .None }
+    let rows = rows_of(t.text(MAX_LOOKED))
+    let new = after_message(rows.view_of(), t.asked)
     let most = if new.len() == rows.len() { NO_MESSAGE } else { MAX_ANSWER }
     let out = tidy(new.view_of())
-    if out.len() <= most { return joined(out.view_of()) }
-    joined(out.view_of()[out.len() - most..out.len()])
+    .Some(joined(out.view_of()[out.len() - std.num.min(out.len(), most)..out.len()]))
 }
 
 /// The last `lines` rows without frames, and at least the whole screen if there is a question on it.

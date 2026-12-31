@@ -55,10 +55,10 @@ enum FindMsg {
 }
 
 /// A line below the field. `second` is the weaker text after its name: where an agent works, or why something cannot be done
-/// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab or `stops` soon. Only an agent has a `status`, and
-/// `agent` is its program. One that `waits` is never chosen by itself, only by an arrow or the pointer.
+/// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab or `stops` soon. Only an agent has a `state`, for
+/// which there can be a `reason`, and `agent` is its program. One that `waits` is never chosen by itself, only by an arrow or the pointer.
 struct Finding {
-    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None, agent: str = "", waits: bool = false, stops: bool = false,
+    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", state: Option<State> = .None, reason: str = "", agent: str = "", waits: bool = false, stops: bool = false,
     /// How well it fits, or without letters how much it matters. Then how long ago it was used, and its place before all that.
     score: u64 = 0, used: u64 = std.u64.MAX, place: u64 = 0,
     /// Where it stands already.
@@ -138,11 +138,8 @@ priv fn first_letters(low: str) -> str {
     out
 }
 
-/// How much an agent matters to a person before anything is typed.
-priv fn weight(s: proto.Status) -> u64 { match s { .Blocked => 4, .Working => 3, .Idle => 2, .Exited => 1 } }
-
-/// 0 for an agent that needs the person, and 1 for all other lines.
-priv fn Finding.calls(x: Finding) -> u64 { if x.status == .Some(proto.Status.Blocked) { 0 } else { 1 } }
+/// How much an agent concerns the person: more if it needs them than if it only asks or has failed. All other lines do not.
+priv fn Finding.calls(x: Finding) -> u64 { if x.state is .Some(s) && s.stands_out() { s.weight() } else { 0 } }
 
 /// Which of two lines stands first: what can be done, then the best match, then what was used last, then who needs the
 /// person.
@@ -151,7 +148,7 @@ priv fn Finding.beside(x: Finding, y: Finding) -> Ordering {
     if x.why.is_empty() != y.why.is_empty() { return if x.why.is_empty() { .Less } else { .Greater } }
     if x.score != y.score { return y.score.cmp(x.score) }
     if x.used != y.used { return x.used.cmp(y.used) }
-    if x.calls() != y.calls() { return x.calls().cmp(y.calls()) }
+    if x.calls() != y.calls() { return y.calls().cmp(x.calls()) }
     x.place.cmp(y.place)
 }
 
@@ -183,7 +180,7 @@ fn App.found(a: App) -> Vec<Finding> {
     // Whoever types what fits the name of an agent wants that one, and not what ends the one in front: that stands below all of
     // them.
     let least = std.u64.MAX
-    for x in out { if (x.status is .Some(_)) && x.score >= IN_NAME { least = std.num.min(least, x.score) } }
+    for x in out { if (x.state is .Some(_)) && x.score >= IN_NAME { least = std.num.min(least, x.score) } }
     if least < std.u64.MAX {
         for i in 0..out.len() {
             if !out[i].ends() { continue }
@@ -194,9 +191,9 @@ fn App.found(a: App) -> Vec<Finding> {
     if f.went { hold_ends(mut out) }
     if !f.typed.trim().is_empty() || f.agents || f.narrow != .All { out.sort_by { x, y => x.beside(y) }; return out }
     // Before anything is typed, only the actions that were used last.
-    let last: Vec<u64> = [x.used for x in out if x.status is .None && x.used != std.u64.MAX]
+    let last: Vec<u64> = [x.used for x in out if x.state is .None && x.used != std.u64.MAX]
     last.sort()
-    if last.len() > LAST_ACTIONS { let most = last[LAST_ACTIONS]; out.retain { x => (x.status is .Some(_)) || x.used < most } }
+    if last.len() > LAST_ACTIONS { let most = last[LAST_ACTIONS]; out.retain { x => (x.state is .Some(_)) || x.used < most } }
     out.sort_by { x, y => x.beside(y) }
     out
 }
@@ -269,14 +266,14 @@ priv fn App.find_agents(a: App, f: Find, mut out: Vec<Finding>) {
         // Most agents work in the folder of their space, for which nothing has to be looked up.
         let folder = if t.cwd == home && (t.tree is .None) && (t.parent is .None) { home.clone() } else { a.checkout_in(home, t) }
         let place = match at { .Some(i) => if folder == home { names[i].clone() } else { "${names[i]} · ${last_part(folder)}" }, .None => last_part(t.cwd) }
-        let score = weight(t.status)
+        let score = a.urgency(t)
         if !none {
             let branch = match t.tree { .Some(tree) => tree.branch.clone(), .None => "" }
             let .Some(n) = fits(words.view_of(), t.name, "${t.id}\n$place\n${last_part(t.cwd)}\n$branch\n${t.agent}\n${kind_of(t.agent)}\n${tasks.get_cloned(t.id) ?? ""}") else { continue }
             score = n
         }
         let stops = a.is_stopping(t.id)
-        out.push(Finding { key: "agent ${t.id}", label: t.name.clone(), second: place, stops, right: if stops { STOPS_WORD.clone() } else if open.contains(t.id) { "Open" } else { "" }, status: .Some(t.status), agent: t.agent.clone(), score })
+        out.push(Finding { key: "agent ${t.id}", label: t.name.clone(), second: place, stops, right: if stops { STOPS_WORD.clone() } else if open.contains(t.id) { "Open" } else { "" }, state: .Some(state_of(t)), reason: t.why.clone(), agent: t.agent.clone(), score })
     }
 }
 
@@ -370,7 +367,7 @@ fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
 }
 
 /// Whether agents are among `all` that it shows, or can be, so that there can be fewer.
-fn Find.narrows(f: Find, all: [Finding]) -> bool { f.agents || f.narrow != .All || (all.any { x => x.status is .Some(_) }) }
+fn Find.narrows(f: Find, all: [Finding]) -> bool { f.agents || f.narrow != .All || (all.any { x => x.state is .Some(_) }) }
 
 /// What `m` stands for: an entry of the open menu, or a line that is taken in the field, for what that does now. The field
 /// closes first. Nothing if it cannot be done.
@@ -481,7 +478,7 @@ fn App.back_to(mut a: App) -> Option<ui.Id> {
 /// What a line is called.
 fn Finding.spoken(x: Finding) -> str {
     let parts: Vec<str> = [x.label.clone()]
-    if x.status is .Some(s) { parts.push(match s { .Working => "Working", .Blocked => "Needs you", .Idle => "Idle", .Exited => "Ended" }) }
+    if x.state is .Some(s) { parts.push(raised(s.said(x.reason))) }
     if !x.second.is_empty() { parts.push(x.second.clone()) }
     if !x.agent.is_empty() { parts.push(kind_of(x.agent)) }
     if !x.right.is_empty() { parts.push(x.right.clone()) }

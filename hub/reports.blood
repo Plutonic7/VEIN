@@ -1,0 +1,94 @@
+/// What programs say about their own state with OSC 7501, revision 0.4 of the Program Status Protocol. The
+/// terminal has read each report already and drops those that break its rules.
+namespace hub
+
+/// How many records one terminal has at most.
+priv const MOST_RECORDS: u64 = 64
+/// An agent that a person started in a shell can end without a word, and not every shell marks its prompts. It is
+/// taken for gone once it says that it works and nothing was printed for so long, or once it has not reported
+/// anything for so long after a key.
+priv const GONE_QUIET_MS: u64 = 60000
+priv const GONE_DEAF_MS: u64 = 5000
+/// How many characters of a message are shown.
+priv const WHY_CHARS: u64 = 200
+
+/// The records of one terminal, in the order in which they were changed.
+struct Reports {
+    priv all: Vec<Record>,
+    /// Whether a person has put away that the program has failed. It counts again once it has said anything else.
+    priv away: bool = false,
+    /// When the program began to say of itself what it says now.
+    since_ns: u64 = 0,
+}
+
+/// What the program said last about `id`, or about itself if that is empty. `msg` is base64.
+priv struct Record { id: str, state: vt.ProgramState, msg: str, changed_ns: u64 }
+
+fn Reports.new() -> Reports { Reports { all: [] } }
+
+/// Takes a report, which replaces all that was said about the same id.
+fn Reports.take(mut r: Reports, state: vt.ProgramState, fields: [vt.KittyKv], now_ns: u64) {
+    let id = field(fields, "id")
+    if id.is_empty() && !(state is .Failed) { r.away = false }
+    if id.is_empty() && r.state() != .Some(state) { r.since_ns = now_ns }
+    if state is .Clear {
+        let below = "$id/"
+        r.all.retain { x => !id.is_empty() && x.id != id && !x.id.starts_with(below) }
+        return
+    }
+    r.all.retain { x => x.id != id }
+    if r.all.len() >= MOST_RECORDS {
+        // Many can come at the same moment, and of those the first one was changed longest ago.
+        let oldest: u64 = 0
+        for i in 1..r.all.len() { if r.all[i].changed_ns < r.all[oldest].changed_ns { oldest = i } }
+        let _ = r.all.try_remove(oldest)
+    }
+    r.all.push(Record { id, state, msg: field(fields, "msg"), changed_ns: now_ns })
+}
+
+/// To be called when a shell shows a new prompt: what ran in it is over.
+fn Reports.at_prompt(mut r: Reports) { r.all.retain { x => !(x.state is .Working) && !(x.state is .Waiting) } }
+
+/// To be called when the program that said something about itself is most likely gone.
+fn Reports.drop_root(mut r: Reports) { r.all.retain { x => !x.id.is_empty() } }
+
+/// To be called when the program of the terminal has ended.
+fn Reports.over(mut r: Reports) { r.at_prompt() }
+
+/// To be called when the terminal was reset.
+fn Reports.reset(mut r: Reports) { r.all.clear(); r.away = false }
+
+/// Drops what the program in a shell says of itself if that is most likely gone. The screen decides then, as it does
+/// for a program that reports nothing.
+fn Thread.let_go(mut t: Thread, now_ns: u64) {
+    let .Some(state) = t.reports.state() else { return }
+    let works = state is .Working
+    if is_known(t.info.agent) || !(works || state is .Waiting) { return }
+    let deaf = t.typed_ns is .Some(at) && ms_between(at, now_ns) >= GONE_DEAF_MS
+    if deaf || (works && ms_between(t.last_output_ns, now_ns) >= GONE_QUIET_MS) { t.reports.drop_root() }
+}
+
+/// What the program says it does, if it says so.
+fn Reports.state(r: Reports) -> Option<vt.ProgramState> { if r.all.find_index({ x => x.id.is_empty() }) is .Some(at) { .Some(r.all[at].state) } else { .None } }
+
+/// The message of the program about itself as it can be shown, which is one short line. It is made anew each time.
+fn Reports.why(r: Reports) -> str { if r.all.find_index({ x => x.id.is_empty() }) is .Some(at) { gist(decoded(r.all[at].msg), WHY_CHARS) } else { "" } }
+
+/// Whether the program says that it has failed, and nobody has put that away.
+fn Reports.has_failed(r: Reports) -> bool { r.state() is .Some(.Failed) && !r.away }
+
+fn Reports.put_away(mut r: Reports) { r.away = r.state() is .Some(.Failed) }
+
+/// How many things the program lists that are at work beside itself.
+fn Reports.at_work(r: Reports) -> u64 { r.all.count { x => !x.id.is_empty() && x.state is .Working } }
+
+priv fn field(fields: [vt.KittyKv], key: str) -> str {
+    for f in fields { if f.key == key { return f.value.clone() } }
+    ""
+}
+
+/// The text in `msg`, which the terminal has found to be good base64 and good UTF-8.
+priv fn decoded(msg: str) -> str {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(msg), if msg.ends_with("=") { .Standard } else { .StandardNoPad }) ?? []
+    std.text.from_utf8_lossy(bytes.view_of())
+}

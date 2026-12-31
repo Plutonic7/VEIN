@@ -69,7 +69,7 @@ behind it does not change its size.
   removes an agent stands below the agents whose names fit. It is chosen by itself only if a word of the action was typed and the
   letters fit no agent's name; else Enter does nothing with it until an arrow or the pointer has chosen it.
 - **Without letters** the field shows the agents that need the person and then the last five actions. Agents only: all of them, in the order of urgency
-  need, failed or asks, working, idle, ended.
+  needs you, asks you something, failed, done and not looked at yet, working, busy in the background, idle, ended.
 - **Narrowing.** Tab goes through All, Needs you, Working and Idle, when agents are shown. The word stands in the field.
 - **Keys.** Up and down choose, Enter does it, Escape closes and gives the keyboard back to where it was. The pointer works too. A key held
   down from before does nothing.

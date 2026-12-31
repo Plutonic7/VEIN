@@ -1,0 +1,73 @@
+namespace vein
+
+/// Accepts one connection and gives each line that comes the next of `answers`. Returns the lines.
+priv fn stand_in_server(l: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move c)
+    let got = ""
+    for i in 0..answers.len() {
+        while got.split("\n").len() < i + 2 {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Net.recv(c, mut buf)? == 0 { return got.lines() }
+            got.push(std.text.from_utf8_lossy(buf.view_of()))
+        }
+        std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":${i + 1},\"result\":${answers[i]}}\n"))?
+    }
+    got.lines()
+}
+
+priv fn ask_t1(home: str, text: str) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let c = proto.Client.connect(home)?
+    defer proto.Client.close(move c)
+    ask_agent(mut c, "t1", text, "", 5000)?
+}
+
+test "only the last wait of vein ask takes an answer from an agent that has gone on" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys } {
+        let hello = "{\"version\":\"0.14.0\",\"pid\":7}"
+        let info = proto.ThreadInfo { id: "t1", name: "x", agent: "claude", cwd: "C:\\", status: .Idle }
+        let idle = std.json.encode(proto.WaitResult { info, timed_out: false, text: .Some("fine") })
+        for text in ["go", ""] {
+            let dir = std.test.TempDir.with_prefix("vein-ask")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.14.0" }.save(dir.path())?
+            let answers: Vec<str> = if text.is_empty() { [hello.clone(), idle.clone()] } else { [hello.clone(), idle.clone(), "null", idle.clone()] }
+            provide { std.sys.Stdio.Capture } {
+                scope {
+                    let server = fork { stand_in_server(l, answers)? }
+                    let code: Option<u8> = try ask_t1(dir.path(), text)
+                    let seen: Vec<str> = match move std.tasks.Task.join(move server) { .Ok(v) => v, .Err(_) => [] }
+                    assert code == .Some(0)
+                    let waits = [s.contains("\"gone_on\":true") for s in seen if s.contains("thread.wait")]
+                    assert waits == (if text.is_empty() { [true] } else { [false, true] })
+                    // Only who has something to send waits until it is their turn.
+                    let sends = [s.contains("\"to_send\":true") for s in seen if s.contains("thread.wait")]
+                    assert sends == (if text.is_empty() { [false] } else { [true, false] })
+                }
+            }
+        }
+    }
+}
+
+test "an answer that cannot be told apart is a failure, and nothing is printed for it" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-ask")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.14.0" }.save(dir.path())?
+        let info = proto.ThreadInfo { id: "t1", name: "x", agent: "claude", cwd: "C:\\", status: .Idle }
+        let answers: Vec<str> = ["{\"version\":\"0.14.0\",\"pid\":7}", std.json.encode(proto.WaitResult { info, timed_out: false, text: .Some(""), unclear: true })]
+        provide { std.sys.Stdio.Capture } {
+            scope {
+                let server = fork { stand_in_server(l, answers)? }
+                let code: Option<u8> = try ask_t1(dir.path(), "")
+                let _ = std.tasks.Task.join(move server)
+                assert code == .Some(FAILED) && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("vein read t1")
+            }
+        }
+    }
+}

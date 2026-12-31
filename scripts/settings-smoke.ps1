@@ -2,6 +2,7 @@
 #
 # Uses a temporary VEIN_HOME, and stops only the window and the server that it started. Ctrl is held down in that
 # window's own keyboard state only, so nothing reaches another window.
+# The window still takes the keyboard when it opens. Run this through on-own-desktop.ps1 while someone is at the computer.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe')

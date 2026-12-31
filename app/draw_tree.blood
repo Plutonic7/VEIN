@@ -60,10 +60,13 @@ priv fn draw_tree_head(t: TreeView, mut v: ui.View<Msg>) {
     }
 }
 
-/// Who needs the person, how many work, and what is missing.
+/// Who needs the person, how many ask something, have failed and work, and what is missing.
 priv fn draw_tree_news(a: App, d: Diagram, w: f32, mut v: ui.View<Msg>) {
     v.row("news", ui.Box { w: .Fill, h: .Fixed { pt: NEWS_H }, gap: 10.0, align: .Center, pad: ui.Insets.xy(TREE_PAD, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         let left = draw_asks_button(a, mut v, w - 2.0 * TREE_PAD + 10.0)
+        let (asking, failed) = (a.threads.count({ t => state_of(t) == .Asks }), a.threads.count({ t => state_of(t) == .Failed || state_of(t) == .Broken }))
+        if asking > 0 { left = fitting(mut v, left, "asking", (Tally { asking }).words(), AMBER, false) }
+        if failed > 0 { left = fitting(mut v, left, "failed", (Tally { failed }).words(), RED, false) }
         left = fitting(mut v, left, "counts", "${a.at_work() + a.subs.count({ s => !s.done })} working", a.grey(), false)
         if d.board.left_out > 0 { left = fitting(mut v, left, "left", "${d.board.left_out} more not shown", a.grey(), true) }
         if !a.tree_problem.is_empty() { let _ = fitting(mut v, left, "problem", "No subagents or messages. ${sentence(a.tree_problem)}", RED, true) }
@@ -170,22 +173,39 @@ priv fn draw_back(a: App, d: Diagram, b: TreeBox, marked: bool, size: ui.Size, m
         _ => (Msg.Open { id: b.id.clone() }, "open")
     }
     v.button_box("open", "", .Fixed { pt: size.w }, .Fixed { pt: size.h }, v.style(look), move m)
-    v.describe_label("${b.title}${if s.word.is_empty() { "" } else { ", ${s.word}" }}${if s.line.is_empty() { "" } else { ", ${s.line}" }}, $does")
+    // One that is folded shows the words of those below it in place of its own.
+    let shown = if b.folded { b.states().0[0].clone() } else { "" }
+    let word = if shown.is_empty() || shown == s.word || s.word.is_empty() { s.word.clone() } else { "$shown, ${s.word}" }
+    v.describe_label("${b.title}${if word.is_empty() { "" } else { ", $word" }}${if s.line.is_empty() { "" } else { ", ${s.line}" }}, $does")
 }
 
 /// Whether the person is needed by the agent of a box, or by one that is hidden below it.
 fn TreeBox.needs_person(b: TreeBox) -> bool { b.is_waiting() || (b.folded && b.progress.needs > 0) }
 
-priv fn TreeBox.is_waiting(b: TreeBox) -> bool { b.said.status == .Blocked && !b.said.quiet }
+priv fn TreeBox.is_waiting(b: TreeBox) -> bool { b.said.state == .NeedsYou && !b.said.quiet }
+
+/// The state that a box stands for, and how many have it: its own agent alone, or those that are hidden below it if one of
+/// them matters more.
+priv fn TreeBox.stands_for(b: TreeBox) -> (State, u64) {
+    let own = if b.said.quiet && b.said.state == .NeedsYou { State.Idle } else if b.said.failed && b.said.state.weight() < State.Failed.weight() { State.Failed } else { b.said.state }
+    let p = b.progress
+    if b.folded { for (s, n) in [(State.NeedsYou, p.needs), (.Asks, p.asks), (.Failed, p.failed + p.broken)] { if n > 0 && s.weight() > own.weight() { return (s, n) } } }
+    (own, 0)
+}
 
 /// What the second line of a box says, the longest first, and its colour.
 fn TreeBox.states(b: TreeBox) -> (Vec<str>, u32) {
     let s = b.said
     if b.kind is .Done { .. } { return ([if b.folded { "Show them" } else { "Hide them" }, if b.folded { "Show" } else { "Hide" }], GREY) }
     if s.stops { return ([s.word.clone(), STOPS_WORD.clone(), s.short.clone()], RED) }
-    if b.is_waiting() { return ([s.word.clone(), s.short.clone()], AMBER) }
-    if b.needs_person() { return ([needing(b.progress.needs), "Needs you"], AMBER) }
-    if s.failed { return (["Failed"], RED) }
+    let (state, n) = b.stands_for()
+    if n > 0 {
+        let long = match state { .NeedsYou => needing(n), .Asks => "$n ${if n == 1 { "asks" } else { "ask" }} you something", _ => "$n failed" }
+        return ([long, match state { .NeedsYou => "Needs you", .Asks => "Asks you", _ => "Failed" }], state.ink())
+    }
+    // That a task has failed is not in the words of its agent.
+    if s.failed && state == .Failed && s.state != .Failed { return (["Failed"], RED) }
+    if state.stands_out() { return ([s.word.clone(), s.short.clone()], state.ink()) }
     if b.leads && b.progress.all > 0 { return (["${b.progress.done} of ${b.progress.all} done", "${b.progress.done} of ${b.progress.all}"], GREY) }
     ([s.word.clone(), s.short.clone()], if s.word == "Ready" { TEXT } else { GREY })
 }
@@ -194,11 +214,12 @@ fn TreeBox.states(b: TreeBox) -> (Vec<str>, u32) {
 priv fn App.sign_of(a: App, m: Member, b: TreeBox) -> (str, u32) {
     if b.kind is .Task { plan, at } { return task_sign(a.plans[plan], at) }
     if b.said.stops { return (SIGN_INTERRUPT, RED) }
-    if b.said.failed { return (SIGN_BAD, RED) }
+    let (state, n) = b.stands_for()
+    if n > 0 { return state.mark() }
+    if b.said.failed && state == .Failed { return (SIGN_BAD, RED) }
     if (b.kind is .Done { .. }) || a.is_finished(m) { return (SIGN_CHECK, GREEN) }
-    if b.said.status == .Exited { return (SIGN_ENDED, DIM) }
-    if b.said.quiet { return (SIGN_IDLE, DIM) }
-    match b.said.status { .Working => (SIGN_WORKING, TEXT), .Blocked => (SIGN_NEEDS_YOU, AMBER), _ => (SIGN_IDLE, DIM) }
+    if b.said.quiet && state.weight() > 0 && state != .Broken { return (SIGN_IDLE, DIM) }
+    state.mark()
 }
 
 priv fn draw_face(a: App, m: Member, b: TreeBox, mut v: ui.View<Msg>) {
@@ -221,7 +242,7 @@ priv fn draw_face(a: App, m: Member, b: TreeBox, mut v: ui.View<Msg>) {
         }
         if !tall { return }
         v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: BOX_LINE }, align: .Center }) { mut v =>
-            if !s.line.is_empty() { v.text("text", shortened(mut v, s.line, small, room, false), words(mut v, 12.0, if s.failed { RED } else if s.quiet { a.dim() } else { a.grey() })) }
+            if !s.line.is_empty() { v.text("text", shortened(mut v, s.line, small, room, false), words(mut v, 12.0, if s.failed || s.state == .Failed { RED } else if s.quiet { a.dim() } else { a.grey() })) }
         }
     }
 }
@@ -275,7 +296,7 @@ priv fn draw_told(a: App, d: Diagram, w: f32, mut v: ui.View<Msg>) {
         if !state.is_empty() { v.text("state", shortened(mut v, state, small, room, false), words(mut v, 12.0, if s.stops { RED } else if b.needs_person() { AMBER } else { a.grey() })) }
         v.scroll("said", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let line = if b.kind is .Done { .. } { std.text.join(a.finished_beside(d, i), ", ") } else { s.line.clone() }
-            if !line.is_empty() { v.text_box("line", line, .Fill, .Hug, words(mut v, 12.0, if s.failed { RED } else { TEXT })) }
+            if !line.is_empty() { v.text_box("line", line, .Fill, .Hug, words(mut v, 12.0, if s.failed || s.state == .Failed { RED } else { TEXT })) }
             if !s.more.is_empty() { v.text_box("more", s.more, .Fill, .Hug, words(mut v, 12.0, a.grey())) }
         }
         draw_acts(a, d, b, room, mut v)

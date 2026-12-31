@@ -1,0 +1,174 @@
+namespace hub
+
+/// A Claude Code as the real one was seen to be: it tells each message with the id of the turn that runs. If that has only
+/// just begun, a new turn answers both. Otherwise it takes the message in, or answers it in a turn of its own after the
+/// one that runs. Of these turns only the end is told. What it says are all messages that it answers.
+priv struct Acted {
+    n: u64 = 0,
+    busy: bool = false,
+    since_ms: u64 = 0,
+    until_ms: u64 = 0,
+    covers: str = "",
+    later: str = "",
+    /// What the turn has taken in, and those of these that have come before one which it did not take. They get the answer
+    /// of that, because no hook tells the difference.
+    taken: Vec<str> = [],
+    mixed: Vec<str> = [],
+    /// What the hooks are about to tell.
+    tells: Vec<Happens> = [],
+    /// Until when the screen shows that it rests, although it does not, and how often it did.
+    calm_until_ms: u64 = 0,
+    calms: u64 = 0,
+}
+
+/// The agent gets `text` at `ms`.
+priv fn Acted.hears(mut a: Acted, mut seed: u64, text: str, ms: u64) {
+    let is_new = !a.busy
+    if is_new { a.n += 1; a.busy = true; a.since_ms = ms; a.until_ms = ms + 700 + dice(mut seed, 30) * 100; a.covers = ""; a.taken = [] }
+    a.tells.push(Happens { ms: ms + 50 + dice(mut seed, 5) * 50, what: "Asked", turn: "t${a.n}", text: text.clone() })
+    if !is_new && ms < a.since_ms + 300 { a.n += 1 } else if !is_new && (!a.later.is_empty() || dice(mut seed, 2) == 0) {
+        a.later.push("<$text>")
+        for t in a.taken { a.mixed.push(t.clone()) }
+        a.taken = []
+        return
+    } else if !is_new { a.taken.push(text.clone()) }
+    a.covers.push("<$text>")
+}
+
+/// The turn ends if it is time for that. Gives what the screen shows then.
+priv fn Acted.goes_on(mut a: Acted, mut seed: u64, ms: u64) -> str {
+    if !a.busy || ms < a.until_ms { return "" }
+    // One that is told very late is not told after the end of the next one.
+    let late_ms = if a.later.is_empty() { dice(mut seed, 5) / 4 * 1200 } else { 0 }
+    a.tells.push(Happens { ms: ms + 50 + dice(mut seed, 4) * 50 + late_ms, what: "Answered", turn: "t${a.n}", text: a.covers.clone() })
+    a.covers = a.later.clone()
+    a.later = ""
+    a.taken = []
+    a.busy = !a.covers.is_empty()
+    if !a.busy { return CALM }
+    a.n += 1
+    a.since_ms = ms
+    a.until_ms = ms + 700 + dice(mut seed, 20) * 100
+    ""
+}
+
+/// Whether the screen shows for a moment that it rests, while a turn runs or, if one `has_ended`, before the next one. That
+/// is for less than the 500 ms which count as a rest.
+priv fn Acted.looks_calm(mut a: Acted, mut seed: u64, has_ended: bool, ms: u64) -> bool {
+    if !a.busy { return false }
+    if ms >= a.calm_until_ms + 200 && dice(mut seed, if has_ended { 2 } else { 60 }) == 0 {
+        a.calm_until_ms = ms + 50 + dice(mut seed, 8) * 50
+        a.calms += 1
+    }
+    ms < a.calm_until_ms
+}
+
+/// Someone who runs `vein ask`. `state` is 0 before that, 1 while they wait to send, 2 once they were let go, 3 while they
+/// wait for the answer, and 4 when they have gone. `at_ms` is when they do the next thing by themselves.
+@derive(Copy) priv struct Caller { state: u64 = 0, at_ms: u64, is_killed: bool, is_slow: bool, timeout_ms: u64 }
+
+/// Lets five callers ask an agent something while a person types now and then. Gives what went wrong, or nothing.
+/// `counts` are those who had their answer, who waited too long to send, and whose answer was unclear, and who
+/// may have had that of a later message. The last one is how often the screen showed a rest that was none.
+priv fn calls(mut seed: u64, mut h: Hub, at: u64, round: u64, mut counts: Vec<u64>) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let a = Acted { n: round * 1000 }
+    let who: Vec<Caller> = []
+    for _ in 0..5 { who.push(Caller { at_ms: dice(mut seed, 30) * 100, is_killed: dice(mut seed, 5) == 0, is_slow: dice(mut seed, 8) == 0, timeout_ms: if dice(mut seed, 4) == 0 { 2500 } else { 0 } }) }
+    let types = [dice(mut seed, 200) * 100 for _ in 0..3]
+    let log = "round $round:"
+    // Those who wait to send, in the order in which they came.
+    let line: Vec<u64> = []
+    let seen = ""
+    for tick in 0..1600 {
+        let ms = tick * 50
+        for t in types { if t == ms { a.hears(mut seed, "by hand $ms", ms); log.push("\n$ms by hand") } }
+        for i in 0..who.len() {
+            let key = i + 1
+            if who[i].at_ms != ms || who[i].state > 2 || who[i].state == 1 { continue }
+            if who[i].state == 0 {
+                who[i].state = 1
+                line.push(key)
+                log.push("\n$ms $key wants to send")
+                let got = ask_over(mut h, key, "thread.wait", wait_to_send(who[i].timeout_ms), at + ms)
+                if got == "later" { continue }
+                line.retain { k => k != key }
+                if line.len() > 0 { return "$log\n$key pushed in" }
+                who[i].state = 2
+                who[i].at_ms = ms + 50 + dice(mut seed, 4) * 50
+                if who[i].is_slow { who[i].at_ms += 1300 }
+                log.push(", and can")
+            } else if who[i].is_killed {
+                h.forget(key)
+                who[i].state = 4
+                log.push("\n$ms $key is killed")
+            } else {
+                who[i].state = 3
+                log.push("\n$ms $key sends")
+                assert ask_over(mut h, key, "thread.send", "{\"id\":\"t1\",\"text\":\"ask $key of $round\"}", at + ms).contains("null")
+                a.hears(mut seed, "ask $key of $round", ms)
+                assert ask_over(mut h, key, "thread.wait", WAIT_GONE_ON, at + ms) == "later"
+            }
+        }
+        for t in a.tells { if t.ms == ms { log.push("\n$ms ${t.what} ${t.turn} ${t.text}"); told(mut h, t.what, t.turn, t.text, at + ms) } }
+        a.tells.retain { t => t.ms > ms }
+        let (was_busy, was_n) = (a.busy, a.n)
+        let shows = a.goes_on(mut seed, ms)
+        let looks_calm = a.looks_calm(mut seed, a.n != was_n, ms)
+        let _ = says(mut h, if looks_calm { CALM } else if shows.is_empty() && was_busy { BUSY } else { shows }, at + ms)
+        let state = state_now(h)
+        if state != seen { log.push("\n$ms: $state"); seen = state }
+        // At the end of a turn its caller has the answer, and the next one can send.
+        let due = h.due((at + ms) * MS)
+        due.sort_by({ x, y => who[y.0 - 1].state.cmp(who[x.0 - 1].state) })
+        for d in due {
+            let i = d.0 - 1
+            let is_late = d.1.contains("\"timed_out\":true")
+            log.push("\n$ms to ${if is_late { "${d.0}: too late" } else { said_to(d.0, d.1) }}")
+            if who[i].state == 3 {
+                counts[0] += 1
+                // A message that comes after it can come in a turn which only its end tells of: a person types, or someone who
+                // was let go has not sent anything for so long that the next one was.
+                if d.1.contains("\"unclear\":true") && (who.any({ w => w.is_slow }) || types.any({ t => t <= ms && t + 300 > who[i].at_ms })) { counts[2] += 1 } else if a.mixed.contains("ask ${d.0} of $round") { counts[3] += 1 } else if !d.1.contains("<ask ${d.0} of $round>") { return "$log\nthat is not for ${d.0}" }
+                who[i].state = 4
+                h.forget(d.0)
+                continue
+            }
+            let first = line[0]
+            line.retain { k => k != d.0 }
+            if is_late { counts[1] += 1; who[i].state = 4; h.forget(d.0); continue }
+            if first != d.0 { return "$log\n$first was before ${d.0}" }
+            // Nobody else has been let go and is not done, unless a person has begun another turn.
+            if who.any({ w => !w.is_slow && (w.state == 2 || w.state == 3) && !types.any({ t => t >= w.at_ms && t <= ms }) }) { return "$log\nsomeone else is not done" }
+            who[i].state = 2
+            who[i].at_ms = ms + 50 + dice(mut seed, 4) * 50
+            if who[i].is_slow { who[i].at_ms += 1300 }
+        }
+    }
+    counts[4] += a.calms
+    if who.any({ w => w.state != 4 }) { "$log\nsomeone still waits" } else { "" }
+}
+
+/// Whether `rounds` rounds of `calls` go right. Prints the first one that does not.
+priv fn all_called(move seed: u64, rounds: u64) -> bool
+needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("vein-calls")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let h = Hub.new("s", "0.17.0")
+    defer Hub.close(move h)
+    let at = start_agent(mut h, tmp)?
+    let _ = says(mut h, CALM, at)
+    let counts = [0u64, 0, 0, 0, 0].to_vec()
+    for round in 0..rounds {
+        at += 100000
+        let wrong = calls(mut seed, mut h, at, round, mut counts)
+        if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return false }
+    }
+    let often = counts[0] > rounds && counts[1] > rounds / 8 && counts[2] + counts[3] < counts[0] / 6 && counts[4] > rounds
+    if !often { std.sys.Stdio.eprintln("$counts") }
+    often
+}
+
+test "of many who ask at once, each gets the answer to its own question, one after the other" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { assert all_called(3, 60)? }
+}

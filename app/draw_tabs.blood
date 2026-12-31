@@ -26,12 +26,10 @@ priv const CROSS_W: f32 = 25.0
 /// The least room for typing a name.
 priv const NAMING_W: f32 = 170.0
 
-/// What a tab says. `status` is that of the agent in it that matters most, and `waits` whether one needs a person. `stops`
-/// says who in it is about to be stopped, if anybody is.
-@derive(Eq, Show) struct TabFace { name: str, status: Option<proto.Status>, news: bool, waits: bool, shown: bool, stops: str = "" }
-
-/// How much a status matters to a person.
-priv fn weight_of(s: proto.Status) -> u64 { match s { .Blocked => 3, .Working => 2, .Idle => 1, .Exited => 0 } }
+/// What a tab says. `state` is that of the agent in it that matters most, and `waits` whether one needs a person. `why` is
+/// the reason, and `who` that agent, if there are others and it is worth words. `stops` says who in it is about to be stopped,
+/// if anybody is.
+@derive(Eq, Show) struct TabFace { name: str, state: Option<State>, news: bool, waits: bool, shown: bool, why: str = "", who: str = "", stops: str = "" }
 
 /// The tabs of the space that is shown, from the left.
 fn App.tab_faces(a: App) -> Vec<TabFace> {
@@ -39,16 +37,20 @@ fn App.tab_faces(a: App) -> Vec<TabFace> {
     let .Some(at) = a.chosen else { return out }
     let space = a.with_shown(at)
     for i in 0..space.tabs.len() {
-        let f = TabFace { name: space.tabs[i].name.clone(), status: .None, news: false, waits: false, shown: i == space.shown }
+        let f = TabFace { name: space.tabs[i].name.clone(), state: .None, news: false, waits: false, shown: i == space.shown }
         let ids = space.tabs[i].threads()
         let ends = ids.count { id => a.is_stopping(id) }
-        if ends > 0 { f.stops = if ids.len() == 1 { "is about to be stopped" } else if ends == 1 { "one is about to be stopped" } else { "$ends are about to be stopped" } }
+        if ends > 0 { f.stops = if ids.len() == 1 { STOPS_SAID.clone() } else if ends == 1 { "one $STOPS_SAID" } else { "$ends are about to be stopped" } }
         for id in ids {
-            let one: proto.Status = if a.thread(id) is .Some(t) { a.threads[t].status } else if a.sub(id) is .Some(s) && !a.subs[s].done { .Working } else { .Exited }
-            if !(f.status is .Some(most) && weight_of(most) >= weight_of(one)) { f.status = .Some(one) }
+            let (one, why) = a.state_at(id) ?? (State.Ended, "")
+            if !(f.state is .Some(most) && most.weight() >= one.weight()) {
+                f.state = .Some(one)
+                f.why = why.clone()
+                f.who = if ids.len() > 1 && (one.needs_words() || !why.is_empty()) { a.name_of(id) } else { "" }
+            }
             if a.unseen.contains(id) { f.news = true }
         }
-        f.waits = f.status == .Some(.Blocked)
+        f.waits = f.state == .Some(.NeedsYou)
         out.push(f)
     }
     out
@@ -59,10 +61,25 @@ fn TabFace.back_rgb(f: TabFace, here: bool) -> Option<u32> { if f.shown { .Some(
 
 /// What a screen reader says of it.
 fn TabFace.label(f: TabFace) -> str {
-    let how = match f.status { .Some(.Blocked) => ", needs you", .Some(.Working) => ", working", .Some(.Idle) => ", idle", .Some(.Exited) => ", ended", .None => "" }
-    // Of the only one in it, only that counts, unless it needs a person.
-    let state = if f.stops.is_empty() { how } else if f.stops.starts_with("is ") && !f.waits { ", ${f.stops}" } else { "$how, ${f.stops}" }
-    "Tab ${f.name}$state${if f.news { ", new" } else { "" }}${if f.shown { ", shown" } else { "" }}"
+    let how = f.how()
+    "Tab ${f.name}${if how.is_empty() { "" } else { ", $how" }}${if f.news { ", new" } else { "" }}${if f.shown { ", shown" } else { "" }}"
+}
+
+/// How the agent in it that matters most is doing, and why. If it is the only one and is about to be stopped, only that counts,
+/// unless its state is for a person.
+priv fn TabFace.how(f: TabFace) -> str {
+    let .Some(s) = f.state else { return "" }
+    if f.stops == STOPS_SAID { return if s.stands_out() { s.said_stopping(f.why) } else { f.stops.clone() } }
+    "${if f.who.is_empty() { "" } else { "${f.who} " }}${s.said(f.why)}${if f.stops.is_empty() { "" } else { ", ${f.stops}" }}"
+}
+
+/// Whether its sign has to be explained.
+priv fn TabFace.has_tip(f: TabFace) -> bool { f.state is .Some(s) && (s.needs_words() || !f.why.is_empty()) }
+
+/// What it says once the pointer rests on it. One of which all is seen says nothing.
+priv fn TabFace.tip(f: TabFace) -> str {
+    if !f.has_tip() { return f.name.clone() }
+    "${f.name} · ${if f.who.is_empty() { raised(f.how()) } else { f.how() }}"
 }
 
 /// A part of the row: "new", "more", "back" or "forward", and "strip", which has the tabs.
@@ -89,7 +106,7 @@ struct Strip { widths: Vec<f32>, all: f32, room: f32, from: f32 = 0.0, arrows: b
 priv fn App.tabs_room(a: App) -> f32 { std.num.max<f32>((a.w - SIDE_W - BUTTONS_W - FREE_W - 2.0 * TOP_TOOL_W).floor(), 0.0) }
 
 /// What a tab has beside its name.
-priv fn TabFace.beside_name(f: TabFace) -> f32 { TAB_LEFT + if f.status is .Some(_) { 16.0 + IN_TAB_GAP } else { 0.0 } + if f.news { IN_TAB_GAP + 10.0 } else { 0.0 } + 4.0 + CROSS_W }
+priv fn TabFace.beside_name(f: TabFace) -> f32 { TAB_LEFT + if f.state is .Some(_) { 16.0 + IN_TAB_GAP } else { 0.0 } + if f.news { IN_TAB_GAP + 10.0 } else { 0.0 } + 4.0 + CROSS_W }
 
 /// The font that the widths are for. That of a tab that is not shown is a little narrower, and no tab changes its width.
 priv fn tab_font() -> ui.Font { ui.Font.sized(13.0, SANS_MEDIUM) }
@@ -230,14 +247,14 @@ priv fn draw_tab(a: App, at: u64, f: TabFace, x: f32, wide: f32, room: f32, kept
                 v.on_key(.F { n: 2 }, ui.Mods {}, Msg.Rename { at })
                 for (key, back) in [(ui.KeyIn.Left, true), (ui.KeyIn.Right, false)] { v.on_key(key, ui.Mods {}, Msg.TabBeside { at, back }) }
                 let name = shortened(mut v, f.name, tab_font(), wide - f.beside_name(), false)
-                if name != f.name {
-                    // Its tip has all of the name, below the part that is seen.
+                if name != f.name || f.has_tip() {
+                    // For the tip, which is below the part that is seen.
                     let hidden = std.num.max<f32>(0.0 - x, 0.0)
                     v.row("cut", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: hidden } }) { mut v => v.spacer("seen", .Fixed { pt: std.num.min<f32>(wide, room - x) - hidden }, .Fill) }
                 }
                 v.row("face", ui.Box { w: .Fill, h: .Fill, gap: IN_TAB_GAP, align: .Center, pad: ui.Insets { left: TAB_LEFT } }) { mut v =>
                     v.decorative()
-                    if f.status is .Some(s) { draw_mark(mut v, s, !f.stops.is_empty()) }
+                    if f.state is .Some(s) { draw_mark(mut v, s, !f.stops.is_empty()) }
                     v.text("name", name, written(mut v, 13.0, if f.shown { SANS_MEDIUM } else { SANS }, if f.shown || f.waits || here { TEXT } else { a.grey() }))
                     if f.news { draw_news(mut v) }
                 }
@@ -272,13 +289,14 @@ priv fn draw_naming(text: str, mut v: ui.View<Msg>) {
     v.describe_label("Name of the tab")
 }
 
-/// What the parts of the row do that are only a sign, but for the plus, and the names that are cut.
+/// What the parts of the row do that are only a sign, but for the plus, the names that are cut, and what the signs of the tabs
+/// mean.
 fn App.top_tips(a: App) -> Vec<(ui.Id, str)> {
     let out: Vec<(ui.Id, str)> = [(top_part("more"), "More"), (top_part("back"), "Earlier tabs"), (top_part("forward"), "Later tabs")]
-    let .Some(space) = a.chosen else { return out }
-    let tabs = a.spaces[space].tabs
-    for i in 0..tabs.len() {
-        out.push((tab_part(i).child("open").child("cut").child("seen"), tabs[i].name.clone()))
+    let faces = a.tab_faces()
+    for i in 0..faces.len() {
+        // Only a tab with something to say has this place.
+        out.push((tab_part(i).child("open").child("cut").child("seen"), faces[i].tip()))
         out.push((tab_part(i).child("close"), "Close tab · agents keep running"))
     }
     out
