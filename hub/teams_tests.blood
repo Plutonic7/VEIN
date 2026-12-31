@@ -1,0 +1,544 @@
+namespace hub
+
+/// Two branches of work, one with a helper, and a reader.
+priv const CREW: str = "design [Design]: Look and colours\nbuild [Hard thinking]: Theme switch\ntests under build [Easier tasks]: Tests for the switch\nreview [Reviewing] reads: Reads both\nsuggest review claude sonnet: Two small changes"
+/// The connections of the leader, of the person and of others.
+priv const LEADER: u64 = 1
+priv const PERSON: u64 = 2
+priv const STRANGER: u64 = 3
+
+priv fn everyday(agents: u64) -> proto.Setup {
+    let s = proto.preset_named("Everyday") ?? proto.presets()[1].clone()
+    s.agents = agents
+    s
+}
+
+priv fn team_call<P: std.Json>(mut h: Hub, conn: u64, method: str, p: P) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask_as(mut h, conn, method, std.json.encode(p)) }
+
+/// Starts leader `t1` with `s`, in a worktree if there is one.
+priv fn lead_with(mut h: Hub, s: proto.Setup, tree: Option<proto.Tree> = .None) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: s.clone(), program: CMD, cwd: "C:\\", tree: tree.clone() })
+}
+
+priv fn tree_of(name: str) -> proto.Tree { proto.Tree { repo: "C:\\shop", path: "C:\\", branch: "vein/$name", base: "abc", into: "main" } }
+
+priv fn propose_as(mut h: Hub, conn: u64, text: str, timeout_ms: u64 = 0) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, conn, "team.propose", proto.TeamPropose { id: "t1", text: text.clone(), timeout_ms })
+}
+
+priv fn agree_to(mut h: Hub, n: u64, models: Vec<proto.ModelFor> = []) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, PERSON, "team.decide", proto.TeamDecide { id: "t1", n, agreed: true, models: models.clone() })
+}
+
+/// Leader `t1` with the agreed team `text`.
+priv fn led(agents: u64, text: str, tree: Option<proto.Tree> = .None) -> Hub
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let h = Hub.new("s", "0.5.0")
+    let _ = lead_with(mut h, everyday(agents), tree)
+    let _ = propose_as(mut h, LEADER, text)
+    let _ = agree_to(mut h, 1)
+    let _ = h.due(0)
+    h
+}
+
+priv fn reserve_as(mut h: Hub, conn: u64, who: str, name: str, text: str = "") -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, conn, "team.reserve", proto.TeamStart { id: who.clone(), name: name.clone(), text: text.clone() })
+}
+
+priv fn started_as(mut h: Hub, conn: u64, who: str, name: str, program: str = CMD) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, conn, "team.start", proto.TeamStarted { id: who.clone(), name: name.clone(), program: program.clone(), cwd: "C:\\" })
+}
+
+/// Reserves a place for `name` and starts it, both for `who`.
+priv fn bring(mut h: Hub, who: str, name: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let got = reserve_as(mut h, LEADER, who, name)
+    if got.contains("\"error\"") { got } else { started_as(mut h, LEADER, who, name) }
+}
+
+/// Ends the program of thread `id`, and steps until that is known.
+priv fn end_thread(mut h: Hub, id: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let _ = ask(mut h, "thread.kill", "{\"id\":\"$id\"}", 0)
+    assert until_ended(mut h, id)
+}
+
+priv fn until_ended(mut h: Hub, id: str) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        if h.has_ended(id) == .Some(true) { return true }
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    false
+}
+
+/// What was answered with `T`.
+priv fn result_of<T: std.Json>(answer: str) -> T fails { jsonrpc.Error } {
+    let from = answer.find("{") ?? 0
+    jsonrpc.parse_response(answer[from..answer.len()])?.decode_result<T>()?
+}
+
+/// The only wait that is over, as its connection and what it was answered.
+priv fn decided(mut h: Hub) -> (u64, proto.TeamDecided) fails { jsonrpc.Error } {
+    let done = h.due(0)
+    assert done.len() == 1
+    (done[0].0, result_of<proto.TeamDecided>(done[0].1)?)
+}
+
+priv fn shown_team(mut h: Hub, id: str) -> proto.Team
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.Error } {
+    result_of<proto.Team>(ask(mut h, "team.show", "{\"id\":\"$id\"}", 0))?
+}
+
+priv fn claude_model(model: str) -> proto.Model { proto.Model { agent: "claude", model: model.clone() } }
+
+/// Waits for the file that a stand-in writes, and gives what is in it.
+priv fn text_in(mut h: Hub, path: str, needle: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 20_000_000_000
+    let text = ""
+    while std.perf.now_ns() < until && !text.contains(needle) {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        text = std.sys.Fs.read_text(path) ?? ""
+    }
+    text
+}
+
+test "a leader starts with its model, the rights of its team and its first message" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-team")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        for (name, tree, rights) in [("a", Option.Some(tree_of("team")), " \"--permission-mode\" \"acceptEdits\""), ("b", .None, "")] {
+            std.sys.Fs.make_dir_all("${tmp.path()}\\$name")?
+            let program = "${tmp.path()}\\$name\\claude.cmd"
+            std.sys.write_text(program, "@echo %*>\"%~dp0args.txt\"\r\n@pause >nul\r\n")?
+            let info = result_of<proto.ThreadInfo>(team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: everyday(6), program, cwd: "C:\\", tree: tree.clone() }))?
+            assert info.name == "Leader" && info.parent is .None && info.tree == tree && !info.chat
+            assert text_in(mut h, "${tmp.path()}\\$name\\args.txt", "brief").trim() == "\"--model\" \"opus\"$rights \"Run this command and do what it says: vein team brief\""
+            let t = shown_team(mut h, info.id)?
+            assert t.id == info.id && t.tree == tree && t.members.is_empty() && t.open is .None && !t.over
+        }
+    }
+}
+
+test "a leader in a chat gets its first message in the conversation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-team")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let program = stand_in(tmp.path())?
+        std.sys.write_text(program, "@echo %*>\"%~dp0args.txt\"\r\n${std.sys.Fs.read_text(program)?}")?
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let s = everyday(6)
+        s.chat = true
+        let info = result_of<proto.ThreadInfo>(team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: s.clone(), program: program.clone(), cwd: "C:\\" }))?
+        assert info.chat && info.name == "Leader"
+        assert text_in(mut h, "${tmp.path()}\\got.txt", "brief").contains("Run this command and do what it says: vein team brief")
+        let args = std.sys.Fs.read_text("${tmp.path()}\\args.txt")?
+        assert args.starts_with("\"--model\" \"opus\"") && !args.contains("brief")
+        // The methods of teams are for chats too.
+        assert shown_team(mut h, "t1")?.id == "t1"
+        let _ = ask(mut h, "team.end", "{\"id\":\"t1\"}", 0)
+        assert h.has_ended("t1") == .Some(true)
+        s.leader = proto.Model { agent: "codex", model: "gpt" }
+        let refused = team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: s, program, cwd: "C:\\" })
+        assert refused.contains("-32008") && refused.contains("a leader in a chat can only be Claude Code for now")
+    }
+}
+
+test "a setup that cannot be one starts nothing" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let got = lead_with(mut h, everyday(17))
+        assert got.contains("-32008") && got.contains("a team has 1 to 16 agents at the same time, not 17")
+        let bad = everyday(6)
+        bad.leader.model = "opus & del"
+        assert lead_with(mut h, bad).contains("is not the name of a model")
+        let long = everyday(6)
+        long.about = "x".repeat(300_000)
+        assert lead_with(mut h, long).contains("too long")
+        assert team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: everyday(6), program: "no-such-agent-xyz", cwd: "C:\\" }).contains("-32003")
+        assert ask(mut h, "thread.list", "{}", 0).contains("\"result\":[]") && h.teams.all.is_empty()
+    }
+}
+
+test "only what is in a team has one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        start(mut h, CMD, [])
+        assert ask(mut h, "team.show", "{\"id\":\"t9\"}", 0).contains("there is no agent t9")
+        let got = ask(mut h, "team.show", "{\"id\":\"t2\"}", 0)
+        assert got.contains("-32008") && got.contains("t2 is not in a team")
+        let _ = bring(mut h, "t1", "build")
+        h.subs.push(Sub { info: proto.SubInfo { id: "t3/a", thread: "t3", parent: "t3", kind: "", task: "", done: false } })
+        for id in ["t1", "t3", "t3/a"] { assert shown_team(mut h, id)?.id == "t1" && h.team_of(id) == .Some(0) }
+        assert h.team_of("t2") is .None && h.team_of("") is .None
+    }
+}
+
+test "a proposal waits for the person, who can change models" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        let wrong = propose_as(mut h, LEADER, "design [Design]: Look\nx [Nope]: y")
+        assert wrong.contains("-32008") && wrong.contains("line 2: there is no kind of work called Nope")
+        assert propose_as(mut h, LEADER, CREW) == "later" && h.due(0).is_empty()
+        let t = shown_team(mut h, "t1")?
+        assert t.members.is_empty() && t.open is .Some(o) && o.n == 1 && o.members.len() == 4
+        // Nothing of a refused answer counts.
+        for (name, model, why) in [("nobody", claude_model("haiku"), "there is no member nobody in the proposal"), ("tests", claude_model("-x"), "is not the name of a model"), ("tests", proto.Model { agent: "cmd", model: "x" }, "an agent is claude, codex or agy")] {
+            let got = agree_to(mut h, 1, [proto.ModelFor { name: "design", model: claude_model("haiku") }, proto.ModelFor { name: name.clone(), model: model.clone() }])
+            assert got.contains("-32008") && got.contains(why)
+        }
+        assert shown_team(mut h, "t1")? == t && h.due(0).is_empty()
+        assert agree_to(mut h, 1, [proto.ModelFor { name: "Tests", model: claude_model("haiku") }]).contains("\"result\":null")
+        let (conn, got) = decided(mut h)?
+        assert conn == LEADER && got.agreed && !got.timed_out && got.team.open is .None
+        assert [m.model.model.clone() for m in got.team.members] == ["gpt-6.3-astra", "opus", "haiku", "opus"]
+        // A suggestion that the person has not taken changes nothing.
+        assert got.team.members[3].hint is .Some(hint) && hint.model == claude_model("sonnet")
+        assert shown_team(mut h, "t1")? == got.team && h.due(0).is_empty()
+        let again = agree_to(mut h, 1)
+        assert again.contains("-32007") && again.contains("proposal 1 is not open")
+    }
+}
+
+test "not yet gives the reason, and agrees to nothing" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        let _ = propose_as(mut h, LEADER, CREW)
+        assert team_call(mut h, PERSON, "team.decide", proto.TeamDecide { id: "t1", n: 1, agreed: false, why: "One less" }).contains("null")
+        let (_, got) = decided(mut h)?
+        assert !got.agreed && !got.timed_out && got.why == "One less" && got.team.members.is_empty() && got.team.open is .None
+    }
+}
+
+test "a new proposal replaces the open one, and an answer to the old one counts for nothing" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        let _ = propose_as(mut h, LEADER, CREW)
+        assert propose_as(mut h, STRANGER, "design [Design]: Look") == "later"
+        let (conn, got) = decided(mut h)?
+        assert conn == LEADER && !got.agreed && got.why == "replaced by a new proposal"
+        let was = shown_team(mut h, "t1")?
+        for agreed in [true, false] {
+            let old = team_call(mut h, PERSON, "team.decide", proto.TeamDecide { id: "t1", n: 1, agreed })
+            assert old.contains("-32007") && old.contains("the leader has made a new proposal")
+        }
+        assert shown_team(mut h, "t1")? == was && h.due(0).is_empty()
+        // One that is refused replaces nothing.
+        assert propose_as(mut h, LEADER, "").contains("there is no member in it") && shown_team(mut h, "t1")? == was
+        let _ = agree_to(mut h, 2)
+        let (conn, got) = decided(mut h)?
+        assert conn == STRANGER && got.agreed && got.team.members.len() == 1
+    }
+}
+
+test "a proposal stays open when the wait for it is over" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        assert ask(mut h, "team.propose", std.json.encode(proto.TeamPropose { id: "t1", text: CREW, timeout_ms: 1000 }), 0) == "later"
+        assert h.due(999 * MS).is_empty()
+        let late = h.due(1000 * MS)
+        assert late.len() == 1 && late[0].0 == 7
+        let got = result_of<proto.TeamDecided>(late[0].1)?
+        assert got.timed_out && !got.agreed && got.team.open is .Some(_)
+        let _ = propose_as(mut h, LEADER, CREW)
+        h.forget(LEADER)
+        let _ = agree_to(mut h, 2)
+        assert h.due(2000 * MS).is_empty() && shown_team(mut h, "t1")?.members.len() == 4
+    }
+}
+
+test "members that run stay in the team" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        let _ = propose_as(mut h, LEADER, CREW)
+        let _ = agree_to(mut h, 1, [proto.ModelFor { name: "build", model: claude_model("haiku") }])
+        assert reserve_as(mut h, LEADER, "t1", "build", "Begin").contains("result") && started_as(mut h, LEADER, "t1", "build").contains("\"t2\"")
+        let _ = h.due(0)
+        let without = propose_as(mut h, LEADER, "design [Design]: Look")
+        assert without.contains("-32008") && without.contains("build runs") && shown_team(mut h, "t1")?.open is .None
+        // The rest is as the person has agreed to it, unless it is another kind of work now.
+        let _ = propose_as(mut h, LEADER, "Build [Hard thinking]: More\ndocs [Easier tasks]: Words")
+        assert shown_team(mut h, "t1")?.open is .Some(o) && o.members[0].thread == "t2" && o.members[0].model == claude_model("haiku")
+        // What starts after the proposal counts as well.
+        let _ = bring(mut h, "t1", "design")
+        assert agree_to(mut h, 2).contains("design runs") && h.due(0).is_empty() && shown_team(mut h, "t1")?.members.len() == 4
+        end_thread(mut h, "t3")
+        let _ = agree_to(mut h, 2)
+        let (_, got) = decided(mut h)?
+        assert got.agreed && got.team.members.len() == 2 && got.team.members[0].name == "Build" && got.team.members[0].thread == "t2" && got.team.members[0].text == "Begin"
+        let _ = propose_as(mut h, LEADER, "build [Easier tasks]: More")
+        assert shown_team(mut h, "t1")?.open is .Some(o) && o.members[0].model == claude_model("sonnet")
+    }
+}
+
+test "a team that starts without being shown is agreed to at once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let s = everyday(6)
+        s.may.start = true
+        let _ = lead_with(mut h, s)
+        let got = result_of<proto.TeamDecided>(propose_as(mut h, LEADER, CREW))?
+        assert got.agreed && got.team.members.len() == 4 && got.team.open is .None && h.due(0).is_empty()
+        assert got.team.members[3].model == claude_model("opus") && got.team.members[3].hint is .Some(_)
+    }
+}
+
+test "only the leader proposes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "build")
+        let got = team_call(mut h, STRANGER, "team.propose", proto.TeamPropose { id: "t2", text: CREW })
+        assert got.contains("-32008") && got.contains("only the leader")
+    }
+}
+
+test "what may not be started is refused with the reason" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let no = reserve_as(mut h, LEADER, "t1", "docs")
+        assert no.contains("-32008") && no.contains("docs is not in the team that the person agreed to")
+        let early = reserve_as(mut h, LEADER, "t1", "tests")
+        assert early.contains("-32008") && early.contains("build has not started yet")
+        // A place alone does not make a lead.
+        let _ = reserve_as(mut h, STRANGER, "t1", "build")
+        assert reserve_as(mut h, LEADER, "t1", "tests").contains("build has not started yet")
+        let twice = reserve_as(mut h, LEADER, "t1", "Build")
+        assert twice.contains("-32008") && twice.contains("build is being started already")
+        assert started_as(mut h, STRANGER, "t1", "build").contains("\"id\":\"t2\"")
+        let runs = reserve_as(mut h, LEADER, "t1", "build")
+        assert runs.contains("-32008") && runs.contains("build runs already, as t2")
+        // The leader starts anyone, and a lead those below it.
+        assert bring(mut h, "t1", "design").contains("\"id\":\"t3\"")
+        let not_above = reserve_as(mut h, STRANGER, "t3", "tests")
+        assert not_above.contains("-32008") && not_above.contains("only the leader and those above tests can start it")
+        assert reserve_as(mut h, STRANGER, "t2", "review").contains("only the leader") && reserve_as(mut h, STRANGER, "t2", "build").contains("only the leader")
+        let info = result_of<proto.ThreadInfo>(bring(mut h, "t2", "tests"))?
+        assert info.id == "t4" && info.name == "tests" && info.parent == .Some("t2")
+        assert shown_team(mut h, "t1")?.members[2].thread == "t4"
+    }
+}
+
+test "no more agents run than were set" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(2, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "design")
+        let _ = bring(mut h, "t1", "build")
+        // One that rests counts.
+        assert step_until(mut h, "thread.list", "t2", "\"status\":\"Idle\"")
+        let full = reserve_as(mut h, LEADER, "t1", "review")
+        assert full.contains("-32008") && full.contains("2 of 2 agents run; stop one with vein team stop NAME")
+        end_thread(mut h, "t2")
+        // Two at the same moment, for one place.
+        assert reserve_as(mut h, LEADER, "t1", "review").contains("result")
+        assert reserve_as(mut h, STRANGER, "t1", "design").contains("2 of 2 agents run")
+        assert started_as(mut h, LEADER, "t1", "review").contains("\"id\":\"t4\"")
+        // One that has ended can start again, in another thread.
+        end_thread(mut h, "t4")
+        assert bring(mut h, "t1", "design").contains("\"id\":\"t5\"") && shown_team(mut h, "t1")?.members[0].thread == "t5"
+    }
+}
+
+test "a place that comes to nothing is given back" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(1, CREW)
+        defer Hub.close(move h)
+        let _ = reserve_as(mut h, STRANGER, "t1", "design")
+        assert reserve_as(mut h, LEADER, "t1", "build").contains("1 of 1 agents run")
+        // Nobody else can use it.
+        let foreign = started_as(mut h, LEADER, "t1", "design")
+        assert foreign.contains("-32008") && foreign.contains("no place is held for design")
+        assert started_as(mut h, STRANGER, "t1", "build").contains("no place is held for build")
+        h.forget(STRANGER)
+        assert started_as(mut h, STRANGER, "t1", "design").contains("no place is held for design")
+        assert reserve_as(mut h, LEADER, "t1", "build").contains("result")
+        assert started_as(mut h, LEADER, "t1", "build", "no-such-agent-xyz").contains("-32003")
+        assert started_as(mut h, LEADER, "t1", "build").contains("no place is held for build")
+        assert shown_team(mut h, "t1")?.members[1].thread.is_empty()
+        assert bring(mut h, "t1", "build").contains("\"id\":\"t2\"")
+    }
+}
+
+test "a member begins its task in the plan, and not before what comes first" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("design"), a_task("build", ["design"]), a_task("tests")])
+        let early = reserve_as(mut h, LEADER, "t1", "build")
+        assert early.contains("-32008") && early.contains("build waits for design")
+        let _ = bring(mut h, "t1", "design")
+        assert h.plans_now()[0].tasks[0].state == .Working && h.plans_now()[0].tasks[0].by == "t2"
+        let _ = ask(mut h, "plan.change", "{\"id\":\"t1\",\"task\":\"design\",\"state\":\"Done\"}", 0)
+        // The plan can change while a worktree is made.
+        let _ = reserve_as(mut h, LEADER, "t1", "build")
+        let _ = ask(mut h, "plan.change", "{\"id\":\"t1\",\"task\":\"design\",\"state\":\"Working\"}", 0)
+        assert started_as(mut h, LEADER, "t1", "build").contains("build waits for design")
+        let _ = ask(mut h, "plan.change", "{\"id\":\"t1\",\"task\":\"design\",\"state\":\"Done\"}", 0)
+        assert bring(mut h, "t1", "build").contains("\"id\":\"t3\"")
+        // The plan of the one above comes first, and then those further up.
+        let _ = plan_as(mut h, "t3", [a_task("more")])
+        assert bring(mut h, "t3", "tests").contains("\"id\":\"t4\"") && h.plans_now()[0].tasks[2].by == "t4"
+        // Without a task there is nothing to begin.
+        assert bring(mut h, "t1", "review").contains("\"id\":\"t5\"")
+    }
+}
+
+test "each member is told where to work and gets its own arguments" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let text = "build [Hard thinking]: Switch\ntests under build [Easier tasks]: Tests\nalone under build [Easier tasks] own: Alone\nread under build [Reviewing] reads: Reads\nreview [Reviewing] reads: Reads both"
+        let h = led(6, text, .Some(tree_of("team-1")))
+        defer Hub.close(move h)
+        let build = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "build"))?
+        assert build.make == "team-1-build" && build.base == "vein/team-1" && build.tree is .None && build.folder == "C:\\" && build.agent == "claude"
+        assert build.args == ["--model", "opus", "--permission-mode", "acceptEdits", first_message("vein")]
+        let mine = proto.Tree { path: "C:\\Windows", ..tree_of("team-1-build") }
+        let info = result_of<proto.ThreadInfo>(team_call(mut h, LEADER, "team.start", proto.TeamStarted { id: "t1", name: "build", program: CMD, cwd: "C:\\Windows", tree: .Some(mine.clone()) }))?
+        assert info.tree == .Some(mine.clone()) && info.cwd == "C:\\Windows"
+        let tests = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "tests"))?
+        assert tests.make.is_empty() && tests.base.is_empty() && tests.folder == "C:\\Windows" && tests.tree == .Some(mine.clone())
+        let alone = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "alone"))?
+        assert alone.make == "team-1-alone" && alone.base == "vein/team-1-build" && alone.tree is .None
+        let read = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "read"))?
+        assert read.make.is_empty() && read.tree == .Some(mine) && read.args == ["--model", "opus", "--disallowedTools=Edit,Write,NotebookEdit", first_message("vein")]
+        let review = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "review"))?
+        assert review.make.is_empty() && review.tree == .Some(tree_of("team-1")) && review.folder == "C:\\"
+    }
+}
+
+test "without a worktree all work in the folder of the leader, and nobody edits unasked" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, "build [Hard thinking] own: Switch\nreview [Reviewing] reads: Reads")
+        defer Hub.close(move h)
+        let build = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "build"))?
+        assert build == proto.TeamPlace { agent: "claude", args: ["--model", "opus", first_message("vein")], folder: "C:\\" }
+        let review = result_of<proto.TeamPlace>(reserve_as(mut h, LEADER, "t1", "review"))?
+        assert review.make.is_empty() && review.args.contains("--disallowedTools=Edit,Write,NotebookEdit")
+    }
+}
+
+test "agents of a team start others only with vein team start" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "build")
+        h.subs.push(Sub { info: proto.SubInfo { id: "t2/a", thread: "t2", parent: "t2", kind: "", task: "", done: false } })
+        for (parent, who) in [("t1", "t1"), ("t2", "t2"), ("t2/a", "t2")] {
+            let got = team_call(mut h, STRANGER, "thread.run", proto.RunParams { program: CMD, args: [], cwd: "C:\\", parent: .Some(parent.clone()) })
+            assert got.contains("-32008") && got.contains("$who is in a team; it starts agents with vein team start NAME")
+        }
+        start(mut h, CMD, [])
+        assert team_call(mut h, STRANGER, "thread.run", proto.RunParams { program: CMD, args: [], cwd: "C:\\", parent: .Some("t3") }).contains("\"id\":\"t4\"")
+    }
+}
+
+priv fn teams_told(mut h: Hub) -> Vec<str> { [n.line.clone() for n in h.notices() if n.line.contains("\"method\":\"agents.team\"")] }
+
+test "windows hear of a team, but not what its members were told" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        assert ask(mut h, "agents.watch", "{}", 0).contains("\"teams\":[]")
+        let _ = lead_with(mut h, everyday(6))
+        let new = teams_told(mut h)
+        assert new.len() == 1 && new[0].contains("\"id\":\"t1\"") && new[0].contains("\"members\":[]")
+        let _ = propose_as(mut h, LEADER, CREW)
+        let open = teams_told(mut h)
+        assert open.len() == 1 && open[0].contains("\"n\":1")
+        let _ = agree_to(mut h, 1)
+        assert teams_told(mut h).len() == 1
+        // A place that is held is not told, because nothing runs yet.
+        let _ = reserve_as(mut h, LEADER, "t1", "build", "Mind\nthe   gap")
+        assert teams_told(mut h).is_empty()
+        let _ = started_as(mut h, LEADER, "t1", "build")
+        let _ = propose_as(mut h, LEADER, CREW)
+        let up = teams_told(mut h)
+        assert up.len() == 2 && up[1].contains("\"thread\":\"t2\"") && !up[0].contains("gap") && !up[1].contains("gap")
+        assert shown_team(mut h, "t2")?.members[1].text == "Mind the gap"
+        let later = result_of<proto.Agents>(ask(mut h, "agents.watch", "{}", 0))?.teams
+        assert later.len() == 1 && later[0].members[1].thread == "t2" && later[0].members[1].text.is_empty() && later[0].open is .Some(_)
+    }
+}
+
+test "a team that is too long for a window is refused" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let long = std.text.join(["m$i [Design]: ${"x".repeat(8000)}" for i in 0..40], "\n")
+        let got = propose_as(mut h, LEADER, long)
+        assert got.contains("-32008") && got.contains("too long") && shown_team(mut h, "t1")?.open is .None
+        // What a member is told is cut, like its task.
+        let _ = reserve_as(mut h, LEADER, "t1", "build", "y".repeat(9000))
+        let _ = started_as(mut h, LEADER, "t1", "build")
+        assert shown_team(mut h, "t1")?.members[1].text == "${"y".repeat(7999)}…"
+    }
+}
+
+test "a team goes with its leader" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "build")
+        let _ = bring(mut h, "t1", "design")
+        // A member whose thread is gone has none.
+        end_thread(mut h, "t3")
+        assert ask(mut h, "thread.remove", "{\"id\":\"t3\"}", 0).contains("null") && shown_team(mut h, "t1")?.members[0].thread.is_empty()
+        let _ = propose_as(mut h, STRANGER, CREW)
+        end_thread(mut h, "t1")
+        for got in [reserve_as(mut h, LEADER, "t1", "design"), reserve_as(mut h, LEADER, "t2", "tests"), propose_as(mut h, LEADER, CREW), agree_to(mut h, 2)] {
+            assert got.contains("-32008") && got.contains("the leader of this team has ended")
+        }
+        assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", 0).contains("null")
+        assert h.teams.all.is_empty() && ask(mut h, "agents.watch", "{}", 0).contains("\"teams\":[]")
+        let gone = h.due(0)
+        assert gone.len() == 1 && gone[0].0 == STRANGER && gone[0].1.contains("the leader of this team was removed")
+        // Whoever still runs is on its own now.
+        assert ask(mut h, "team.show", "{\"id\":\"t2\"}", 0).contains("t2 is not in a team")
+    }
+}
+
+test "the end of a team ends all its programs and leaves the threads" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        start(mut h, CMD, [])
+        let _ = bring(mut h, "t1", "build")
+        let _ = bring(mut h, "t3", "tests")
+        let _ = propose_as(mut h, LEADER, CREW)
+        let _ = reserve_as(mut h, STRANGER, "t1", "design")
+        assert ask(mut h, "team.end", "{\"id\":\"t1\"}", 0).contains("\"result\":null")
+        let (_, got) = decided(mut h)?
+        assert !got.agreed && got.why == "the team is over" && got.team.over && got.team.open is .None
+        for id in ["t1", "t3", "t4"] { assert until_ended(mut h, id) }
+        assert h.has_ended("t2") == .Some(false) && h.threads.len() == 4
+        for got in [started_as(mut h, STRANGER, "t1", "design"), reserve_as(mut h, LEADER, "t1", "review"), propose_as(mut h, LEADER, CREW), agree_to(mut h, 2)] {
+            assert got.contains("-32008") && got.contains("the team is over")
+        }
+        let t = shown_team(mut h, "t1")?
+        assert t.over && t.members[1].thread == "t3"
+        assert ask(mut h, "team.end", "{\"id\":\"t1\"}", 0).contains("\"result\":null") && shown_team(mut h, "t1")? == t
+    }
+}

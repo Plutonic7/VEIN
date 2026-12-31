@@ -1,0 +1,316 @@
+/// The teams that leaders lead: what the person has agreed to, who may start in them, and how many at the same time.
+namespace hub
+
+/// In bytes of JSON. A window hears of a team in one line, and of all that there is when it opens.
+priv const MOST_TEAM: u64 = 262144
+
+struct Teams {
+    all: Vec<Crew>,
+    waits: Vec<TeamWaiter>,
+    /// The answers for waits that are over, not sent yet, each with its connection's key.
+    over: Vec<(u64, str)>,
+    places: Vec<Place>,
+}
+
+/// A team, and how many proposals there have been for it.
+struct Crew { team: proto.Team, proposed: u64 = 0 }
+
+/// An unanswered `team.propose` for the open proposal of `team`.
+struct TeamWaiter { conn: u64, request: jsonrpc.Id, team: str, deadline_ns: Option<u64> }
+
+/// A place in `team` that connection `conn` holds for a member, while a worktree is made for it.
+struct Place { conn: u64, team: str, name: str, text: str }
+
+fn Teams.new() -> Teams { Teams { all: [], waits: [], over: [], places: [] } }
+
+/// Those there are now, as windows hear of them.
+fn Hub.teams_now(h: Hub) -> Vec<proto.Team> { [without_texts(c.team) for c in h.teams.all] }
+
+/// The place of the team that `id` leads or is in, also as a subagent.
+fn Hub.team_of(h: Hub, id: str) -> Option<u64> {
+    h.teams.all.find_index { c => proto.is_part_of(id, c.team.id) || c.team.members.any({ m => is_in(id, m) }) }
+}
+
+/// Whether `id` is member `m` or a subagent of it.
+priv fn is_in(id: str, m: proto.Member) -> bool { !m.thread.is_empty() && proto.is_part_of(id, m.thread) }
+
+/// What an agent of a team is told first. All else is in what the command prints, with `exe` for `vein`.
+fn first_message(exe: str) -> str { "Run this command and do what it says: $exe team brief" }
+
+/// The arguments of member `m` of `t`, or of its leader. This is the only place where a team makes any.
+priv fn team_args(t: proto.Team, m: Option<proto.Member>) -> Vec<str> {
+    let access: proto.Access = if t.setup.may.edit && (t.tree is .Some(_)) { .Edit } else { .Ask }
+    let first = first_message("vein")
+    if m is .Some(x) { return proto.agent_args(x.model, t.setup.effort, if x.reads { .Read } else { access }, first) }
+    // A chat takes its messages from the conversation.
+    proto.agent_args(t.setup.leader, t.setup.effort, access, if t.setup.chat { "" } else { first })
+}
+
+/// Starts the leader of a new team.
+fn Hub.new_team(mut h: Hub, p: proto.TeamNew, now_ns: u64) -> proto.ThreadInfo
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    try { proto.check_setup(p.setup)? } catch { f => fail faulty(f) }
+    if p.setup.chat && p.setup.leader.agent != "claude" { fail refused("a leader in a chat can only be Claude Code for now") }
+    let team = proto.Team { id: "", setup: p.setup.clone(), tree: p.tree.clone(), members: [] }
+    check_length(team)?
+    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(team, .None), cwd: p.cwd.clone(), name: "Leader", tree: p.tree.clone(), chat: p.setup.chat }, now_ns)?
+    if h.find_chat(info.id) is .Some(at) {
+        h.chats[at].talk.say(first_message("vein"))
+        h.chats[at].info.status = h.chats[at].talk.status()
+    }
+    team.id = info.id.clone()
+    h.teams.all.push(Crew { team })
+    h.tell_team(h.teams.all.len() - 1)
+    info
+}
+
+fn Hub.show_team(h: Hub, id: str) -> proto.Team fails { jsonrpc.RpcError } { h.teams.all[h.team_at(id)?].team.clone() }
+
+/// Keeps a new proposal in place of the open one. The answer to `r` comes when the person has decided.
+fn Hub.propose(mut h: Hub, conn: u64, r: jsonrpc.Request, now_ns: u64) -> Reply fails { jsonrpc.RpcError } {
+    let p = r.decode_params<proto.TeamPropose>()?
+    let at = h.led_team(p.id)?
+    let new = h.teams.all[at].team.clone()
+    if p.id != new.id { fail refused("only the leader, ${new.id}, proposes a team") }
+    let members = try { proto.read_proposal(p.text, new.setup)? } catch { f => fail faulty(f) }
+    h.check_kept(new, members)?
+    for i in 0..members.len() {
+        let .Some(was) = named(new.members, members[i].name) else { continue }
+        members[i].thread = new.members[was].thread.clone()
+        // The person may have chosen another model than that of the kind.
+        if new.members[was].kind == members[i].kind { members[i].model = new.members[was].model.clone() }
+    }
+    let n = h.teams.all[at].proposed + 1
+    new.open = .Some(proto.Proposal { n, members: members.clone() })
+    check_length(new)?
+    h.teams.all[at].proposed = n
+    if new.setup.may.start {
+        new.members = taken_over(new.members, members)
+        new.open = .None
+        h.keep_team(at, new)
+        return .Now(result_line(r.id, proto.TeamDecided { team: new, agreed: true }))
+    }
+    h.keep_team(at, new)
+    h.end_team_waits(new, false, "replaced by a new proposal")
+    let deadline: Option<u64> = if p.timeout_ms == 0 { .None } else { .Some(now_ns + std.num.min(p.timeout_ms, MAX_TIMEOUT_MS) * NS_PER_MS) }
+    h.teams.waits.push(TeamWaiter { conn, request: r.id.clone(), team: new.id.clone(), deadline_ns: deadline })
+    .Later
+}
+
+/// Takes what the person has decided about the open proposal.
+fn Hub.decide(mut h: Hub, p: proto.TeamDecide) fails { jsonrpc.RpcError } {
+    let at = h.led_team(p.id)?
+    let new = h.teams.all[at].team.clone()
+    let .Some(open) = std.mem.take(mut new.open) else { fail jsonrpc.RpcError.new(proto.ERR_STALE, "proposal ${p.n} is not open") }
+    if open.n != p.n { fail jsonrpc.RpcError.new(proto.ERR_STALE, "the leader has made a new proposal") }
+    if p.agreed {
+        for c in p.models {
+            try { proto.check_model(c.model)? } catch { f => fail faulty(f) }
+            let .Some(i) = named(open.members, c.name) else { fail refused("there is no member ${proto.in_a_line(c.name, MOST_NAMED)} in the proposal") }
+            open.members[i].model = c.model.clone()
+        }
+        // One may have started since the leader proposed this.
+        h.check_kept(new, open.members)?
+        new.members = taken_over(new.members, open.members)
+    }
+    h.keep_team(at, new)
+    h.end_team_waits(new, p.agreed, p.why)
+}
+
+/// `new` with the threads of those that were in the team before, and with what they were told.
+priv fn taken_over(old: Vec<proto.Member>, new: Vec<proto.Member>) -> Vec<proto.Member> {
+    let out = new.clone()
+    for i in 0..out.len() {
+        let .Some(was) = named(old, out[i].name) else { continue }
+        out[i].thread = old[was].thread.clone()
+        out[i].text = old[was].text.clone()
+    }
+    out
+}
+
+/// Fails if a member that runs is not in `new`.
+priv fn Hub.check_kept(h: Hub, t: proto.Team, new: Vec<proto.Member>) fails { jsonrpc.RpcError } {
+    for m in t.members {
+        if h.has_place(t.id, m) && (named(new, m.name) is .None) { fail refused("${m.name} runs, but is not in the proposal; add it, or stop it with vein team stop ${m.name}") }
+    }
+}
+
+/// Holds a place for a member until `start_member` is called over the same connection, or that closes.
+fn Hub.reserve(mut h: Hub, conn: u64, p: proto.TeamStart) -> proto.TeamPlace fails { jsonrpc.RpcError } {
+    let at = h.led_team(p.id)?
+    let new = h.teams.all[at].team.clone()
+    let .Some(i) = named(new.members, p.name) else { fail refused("${proto.in_a_line(p.name, MOST_NAMED)} is not in the team that the person agreed to; change it with vein team propose") }
+    let m = new.members[i].clone()
+    if !is_above(new, p.id, m.name) { fail refused("only the leader and those above ${m.name} can start it") }
+    if h.is_running(m) { fail refused("${m.name} runs already, as ${m.thread}") }
+    if h.is_held(new.id, m.name) { fail refused("${m.name} is being started already") }
+    let above = h.above_member(new, m)?
+    let up = new.members.count({ o => h.has_place(new.id, o) })
+    if up >= new.setup.agents { fail refused("$up of ${new.setup.agents} agents run; stop one with vein team stop NAME") }
+    let _ = h.plan_with(above.id, m.name)?
+    new.members[i].text = proto.in_a_line(p.text, proto.MOST_MEMBER_TASK)
+    check_length(new)?
+    h.teams.places.push(Place { conn, team: new.id.clone(), name: m.name.clone(), text: new.members[i].text.clone() })
+    let out = proto.TeamPlace { agent: m.model.agent.clone(), args: team_args(new, .Some(m.clone())), folder: above.cwd.clone() }
+    let shares = m.reads || (!m.under.is_empty() && !m.own)
+    if !shares && new.tree is .Some(t) {
+        out.make = "${if t.branch.starts_with("vein/") { t.branch[5..t.branch.len()] } else { t.branch }}-${m.name}"
+        out.base = (above.tree ?? t).branch.clone()
+    } else { out.tree = above.tree.clone() }
+    out
+}
+
+/// Starts a member in the place that `conn` holds for it. Whatever comes of it, the place is free afterwards.
+fn Hub.start_member(mut h: Hub, conn: u64, p: proto.TeamStarted, now_ns: u64) -> proto.ThreadInfo
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let at = h.led_team(p.id)?
+    let new = h.teams.all[at].team.clone()
+    let held = h.teams.places.find_index { o => o.conn == conn && o.team == new.id && is_called(o.name, p.name) }
+    let place: Option<Place> = if held is .Some(n) { h.teams.places.try_remove(n) } else { .None }
+    let (.Some(got), .Some(i)) = (place, named(new.members, p.name)) else { fail refused("no place is held for ${proto.in_a_line(p.name, MOST_NAMED)}; vein team start does that") }
+    let m = new.members[i].clone()
+    let above = h.above_member(new, m)?
+    let plan = h.plan_with(above.id, m.name)?
+    let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(new, .Some(m.clone())), cwd: p.cwd.clone(), name: m.name.clone(), parent: .Some(above.id), tree: p.tree.clone() }, now_ns)?
+    new.members[i].thread = info.id.clone()
+    new.members[i].text = got.text.clone()
+    h.keep_team(at, new)
+    if plan is .Some(lead) {
+        // It can begin, as was seen above. If not, the member runs all the same, and the plan stays as it was.
+        let _ = h.change_plan(proto.PlanChange { id: lead.id.clone(), task: m.name, by: .Some(info.id.clone()), state: .Some(.Working) }, now_ns) ?? lead
+    }
+    info
+}
+
+/// The plan that has the task of member `name`, looking from `above` upwards. Fails if that has to wait for others.
+priv fn Hub.plan_with(h: Hub, above: str, name: str) -> Option<proto.Plan> fails { jsonrpc.RpcError } {
+    let .Some(at) = h.plan_from(above, name) else { return .None }
+    let plan = h.plans.all[at]
+    if task_at(plan, name) is .Some(i) && plan.tasks[i].state == .Waiting { fail refused(too_early(plan, i).message) }
+    .Some(plan.clone())
+}
+
+/// The one that `m` is under, which has to be there first.
+priv fn Hub.above_member(h: Hub, t: proto.Team, m: proto.Member) -> proto.ThreadInfo fails { jsonrpc.RpcError } {
+    let id = t.id.clone()
+    if named(t.members, m.under) is .Some(i) { id = if h.is_held(t.id, m.under) { "" } else { t.members[i].thread.clone() } }
+    let .Some(info) = h.info_of(id) else { fail refused("${m.under} has not started yet, and ${m.name} is under it") }
+    info
+}
+
+/// Whether `id` is the leader of `t` or a member above `name`.
+priv fn is_above(t: proto.Team, id: str, name: str) -> bool {
+    if proto.is_part_of(id, t.id) { return true }
+    let way = proto.way_up(t.members, name)
+    t.members.any({ m => m.name != name && way.contains(m.name) && is_in(id, m) })
+}
+
+/// Fails for an agent of a team, which starts others only as the person has agreed to.
+fn Hub.check_outside(h: Hub, id: str) fails { jsonrpc.RpcError } {
+    if h.team_of(id) is .Some(_) { fail refused("${id.split("/")[0]} is in a team; it starts agents with vein team start NAME") }
+}
+
+/// Ends the programs of the team that `id` is in. Its threads and worktrees stay.
+fn Hub.end_team(mut h: Hub, id: str) needs { pty.PtySys, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let at = h.team_at(id)?
+    let new = h.teams.all[at].team.clone()
+    h.end_program(new.id)
+    for m in new.members { h.end_program(m.thread) }
+    if new.over { return }
+    h.teams.places.retain { p => p.team != new.id }
+    new.open = .None
+    new.over = true
+    h.keep_team(at, new)
+    h.end_team_waits(new, false, "the team is over")
+}
+
+priv fn Hub.end_program(mut h: Hub, id: str) needs { pty.PtySys, std.sys.Process, HubSys } {
+    if h.find_chat(id) is .Some(at) { h.chats[at].kill() }
+    if h.find(id) is .Some(at) && h.threads[at].info.status != .Exited { h.threads[at].kill() }
+}
+
+/// The waits that have taken too long and those that were ended before, each as its connection's key and the
+/// line to send there.
+fn Hub.teams_due(mut h: Hub, now_ns: u64) -> Vec<(u64, str)> {
+    for w in h.teams.waits {
+        if w.deadline_ns is .Some(d) && now_ns >= d && h.team_of(w.team) is .Some(at) { h.teams.over.push((w.conn, result_line(w.request, proto.TeamDecided { team: h.teams.all[at].team.clone(), agreed: false, timed_out: true }))) }
+    }
+    h.teams.waits.retain { w => match w.deadline_ns { .Some(d) => now_ns < d, .None => true } }
+    std.mem.take(mut h.teams.over)
+}
+
+/// Drops what connection `key` was waiting for, and the places that it holds.
+fn Hub.forget_team_waits(mut h: Hub, key: u64) {
+    h.teams.waits.retain { w => w.conn != key }
+    h.teams.over.retain { o => o.0 != key }
+    h.teams.places.retain { p => p.conn != key }
+}
+
+/// Forgets the team of `id`, which has been removed, or that a member was `id`.
+fn Hub.forget_team(mut h: Hub, id: str) {
+    let .Some(at) = h.team_of(id) else { return }
+    let new = h.teams.all[at].team.clone()
+    if new.id != id {
+        for i in 0..new.members.len() { if new.members[i].thread == id { new.members[i].thread = "" } }
+        h.keep_team(at, new)
+        return
+    }
+    let _ = h.teams.all.try_remove(at)
+    for w in h.teams.waits { if w.team == id { h.teams.over.push((w.conn, error_line(w.request, refused("the leader of this team was removed")))) } }
+    h.teams.waits.retain { w => w.team != id }
+    h.teams.places.retain { p => p.team != id }
+}
+
+priv fn Hub.end_team_waits(mut h: Hub, t: proto.Team, agreed: bool, why: str) {
+    for w in h.teams.waits { if w.team == t.id { h.teams.over.push((w.conn, result_line(w.request, proto.TeamDecided { team: t.clone(), agreed, why: why.clone() }))) } }
+    h.teams.waits.retain { w => w.team != t.id }
+}
+
+priv fn Hub.keep_team(mut h: Hub, at: u64, t: proto.Team) {
+    h.teams.all[at].team = t.clone()
+    h.tell_team(at)
+}
+
+priv fn Hub.tell_team(mut h: Hub, at: u64) {
+    let now = without_texts(h.teams.all[at].team)
+    h.tell_agents(now.id, "agents.team", now)
+}
+
+priv fn without_texts(t: proto.Team) -> proto.Team {
+    let out = t.clone()
+    for i in 0..out.members.len() { out.members[i].text = "" }
+    out
+}
+
+priv fn Hub.team_at(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+    if h.team_of(id) is .Some(at) { return at }
+    fail if h.is_agent(id) { refused("$id is not in a team") } else { nobody(id) }
+}
+
+/// The team of `id`, if someone still leads it.
+priv fn Hub.led_team(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+    let at = h.team_at(id)?
+    if h.teams.all[at].team.over { fail refused("the team is over") }
+    if h.has_ended(h.teams.all[at].team.id) ?? true { fail refused("the leader of this team has ended") }
+    at
+}
+
+/// Whether member `m` of `team` counts as one that runs.
+priv fn Hub.has_place(h: Hub, team: str, m: proto.Member) -> bool { h.is_running(m) || h.is_held(team, m.name) }
+
+priv fn Hub.is_running(h: Hub, m: proto.Member) -> bool { !m.thread.is_empty() && h.has_ended(m.thread) == .Some(false) }
+
+priv fn Hub.is_held(h: Hub, team: str, name: str) -> bool { h.teams.places.any({ p => p.team == team && is_called(p.name, name) }) }
+
+priv fn named(members: [proto.Member], name: str) -> Option<u64> { members.find_index({ m => is_called(m.name, name) }) }
+
+/// Names count without regard to case.
+priv fn is_called(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+priv fn check_length(t: proto.Team) fails { jsonrpc.RpcError } {
+    if std.json.encode(t).len() > MOST_TEAM { fail refused("the texts of this team are too long together; put what is long into files, and name those") }
+}
+
+priv fn faulty(f: proto.TeamFault) -> jsonrpc.RpcError { refused(if f.at == 0 { f.why.clone() } else { "line ${f.at}: ${f.why}" }) }
+
+priv fn refused(why: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_TEAM, why.clone()) }
