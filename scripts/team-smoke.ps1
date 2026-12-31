@@ -188,7 +188,9 @@ try {
 
     # Members end, by themselves or because of the leader.
     $wait = Begin $lead 'team wait'
-    Vein 0 '' "send $build bye" | Out-Null
+    Check ((Vein 2 $other "send $build" 'bye') -match 'send needs a thread id and a text') 'an agent outside of a team sent what came on stdin'
+    Check ((Vein 3 $design "send $other" 'bye') -match 'not in your team') 'a member sent what came on stdin outside of its team'
+    Vein 0 $design "send $build" "bye`n" | Out-Null
     Check ((News $wait $lead) -eq "build ($build) has ended before its task was done, exit code 7") 'the leader did not hear of the end of a member'
     $again = Vein 0 $lead 'team start build'
     Check ($again -ne $build -and (Get-Thread $again).cwd -eq (Join-Path $trees 'dark-mode-build')) 'a member did not go on in its worktree'
