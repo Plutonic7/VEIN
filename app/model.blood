@@ -17,6 +17,8 @@ priv const TIP_NS: u64 = 500_000_000
 enum Msg {
     Open { id: str },
     OpenBeside { id: str },
+    /// Shows an agent in a tab of its own, for which it leaves the one that it shares.
+    OpenInTab { id: str },
     ClosePane { at: u64 },
     /// Shows a tab of this space.
     ShowTab { at: u64 },
@@ -25,6 +27,8 @@ enum Msg {
     /// Makes an empty tab. The threads of a tab that is closed are in none then.
     NewTab,
     CloseTab { at: u64 },
+    /// Closes all tabs of this space but this one.
+    CloseOthers { at: u64 },
     /// Moves pane `at` to a tab of its own.
     OwnTab { at: u64 },
     /// Brings back the tab or pane of this space that was closed last, or what was remembered with the number `entry`.
@@ -56,6 +60,10 @@ enum Msg {
     Alone { at: u64 },
     /// Shows what else can be done with thread `id`, or stops showing it.
     Menu { id: str },
+    /// Does what the entry `key` of the open menu says, if that can still be done.
+    Chosen { key: str },
+    /// Goes from the entry `from` of the open menu to the one beside it.
+    StepMenu { from: str, back: bool },
     AskStop { id: str },
     /// The answer to `Dialog.Stop`. The window waits a few seconds before it tells the server, see stopping.blood.
     Stop,
@@ -90,6 +98,12 @@ enum Msg {
     Find(FindMsg),
     /// Does what the keys of this shortcut do.
     Press(Shortcut),
+    CopyText(str),
+    /// Opens an address in the browser.
+    OpenLink { url: str },
+    /// Copies what is selected in the terminal of thread `id`, or pastes into it.
+    CopyFrom { id: str },
+    PasteInto { id: str },
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
 }
@@ -109,8 +123,8 @@ enum Effect {
     Kill { id: str },
     Remove { id: str },
     Copy { text: str },
-    /// Give the focused terminal what is on the clipboard.
-    Paste,
+    /// Give the terminal of this thread what is on the clipboard.
+    Paste { id: str },
     OpenUrl { url: str },
     Run(proto.RunParams),
     PickFolder,
@@ -124,11 +138,9 @@ enum Effect {
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
-/// `Menu` shows what else can be done with a pane, below its header, or below the top row if it is the only one. It `had` these
-/// entries when it opened.
-/// `RowMenu` shows what can be done with the tabs, below the point `x` of the top row. `Discard` asks what to do with a removed
-/// thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu { id: str, had: Vec<Entry> }, MoveMenu { id: str }, RowMenu { x: f32 }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
+/// `Menu` shows what can be done with an agent, a tab or something else, and `MoveMenu` the spaces that an agent can move to, see
+/// context.blood. `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -182,6 +194,8 @@ struct App {
     row_key: ui.Id = ui.NO_KEY,
     /// The list has to scroll to who has the focus.
     reveal: bool = false,
+    /// The entry of the open menu that an arrow leads to. It gets the keyboard once it is in sight.
+    entry_to: str = "",
     /// The key that is held down, and where it was pressed.
     held: Option<Held> = .None,
     /// The control that has the keyboard, if a key led to it.
@@ -336,19 +350,24 @@ fn App.grey(a: App) -> u32 { if a.settings.bright { 0xddd2d0 } else { GREY } }
 fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
+    if m is .Chosen { key } { if a.chosen_entry(key) is .Some(does) { a.update(does, now_ns) }; return }
+    if m is .StepMenu { from, back } { a.step_menu(from, back); return }
     // Whatever is chosen, the menu has done its work, and so has the tip of an entry.
-    if a.has_menu() { a.dialog = .None; a.tip = .None }
+    let spot: Option<Anchor> = match a.menu_shown() { .Some(menu) => menu.spot, .None => .None }
+    a.close_menu()
     // And so has the name of a tab, unless this is about it.
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
     match m {
         .Open { id } => { a.note_used("agent $id"); a.open(id, false, now_ns); a.show_opened(id, now_ns) }
         .OpenBeside { id } => { a.note_used("agent $id"); a.open(id, true, now_ns); a.show_opened(id, now_ns) }
+        .OpenInTab { id } => { a.note_used("agent $id"); a.open_in_tab(id, now_ns); a.show_opened(id, now_ns) }
         .ClosePane { at } => a.close_pane(at, now_ns)
         .ShowTab { at } => a.press_tab(at, now_ns)
         .TabBeside { at, back } => { a.step_tab(at, back, now_ns); a.on_tab = true }
         .NewTab => a.new_tab(now_ns)
         .CloseTab { at } => { let p = std.mem.take(mut a.down); if !a.is_for_name(p) { a.press_cross(at, p, now_ns) } }
+        .CloseOthers { at } => a.close_others(at, now_ns)
         .OwnTab { at } => a.own_tab(at, now_ns)
         .BringBack { entry } => a.bring_back(entry, now_ns)
         .Rename { at } => a.rename_tab(at)
@@ -361,12 +380,13 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .FoldFolder { folder } => a.toggle_folder(folder)
         .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
         .DropSpace { at } => a.drop_space(at, now_ns)
-        .MoveMenu { id } => if a.dialog == .None && (a.pane_of(id) is .Some(_)) { a.dialog = .MoveMenu { id: id.clone() } }
+        .MoveMenu { id } => a.show_spaces(id, spot)
         .Move { id, to } => match to { .Some(at) => if at < a.spaces.len() { a.move_to(id, a.spaces[at].folder.clone(), now_ns) }, .None => a.pick_for(.Move { id: id.clone() }) }
         .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
         .Alone { at } => a.show_alone(at, now_ns)
-        .Menu { id } => if a.dialog == .None && (a.pane_of(id) is .Some(_)) { a.hold_back(); a.dialog = .Menu { id: id.clone(), had: a.menu(id) } }
+        .Menu { id } => a.show_menu(.Pane { id: id.clone() }, .None)
+        .Chosen { .. } | .StepMenu { .. } => {}
         .AskStop { id } => a.ask_stop(id)
         .Stop => {
             let who: Option<str> = if a.dialog is .Stop { id } { .Some(id.clone()) } else { .None }
@@ -406,6 +426,14 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Sync(sub) => a.sync_msg(sub, now_ns)
         .Find(sub) => a.find_msg(sub, now_ns)
         .Press(s) => a.shortcut(s, now_ns)
+        .CopyText(text) => a.effects.push(.Copy { text: text.clone() })
+        .OpenLink { url } => a.open_link(.Url(url.clone()))
+        .CopyFrom { id } => if a.pane_of(id) is .Some(at) { a.copy_from(at, now_ns) }
+        .PasteInto { id } => if a.pane_of(id) is .Some(at) && a.takes_keys(at) {
+            // Several lines ask first, and that is answered in the pane.
+            a.set_focus(at, now_ns)
+            a.effects.push(.Paste { id: id.clone() })
+        }
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
@@ -520,9 +548,6 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
     a.found = .Some((path.clone(), what))
     a.house(now_ns)
 }
-
-/// Whether the menu of a pane is open, or the spaces in its place, or the menu of the top row.
-fn App.has_menu(a: App) -> bool { (a.dialog is .Menu { .. }) || (a.dialog is .MoveMenu { .. }) || (a.dialog is .RowMenu { .. }) }
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
@@ -702,6 +727,8 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 /// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
     a.house(now_ns)
+    a.close_lost_menu()
+    a.keep_held()
     a.look_for_sync(now_ns)
     a.fade(now_ns)
     a.follow_focus(now_ns)
@@ -745,13 +772,15 @@ fn App.input(mut a: App, at: u64, inp: ui.terminal.PaneInput, now_ns: u64) {
                 }
             }
             .CopyText(text) => a.effects.push(.Copy { text: text.clone() })
-            .RequestPaste => a.effects.push(.Paste)
-            .OpenLink(target) => if web_link(target) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
+            .RequestPaste => a.effects.push(.Paste { id: a.panes[at].id.clone() })
+            .OpenLink(target) => a.open_link(target)
             .ResizePty { size, .. } => a.ask_size(at, size)
             _ => {}
         }
     }
 }
+
+priv fn App.open_link(mut a: App, target: ui.terminal.LinkTarget) { if web_link(target) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) } }
 
 /// The address, if it is one for a browser. Output could otherwise make a click start a program.
 fn web_link(target: ui.terminal.LinkTarget) -> Option<str> {
@@ -809,10 +838,26 @@ priv fn App.point_at(mut a: App, x: f32, y: f32) {
 /// The pane that gets what is typed, unless something covers it.
 fn App.typing_in(a: App) -> Option<u64> { if a.dialog != .None || (a.renaming is .Some(_)) || a.keys_elsewhere() || a.panes.is_empty() || !a.takes_keys(a.focus) { .None } else { .Some(a.focus) } }
 
+/// Where the caret of the terminal in pane `at` is, or its top left corner if there is none.
+fn App.caret_rect(a: App, at: u64) -> ui.Rect {
+    let (r, m) = (a.screens()[at], a.metrics)
+    let (row, col): (u64, u64) = if a.panes[at].term.snap.cursor is .Visible { row, col, .. } { (row, col) } else { (0, 0) }
+    ui.Rect { x: r.x + m.pad_x + col.to_f32() * m.cell_w, y: r.y + m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h }
+}
+
 /// Whether pane `at` shows a terminal, or will once more is known about its thread.
 fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
+
+/// Copies what is selected in pane `at`, and ends the selection.
+priv fn App.copy_from(mut a: App, at: u64, now_ns: u64) {
+    if a.panes[at].term.selection is .None { return }
+    a.input(at, .Copy, now_ns)
+    // The next Ctrl+C has to reach the program.
+    a.panes[at].term.selection = .None
+    a.panes[at].term.dirty = true
+}
 
 fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     // Whoever cannot read what is open needs these now.
@@ -859,14 +904,8 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
             let .Some(l) = a.layout else { return }
             if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) } else if way == .Right { a.give_tree_keys(true) }
         }
-        .Copy => {
-            if !a.has_selection() { return }
-            a.input(a.focus, .Copy, now_ns)
-            // The next Ctrl+C has to reach the program.
-            a.panes[a.focus].term.selection = .None
-            a.panes[a.focus].term.dirty = true
-        }
-        .Paste => a.effects.push(.Paste)
+        .Copy => if a.has_selection() { a.copy_from(a.focus, now_ns) }
+        .Paste => if a.focus < a.panes.len() { a.effects.push(.Paste { id: a.panes[a.focus].id.clone() }) }
         .Larger | .Smaller | .Standard | .Settings | .Sync | .Find | .FindAgent => {}
     }
 }
@@ -1059,14 +1098,13 @@ fn App.size_up(mut a: App, at: u64, now_ns: u64) {
 fn App.replace(mut a: App, at: u64, id: str, now_ns: u64) {
     let .Some(l) = a.layout else { return }
     a.leave(at)
-    // Without its pane it would not be drawn, and still have the keyboard.
-    if a.has_menu() { a.dialog = .None }
     a.layout = .Some(l.rename(a.panes[at].id, id))
     if a.alone == .Some(a.panes[at].id.clone()) { a.alone = .Some(id.clone()) }
     a.panes[at] = Pane { id: id.clone(), term: a.terminal(1, 1, false, now_ns), w: 0.0, h: 0.0 }
     a.set_focus(at, now_ns)
     a.size_up(at, now_ns)
     a.start(at)
+    a.close_lost_menu()
 }
 
 /// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
@@ -1115,7 +1153,6 @@ fn App.talk_with(mut a: App, id: str, change: |mut TalkView| -> ()) {
 fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
     let .Some(l) = a.layout else { return }
     let id = a.panes[at].id.clone()
-    if a.has_menu() { a.dialog = .None }
     let next = if at == a.focus { l.heir(id) ?? "" } else { a.panes[a.focus].id.clone() }
     // The panes after it get other numbers, and so do the borders.
     if a.pressed is .Some(.Pane { at: held }) && held != at { a.pressed = .Some(.Pane { at: if held > at { held - 1 } else { held } }) } else { a.pressed = .None }
@@ -1126,6 +1163,7 @@ fn App.drop_pane(mut a: App, at: u64, now_ns: u64) {
     a.focus = a.pane_of(next) ?? 0
     a.set_focus(a.focus, now_ns)
     a.fit(now_ns)
+    a.close_lost_menu()
 }
 
 fn App.set_focus(mut a: App, at: u64, now_ns: u64) {

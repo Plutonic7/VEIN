@@ -71,6 +71,7 @@ fn App.actions(a: App) -> Vec<Action> {
     let hidden = either(unless(a.panes.is_empty(), NOTHING_OPEN), cover)
     out.push(Action { key: "copy text", label: "Copy the selected text", sign: SIGN_COPY, keys: shortcut_keys(.Copy), why: either(hidden, unless(!a.has_selection(), "No text is selected")), m: Msg.Press(.Copy) })
     out.push(Action { key: "paste", label: "Paste", sign: SIGN_TERMINAL, keys: shortcut_keys(.Paste), why: either(hidden, either(unless(chat, "Press Ctrl+V in the message"), unless(!terminal, "Nothing to paste into"))), m: Msg.Press(.Paste) })
+    a.add_copy_actions(mut out)
     a.add_tab_actions(mut out)
     a.add_space_actions(mut out)
     a.add_window_actions(mut out)
@@ -89,18 +90,48 @@ fn App.pane_actions(a: App, at: u64) -> Vec<Action> {
     let nobody = either(closed, either(unless(a.is_empty(at), "No agent is in this pane"), unless(thread is .None, "Not for a subagent")))
     let out: Vec<Action> = [usual("review", nobody, Msg.Review(.Open { id: id.clone() }))]
     if a.to_copy(id) is .Some(n) { out.push(Action { key: "copy", label: "Copy the last answer", sign: SIGN_COPY, m: about(id, .Copy { n }) }) }
-    out.push(Action { key: "right", label: "Split to the right", sign: SIGN_SPLIT_RIGHT, keys: shortcut_keys(.SplitRight), why: a.split_why(at, false), m: Msg.Split { at, down: false } })
-    out.push(Action { key: "down", label: "Split downwards", sign: SIGN_SPLIT_DOWN, keys: shortcut_keys(.SplitDown), why: a.split_why(at, true), m: Msg.Split { at, down: true } })
+    for down in [false, true] { out.push(split_action(at, down, a.split_why(at, down))) }
     out.push(usual(if one { "back" } else { "alone" }, single, Msg.Alone { at }))
     out.push(Action { key: "own", label: "Move to a tab of its own", sign: SIGN_NEW_THREAD, why: single, m: Msg.OwnTab { at } })
     out.push(usual("close", closed, Msg.ClosePane { at }))
-    if thread is .Some(t) {
-        out.push(Action { key: "move", label: "Move to space…", sign: SIGN_FOLDER, m: Msg.MoveMenu { id: id.clone() } })
-        let over = a.threads[t].status == .Exited
-        if a.can_save(id) { out.push(Action { key: "undo stop", label: "Undo stopping", sign: SIGN_RESET, m: Msg.KeepRunning { id: id.clone() } }); return out }
-        out.push(if over { Action { key: "remove", label: "Remove from the list", sign: SIGN_CLOSE, m: Msg.Remove { id: id.clone() } } } else { Action { key: "stop", label: "Stop thread…", sign: SIGN_ENDED, why: unless(a.is_stopping(id), "It is being stopped"), m: Msg.AskStop { id: id.clone() } } })
+    if thread is .Some(_) { out.push(move_action(id)); out.push(a.end_action(id)) }
+    out
+}
+
+fn split_action(at: u64, down: bool, why: str) -> Action {
+    if down { return Action { key: "down", label: "Split downwards", sign: SIGN_SPLIT_DOWN, keys: shortcut_keys(.SplitDown), why: why.clone(), m: Msg.Split { at, down } } }
+    Action { key: "right", label: "Split to the right", sign: SIGN_SPLIT_RIGHT, keys: shortcut_keys(.SplitRight), why: why.clone(), m: Msg.Split { at, down } }
+}
+
+fn move_action(id: str) -> Action { Action { key: "move", label: "Move to space…", sign: SIGN_FOLDER, m: Msg.MoveMenu { id: id.clone() } } }
+
+/// What ends thread `id`: stopping it, or that it is not stopped after all, or if it has ended, taking it off the list.
+fn App.end_action(a: App, id: str) -> Action {
+    if a.can_save(id) { return Action { key: "undo stop", label: "Undo stopping", sign: SIGN_RESET, m: Msg.KeepRunning { id: id.clone() } } }
+    if a.thread(id) is .Some(t) && a.threads[t].status == .Exited { return Action { key: "remove", label: "Remove from the list", sign: SIGN_CLOSE, m: Msg.Remove { id: id.clone() } } }
+    Action { key: "stop", label: "Stop thread…", sign: SIGN_ENDED, why: unless(a.is_stopping(id), "It is being stopped"), m: Msg.AskStop { id: id.clone() } }
+}
+
+/// A folder, the branch in it and the id of an agent, or nothing for what there is not.
+struct ToCopy { path: str = "", branch: str = "", id: str = "" }
+
+/// Copying what there is of it, or if it cannot be done, why not.
+fn copy_actions(c: ToCopy, why: str) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for (key, text, sign) in [("path", c.path.clone(), SIGN_COPY), ("branch", c.branch.clone(), SIGN_BRANCH), ("id", c.id.clone(), SIGN_COPY)] {
+        if !text.is_empty() || !why.is_empty() && key != "branch" { out.push(Action { key: "copy $key", label: "Copy $key", sign: sign.clone(), why: why.clone(), m: Msg.CopyText(text.clone()) }) }
     }
     out
+}
+
+/// Those for the agent in the pane with the focus.
+priv fn App.add_copy_actions(a: App, mut out: Vec<Action>) {
+    let id = if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }
+    let why = either(unless(id.is_empty(), NOTHING_OPEN), unless(a.is_empty(a.focus), "No agent is in this pane"))
+    let known = a.thread(id)
+    let path = match known { .Some(t) => a.threads[t].cwd.clone(), .None => "" }
+    let branch = if known is .Some(t) && a.threads[t].tree is .Some(tree) { tree.branch.clone() } else { "" }
+    for x in copy_actions(ToCopy { path, branch, id }, why) { out.push(x.clone()) }
 }
 
 /// Why pane `at` cannot be split now: how much wider or higher the window would have to be. Empty if it can be.
@@ -162,6 +193,20 @@ priv fn App.add_tab_actions(a: App, mut out: Vec<Action>) {
         out.push(Action { key: "rename tab", label: "Rename tab · $name", own: "Rename tab", sign: SIGN_FILE_EDIT, m: Msg.Rename { at } })
         out.push(Action { key: "close tab", label: "Close tab · $name", own: "Close tab", sign: SIGN_CLOSE, m: Msg.CloseTab { at } })
     }
+    out.push(a.others_action(a.shown_tab() ?? 0))
+}
+
+/// Closing all tabs of this space but tab `at`.
+fn App.others_action(a: App, at: u64) -> Action {
+    let count = match a.chosen { .Some(space) => a.spaces[space].tabs.len(), .None => 0 }
+    Action { key: "close others", label: "Close the other tabs", sign: SIGN_CLOSE, why: either(a.server_why(), either(unless(count == 0, NOTHING_OPEN), unless(count == 1, "Only one tab here"))), m: Msg.CloseOthers { at } }
+}
+
+/// Taking space `at` off the list, for which it has to be empty.
+fn App.drop_action(a: App, at: u64) -> Action {
+    let n = a.agents_at(at)
+    let why = either(a.server_why(), unless(n > 0, "${counted(n, "agent")} ${if n == 1 { "is" } else { "are" }} in it"))
+    Action { key: "drop space", label: "Take ${space_names(a.spaces.view_of(), a.home)[at]} off the list", own: "Take off the list", sign: SIGN_CLOSE, why, m: Msg.DropSpace { at } }
 }
 
 /// How many agents are in space `at`. It is asked for with every letter in the field, so nothing is looked up for each agent.
@@ -182,9 +227,7 @@ priv fn App.add_space_actions(a: App, mut out: Vec<Action>) {
     out.push(Action { key: "next space", label: "Next space", sign: SIGN_FOLDER, keys: shortcut_keys(.NextSpace), why: few.clone(), m: Msg.Press(.NextSpace) })
     out.push(Action { key: "previous space", label: "Previous space", sign: SIGN_FOLDER, keys: shortcut_keys(.PrevSpace), why: few, m: Msg.Press(.PrevSpace) })
     out.push(usual("add space", away, Msg.AddSpace))
-    let .Some(at) = a.chosen else { return }
-    let n = a.agents_at(at)
-    out.push(Action { key: "drop space", label: "Take ${space_names(a.spaces.view_of(), a.home)[at]} off the list", own: "Take off the list", sign: SIGN_CLOSE, why: unless(n > 0, "${counted(n, "agent")} ${if n == 1 { "is" } else { "are" }} in it"), m: Msg.DropSpace { at } })
+    if a.chosen is .Some(at) { out.push(a.drop_action(at)) }
 }
 
 /// Those that do the same wherever the focus is.

@@ -51,8 +51,8 @@ A space is a project: the folder of a git repository, together with all its work
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
 space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
 says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
-come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
-of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
+come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the
+menu of an agent or a pane puts an agent, with those that it started, into another space. Its folder stays the same.
 
 The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
 repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all of
@@ -93,6 +93,14 @@ sign. Its menu is in the top row, beside minimize. Panes next to each other have
 its menu there, and the others when the pointer is over them, together with buttons to review the thread, to show only that
 pane and to close it.
 
+A right click opens a menu for what is under the pointer: an agent in the list or in the tree, a tab, a folder, a space, the
+header of a pane, or the text in a terminal. It chooses nothing. What you see and where you type stay as they are until you
+choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu closes. A program
+that asked for the mouse gets the right click itself; hold Shift for the menu. In a terminal the menu copies what is selected,
+pastes, and opens or copies the link under the pointer. "Close the other tabs" ends no agent, and Ctrl+Shift+U brings the tabs
+back one by one. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from one entry to the next,
+Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10 itself.
+
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
@@ -125,6 +133,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
+| Shift+F10, or the menu key | The menu of what has the keyboard |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |

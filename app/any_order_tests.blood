@@ -606,3 +606,123 @@ test "what is closed and brought back at once is as it was, in any order of thin
     }
     assert alone > 50 && empties > 500 && held > 50
 }
+
+/// Something that a menu can be for: an agent, a subagent, a tab, a folder, a space, a pane or its text, or the row of tabs.
+priv fn some_thing(a: App, mut seed: u64) -> About {
+    let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+    let n = dice(mut seed, 6)
+    let space = a.chosen ?? 0
+    match dice(mut seed, 9) {
+        0 | 1 => .Thread { id }
+        2 => if a.subs.is_empty() { .Row } else { .Thread { id: a.subs[n % a.subs.len()].id.clone() } }
+        3 | 4 => { let tabs = a.with_shown(space).tabs; if tabs.is_empty() { .Row } else { .Tab { at: n % tabs.len(), of: tabs[n % tabs.len()].threads(), mark: "" } } }
+        5 => .Folder { path: [APP, WEB, TREE, OWN][n % 4].clone() }
+        6 => .Space { folder: a.spaces[n % a.spaces.len()].folder.clone() }
+        _ => if a.panes.is_empty() { .Row } else { let id = a.panes[n % a.panes.len()].id.clone(); if n < 3 { .Pane { id } } else { .Text { id, link: "" } } }
+    }
+}
+
+/// Something that happens by itself while a menu is open: agents come, change, start others and go, and the window gets another
+/// size.
+priv fn by_itself_now(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+    let n = dice(mut seed, 4)
+    match dice(mut seed, 7) {
+        0 | 1 => {
+            if id == "t1" || id == "t4" { return "" }
+            a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
+            "$id is removed"
+        }
+        2 => { let at = [APP, WEB, TREE, OWN][n].clone(); a.receive(note("thread.changed", std.json.encode(if at == OWN { in_tree("m${now_ns / S}", at) } else { works_in("m${now_ns / S}", at) })), now_ns); "m${now_ns / S} starts in $at" }
+        3 => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][n], ..a.threads[a.thread(id) ?? 0].clone() })), now_ns); "$id changes" }
+        4 => { a.know_sub(sub("$id/s$n", id)); "$id/s$n starts" }
+        5 => { a.set_agents(proto.Agents { subs: [s.clone() for s in a.subs if s.thread != id], messages: [] }, now_ns); "the subagents of $id go" }
+        _ => { a.resized([660.0f32, 850.0, 1240.0, 2600.0][n], 700.0, now_ns); "another size" }
+    }
+}
+
+/// Whether `m`, which the entry `key` stands for, is about what the menu `of_menu` was opened for.
+priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
+    let id = of_menu.about.id() ?? ""
+    let pane: Option<u64> = match m { .Split { at, .. } | .Alone { at } | .OwnTab { at } | .ClosePane { at } => .Some(at), _ => .None }
+    if pane is .Some(at) {
+        if at >= a.panes.len() { return false }
+        // Of a tab it is the only pane, and the tab may have another place than when the menu opened.
+        if of_menu.about is .Tab { mark, .. } { return !mark.is_empty() && a.panes.len() == 1 && a.shown_tab() is .Some(shown) && a.spaces[a.chosen ?? 0].tabs[shown].mark == mark }
+        return a.panes[at].id == id
+    }
+    let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
+    if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
+    match m {
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
+        .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
+        .CopyText(text) => match of_menu.about {
+            .Thread { .. } => text == id || a.thread(id) is .Some(t) && a.threads[t].cwd == text
+            .Folder { path } => text == path || text == "vein/x"
+            .Space { folder } => text == folder
+            _ => false
+        }
+        .NewIn { folder } => of_menu.about == .Folder { path: folder.clone() }
+        .DropSpace { at } => of_menu.about == .Space { folder: a.spaces[at].folder.clone() }
+        .BringBack { entry } => entry == a.held_back
+        .NewTab => of_menu.about == .Row
+        _ => false
+    }
+}
+
+test "a menu that stays open while anything happens is for what it was opened for, or it closes" {
+    // How often one has opened, outlived something, gone with what it was for, had an entry that no longer held, and was chosen from.
+    let (opened, stayed, went, faded, chosen): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for first in 0..150 {
+        let seed: u64 = first * 6271 + 5
+        let a = busy_projects()
+        let story = "$first:"
+        let now_ns = S
+        for _ in 0..40 {
+            now_ns += S
+            let did = anything(mut a, mut seed, now_ns)
+            assert (if did.contains("WRONG") { "$did $story" } else { "" }) == ""
+            story.push(" $did,")
+            if a.dialog != .None { a.update(.CloseDialog, now_ns) }
+            a.tick(now_ns)
+            let what = some_thing(a, mut seed)
+            a.show_menu(what, .Some(Anchor { x: 400.0, y: 300.0 }))
+            let .Some(was) = a.menu_shown() else { continue }
+            opened += 1
+            story.push(" a menu for ${was.about},")
+            // At most once more, for the spaces in the place of the menu.
+            for turn in 0..2 {
+                let .Some(at_first) = a.menu_shown() else { break }
+                for _ in 0..dice(mut seed, 4) {
+                    now_ns += S
+                    story.push(" ${by_itself_now(mut a, mut seed, now_ns)},")
+                    a.tick(now_ns)
+                }
+                let .Some(m) = a.menu_shown() else { if turn == 0 { went += 1 }; break }
+                stayed += 1
+                let all = a.open_menu()
+                assert m == at_first && [e.key.clone() for e in all] == [e.key.clone() for e in at_first.had] && all.len() <= if turn == 0 { 12 } else { 99 }
+                for e in all {
+                    if !e.on() { if m.had.any({ h => h.key == e.key && h.on() }) { faded += 1 }; continue }
+                    assert (if is_for(a, e.m, e.key, m) { "" } else { "${e.key} is ${e.m} $story" }) == ""
+                }
+                // One that cannot be chosen does nothing.
+                let e = all[dice(mut seed, all.len())].clone()
+                let before = "${a.focus} ${a.chosen} ${a.shown_tab()} ${a.panes.len()} ${a.threads.len()}"
+                a.effects.clear()
+                if e.key == "remove" || e.key == "stop" { break }
+                a.update(.Chosen { key: e.key.clone() }, now_ns)
+                story.push(" chooses ${e.key},")
+                if !e.on() { assert a.menu_shown() == .Some(m) && before == "${a.focus} ${a.chosen} ${a.shown_tab()} ${a.panes.len()} ${a.threads.len()}" && a.effects.is_empty(); break }
+                chosen += 1
+                if turn == 0 && e.key == "move" { assert a.dialog is .MoveMenu(_) } else { assert !a.has_menu() }
+            }
+            a.update(.CloseDialog, now_ns)
+            a.update(.TakeName, now_ns)
+            let wrong = wrong_in(mut a)
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+        }
+    }
+    // All of this has to have happened often, or the test looks at nothing.
+    assert (if opened > 4000 && stayed > 4000 && went > 100 && faded > 100 && chosen > 3000 { "" } else { "$opened $stayed $went $faded $chosen" }) == ""
+}

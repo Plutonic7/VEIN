@@ -46,6 +46,10 @@ struct Win {
     said: FindSays = FindSays {},
     /// The same about the line at the bottom.
     remarked: str = "",
+    /// A program got the press of the right button, so it gets the end of it too.
+    right_goes: bool = false,
+    /// Whether the menu key was down when that was last looked at.
+    menu_key: bool = false,
     /// And about the one of those that are about to be stopped.
     stop_said: str = "",
     /// How many pixels wide the logos are that the window has.
@@ -306,7 +310,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -335,7 +339,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
         for e in move now {
             match move e {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
-                .Paste => if w.sh.clipboard_read() is .Some(text) { w.app.input(w.app.focus, .Paste(text), std.perf.now_ns()) }
+                .Paste { id } => if w.app.pane_of(id) is .Some(at) && w.sh.clipboard_read() is .Some(text) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
                 .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle()), std.perf.now_ns()); w.dirty = true }
                 other => out.push(move other)
@@ -354,6 +358,10 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
         w.sh.poll(wait, mut into)
     }
     for i in 0..n { w.route(events.get(i)) }
+    // The library does not tell of the menu key.
+    let menu_key = w.app.active && is_menu_key_down()
+    if menu_key && !w.menu_key { w.app.leave_from(w.scene.focused()); let _ = w.toggle_menu(true) }
+    w.menu_key = menu_key
     // Windows wakes the window when the pointer comes to one of its buttons, but does not say so when it moves away
     // as the window itself changes.
     if (n > 0 || (w.app.corner.over is .Some(_))) && w.app.set_corner(window_corner(w.sh.host_handle())) { w.dirty = true }
@@ -457,12 +465,18 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     if ev.kind != ui.engine.EV_SCROLL { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
     if ev.kind == ui.engine.EV_DOWN { w.app.press_beside_name(w.scene, w.x, w.y) }
     if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Middle) && w.app.close_at(w.scene, w.x, w.y, now_ns) { w.dirty = true; return }
-    if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Right) && w.app.menu_at(w.x, w.y) {
-        w.draw_frame()
-        if w.app.menu_start() is .Some(id) { w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg) }
-        w.dirty = true
-        return
-    }
+    if ui.engine.button_from_mods(ev.mods) is .Right {
+        // For the library it would be a press like that of the left button.
+        if ev.kind == ui.engine.EV_DOWN {
+            w.app.leave_from(w.scene.focused())
+            let did = w.app.press_right(w.scene, w.x, w.y, ui.terminal.mods_from_host(ev.mods).shift, now_ns)
+            w.right_goes = did == .Program
+            w.dirty = true
+            if did == .Menu { w.enter_menu() }
+            if did != .Program { return }
+        }
+        if ev.kind == ui.engine.EV_UP && !std.mem.replace(mut w.right_goes, false) { return }
+    } else if ev.kind == ui.engine.EV_DOWN { w.app.leave_from(w.scene.focused()) }
     let grabs = w.grabs(ev)
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
@@ -489,6 +503,31 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
 }
 
+/// Gives the menu that has just opened the keyboard.
+priv fn Win.enter_menu(mut w: Win) needs { ui.WindowHost } {
+    w.draw_frame()
+    if w.app.menu_start() is .Some(id) { w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg) }
+    w.dirty = true
+}
+
+/// Ends the step that an arrow has begun in a menu before the next key, which is for the entry that it leads to.
+priv fn Win.end_step(mut w: Win) needs { ui.WindowHost } {
+    while w.app.has_menu() && !w.app.entry_to.is_empty() {
+        w.draw_frame()
+        let _ = w.app.brings_row(mut w.scene)
+        w.dirty = true
+    }
+}
+
+/// Opens the menu of what has the keyboard, or closes the one that is open. Returns whether it did. `own_key` is for the menu
+/// key.
+priv fn Win.toggle_menu(mut w: Win, own_key: bool) -> bool needs { ui.WindowHost } {
+    if !w.app.press_menu_key(w.scene, w.scene.focused(), own_key) { return false }
+    w.dirty = true
+    if w.app.has_menu() { w.enter_menu() }
+    true
+}
+
 /// Whether an event is a press of the left button on a free place of the top row.
 priv fn Win.grabs(mut w: Win, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
     if ev.kind != ui.engine.EV_DOWN || (ev.mods & ui.engine.BUTTON_MASK) != 0 || w.y >= TOP_H { return false }
@@ -512,10 +551,12 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
     // A key can only lead to a cross that has been drawn.
     if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
     w.ready_find()
+    w.end_step()
     w.app.leave_from(w.scene.focused())
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let goes_on = w.app.goes_on(ev, w.scene.focused())
+    if w.app.is_held_for_menu(ev) || (asks_menu(ev) && w.toggle_menu(false)) { return }
     let .Some(at) = w.app.typing_in() else {
         // The arrows would also move the caret in a field, and the others scroll.
         if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
@@ -613,12 +654,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
 
 /// Tells Windows where text appears, so the list of an input method opens beside it.
 priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
-    let r = w.app.screens()[at]
-    let m = w.app.metrics
-    if w.app.panes[at].term.snap.cursor is .Visible { row, col, .. } {
-        let place = ui.Rect { x: r.x + m.pad_x + col.to_f32() * m.cell_w, y: r.y + m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h }
-        let _ = w.sh.set_ime_cursor(ui.ImeCursor.at(place, 0, 0))
-    }
+    if w.app.panes[at].term.snap.cursor is .Visible { .. } { let _ = w.sh.set_ime_cursor(ui.ImeCursor.at(w.app.caret_rect(at), 0, 0)) }
 }
 
 /// The size of a character of `pt` points on the screen that the window is on.
