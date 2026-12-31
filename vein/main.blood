@@ -18,7 +18,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys } {
         try { command_line()? } catch {
             proto.ClientError.NotRunning => complain("the server is not running")
-            proto.ClientError.Refused { message, .. } => complain(message)
+            proto.ClientError.Refused { code, message } => refused_by(code, message)
             proto.ClientError.Broken { detail } => complain(detail)
             proto.StartError.NoAnswer => complain("the server did not start; run `vein serve` in its own terminal instead")
             proto.StartError.Failed { detail } => complain("could not start the server: $detail; run `vein serve` in its own terminal instead")
@@ -33,6 +33,11 @@ fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("vein: $problem")
     FAILED
 }
+
+/// Tells why the server refused something, with `code`, and gives the code to end with.
+fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), why) }
+
+fn exit_code(code: i32) -> u8 { if code == proto.ERR_TEAM { PROTECTED } else { FAILED } }
 
 priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, sync.Problem, std.sys.IoError } {
     let cwd = std.sys.cwd()?
@@ -67,12 +72,13 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
             let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
             let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
             let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
-                proto.ClientError.Refused { message, .. } => { work.undo_tree(tree); return complain(message) }
+                proto.ClientError.Refused { code, message } => { work.undo_tree(tree); return refused_by(code, message) }
                 _ => ?
             }
             say("${info.id}\n")?
             0
         }
+        .Team(form) => team(form, home, cwd)?
         other => {
             let c = proto.Client.connect(home)?
             defer proto.Client.close(move c)
@@ -110,7 +116,10 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         }
         .Diff { id, form, files } => return show_diff(mut c, id, form, files)?
         .Kill { id } => c.tell("thread.kill", proto.IdParams { id: id.clone() })?
-        .Commit { id, message, snapshot } => return save_work(mut c, id, message, snapshot)?
+        .Commit { id, message, snapshot, from } => {
+            if !from.is_empty() && team_of(mut c, from)? is .Some(t) && no_commit(t, thread(mut c, id)?) is .Some(why) { return protect(why) }
+            return save_work(mut c, id, message, snapshot)?
+        }
         .Push { id } => say("${work.push(folder_of(thread(mut c, id)?))?}\n")?
         .Pr { id, title, body, draft } => publish(mut c, id, work.PrParams { title: title.clone(), body: body.clone(), into: "", draft })?
         .Remove { id, force, keep } => return remove(mut c, id, force, keep)?
@@ -118,7 +127,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Team(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }

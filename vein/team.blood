@@ -1,0 +1,306 @@
+/// `vein team`: a leader, the team that it proposes, and what goes on in it.
+namespace vein
+
+/// `me` is the thread that the command runs in, or empty. In what only an agent does it is `id`.
+@derive(Eq)
+pub enum TeamForm {
+    Presets,
+    /// `cwd` is the folder to work in, `name` that of the worktree, and `notes` a file.
+    New { preset: str, cwd: str, name: str, chat: bool, notes: str, me: str },
+    /// The person's answer to proposal `n` of leader `id`.
+    Decide { id: str, n: u64, agreed: bool, why: str, models: Vec<proto.ModelFor>, me: str },
+    /// Without a file the proposal comes from stdin.
+    Propose { id: str, file: str, timeout_ms: u64 },
+    Start { id: str, name: str, text: str },
+    Wait { id: str, timeout_ms: u64 },
+    Report { id: str, text: str },
+    Stop { id: str, name: str },
+    Show { id: str, json: bool, me: str },
+    Brief { id: str },
+}
+
+/// The command line after `team`. `self_id` is the thread that it runs in, or empty.
+fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
+    let all = "presets, new, decide, propose, start, wait, report, stop, show or brief"
+    if args.len == 0 { fail Usage { message: "team needs one of $all" } }
+    let rest = args[1..args.len]
+    let me = self_id.clone()
+    match args[0] {
+        "presets" => { no_words(options(rest, [])?)?; .Presets }
+        "new" => {
+            let o = options(rest, ["--preset", "--cwd", "--name", "--notes"], ["--chat"])?
+            no_words(o)?
+            let preset = o.last("--preset") ?? "Everyday"
+            if proto.preset_named(preset) is .None { fail Usage { message: "there is no preset called $preset; there are ${std.text.join([p.name.clone() for p in proto.presets()], ", ")}" } }
+            .New { preset, cwd: proto.absolute(o.last("--cwd") ?? cwd.clone(), cwd), name: o.last("--name") ?? "team", chat: o.has("--chat"), notes: o.last("--notes") ?? "", me }
+        }
+        "decide" => decide_form(rest, me)?
+        "propose" => {
+            in_thread(me)?
+            let o = options(rest, ["--timeout"])?
+            if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+            .Propose { id: me, file: if o.words.is_empty() { "" } else { o.words[0].clone() }, timeout_ms: waiting_ms(o)? }
+        }
+        "start" => {
+            in_thread(me)?
+            if rest.len > 2 { fail Usage { message: "start takes one text after the name; put it in quotes" } }
+            // The text can start with a dash.
+            let name = member_in(options(rest[0..std.num.min(rest.len, 1)], [])?)?
+            let text = if rest.len == 2 { rest[1].clone() } else { "" }
+            if std.text.char_count(text) > proto.MOST_MEMBER_TASK { fail Usage { message: "the text has more than ${proto.MOST_MEMBER_TASK} characters; put it in a file, and name that" } }
+            .Start { id: me, name, text }
+        }
+        "wait" => {
+            in_thread(me)?
+            let o = options(rest, ["--timeout"])?
+            no_words(o)?
+            .Wait { id: me, timeout_ms: waiting_ms(o)? }
+        }
+        "report" => {
+            in_thread(me)?
+            if rest.len == 0 { fail Usage { message: "report needs a text" } }
+            if rest.len > 1 { fail Usage { message: "report takes one text; put it in quotes" } }
+            if rest[0].trim().is_empty() { fail Usage { message: "the text is empty" } }
+            .Report { id: me, text: rest[0].clone() }
+        }
+        "stop" => { in_thread(me)?; .Stop { id: me, name: member_in(options(rest, [])?)? } }
+        "show" => {
+            let o = options(rest, [], ["--json"])?
+            if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+            if o.words.is_empty() && me.is_empty() { fail Usage { message: "this is not in a thread, so name the leader: vein team show ID" } }
+            .Show { id: if o.words.is_empty() { me.clone() } else { o.words[0].clone() }, json: o.has("--json"), me }
+        }
+        "brief" => { in_thread(me)?; no_words(options(rest, [])?)?; .Brief { id: me } }
+        other => fail Usage { message: "team has no command $other; use $all" }
+    }
+}
+
+priv fn decide_form(args: [str], me: str) -> TeamForm fails { Usage } {
+    if args.len < 3 || (args[2] != "yes" && args[2] != "no") { fail Usage { message: "decide needs the id of the leader, the number of its proposal, and yes or no" } }
+    let (id, n, rest) = (args[0].clone(), number("the proposal", args[1], 1, MAX_TIMEOUT_S)?, args[3..args.len])
+    if args[2] == "no" {
+        if rest.len > 1 { fail Usage { message: "decide takes one text after no; put it in quotes" } }
+        return .Decide { id, n, agreed: false, why: if rest.len == 1 { rest[0].clone() } else { "" }, models: [], me: me.clone() }
+    }
+    let o = options(rest, ["--model"])?
+    no_words(o)?
+    let models: Vec<proto.ModelFor> = []
+    for f in o.found {
+        // Neither a name nor an agent has one of these signs, but a model can have a slash.
+        let is = f.1.find("=") ?? 0
+        let slash = f.1.find_from("/", is) ?? 0
+        if is == 0 || slash <= is + 1 || slash + 1 == f.1.len() { fail Usage { message: "--model needs NAME=AGENT/MODEL, not ${f.1}" } }
+        models.push(proto.ModelFor { name: f.1[0..is].clone(), model: proto.Model { agent: f.1[is + 1..slash].clone(), model: f.1[slash + 1..f.1.len()].clone() } })
+    }
+    .Decide { id, n, agreed: true, why: "", models, me: me.clone() }
+}
+
+priv fn in_thread(me: str) fails { Usage } { if me.is_empty() { fail Usage { message: "this is not in a thread, and only an agent of a team can do that" } } }
+
+priv fn waiting_ms(o: Options) -> u64 fails { Usage } { (match o.last("--timeout") { .Some(v) => number("--timeout", v, 1, MAX_TIMEOUT_S)?, .None => ASK_S }) * 1000 }
+
+priv fn member_in(o: Options) -> str fails { Usage } {
+    if o.words.is_empty() { fail Usage { message: "the name of a member is missing; vein team show has them" } }
+    if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+    o.words[0].clone()
+}
+
+/// Why a thread may not do this, if it may not.
+fn for_persons(form: TeamForm) -> Option<str> {
+    match form {
+        .New { me, .. } if !me.is_empty() => .Some("only a person starts a team")
+        .Decide { me, .. } if !me.is_empty() => .Some("only a person agrees to a team")
+        _ => .None
+    }
+}
+
+/// Why an agent of `t` may not commit what `other` has changed, if it may not.
+fn no_commit(t: proto.Team, other: proto.ThreadInfo) -> Option<str> {
+    if other.id != t.id && !t.members.any({ m => m.thread == other.id }) { return .Some("${other.id} is not in your team") }
+    if other.tree is .None { return .Some("${other.id} has no worktree of the team, and only there an agent commits for another") }
+    .None
+}
+
+fn preset_lines() -> str {
+    let out = ""
+    for s in proto.presets() { out.push("${padded(s.name, 11)}  ${if s.agents < 10 { " " } else { "" }}${s.agents} agents  ${padded(counted(s.levels, "level"), 8)}  ${s.about}\n") }
+    out
+}
+
+/// The team as a tree with what each one does now, and the open proposal. `me` is the thread that looks, or empty.
+fn team_text(t: proto.Team, threads: Vec<proto.ThreadInfo>, me: str) -> str {
+    let run = t.members.count({ m => threads.any({ i => i.id == m.thread && i.status != .Exited }) })
+    let out = "${t.id} leads, ${shown(t.setup.name)}, $run of ${t.setup.agents} agents run${if t.over { ", over" } else { "" }}\n"
+    let suggests = if me == t.id { "you suggest" } else { "the leader suggests" }
+    if t.members.is_empty() && (t.open is .None) { out.push("Nobody was agreed to yet.\n") }
+    push_members(mut out, t.members, "", 0, name_width(t.members), threads, suggests)
+    if t.open is .Some(p) {
+        out.push("Proposal ${p.n} waits for the person:\n")
+        push_members(mut out, p.members, "", 0, name_width(p.members), threads, suggests)
+    }
+    out
+}
+
+priv fn name_width(members: Vec<proto.Member>) -> u64 { members.fold(0u64, { w, m => std.num.max(w, m.name.len() + 2 * (proto.level_of(members, m.name) - 1)) }) }
+
+/// A line for each of `members` that is under `under`, and below it those under that one.
+priv fn push_members(mut out: str, members: Vec<proto.Member>, under: str, depth: u64, width: u64, threads: Vec<proto.ThreadInfo>, suggests: str) {
+    for m in members {
+        if m.under != under { continue }
+        let info = threads.find_index({ i => i.id == m.thread })
+        let state = if info is .Some(i) { status_name(threads[i].status) } else { "not started" }
+        let marks: Vec<str> = []
+        if m.reads { marks.push("reads") }
+        if m.own { marks.push("own") }
+        // One that only reads is in the worktree of another.
+        if !m.reads && info is .Some(i) && threads[i].tree is .Some(tree) { marks.push(shown(tree.branch)) }
+        out.push("${padded("${"  ".repeat(depth)}${m.name}", width)}  ${padded(if m.thread.is_empty() { "-" } else { m.thread.clone() }, 4)}  ${padded(state, 11)} ${model_text(m, suggests)}  ${shown(proto.in_a_line(m.task, MOST_LINE))}")
+        out.push(if marks.is_empty() { "\n" } else { " (${std.text.join(marks, ", ")})\n" })
+        push_members(mut out, members, m.name, depth + 1, width, threads, suggests)
+    }
+}
+
+/// The model of `m`, and the one that the leader suggests instead.
+priv fn model_text(m: proto.Member, suggests: str) -> str {
+    let now = "${m.model.agent} ${m.model.model}"
+    let .Some(h) = m.hint else { return now }
+    if h.model == m.model { return now }
+    "$now, $suggests ${if h.model.agent == m.model.agent { "" } else { "${h.model.agent} " }}${h.model.model}: ${shown(h.why)}"
+}
+
+fn team(form: TeamForm, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
+    if for_persons(form) is .Some(why) { return protect(why) }
+    try {
+        match form {
+            .Presets => { say(preset_lines())?; 0 }
+            .New { .. } => new_team(form, home, cwd)?
+            other => {
+                let c = proto.Client.connect(home)?
+                defer proto.Client.close(move c)
+                in_team(mut c, other, home, cwd)?
+            }
+        }
+    } catch {
+        proto.ClientError.Refused { code, .. } if code == NO_METHOD => complain(OLD_SERVER)
+        _ => ?
+    }
+}
+
+/// Starts the leader that `form` asks for, in a worktree of its own if its folder has a repository with a commit.
+priv fn new_team(form: TeamForm, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
+    let .New { preset, cwd: folder, name, chat, notes, .. } = form else { return BAD_USAGE }
+    let s = proto.preset_named(preset) ?? proto.presets()[0].clone()
+    s.chat = chat
+    if !notes.is_empty() {
+        s.notes = try { plan_file(notes, "the file of notes")?.replace("\u{feff}", "") } catch {
+            Usage { message } => { std.sys.Stdio.eprintln("vein: $message"); return BAD_USAGE }
+            std.sys.IoError { .. } => return complain("could not read $notes")
+        }
+    }
+    try { proto.check_setup(s)? } catch { f => { std.sys.Stdio.eprintln("vein: ${f.why}"); return BAD_USAGE } }
+    let ground = work.ground_of(folder)?
+    let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
+    defer proto.Client.close(move c)
+    let p = proto.TeamNew { setup: s, program: proto.find_program(s.leader.agent, cwd), cwd: folder.clone() }
+    match ground {
+        .Folder => std.sys.Stdio.eprintln("vein: $folder is in no git repository, so all of the team work in the folder itself")
+        .Empty => std.sys.Stdio.eprintln("vein: the repository of $folder has no commit yet, so all of the team work in the folder itself")
+        .Commits => {
+            let left = work.unsaved_files(folder)?
+            if left > 0 { std.sys.Stdio.eprintln("vein: ${counted(left, "file")} with changes not committed, which the team will not have") }
+            let tree = work.make_tree(folder, work.NewTree { name: name.clone(), base: "", home: home.clone() })?
+            p.cwd = folder_in(folder, tree)?
+            p.tree = .Some(tree)
+        }
+    }
+    start_in(mut c, "team.new", p, p.tree)?
+    0
+}
+
+/// `work.start_folder` for a worktree that was only just made, and goes again if that fails.
+priv fn folder_in(folder: str, tree: proto.Tree) -> str needs { Needs } fails { work.Problem } {
+    try { work.start_folder(folder, tree)? } catch { p => { work.undo_tree(tree); fail p } }
+}
+
+/// Calls `method`, which starts an agent, and takes back worktree `made` if the server refuses.
+priv fn start_in<P: std.Json>(mut c: proto.Client, method: str, p: P, made: Option<proto.Tree>) needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let info = try { c.call<P, proto.ThreadInfo>(method, p)? } catch {
+        e => {
+            if e is .Refused { .. } && made is .Some(tree) { work.undo_tree(tree) }
+            fail e
+        }
+    }
+    say("${info.id}\n")?
+}
+
+priv fn in_team(mut c: proto.Client, form: TeamForm, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
+    match form {
+        .Decide { id, n, agreed, why, models, .. } => c.tell("team.decide", proto.TeamDecide { id: id.clone(), n, agreed, why: why.clone(), models: models.clone() })?
+        .Propose { id, file, timeout_ms } => {
+            let text = try { plan_file(file, "the proposal")? } catch {
+                Usage { message } => { std.sys.Stdio.eprintln("vein: $message"); return BAD_USAGE }
+                std.sys.IoError { .. } => return complain(if file.is_empty() { "could not read the proposal" } else { "could not read $file" })
+            }
+            let d = c.call<proto.TeamPropose, proto.TeamDecided>("team.propose", proto.TeamPropose { id: id.clone(), text, timeout_ms })?
+            if d.timed_out { return stopped(TIMED_OUT, "not decided yet; vein team wait tells when it is") }
+            if !d.agreed {
+                say("${if d.why.trim().is_empty() { "The person said not yet, and not why." } else { shown(d.why) }}\n")?
+                return PROTECTED
+            }
+            say(team_text(d.team, threads_now(mut c)?, id))?
+        }
+        .Start { id, name, text } => {
+            // The place is held for this connection only.
+            let place = c.call<proto.TeamStart, proto.TeamPlace>("team.reserve", proto.TeamStart { id: id.clone(), name: name.clone(), text: text.clone() })?
+            let p = proto.TeamStarted { id: id.clone(), name: name.clone(), program: proto.find_program(place.agent, cwd), cwd: place.folder.clone(), tree: place.tree.clone() }
+            let made: Option<proto.Tree> = .None
+            if !place.make.is_empty() {
+                let tree = work.make_tree(place.folder, work.NewTree { name: place.make.clone(), base: place.base.clone(), home: home.clone() })?
+                p.cwd = folder_in(place.folder, tree)?
+                p.tree = .Some(tree.clone())
+                made = .Some(tree)
+            }
+            start_in(mut c, "team.start", p, made)?
+        }
+        .Wait { id, timeout_ms } => {
+            let news = c.call<proto.TeamWait, proto.TeamNews>("team.wait", proto.TeamWait { id: id.clone(), timeout_ms })?
+            for l in news.lines { say("${shown(l)}\n")? }
+            if news.timed_out { return TIMED_OUT }
+        }
+        .Report { id, text } => c.tell("team.report", proto.TeamReport { id: id.clone(), text: text.clone() })?
+        .Stop { id, name } => c.tell("team.stop", proto.TeamStop { id: id.clone(), name: name.clone() })?
+        .Show { id, json, me } => {
+            let t = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
+            say(if json { "${std.json.encode(t)}\n" } else { team_text(t, threads_now(mut c)?, me) })?
+        }
+        .Brief { id } => {
+            let t = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
+            say(brief(t, plan_about(mut c, t, id)?, id, hub.vein_path(std.sys.Process.self_path() ?? "")))?
+        }
+        .Presets | .New { .. } => {}
+    }
+    0
+}
+
+priv fn threads_now(mut c: proto.Client) -> Vec<proto.ThreadInfo> needs { std.sys.Net } fails { proto.ClientError } { c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})? }
+
+/// The team that thread `id` is in, if the server knows of one.
+priv fn team_of(mut c: proto.Client, id: str) -> Option<proto.Team> needs { std.sys.Net } fails { proto.ClientError } {
+    try { .Some(c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?) } catch { proto.ClientError.Refused { .. } => .None, _ => ? }
+}
+
+/// The plan of the leader for `me` if that is the leader, and otherwise the one that has the task of the member that `me` is.
+priv fn plan_about(mut c: proto.Client, t: proto.Team, me: str) -> Option<proto.Plan> needs { std.sys.Net } fails { proto.ClientError } {
+    let .Some(i) = t.members.find_index({ m => m.thread == me }) else { return plan_near(mut c, me)? }
+    // From the nearest one above it up to the leader.
+    let above: Vec<str> = []
+    for name in proto.way_up(t.members, t.members[i].under) { if t.members.find_index({ m => m.name == name }) is .Some(n) { above.push(t.members[n].thread.clone()) } }
+    above.push(t.id.clone())
+    for id in above { if plan_near(mut c, id)? is .Some(p) && p.tasks.any({ k => k.id == t.members[i].name }) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The plan of `id` or of the nearest agent above it that has one.
+priv fn plan_near(mut c: proto.Client, id: str) -> Option<proto.Plan> needs { std.sys.Net } fails { proto.ClientError } {
+    try { .Some(plan_shown(mut c, id)?) } catch { proto.ClientError.Refused { .. } => .None, _ => ? }
+}
