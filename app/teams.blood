@@ -48,27 +48,43 @@ struct AgreeBox {
     problem: str = "",
 }
 
-/// `since_ns` is when its open proposal came. While there is one, the leader is shown as one that needs the person, and
-/// `was` is what the server says of it.
-struct KnownTeam { team: proto.Team, since_ns: u64, was: Option<proto.Status> = .None }
+/// `since_ns` is when its open proposal came.
+struct KnownTeam { team: proto.Team, since_ns: u64 }
 
 /// Whether a leader can be started here. A server that knows of no teams says nothing about them.
 fn App.can_lead(a: App) -> bool { a.link == .Live && (a.teams is .Some(_)) && (a.chosen is .Some(_)) }
 
 fn App.team_at(a: App, id: str) -> Option<u64> { match a.teams { .Some(all) => all.find_index({ k => k.team.id == id }), .None => .None } }
 
+/// Whether the leader `id` proposes something that can be agreed to.
+fn App.has_proposal(a: App, id: str) -> bool {
+    match a.teams { .Some(all) => all.any({ k => k.team.id == id && !k.team.over && (k.team.open is .Some(_)) }) && a.threads.any({ t => t.id == id && t.status != .Exited }), .None => false }
+}
+
+/// How `t` is shown where a person looks for who needs them: one whose proposal is open does, whatever it does itself.
+/// What it can be told or asked now goes by its own `status`, which is what the server says.
+fn App.shown_as(a: App, t: proto.ThreadInfo) -> proto.Status { if a.has_proposal(t.id) { .Blocked } else { t.status } }
+
+fn App.needs_person(a: App, t: proto.ThreadInfo) -> bool { a.shown_as(t) == .Blocked }
+
+/// The word for `shown_as`.
+fn App.word_for(a: App, t: proto.ThreadInfo) -> str { if a.has_proposal(t.id) { "Needs you" } else { word_of(t) } }
+
 /// What the leader `id` proposes, as long as that can be agreed to.
 fn App.proposal_of(a: App, id: str) -> Option<proto.Proposal> {
-    let .Some(at) = a.team_at(id) else { return .None }
-    let .Some(all) = a.teams else { return .None }
-    if all[at].team.over || !a.threads.any({ t => t.id == id && t.status != .Exited }) { return .None }
-    all[at].team.open.clone()
+    if !a.has_proposal(id) { return .None }
+    match (a.team_at(id), a.teams) { (.Some(at), .Some(all)) => all[at].team.open.clone(), _ => .None }
 }
 
 /// Since when the proposal of `id` is open.
 fn App.proposed_ns(a: App, id: str) -> Option<u64> {
-    if a.proposal_of(id) is .None { return .None }
+    if !a.has_proposal(id) { return .None }
     match (a.team_at(id), a.teams) { (.Some(at), .Some(all)) => .Some(all[at].since_ns), _ => .None }
+}
+
+/// The leaders whose proposal is open, and its number, or `.None` as long as no team is known about.
+fn App.open_proposals(a: App) -> Option<Vec<(str, u64)>> {
+    match a.teams { .Some(all) => .Some([(k.team.id.clone(), number_of(k.team)) for k in all if a.has_proposal(k.team.id)]), .None => .None }
 }
 
 /// What the server knows of teams when the window opens, or `.None` if it is too old for them.
@@ -78,18 +94,13 @@ fn App.set_teams(mut a: App, all: Option<Vec<proto.Team>>, now_ns: u64) {
     a.see_leaders(now_ns)
 }
 
-fn App.forget_teams(mut a: App) {
-    if std.mem.replace(mut a.teams, .None) is .Some(all) {
-        for k in all { if k.was is .Some(s) && a.thread(k.team.id) is .Some(at) { a.threads[at].status = s } }
-    }
-}
+fn App.forget_teams(mut a: App) { a.teams = .None }
 
 fn App.know_team(mut a: App, t: proto.Team, now_ns: u64) {
     let all: Vec<KnownTeam> = std.mem.replace(mut a.teams, .None) ?? []
     let new = KnownTeam { team: t.clone(), since_ns: now_ns }
     if all.find_index({ k => k.team.id == t.id }) is .Some(at) {
         if number_of(all[at].team) == number_of(t) { new.since_ns = all[at].since_ns }
-        new.was = all[at].was
         all[at] = move new
     } else { all.push(move new) }
     a.teams = .Some(move all)
@@ -105,30 +116,11 @@ fn App.forget_team(mut a: App, id: str) {
 }
 
 /// The server has said how the thread `id` is, or how all of them are if that is empty.
-fn App.heard_of(mut a: App, id: str, now_ns: u64) {
-    if a.teams is .Some(old) {
-        if !id.is_empty() && !old.any({ k => k.team.id == id }) { return }
-        let all = old.clone()
-        for i in 0..all.len() { if id.is_empty() || all[i].team.id == id { all[i].was = .None } }
-        a.teams = .Some(move all)
-        a.see_leaders(now_ns)
-    }
-}
+fn App.heard_of(mut a: App, id: str, now_ns: u64) { if id.is_empty() || (a.team_at(id) is .Some(_)) { a.see_leaders(now_ns) } }
 
-/// Shows each leader with an open proposal as one that needs the person, and the box as long as its proposal is open.
+/// Shows the box as long as its proposal is open.
 priv fn App.see_leaders(mut a: App, now_ns: u64) {
-    let .Some(old) = a.teams else { return }
-    let all = old.clone()
-    for i in 0..all.len() {
-        let .Some(at) = a.thread(all[i].team.id) else { continue }
-        let open = a.proposal_of(all[i].team.id) is .Some(_)
-        if open && all[i].was is .None { all[i].was = .Some(a.threads[at].status); a.threads[at].status = .Blocked }
-        if !open && all[i].was is .Some(s) {
-            all[i].was = .None
-            if a.threads[at].status != .Exited { a.threads[at].status = s }
-        }
-    }
-    a.teams = .Some(move all)
+    if a.teams is .None { return }
     if a.dialog is .Agree(b) {
         match a.proposal_of(b.id) {
             .None => a.dialog = .None
@@ -154,7 +146,10 @@ fn App.team_msg(mut a: App, m: TeamMsg, now_ns: u64) {
         .New => if a.can_lead() && a.dialog == .None && a.chosen is .Some(at) { a.dialog = .NewTeam(TeamForm { folder: a.spaces[at].folder.clone() }) }
         .Preset { at } => if a.dialog is .NewTeam(f) && !f.busy && f.started.is_empty() { a.dialog = .NewTeam(TeamForm { preset: at, problem: "", ..f.clone() }) }
         .Start => a.start_leader()
-        .See { id } => if a.dialog == .None && a.proposal_of(id) is .Some(p) { a.dialog = .Agree(AgreeBox { id: id.clone(), n: p.n, since_ns: now_ns }) }
+        .See { id } => if a.dialog == .None && a.proposal_of(id) is .Some(p) { a.dialog = .Agree(AgreeBox {
+            // An answer can still be on its way from before the box was closed.
+            id: id.clone(), n: p.n, since_ns: now_ns, busy: a.running.contains(Job.Decide { id: id.clone(), n: p.n })
+        }) }
         .Whole { name } => a.change_agree({ mut b => b.whole = if b.whole == name { "" } else { name.clone() } })
         .Why(text) => a.change_agree({ mut b => if !b.busy { b.why = text.clone() } })
         .Use { n, name } => a.take_hint(n, name)

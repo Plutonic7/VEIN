@@ -29,6 +29,18 @@ fn with_teams() -> App {
     a
 }
 
+/// The chat `t2` leads a team, is in the only pane and does what `status` says.
+fn chat_leads(status: proto.Status) -> App {
+    let a = idle_chat()
+    a.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([]) }, 0)
+    a.threads[1].status = status
+    let _ = done(mut a)
+    a
+}
+
+/// The chat `t2` proposes a team, or nothing if `n` is 0.
+fn chat_offers(mut a: App, n: u64, now_ns: u64) { hear_team(mut a, proto.Team { id: "t2", ..team_now([], n, crew()) }, now_ns) }
+
 /// The box with proposal 1 of `t1` has been open for a second.
 fn agreeing(members: Vec<proto.Member>) -> App {
     let a = with_teams()
@@ -113,24 +125,85 @@ test "an open proposal makes its leader need the person, until it is decided" {
     let a = with_teams()
     let as_was = a.needs().len()
     hear_team(mut a, team_now([], 1, crew()), 5 * SECOND)
-    assert as_was == 0 && [n.id.clone() for n in a.needs()] == ["t1"] && a.waiting() == 1 && a.threads[0].status == .Blocked
+    assert as_was == 0 && [n.id.clone() for n in a.needs()] == ["t1"] && a.waiting() == 1
     // What the server says of the thread meanwhile does not hide it.
     hear_thread(mut a, "t1", .Idle, 6 * SECOND)
     assert a.needs().len() == 1 && a.waiting() == 1
     hear_thread(mut a, "t1", .Working, 6 * SECOND)
+    assert a.needs().len() == 1 && a.waiting() == 1
     a.update(.NextBlocked, 6 * SECOND)
     assert a.pane_of("t1") is .Some(_)
     hear_team(mut a, team_now(crew(), 0, []), 7 * SECOND)
-    assert a.needs().is_empty() && a.threads[0].status == .Working
+    assert a.needs().is_empty() && a.waiting() == 0
     // One that asks something of its own goes on to need the person.
     hear_team(mut a, team_now(crew(), 2, crew()), 8 * SECOND)
     hear_thread(mut a, "t1", .Blocked, 8 * SECOND)
     hear_team(mut a, team_now(crew(), 0, []), 9 * SECOND)
-    assert a.threads[0].status == .Blocked
+    assert a.needs().len() == 1 && a.waiting() == 1
     // The server says it all again to a window that opens.
     let b = three()
     b.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([team_now([], 1, crew())]) }, 0)
     assert b.needs().len() == 1
+}
+
+test "an open proposal leaves what the server says of its leader as it is" {
+    let a = with_teams()
+    let all = a.at_work()
+    hear_team(mut a, team_now([], 1, crew()), SECOND)
+    assert a.threads[0].status == .Working && a.at_work() == all
+    for status in [proto.Status.Idle, .Blocked, .Working, .Idle] {
+        hear_thread(mut a, "t1", status, 2 * SECOND)
+        assert a.threads[0].status == status && a.needs().len() == 1
+    }
+    // Also the whole list, and a newer proposal, change nothing about that.
+    a.set_threads([info("t1", .Working), info("t2", .Working)], 3 * SECOND)
+    assert a.threads[0].status == .Working && a.needs().len() == 1
+    hear_team(mut a, team_now([], 2, crew()), 3 * SECOND)
+    hear_thread(mut a, "t1", .Idle, 4 * SECOND)
+    hear_team(mut a, team_now(crew(), 0, []), 5 * SECOND)
+    assert a.threads[0].status == .Idle && a.needs().is_empty()
+    // One that has ended needs nobody.
+    hear_team(mut a, team_now(crew(), 3, crew()), 6 * SECOND)
+    hear_thread(mut a, "t1", .Exited, 7 * SECOND)
+    assert a.threads[0].status == .Exited && a.needs().is_empty() && a.waiting() == 0 && a.rows()[0].status == .Exited
+}
+
+test "a leader with an open proposal needs the person wherever agents are shown" {
+    for status in [proto.Status.Working, .Idle, .Blocked] {
+        let a = chat_leads(status)
+        chat_offers(mut a, 1, SECOND)
+        let at = a.rows().find_index({ r => r.id == "t2" }) ?? 99
+        assert a.rows()[at].status == .Blocked && a.rows()[at].word == "Needs you"
+        assert a.tab_faces()[0].status == .Some(.Blocked) && a.tab_faces()[0].waits
+        assert box_of(a.diagram(1000.0), "t2").said.status == .Blocked && box_of(a.diagram(1000.0), "t2").said.word.starts_with("Needs you")
+        assert [n.id.clone() for n in a.needs()] == ["t2"] && a.waiting() == 1 && a.tally(0).words() == "1 needs you"
+        chat_offers(mut a, 0, 2 * SECOND)
+        assert a.rows()[at].status == status && a.tab_faces()[0].status == .Some(status) && a.threads[1].status == status
+    }
+}
+
+test "a closed dropdown shows a leader with an open proposal" {
+    let a = with_teams()
+    a.threads[0].parent = .Some("t2")
+    assert !a.rows().any({ r => r.id == "t1" })
+    hear_team(mut a, team_now([], 1, crew()), 0)
+    assert a.rows().any({ r => r.id == "t1" && r.status == .Blocked })
+}
+
+test "open next goes to a leader with an open proposal, and on from there" {
+    let a = with_teams()
+    hear_team(mut a, team_now([], 1, crew()), 0)
+    hear_thread(mut a, "t3", .Blocked, 0)
+    for id in ["t1", "t3", "t1"] { a.update(.NextBlocked, 0); assert a.panes[a.focus].id == id }
+}
+
+test "a space that is shown for the first time opens the leader with an open proposal" {
+    let a = two_projects()
+    a.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([]) }, S)
+    a.set_threads([works_in("t2", APP), works_in("t3", WEB), works_in("t4", WEB), works_in("t5", WEB)], S)
+    hear_team(mut a, proto.Team { id: "t4", ..team_now([], 1, crew()) }, S)
+    a.update(.Space { at: 1 }, S)
+    assert a.panes[a.focus].id == "t4"
 }
 
 test "a proposal waits as long as it has been there" {
@@ -210,6 +283,42 @@ test "an answer that the server does not take can be given again" {
     a.tick(3 * SECOND)
     team_do(mut a, .Decide { n: 1, agreed: false }, 3 * SECOND)
     assert done(mut a).len() == 1
+}
+
+test "a box that is opened again while its answer is on the way takes no other answer" {
+    let a = agreeing(crew())
+    team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+    let _ = done(mut a)
+    a.update(.CloseDialog, SECOND)
+    team_do(mut a, .See { id: "t1" }, 2 * SECOND)
+    assert agree_box(a).busy
+    a.tick(3 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 3 * SECOND)
+    assert done(mut a).is_empty()
+    // The answer was not taken, so another one can be given.
+    a.finished(.Decide { id: "t1", n: 1 }, done_with(3, "", "no"), 3 * SECOND)
+    a.tick(4 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 4 * SECOND)
+    assert agree_box(a).busy && done(mut a) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, no]"]
+    // That to an older proposal does not hold up the answer to a newer one.
+    a.update(.CloseDialog, 5 * SECOND)
+    hear_team(mut a, team_now([], 2, crew()), 5 * SECOND)
+    team_do(mut a, .See { id: "t1" }, 5 * SECOND)
+    assert !agree_box(a).busy
+}
+
+test "a second leader that is started while the first one still starts is not dropped" {
+    let a = with_teams()
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Start, 0)
+    a.update(.CloseDialog, 0)
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Preset { at: 2 }, 0)
+    team_do(mut a, .Start, 0)
+    assert done(mut a) == ["Job.Team { n: 1 }: [team, new, --preset, Everyday, --cwd, C:\\code]", "Job.Team { n: 2 }: [team, new, --preset, Big feature, --cwd, C:\\code]"]
+    // What came of the first one says nothing about the second.
+    a.finished(.Team { n: 1 }, done_with(1, "", "no"), 0)
+    assert team_form(a).busy && team_form(a).n == 2 && team_form(a).problem.is_empty()
 }
 
 test "a suggestion counts only if it was pressed" {
