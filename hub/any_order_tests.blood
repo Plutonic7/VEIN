@@ -32,11 +32,11 @@ priv struct Story {
 /// How late a hook tells something, in milliseconds. An end is in time for the 2 seconds after the last turn.
 priv const LATE: [u64; 8] = [0, 20, 50, 200, 700, 1500, 1950, 4000]
 
-/// The screen shows from `ms` on that the agent rests, and works again before that counts as a rest.
-priv fn Story.looks_calm(mut s: Story, mut seed: u64, ms: u64) {
+/// The screen shows from `ms` on that the agent rests, for up to 1900 ms, although a turn runs, which ends at `end_ms`.
+priv fn Story.looks_calm(mut s: Story, mut seed: u64, ms: u64, end_ms: u64) {
     s.calms += 1
     s.events.push(Happens { ms, what: "Looks", text: CALM })
-    s.events.push(Happens { ms: ms + [60u64, 200, 400][dice(mut seed, 3)], what: "Looks", text: BUSY })
+    s.events.push(Happens { ms: std.num.min(ms + [60u64, 200, 400, 600, 1000, 1900][dice(mut seed, 6)], end_ms - 100), what: "Looks", text: BUSY })
 }
 
 /// Round `round`: some callers send messages, a person types, commands run that no prompt is told of, and the agent
@@ -101,7 +101,7 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         s.events.push(Happens { ms: begins, what: "Looks", text: "$BUSY${if prompts.is_empty() { "! ping\r\n" } else { "" }}" })
         if ends >= begins + 900 && dice(mut seed, 3) == 0 {
             let calm_ms = begins + 300 + dice(mut seed, (ends - begins - 800) / 100) * 100
-            s.looks_calm(mut seed, calm_ms)
+            s.looks_calm(mut seed, calm_ms, ends)
         }
         let end_ms = ends + LATE[dice(mut seed, 7)]
         s.last_stopped = !prompts.is_empty() && dice(mut seed, 6) == 0
@@ -140,8 +140,9 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         now = ends
         if !goes_on { continue }
         s.turns += 1
-        if dice(mut seed, 2) == 0 { s.looks_calm(mut seed, now + 50) }
-        now += 700 + dice(mut seed, 6) * 200
+        let after_ms = now + 50
+        now += 700 + dice(mut seed, 12) * 200
+        if dice(mut seed, 2) == 0 { s.looks_calm(mut seed, after_ms, now) }
         s.last_lost = loses && dice(mut seed, 6) == 0
         let answer = if dice(mut seed, 3) == 0 { "Is r${round}T${s.turns} right?" } else { "r${round}T${s.turns}." }
         s.events.push(Happens { ms: now, what: "Looks", text: "$answer\r\n" })
@@ -184,6 +185,16 @@ priv fn Story.is_seen_stopped(s: Story, round: u64, n: u64, end_ms: u64) -> bool
     false
 }
 
+/// Whether the screen shows between `from` and `to` that the agent rests for about 500 ms or more, and then that it works.
+/// Nothing tells that from a turn that a person has stopped, with a new one after it.
+priv fn Story.looks_stopped(s: Story, from: u64, to: u64) -> bool {
+    for e in s.events {
+        if !e.text.starts_with(CALM) || e.ms >= to { continue }
+        for x in s.events { if x.text.starts_with(BUSY) && x.ms > e.ms && x.ms <= to { if x.ms >= std.num.max(e.ms, from) + 450 { return true }; break } }
+    }
+    false
+}
+
 /// The state in which `s` has to end, if what is told of its last turn says so. `was_over` is whether the turn before
 /// the first one had ended. In the turns `joined` there was more than one prompt, or it was not clear if there was.
 priv fn certain_state(s: Story, round: u64, was_over: bool, joined: Vec<u64>) -> Option<str> {
@@ -205,8 +216,8 @@ priv fn certain_state(s: Story, round: u64, was_over: bool, joined: Vec<u64>) ->
         if told.is_empty() { continue }
         let is_before = told[0].ms < first.ms && (is_begun || told[told.len() - 1].ms < first.ms)
         // The end of a command, or one whose prompt is late, can be told while the last turn runs, and until 2 seconds
-        // after the last look of the screen.
-        let is_beside = is_begun && !joined.contains(s.turns) && told[0].what != "Asked" && !ends.is_empty() && told[0].ms < std.num.min(ends[0].ms, rests_ms + 2000)
+        // after the last look of the screen. If the last turn looks stopped by then, that end counts as the last one.
+        let is_beside = is_begun && !joined.contains(s.turns) && told[0].what != "Asked" && !ends.is_empty() && told[0].ms < std.num.min(ends[0].ms, rests_ms + 2000) && !s.looks_stopped(first.ms, told[0].ms)
         if !is_before && !is_beside { return .None }
     }
     if ends.is_empty() { return .Some("Idle Plain") }
