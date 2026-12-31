@@ -89,6 +89,51 @@ fn App.space_for(mut a: App, folder: str) -> u64 {
     a.spaces.len() - 1
 }
 
+/// How long a space that came by itself is new. Git has answered or is given up long before.
+priv const FRESH_NS: u64 = 10_000_000_000
+
+/// A new space that came by itself: its folder, the first in the list of the agents that it is there for, and since when.
+@derive(Eq, Show) struct Fresh { folder: str, first: str, since_ns: u64 }
+
+fn App.is_fresh(a: App, at: u64) -> bool { a.fresh.any { f => folder_key(f.folder) == folder_key(a.spaces[at].folder) } }
+
+/// Remembers that thread `id` has come into space `at`, which has just been made for it if `made`.
+priv fn App.came(mut a: App, at: u64, id: str, made: bool, now_ns: u64) {
+    let folder = a.spaces[at].folder.clone()
+    if made {
+        a.fresh.retain { f => folder_key(f.folder) != folder_key(folder) }
+        a.fresh.push(Fresh { folder, first: id.clone(), since_ns: now_ns })
+        return
+    }
+    for i in 0..a.fresh.len() {
+        if folder_key(a.fresh[i].folder) == folder_key(folder) && (a.thread(id) ?? 0) < (a.thread(a.fresh[i].first) ?? 0) { a.fresh[i].first = id.clone() }
+    }
+}
+
+/// Puts the new spaces in the order of their agents, because git answers in any order. All others keep their places. It
+/// waits while the pointer is among the spaces or a menu names them, so that nobody presses another one than they meant.
+///
+/// Only before drawing: what is on the screen names the spaces by their numbers.
+fn App.order_fresh(mut a: App, now_ns: u64) {
+    if a.fresh.is_empty() { return }
+    let known = [t.id.clone() for t in a.threads]
+    let there = [folder_key(s.folder) for s in a.spaces]
+    a.fresh.retain { f => now_ns < f.since_ns + FRESH_NS && known.contains(f.first) && there.contains(folder_key(f.folder)) }
+    if a.over_spaces || a.has_menu() { return }
+    let places = [i for i in 0..a.spaces.len() if a.is_fresh(i)]
+    // The numbers of the spaces now, in the order that they should have.
+    let order: Vec<u64> = []
+    for id in known { for f in a.fresh { if f.first == id && a.space_at(f.folder) is .Some(at) { order.push(at) } } }
+    if order == places { return }
+    let (was, chosen) = (a.spaces.clone(), a.chosen)
+    for n in 0..places.len() {
+        a.spaces[places[n]] = was[order[n]].clone()
+        if chosen == .Some(order[n]) { a.chosen = .Some(places[n]) }
+    }
+    a.moved = true
+    a.stale = true
+}
+
 /// Puts every thread that has no space yet into one, as far as it is known where it belongs. It stays there.
 /// Shows what was waiting for that.
 fn App.house(mut a: App, now_ns: u64) {
@@ -121,7 +166,9 @@ priv fn App.place_all(mut a: App, now_ns: u64) {
             for t in a.threads.clone() {
                 if a.home_of(t.id) is .Some(_) { continue }
                 let .Some(folder) = a.folder_for(t, wait, now_ns) else { continue }
+                let made = a.space_at(folder) is .None
                 let at = a.space_for(folder)
+                a.came(at, t.id, made, now_ns)
                 a.homes.push(Home { thread: t.id.clone(), folder: a.spaces[at].folder.clone() })
                 a.moved = true
                 a.stale = true
@@ -186,6 +233,7 @@ fn App.empty_spaces(mut a: App) {
     a.bygone.clear()
     a.waiting.clear()
     a.homes.clear()
+    a.fresh.clear()
     a.asked.clear()
     a.sought.clear()
     a.unfolded.clear()
@@ -207,13 +255,17 @@ priv fn App.choose_first(mut a: App, now_ns: u64) {
     if a.space_of(first) is .Some(at) { a.go_to(at, now_ns) }
 }
 
-/// Of these threads the first that waits for a person, else the last that has not ended.
+/// Of these threads the first of the most urgent ones, if any waits for a person, asks something, has failed or has finished something
+/// that nobody has looked at yet. If there is none, the last that has not ended.
 priv fn App.neediest(a: App, ids: [str]) -> Option<str> {
     let pick: Option<str> = .None
+    let most: u64 = 0
     for id in ids {
         let .Some(at) = a.thread(id) else { continue }
-        if a.threads[at].status == .Blocked { return .Some(id.clone()) }
-        if a.threads[at].status != .Exited { pick = .Some(id.clone()) }
+        let t = a.threads[at]
+        if state_of(t).stands_out() || a.unseen.contains(id) {
+            if a.urgency(t) > most { most = a.urgency(t); pick = .Some(id.clone()) }
+        } else if most == 0 && t.status != .Exited { pick = .Some(id.clone()) }
     }
     pick
 }

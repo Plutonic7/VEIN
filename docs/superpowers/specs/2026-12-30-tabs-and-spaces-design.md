@@ -83,8 +83,9 @@ Agents in shop               +      Agents in shop               +
   Tabs: One for each agent            Tabs: I make them
 ```
 
-**Spaces** stand in the order in which they came. The chosen one is marked. At its right a space says one thing: how many
-agents need a person, in amber, else how many are working. The red star for news, which threads have today, is there too
+**Spaces** stand in the order in which they came. Those of agents that come together stand in the order of the agents,
+whichever answer of git is first; until the pointer has left the list, a late one stands below. The chosen one is marked. At its right a space says one thing: how many
+agents need a person, in amber, else how many ask something, have failed or are working, of which it says the first that is so. A space that is opened for the first time shows the first agent that this counts. The red star for news, which threads have today, is there too
 when an agent in it has some. If there are many spaces, their part scrolls and never takes more than a third of the height.
 The tip of a space is its whole path.
 

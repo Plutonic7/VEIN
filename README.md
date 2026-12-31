@@ -28,6 +28,11 @@ language that is still in pre-alpha.
    blood build app.main -o vein-app.exe
    ```
 
+To go to a new version, let your agents finish and close the windows. Then stop the server with `vein server stop`,
+which refuses while a thread still runs (`--force` ends them all), replace both programs, and start `vein-app.exe`
+again. As long as the old server runs, new windows work with it, but what it does not know is missing: whether an agent
+asks you something, has failed or is busy in the background, "Put away", and `vein events`.
+
 For worktrees you also need [git](https://git-scm.com), and for pull requests the
 [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
@@ -273,6 +278,9 @@ does, for what you say yes to.
   tells either that the agent has failed, asks you something or is busy in the background.
   The same goes for threads from before this version, and where an administrator has forbidden hooks
   none appear either.
+- The hooks need Claude Code 2.1.139 or later, the first that starts a hook with arguments. One before 2.1.78 does not
+  know the hook for errors and ignores the whole file because of it, so nothing at all is told there. `claude --version`
+  says which one you have.
 - Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
   web pages, because it does not announce itself.
 - Agents that talk through files or other programs have no line.
