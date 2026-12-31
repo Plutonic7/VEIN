@@ -272,6 +272,94 @@ test "a message that is passed over is only answered with what its own turn can 
     }
 }
 
+test "an answer that was told keeps its turn, however soon the next one begins" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // What begins the second turn: Claude Code itself, or a message that was waiting.
+        for next in ["", "second"] {
+            let tmp = std.test.TempDir.with_prefix("vein-answer")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            let at = start_agent(mut h, tmp)?
+            let _ = says(mut h, CALM, at - 1000)
+            let texts: Vec<str> = if next.is_empty() { ["first"] } else { ["first", next.clone()] }
+            for i in 0..texts.len() { assert ask_over(mut h, i + 1, "thread.send", "{\"id\":\"t1\",\"text\":\"${texts[i]}\"}", at).contains("null") }
+            for i in 0..texts.len() { assert ask_over(mut h, i + 1, "thread.wait", WAIT_GONE_ON, at) == "later" }
+            for ms in [300u64, 600, 900, 1200, 1500] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
+            let _ = hooked(mut h, "Asked", "\"text\":\"first\"", at + 1700)
+            let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 2050)
+            let _ = hooked(mut h, "Asked", "\"text\":\"$next\"", at + 2150)
+            let one = std.text.join(answered(mut h, at + 2150), ", ")
+            assert says(mut h, BUSY, at + 4000) == "Working Plain"
+            let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 6000)
+            let _ = says(mut h, CALM, at + 6100)
+            assert "$one; ${std.text.join(answered(mut h, at + 6100), ", ")}" == if next.is_empty() { "1 One.; " } else { "1 One.; 2 Two." }
+        }
+    }
+}
+
+test "a prompt that is only told out of order is no turn of a message without one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-answer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = three_wait(mut h, tmp)?
+        for (key, text) in [(4u64, "/cost"), (5, "fifth")] {
+            assert ask_over(mut h, key, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", at - 900).contains("null")
+            assert ask_over(mut h, key, "thread.wait", WAIT_GONE_ON, at - 900) == "later"
+        }
+        for ms in [700u64, 500, 300, 100] { assert says(mut h, BUSY, at - ms) == "Working Plain" }
+        let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at)
+        let _ = hooked(mut h, "Asked", "\"text\":\"third\"", at + 700)
+        let _ = hooked(mut h, "Asked", "\"text\":\"second\"", at + 720)
+        assert std.text.join(answered(mut h, at + 720), ", ") == "1 One."
+        let _ = hooked(mut h, "Answered", "\"text\":\"Both.\"", at + 4000)
+        let _ = hooked(mut h, "Asked", "\"text\":\"fifth\"", at + 4100)
+        assert std.text.join(answered(mut h, at + 4100), ", ") == "2 Both., 3 Both."
+    }
+}
+
+test "an answer that is told right after a message or a late prompt is that of the turn that goes on" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // What is told or sent, when, and who is answered then. The first turn is that of a person.
+        let cases: Vec<Vec<(str, str, u64, str)>> = [
+            // The end of the first turn is told right after a message, and so is that of the second one.
+            [("Send", "second", 2500, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 2650, ""), ("Send", "third", 5000, ""), ("Answered", "One.", 5050, "1 One."), ("Asked", "second", 5250, "")]
+            // The beginning of the second one is told so late that its end follows at once.
+            [("Send", "second", 2500, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 3000, ""), ("Answered", "One.", 3450, ""), ("Asked", "", 4000, "1 One.")]
+            // The end of the first turn is never told, as when a person stops it.
+            [("Asked", "first", 2650, ""), ("Send", "second", 5000, ""), ("Answered", "One.", 5050, "1 One.")]
+            // The beginning is told late, and two messages share the turn.
+            [("Send", "second", 1000, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 3000, ""), ("Asked", "second", 3050, ""), ("Answered", "Both.", 3400, ""), ("Asked", "", 3550, "1 Both., 2 Both.")]
+        ]
+        for events in cases {
+            let tmp = std.test.TempDir.with_prefix("vein-answer")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            let at = start_agent(mut h, tmp)?
+            let _ = says(mut h, CALM, at - 1000)
+            assert ask_over(mut h, 1, "thread.send", "{\"id\":\"t1\",\"text\":\"first\"}", at).contains("null")
+            assert ask_over(mut h, 1, "thread.wait", WAIT_GONE_ON, at) == "later"
+            let _ = says(mut h, BUSY, at + 200)
+            let _ = hooked(mut h, "Asked", "\"text\":\"by hand\"", at + 400)
+            let ms = at + 400
+            for (what, text, after, who) in events {
+                while ms < at + after {
+                    assert says(mut h, BUSY, ms) == "Working Plain"
+                    ms += 50
+                }
+                if what == "Send" {
+                    assert ask_over(mut h, 2, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", ms).contains("null")
+                    assert ask_over(mut h, 2, "thread.wait", WAIT_GONE_ON, ms) == "later"
+                } else { let _ = hooked(mut h, what, "\"text\":\"$text\"", ms) }
+                assert "$after ${std.text.join(answered(mut h, ms), ", ")}" == "$after $who"
+            }
+        }
+    }
+}
+
 test "the late end of a turn is not the answer to any of the messages that begin right after it" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         for (one, two) in [("second", "third"), ("third", "second")] {
