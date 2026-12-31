@@ -72,10 +72,12 @@ Where the leader stands:
 
 ## How it goes
 
-1. "Orchestration" in the menu of the plus in the row of tabs, and beside "new agent" in an empty pane, opens the setup in a tab.
-2. The person chooses a preset, changes what they like, and presses "Start the leader".
+1. "Orchestration" beside "new agent" in an empty pane, and below "New thread" when a space shows nothing, opens the setup: in the first step a
+   small box. The plus in the row of tabs has no menu, so it has no entry there.
+2. The person chooses a preset, changes what they like, and presses "Start the leader". In the first step there is nothing else to change.
 3. The leader starts and asks what is to be achieved. It asks back until the requirements are clear.
-4. It proposes a team. The person sees it beside the conversation, can change models, and agrees or says "Not yet".
+4. It proposes a team. The person sees it, can change models, and agrees or says "Not yet". In the first step it is a box that "See the team"
+   above the leader opens, and the only change of a model there is to take what the leader suggests.
 5. The leader starts the members. Tabs and panes appear as they do.
 6. The leader waits, answers, checks, and reports. The person talks to it at any time.
 7. The leader says when all is done, and what is where. The person merges, and ends the team.
@@ -434,8 +436,22 @@ It takes the place of change 3, "the lead in the middle", and uses the arrangeme
 
 Each is a pull request, and after each Vein is whole:
 
-1. **The team in the server and the commands,** with `PATH`, the brief, limits and `wait`. In the window only what it cannot do without: a menu
-   to start a leader with one of the three presets, and a plain box to agree to the team.
+1. **The team in the server and the commands,** with `PATH`, the brief, limits and `wait`. In the window only what it cannot do without: a box
+   to start a leader with one of the three presets, and a plain box to agree to the team. As built:
+
+   - The commands are `vein team presets`, `new`, `decide`, `brief`, `propose`, `start`, `wait`, `report`, `stop` and `show`. The others come
+     with their steps.
+   - "Orchestration" opens a box with the three presets and what each is for, the folder of the space and "Start the leader". What `vein team
+     new` says on stderr stays in it.
+   - An open proposal makes its leader need the person, in the list, the tabs, the tree and the alerts. "See the team", above the leader and in
+     the list of questions, opens the box with the team.
+   - Nothing changes the leader, the kinds or the four switches of a preset yet, so the switch for editing and committing is always on, and those
+     for answering and allowing do nothing.
+   - The server can end a team (`team.end`), but no command or button calls it yet. A person stops the agents one by one, and removing the
+     leader's thread makes Vein forget the team. There is no "Start the leader again" either.
+   - `vein answer` and `vein keys` are not refused yet to agents of a team.
+   - That `wait` tells of a member that ended its turn with a question, or that failed, and that one which is busy in the background does not
+     "rest": these three come with the agent states, later.
 2. **Setup and presets** in the window, with saving, import and export.
 3. **The proposal** beside the leader.
 4. **Questions to the leader,** the net and the record.

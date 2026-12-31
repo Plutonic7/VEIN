@@ -265,6 +265,117 @@ The window shows the plan of a lead beside the agents: its tasks in an order in 
 does each, what it waits for and what came of it. Click an agent there to open it. You cannot change the plan there.
 `vein guide` tells an agent in a few lines how to lead others this way.
 
+## Teams
+
+You talk to one leader, and it runs the rest. It asks what you want, proposes a team, and starts the members after
+you have agreed. A member is a thread like any other: you can watch it and type to it.
+
+Start a leader with "Orchestration", which stands in an empty pane, and below "New thread" when a space shows
+nothing. The box has three presets and the folder of the space. In a terminal of your own, `vein team new` does the
+same, and `--preset`, `--cwd`, `--name` (of its worktree), `--chat` and `--notes FILE` (what the leader should know)
+say more.
+
+| Preset | Agents at the same time | Levels below the leader | Checking | Effort |
+|---|---|---|---|---|
+| Quick fix | 2 | 1 | by the leader | medium |
+| Everyday | 6 | 2 | one review for each branch of work | as you have set it |
+| Big feature | 10 | 3 | every result by another agent | high |
+
+You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
+another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
+(Claude Code, `sonnet`), "Design" (Codex, `gpt-6.3-astra`) and "Small, fast tasks" (Antigravity, `gemini-helium`).
+A member needs the program of its agent, installed and signed in.
+
+While a proposal waits, the leader counts as one that needs you. "See the team" above its pane shows each member with
+its task and model. "Start this team" agrees, and "Not yet" tells the leader why not. If the leader suggests another
+model for a member, yours counts unless you press the button that takes its suggestion. In a terminal:
+
+```text
+> vein team new --cwd C:\work\shop
+t1
+> vein team show t1                 # once the leader has proposed a team
+t1 leads, 0 of 6 agents run, set up as Everyday
+Proposal 1 waits for the person:
+page    -     not started codex gpt-6.3-astra (edits)  Add a total row to the table
+report  -     not started agy gemini-helium (edits)  Add a --csv flag
+review  -     not started claude opus, the leader suggests sonnet (reads)  Read both changes
+   Why sonnet: Two small changes
+> vein team decide t1 1 yes         # or: no "why not"
+```
+
+`--model review=claude/sonnet` after `yes` takes that model. It can name any member, and any model of Claude Code,
+Codex or Antigravity. The leader then starts the members with `vein team start NAME` and waits with
+`vein team wait`. A member tells the one above it something with `vein team report`. Later the same team looks like
+this:
+
+```text
+> vein team show t1
+t1 leads, 2 of 6 agents run, set up as Everyday
+page    t2    working     codex gpt-6.3-astra (edits, vein/team-page)  Add a total row to the table
+report  t3    working     agy gemini-helium (edits, vein/team-report)  Add a --csv flag
+review  -     not started claude opus, the leader suggests sonnet (reads)  Read both changes
+   Why sonnet: Two small changes
+```
+
+In a git repository with a commit, the leader works in a worktree of its own. So does each member directly below it
+that changes files, and a helper shares the one of the member above it unless the proposal says `own`. One that only
+reads works in the folder of the one above it. The leader merges finished branches into its own, and merging that into
+yours is up to you. What you have not committed is not there. Without git, or before the first commit, all work in the
+folder itself.
+
+What runs without a question:
+
+- With worktrees, the leader and the members that change files are started so that they can do that there: Claude
+  Code accepts edits and may `git add` and `git commit` (the leader also `git merge`), Codex gets the sandbox
+  `workspace-write`, and Antigravity accepts edits. You cannot switch this off yet. Without git, each asks as you
+  have it set.
+- Claude Code may also run the commands of Vein that its part needs, such as `vein team`, `vein plan`, `vein send` and
+  `vein diff`.
+- A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
+  in plan mode (Antigravity).
+
+Everything else goes by your own settings. What a member asks is for you: the leader is told to answer no question
+and to allow nothing.
+
+Limits, which Vein holds:
+
+- No more members run at the same time than the preset says, not counting the leader. One that is idle counts, so a
+  larger team takes turns. A team has at most 64 members, and no more levels than the preset says.
+- Only members that you agreed to can be started. One that has ended can be started again without asking.
+- An agent of a team cannot use `vein run`, and can send messages only within its team. It cannot start a team or
+  agree to one. What is refused because of a team ends with code 3.
+
+What Vein cannot hold back:
+
+- Subagents that an agent starts inside its own program do not count, and any program can run any command. From an
+  agent of a team Vein does not refuse `vein answer`, `vein keys`, `vein kill` or `vein push`, for example.
+- Vein knows an agent by `VEIN_THREAD`. A program without it counts as you.
+- A member of Claude Code that only reads gets no permission mode from Vein, so your own setting decides, also when
+  that is `auto`. It can then change files through commands, if your setting lets it.
+
+A team was tried with real agents: Claude Code as the leader in a terminal and as a reviewer, Codex and Antigravity
+as members.
+
+- Each asked first whether to trust its folder. Answer that in its pane.
+- Claude Code did what Vein allows without a question when it ran each command of Vein on its own in Bash. In
+  PowerShell it asked for some of them.
+- Codex could not commit its own work, because its sandbox lets it change files and not `.git`. The leader commits it
+  with `vein commit`.
+- Antigravity asked before each command, also before those of Vein.
+- Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
+  about a command.
+
+Not tried with real agents are a chat as leader and helpers below a member.
+
+The leader is not yet told what a member asks in its text, or that it ran into an error: it hears what members report,
+which tasks of its plan are done or failed, and which member has ended or rests.
+
+`vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
+with `vein team stop NAME`, which waits up to 5 seconds for its program. There is no button or command yet that ends a whole
+team: stop its agents with "Stop thread" or `vein kill`. If the leader's program ends, the members go on and nobody
+can start more. Removing the leader's thread makes Vein forget the team; the other threads and their worktrees stay.
+A team is only in memory and is gone when the server stops.
+
 ## Chats
 
 Choose "Chat" when you start an agent, or use `vein run --chat`. The window then shows the messages,
@@ -433,6 +544,17 @@ vein plan fail TASK [REASON]
 vein plan wait [TASK...] [--any] [--timeout SECONDS]
 vein plan drop
 vein guide
+vein team presets
+vein team new [--preset NAME] [--cwd DIR] [--name JOB] [--chat] [--notes FILE]
+vein team decide <id> <proposal> yes [--model NAME=AGENT/MODEL]...
+vein team decide <id> <proposal> no [WHY]
+vein team propose [FILE] [--timeout SECONDS]
+vein team start NAME [TEXT]
+vein team wait [--timeout SECONDS]
+vein team report TEXT
+vein team stop NAME
+vein team show [<id>] [--json]
+vein team brief
 vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
             [--task T] [--result R]
 vein report <key> --to <id> <text>
@@ -475,15 +597,17 @@ vein answer $id q1 allow
 vein ask $id                      # waits for the answer
 ```
 
-Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work, 4 the agent that was asked has a
-question itself, 124 the time ran out.
+Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work or because of a team, 4 the agent
+that was asked has a question itself, 124 the time ran out.
 
 `vein help COMMAND` says more about one command. Inside a thread, `vein ls` marks which thread you are in, which
 ones you started, and who started the others.
 
 A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
-from, that this is not the user, and how to reply. Programs that are no agents, and texts that start with `/`,
-get only the text. The line helps honest agents. It is no protection, because a program can type anything.
+from, that this is not the user, and how to reply. Programs that are no agents get only the text, and so do texts
+that start with `/`, unless an agent of a team sends them. Such an agent can also leave out the text of `vein send`
+and give it on stdin, where no shell changes it. The line helps honest agents. It is no protection, because a
+program can type anything.
 
 `skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
@@ -494,8 +618,9 @@ get only the text. The line helps honest agents. It is no protection, because a 
   wants a random token that it keeps in `%LOCALAPPDATA%\vein\server.json`. Set `VEIN_HOME` to use
   another folder.
 - Agents get the environment of the server, which Windows starts afresh, plus `VEIN_THREAD` and
-  `VEIN_HOME`. Variables that you set in the terminal you call `vein run` from do not reach them. Set
-  them for your Windows user, or run the agent through a script that sets them.
+  `VEIN_HOME`, and the folder of `vein` at the end of their `PATH`. Variables that you set in the terminal you
+  call `vein run` from do not reach them. Set them for your Windows user, or run the agent through a script that
+  sets them.
 - An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
@@ -518,6 +643,7 @@ powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vei
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\plan-smoke.ps1      # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\team-smoke.ps1      # needs vein.exe and git
 ```
 
 ## Credits
