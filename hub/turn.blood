@@ -2,11 +2,14 @@
 ///
 /// Claude Code says that it works also while only something in the background runs that it has started. Its hooks
 /// tell when a turn begins and ends, but they come from programs of their own, a moment after what the terminal
-/// shows and not always in order.
+/// shows and not always in order. They have the id of the turn, and what is told of an earlier one changes nothing.
+/// Older versions give no ids. Only for them, the time says which turn an end belongs to.
 namespace hub
 
 /// How long Claude Code may take to tell that a message has begun a turn. Not every message does, such as `/clear`.
 priv const BEGIN_MS: u64 = 5000
+/// No turn is this short. Without ids, an end that is told sooner is most likely that of the turn before.
+priv const LEAST_TURN_MS: u64 = 500
 /// An end that was told too soon counts once the agent has rested for so long.
 priv const REST_MS: u64 = 3000
 /// An agent that has worked for so long when an end is told has not just begun, however late the hooks are.
@@ -17,8 +20,14 @@ priv const CTRL_C_SHELL: u32 = 130
 /// What the library makes of the first of them.
 priv const CTRL_C_SIGNAL: u32 = 2
 
+/// So many turns are known by their ids.
+priv const MAX_EARLIER: u64 = 32
+
 /// What is known of the turn of an agent.
 struct Turn {
+    /// The last turn that was told of, and those before it, if they have ids.
+    id: str = "",
+    earlier: Vec<str> = [],
     /// Whether the last turn that was told of has ended, and whether the beginning of one was ever told.
     over: bool = false,
     told: bool = false,
@@ -58,8 +67,22 @@ fn Turn.goes_on(mut t: Turn) {
     t.problem = .None
 }
 
-/// To be called when the agent tells that a turn begins.
-fn Turn.begins(mut t: Turn, now_ns: u64) {
+/// Whether `id` is that of a turn before the last one that was told of. If it is new, that is the last one now, and it
+/// has begun, also if only its end tells so.
+priv fn Turn.is_earlier(mut t: Turn, id: str) -> bool {
+    if id.is_empty() || id == t.id { return false }
+    if t.earlier.contains(id) { return true }
+    t.earlier.push(std.mem.replace(mut t.id, id.clone()))
+    if t.earlier.len() > MAX_EARLIER { let _ = t.earlier.try_remove(0) }
+    t.sent_ns = .None
+    false
+}
+
+/// To be called when the agent tells that turn `id` begins, or that a message was taken into it. `id` is empty if it
+/// gives none.
+fn Turn.begins(mut t: Turn, id: str, now_ns: u64) {
+    // Its end can have been told first.
+    if (t.over && !id.is_empty() && id == t.id) || t.is_earlier(id) { return }
     t.was_sent(now_ns)
     t.sent_ns = .None
     // The work until now was that of a turn that was told of. Without one, this beginning is only told late.
@@ -69,25 +92,27 @@ fn Turn.begins(mut t: Turn, now_ns: u64) {
     t.counted = false
 }
 
-/// Takes what the agent tells at the end of its turn.
-fn Turn.ends(mut t: Turn, p: proto.Report, now_ns: u64) {
+/// Takes what the agent tells at the end of its turn. Gives whether that is for certain the last one that it has told of.
+fn Turn.ends(mut t: Turn, p: proto.Report, now_ns: u64) -> bool {
+    if t.is_earlier(p.turn) { return false }
     // That of a long answer comes beside it, and is made fit to be shown here too.
     let asks = if p.failed { "" } else if p.question.is_empty() { last_question(p.text) ?? "" } else { gist(p.question, QUESTION_CHARS) }
-    // An answer so soon is most likely that of the turn before. But each hook is a program of its own, and what tells
-    // of the beginning can be late. An error can come at once.
-    if !p.failed && ms_between(t.began_ns, now_ns) < LEAST_TURN_MS {
+    // What tells of the beginning can also be late, and an error can come at once.
+    let is_soon = p.turn.is_empty() && ms_between(t.began_ns, now_ns) < LEAST_TURN_MS
+    if is_soon && !p.failed {
         t.early = .Some(Early { commands: p.commands, asks, told_ns: now_ns, busy_ns: now_ns })
         t.listed = false
-        return
+        return false
     }
     t.early = .None
     t.over = true
     t.goes_on()
     t.counted = !p.failed
-    if p.failed { t.problem = .Some(gist(p.text, WHY_CHARS)); return }
+    if p.failed { t.problem = .Some(gist(p.text, WHY_CHARS)); return !is_soon }
     t.commands = p.commands
     t.listed = false
     t.asks = asks
+    true
 }
 
 /// Takes the end that was told too soon, once the agent has rested for a while: no turn goes on then. What it said
@@ -173,6 +198,7 @@ priv fn at_rest(info: proto.ThreadInfo, turn: Turn, commands: u64, subs: u64) ->
 fn Thread.begins_work(mut t: Thread, now_ns: u64) {
     t.turn.works_ns = now_ns
     t.turn.goes_on()
+    t.expects_reply()
     // A turn that no hook tells of can start commands too.
     if t.is_seen_working() { t.turn.counted = false }
 }
@@ -218,20 +244,21 @@ fn Hub.infos(h: Hub) -> Vec<proto.ThreadInfo> {
     infos
 }
 
-/// The agent in thread `id` begins a turn, or has ended one.
-fn Hub.turn_begins(mut h: Hub, id: str, now_ns: u64) {
-    if h.find_chat(id) is .Some(at) { h.chats[at].turn.begins(now_ns) } else if h.find(id) is .Some(at) { h.threads[at].turn.begins(now_ns) }
+/// The agent in the thread of `p` begins a turn, or has ended one. The second gives the same as `Turn.ends`.
+fn Hub.turn_begins(mut h: Hub, p: proto.Report, now_ns: u64) {
+    if h.find_chat(p.thread) is .Some(at) { h.chats[at].turn.begins(p.turn, now_ns) } else if h.find(p.thread) is .Some(at) { h.threads[at].turn.begins(p.turn, now_ns) }
 }
 
-fn Hub.turn_ends(mut h: Hub, p: proto.Report, now_ns: u64) {
-    if h.find(p.thread) is .Some(at) { h.threads[at].turn.ends(p, now_ns) }
+fn Hub.turn_ends(mut h: Hub, p: proto.Report, now_ns: u64) -> bool {
+    if h.find(p.thread) is .Some(at) { return h.threads[at].turn.ends(p, now_ns) }
     if h.find_chat(p.thread) is .Some(at) {
         let asks = h.chats[at].turn.asks.clone()
         // What a chat has said and why it has failed stands in the conversation.
-        h.chats[at].turn.ends(proto.Report { text: "", question: "", ..p.clone() }, now_ns)
+        let _ = h.chats[at].turn.ends(proto.Report { text: "", question: "", ..p.clone() }, now_ns)
         h.chats[at].turn.asks = asks
         h.chats[at].turn.problem = .None
     }
+    true
 }
 
 /// Puts away that thread `id` asks something, or that its agent has failed, until that happens again. A program that has

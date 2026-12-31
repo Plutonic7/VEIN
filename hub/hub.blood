@@ -44,8 +44,6 @@ pub linear struct Hub {
     /// Messages for connections, not sent yet.
     waiting: Vec<Notice>,
     priv next_id: u64 = 1,
-    /// The number given last to a message that was sent to a terminal, or to a turn there that is about none.
-    last_n: u64 = 0,
     priv refreshed_ns: u64 = 0,
 }
 
@@ -55,14 +53,12 @@ priv struct Wait {
     request: jsonrpc.Id,
     thread: str,
     until: Vec<proto.Status>,
-    /// The number of the message whose answer the caller waits for.
-    since_n: u64,
+    /// The message whose answer the caller waits for, by its number in `Awaited`, or 0 for none in particular.
+    message: u64,
     deadline_ns: Option<u64>,
-    /// Whether the caller wants to know what was said, and that also if the agent has gone on with another turn since. `said`
-    /// is what it said before that.
+    /// Whether the caller wants to know what was said, and that also if the agent has gone on with another turn since.
     answer: bool = false,
     gone_on: bool = false,
-    said: Option<str> = .None,
 }
 
 pub fn Hub.new(token: str, version: str, home: str = "") -> Hub {
@@ -102,7 +98,10 @@ pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc,
     if now_ns >= h.refreshed_ns + REFRESH_NS {
         h.refreshed_ns = now_ns
         let subs = h.subs_at_work()
-        for i in 0..h.threads.len() { refresh(mut h.threads[i], now_ns, subs.get_cloned(h.threads[i].info.id) ?? 0) }
+        for i in 0..h.threads.len() {
+            refresh(mut h.threads[i], now_ns, subs.get_cloned(h.threads[i].info.id) ?? 0)
+            h.tidy_awaited(i, now_ns)
+        }
         h.announce()
         h.end_subs()
         h.step_guests(now_ns)
@@ -129,11 +128,9 @@ fn refresh(mut t: Thread, now_ns: u64, subs: u64 = 0) {
     let waits = t.is_waiting(subs, now_ns)
     let looks = t.seen(text, ms_between(t.last_output_ns, now_ns), waits)
     t.info.status = settle(was, looks, since_send)
-    if was != .Working && t.info.status == .Working { t.replying = t.info.subagents }
-    if looks == .Working { t.forgets_reply(now_ns) }
-    if t.looked != .Working && looks == .Working { t.begins_work(now_ns) }
+    if looks == .Working && t.looked != .Working { t.begins_work(now_ns) }
     t.looked = looks
-    if was != .Idle && t.info.status == .Idle { t.idle_ns = now_ns; t.forgets_unbegun() }
+    if was != .Idle && t.info.status == .Idle { t.idle_ns = now_ns }
 }
 
 fn ms_between(from_ns: u64, to_ns: u64) -> u64 { if to_ns > from_ns { (to_ns - from_ns) / NS_PER_MS } else { 0 } }
@@ -160,18 +157,18 @@ pub fn Hub.forget(mut h: Hub, key: u64) {
     h.viewers.retain { v => v.conn != key }
     h.followers.retain { f => f.conn != key }
     h.forget_plan_waits(key)
-    for i in 0..h.threads.len() { h.threads[i].senders.retain { s => s.0 != key } }
+    for i in 0..h.threads.len() { h.threads[i].awaited.forgets(key) }
 }
 
 /// The answer to `w`, or `.None` while it should go on waiting. An exited thread will never
 /// reach another status, so it ends every wait.
 fn Hub.outcome(h: Hub, w: Wait, now_ns: u64) -> Option<str> {
     let .Some(info) = h.info_of(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
-    if w.said is .Some(text) { return .Some(result_line(w.request, proto.WaitResult { info: h.shown(w.thread) ?? info, timed_out: false, text: .Some(text.clone()) })) }
-    let reached = info.status == .Exited || w.until.contains(info.status)
+    let is_answered = w.gone_on && h.find(w.thread) is .Some(at) && h.threads[at].awaited.answer(w.message) is .Some(_)
+    let reached = is_answered || info.status == .Exited || w.until.contains(info.status)
     let late = match w.deadline_ns { .Some(d) => now_ns >= d, .None => false }
-    if !late && (!reached || (w.answer && h.is_telling(w.thread, now_ns))) { return .None }
-    .Some(result_line(w.request, proto.WaitResult { info: h.shown(w.thread) ?? info, timed_out: !reached, text: if w.answer && reached { .Some(h.answer_of(w.thread)) } else { .None } }))
+    if !late && (!reached || (w.answer && h.is_telling(w, now_ns))) { return .None }
+    .Some(result_line(w.request, proto.WaitResult { info: h.shown(w.thread) ?? info, timed_out: !reached, text: if w.answer && reached { .Some(h.answer_of(w)) } else { .None } }))
 }
 
 fn Hub.find_chat(h: Hub, id: str) -> Option<u64> { h.chats.find_index { c => c.info.id == id } }

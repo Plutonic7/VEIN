@@ -3,139 +3,154 @@ namespace hub
 /// The next of a row of numbers that look random and are the same every time.
 priv fn dice(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
 
-/// What happens at `ms`: a message is sent over connection `key`, a prompt or the end of a turn is told, or the program
-/// begins or stops to work.
-priv struct Happening { ms: u64, what: str, text: str = "", key: u64 = 0 }
+/// What happens in one round. Turn number `n` of round `r` has the id `r7t3` and the answer `r7T3.`.
+priv struct Story {
+    events: Vec<Happens>,
+    /// The turn of each message, or 0 if it has none. The first one is that of connection 1.
+    turn_of: Vec<u64>,
+    /// How often messages shared a turn, a prompt was told after the end of its turn, and hooks came to nothing.
+    shared: u64 = 0,
+    swapped: u64 = 0,
+    lost: u64 = 0,
+}
 
-/// A message of connection `key`, and the turn that it begins or belongs to.
-priv struct Sent { key: u64, ms: u64, text: str, own: Option<u64> }
+/// How late a hook tells something, in milliseconds. An end is in time for the 2 seconds after the last turn.
+priv const LATE: [u64; 8] = [0, 20, 50, 200, 700, 1500, 1950, 4000]
 
-/// What a person, some callers and Claude Code do in one round.
-/// `turns` has when each of them begins.
-priv struct Story { happens: Vec<Happening>, sent: Vec<Sent>, turns: Vec<u64>, in_order: bool }
-
-/// A round that begins at `at`. Its turns answer `r7T1.`, `r7T2.` and so on.
-priv fn a_story(mut seed: u64, round: u64, at: u64) -> Story {
-    let in_order = round % 2 == 0
-    let slashes = round % 4 > 1
-    let happens: Vec<Happening> = []
-    let sent: Vec<Sent> = []
+/// Round `round`: some callers send messages, a person types, commands run that no prompt is told of, and the agent
+/// gives itself turns. In each third round some hooks are lost.
+priv fn a_story(mut seed: u64, round: u64) -> Story {
+    let s = Story { events: [], turn_of: [] }
+    let loses = round % 3 == 2
+    let texts: Vec<str> = []
+    // From when on the agent can take each message.
     let free: Vec<u64> = []
-    let sent_ms = at
-    let typed_ms = at
+    let sent_ms: u64 = 0
     for i in 0..dice(mut seed, 4) + 1 {
         if i > 0 { sent_ms += [0u64, 100, 600, 2500][dice(mut seed, 4)] }
-        let text = if slashes && dice(mut seed, 3) == 0 { "/cost" } else { "message $i of $round" }
-        happens.push(Happening { ms: sent_ms, what: "Send", text: text.clone(), key: i + 1 })
-        sent.push(Sent { key: i + 1, ms: sent_ms, text, own: .None })
-        typed_ms = std.num.max(sent_ms + 250, typed_ms + 200)
-        free.push(typed_ms)
+        texts.push(if dice(mut seed, 4) == 0 { "/cost" } else { "message $i of $round" })
+        s.events.push(Happens { ms: sent_ms, what: "Send", key: i + 1, text: texts[i].clone() })
+        free.push(std.num.max(sent_ms + 250, if i > 0 { free[i - 1] + 200 } else { 0 }))
+        s.turn_of.push(0)
     }
-    let others = dice(mut seed, 3)
-    let told_ms: u64 = 0
-    let now = at
+    let others = dice(mut seed, 4)
+    let now: u64 = 0
     let next: u64 = 0
-    let turns: Vec<u64> = []
-    while next < sent.len() || others > 0 {
+    let turns: u64 = 0
+    while next < texts.len() || others > 0 {
         let begins = now + [0u64, 50, 200][dice(mut seed, 3)]
         let prompts: Vec<str> = []
-        if others > 0 && (next == sent.len() || dice(mut seed, 3) == 0) {
-            others -= 1
-            prompts.push(if dice(mut seed, 2) == 0 { "" } else { "by hand ${turns.len() + 1} of $round" })
-        } else {
+        let is_other = others > 0 && (next == texts.len() || dice(mut seed, 3) == 0)
+        if !is_other {
             begins = std.num.max(begins, free[next])
-            if sent[next].text == "/cost" {
-                next += 1
-                now = begins + 50
-                continue
-            }
-            // Those that are waiting can share a turn.
-            let share = dice(mut seed, 3) == 0
-            while next < sent.len() && sent[next].text != "/cost" && free[next] <= begins && (share || prompts.is_empty()) {
-                prompts.push(sent[next].text.clone())
-                sent[next].own = .Some(turns.len() + 1)
-                next += 1
-            }
+            if texts[next] == "/cost" { next += 1; now = begins + 50; continue }
         }
-        turns.push(begins)
+        turns += 1
+        let ends = begins + 700 + dice(mut seed, 12) * 200
+        if is_other {
+            others -= 1
+            // The last of these is a command after a `!`, which has no prompt.
+            let kind = dice(mut seed, 3)
+            if kind < 2 { prompts.push(if kind == 0 { "" } else { "by hand $turns of $round" }) }
+        } else {
+            prompts.push(texts[next].clone())
+            s.turn_of[next] = turns
+            next += 1
+        }
+        // More messages can become part of the prompt, or be taken into the turn while it runs.
+        while next < texts.len() && texts[next] != "/cost" && !prompts.is_empty() && dice(mut seed, 3) == 0 {
+            if free[next] <= begins && !is_other { prompts[0].push("\\n${texts[next]}") } else if free[next] < ends { prompts.push(texts[next].clone()) } else { break }
+            s.turn_of[next] = turns
+            s.shared += 1
+            next += 1
+        }
         // It is only seen to rest if there is nothing to do for a while.
-        if begins > now + 200 { happens.push(Happening { ms: now + 100, what: "Rests" }) }
-        happens.push(Happening { ms: begins, what: "Works" })
-        now = begins + 700 + dice(mut seed, 12) * 200
-        for p in prompts {
-            let ms = begins + dice(mut seed, 9) * 50
-            if in_order { ms = std.num.max(ms, told_ms) }
-            told_ms = ms
-            happens.push(Happening { ms, what: "Asked", text: p.clone() })
+        if begins > now + 200 { s.events.push(Happens { ms: now + 100, what: "Looks", text: CALM }) }
+        s.events.push(Happens { ms: begins, what: "Looks", text: BUSY })
+        let end_ms = ends + LATE[dice(mut seed, 7)]
+        for i in 0..prompts.len() {
+            let ms = (if i == 0 { begins } else { std.num.min(ends, begins + 300) }) + LATE[dice(mut seed, 8)]
+            if ms > end_ms { s.swapped += 1 }
+            if loses && dice(mut seed, 6) == 0 { s.lost += 1; continue }
+            s.events.push(Happens { ms, what: "Asked", turn: "r${round}t$turns", text: prompts[i].clone() })
         }
-        told_ms = std.num.max(now + dice(mut seed, 3) * 50, if in_order { told_ms } else { 0 })
-        happens.push(Happening { ms: told_ms, what: "Answered", text: "r${round}T${turns.len()}." })
+        if loses && dice(mut seed, 6) == 0 { s.lost += 1 } else { s.events.push(Happens { ms: end_ms, what: "Answered", turn: "r${round}t$turns", text: "r${round}T$turns." }) }
+        now = ends
     }
-    happens.push(Happening { ms: now + 100, what: "Rests" })
-    happens.sort_by({ a, b => a.ms.cmp(b.ms) })
-    Story { happens, sent, turns, in_order }
+    s.events.push(Happens { ms: now + 100, what: "Looks", text: CALM })
+    s.events.sort_by({ a, b => a.ms.cmp(b.ms) })
+    s
 }
 
-/// Whether `said` can be the answer to `s`. A text that is of no turn is what the screen shows.
-priv fn can_be_answer(story: Story, s: Sent, said: str, round: u64, rests: bool) -> bool {
-    // With everything in order it is that of its own turn.
-    if story.in_order && !story.sent.any({ o => o.text == "/cost" }) { return s.own is .Some(n) && said == "r${round}T$n." }
-    if !(said.starts_with("r") && said.contains("T")) { return true }
-    // Known: if the agent rests and no turn has followed a slash command, that gets the last answer there is.
-    let before = story.turns.count { ms => ms < s.ms }
-    if rests && s.text == "/cost" && said == "r${round}T$before." { return true }
-    for i in before..story.turns.len() { if said == "r${round}T${i + 1}." { return true } }
-    false
-}
+/// The number of the turn that `said` is the answer of, or 0 if it is what the screen shows.
+priv fn turn_in(said: str) -> u64 { if said.starts_with("r") && said.contains("T") { std.num.parse_u64(said.split("T")[1].replace(".", "")) ?? 0 } else { 0 } }
 
-test "whatever the order, who waits for a message is not answered with a turn before it" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        let tmp = std.test.TempDir.with_prefix("vein-order")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let h = Hub.new("s", "0.14.0")
-        defer Hub.close(move h)
-        let at = start_agent(mut h, tmp)?
-        let seed: u64 = 14
-        // How often a turn was shared, a prompt was told out of order, and a slash command waited: so that this does
-        // not become a test of nothing.
-        let (shared, swapped, slashes): (u64, u64, u64) = (0, 0, 0)
-        for round in 0..400u64 {
-            let story = a_story(mut seed, round, at)
-            let owns = [s.own ?? 0 for s in story.sent if s.own is .Some(_)]
-            for i in 1..std.num.max(owns.len(), 1) { if owns[i] == owns[i - 1] { shared += 1 } }
-            slashes += story.sent.count { s => s.text == "/cost" }
-            let asked = [e.text.clone() for e in story.happens if e.what == "Asked" && e.text.starts_with("message")]
-            for i in 1..std.num.max(asked.len(), 1) { if asked[i] < asked[i - 1] { swapped += 1 } }
-
-            let told = "$round ${if story.in_order { "in order" } else { "mixed" }}:"
-            let looks = CALM
-            let next: u64 = 0
-            let got: u64 = 0
-            let ms = at
-            let end = story.happens[story.happens.len() - 1].ms + 6000
-            while ms <= end {
-                while next < story.happens.len() && story.happens[next].ms <= ms {
-                    let e = story.happens[next].clone()
-                    next += 1
-                    told.push(" ${e.ms - at} ${e.what} ${e.text},")
-                    if e.what == "Works" { looks = BUSY } else if e.what == "Rests" { looks = CALM } else if e.what == "Send" {
-                        assert ask_over(mut h, e.key, "thread.send", "{\"id\":\"t1\",\"text\":\"${e.text}\"}", e.ms).contains("null")
-                        assert ask_over(mut h, e.key, "thread.wait", WAIT_GONE_ON, e.ms) == "later"
-                    } else { let _ = hooked(mut h, e.what, "\"text\":\"${e.text}\"", e.ms) }
-                }
-                let _ = says(mut h, looks, ms)
-                for a in answered(mut h, ms) {
-                    got += 1
-                    told.push(" ${ms - at} answered $a,")
-                    let right = story.sent.any { s => a.starts_with("${s.key} ") && can_be_answer(story, s, a[2..a.len()], round, looks == CALM) }
-                    if !right { std.sys.Stdio.eprintln(told) }
-                    assert right
-                }
-                ms += 50
+/// Whether all of `rounds` rounds go right. If not, prints what had happened in the first that did not. Without `ids`,
+/// only that nobody is answered before the agent is idle counts.
+priv fn all_right(move seed: u64, rounds: u64, ids: bool) -> bool
+needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("vein-order")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let h = Hub.new("s", "0.14.0")
+    defer Hub.close(move h)
+    let at = start_agent(mut h, tmp)?
+    let (shared, swapped, lost, slashes): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for round in 0..rounds {
+        let story = a_story(mut seed, round)
+        shared += story.shared
+        swapped += story.swapped
+        lost += story.lost
+        slashes += story.turn_of.count { n => n == 0 }
+        let log = "round $round:"
+        let open = [i + 1 for i in 0..story.turn_of.len()]
+        // The turns of which the prompt of each message, and the end, have been told, and which end was told last.
+        let begun = [false for _ in story.turn_of]
+        let ended: Vec<u64> = []
+        let sent: Vec<str> = []
+        let next: u64 = 0
+        let end = story.events[story.events.len() - 1].ms + 4000
+        for tick in 0..end / 50 {
+            let ms = tick * 50
+            while next < story.events.len() && story.events[next].ms <= ms {
+                let e = story.events[next].clone()
+                next += 1
+                log.push("\n${e.ms} ${e.what} ${if e.what == "Looks" { if e.text == BUSY { "busy" } else { "calm" } } else { "${e.key} ${e.turn} ${e.text}" }}")
+                if e.what == "Send" { sent.push(e.text.clone()) }
+                if e.what == "Asked" { for i in 0..sent.len() { if sent[i] != "/cost" && e.text.replace("\\n", "\n").split("\n").contains(sent[i]) { begun[i] = true } } }
+                if e.what == "Answered" { ended.push(turn_in(e.text)) }
+                if !ids { e.turn = "" }
+                happens(mut h, at, Happens { ms, ..e })
             }
-            assert "$round: $got" == "$round: ${story.sent.len()}"
-            at = end + 5000
+            let _ = h.step((at + ms) * MS)
+            let idle = h.threads[0].info.status == .Idle
+            for a in answered(mut h, at + ms) {
+                log.push("\n$ms answered $a")
+                let key = std.num.parse_u64(a[0..1]) ?? 0
+                open.retain { k => k != key }
+                let (own, said) = (story.turn_of[key - 1], turn_in(a[2..a.len()]))
+                let right = if !ids || (key == OLDER && !idle) { idle } else if begun[key - 1] && ended.contains(own) { said == own } else if !idle { false } else if begun[key - 1] { said == 0 } else { said == 0 || said == ended[ended.len() - 1] }
+                if !right { std.sys.Stdio.eprintln(log); return false }
+            }
+            // Nobody waits any longer than for both.
+            if ids && open.any({ k => (k != OLDER || idle) && begun[k - 1] && ended.contains(story.turn_of[k - 1]) }) { std.sys.Stdio.eprintln("$log\n$ms: not answered"); return false }
         }
-        assert shared > 20 && swapped > 5 && slashes > 80
+        if ids && story.lost == 0 && !ended.is_empty() && !h.threads[0].turn.over { std.sys.Stdio.eprintln("$log\nthe turn is not over"); return false }
+        let kept = h.threads[0].awaited
+        if !open.is_empty() || kept.sent.len() > 5 || kept.answers.len() > 5 { std.sys.Stdio.eprintln("$log\nleft: ${open.len()}, ${kept.sent.len()}, ${kept.answers.len()}"); return false }
+        at += end + 5000
+    }
+    // So that this does not become a test of nothing.
+    shared > rounds / 4 && swapped > rounds / 4 && lost > rounds / 8 && slashes > rounds / 4
+}
+
+test "whatever the order, each message gets the answer of its own turn" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        assert all_right(14, 200, true)?
+    }
+}
+
+test "without ids nobody is answered before the agent is idle, whatever the order" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        assert all_right(15, 60, false)?
     }
 }

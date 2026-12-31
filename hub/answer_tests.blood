@@ -99,7 +99,8 @@ test "the answer of a turn that fails at once is its error" {
         let now = std.perf.now_ns() + 5000 * MS
         let _ = h.step(now)
         assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"hello\"}", now).contains("null")
-        assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Answered\",\"running\":[],\"text\":\"API Error\",\"failed\":true}", now + 40 * MS).contains("null")
+        assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Asked\",\"running\":[],\"text\":\"hello\",\"turn\":\"a\"}", now + 30 * MS).contains("null")
+        assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"Answered\",\"running\":[],\"text\":\"API Error\",\"failed\":true,\"turn\":\"a\"}", now + 40 * MS).contains("null")
         assert ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\"],\"answer\":true}", now + 50 * MS) == "later"
         for ms in [200u64, 1600, 2000] { let _ = h.step(now + ms * MS) }
         let done = h.due(now + 2000 * MS)
@@ -110,23 +111,25 @@ test "the answer of a turn that fails at once is its error" {
 test "an error of the turn before is never the answer to a message" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         // The message comes when the agent was already seen to rest, or before that, and its turn can be told of before
-        // the error.
-        for (was_calm, asked_ms) in [(true, 300u64), (false, 300), (true, 50), (false, 50)] {
+        // the error. An older Claude Code gives no ids. The last order is left out for that: until the end is told, the old
+        // error shows as the state then.
+        for (was_calm, asked_ms, old, new) in [(true, 300u64, "a", "b"), (false, 300, "a", "b"), (true, 50, "a", "b"), (false, 50, "a", "b"), (true, 300, "", ""), (false, 300, "", ""), (true, 50, "", "")] {
             let tmp = std.test.TempDir.with_prefix("vein-answer")?
             defer std.test.TempDir.close_quiet(move tmp)
             let h = Hub.new("s", "0.14.0")
             defer Hub.close(move h)
             let at = start_agent(mut h, tmp)?
+            told(mut h, "Asked", old, "", at - 5100)
             let _ = says(mut h, BUSY, at - 5000)
             if was_calm { let _ = says(mut h, CALM, at - 100) }
             send_at(mut h, "next", at)
             assert ask(mut h, "thread.wait", WAIT_IDLE, at * MS) == "later"
-            if asked_ms < 100 { let _ = hooked(mut h, "Asked", "", at + asked_ms) }
-            let _ = hooked(mut h, "Answered", "\"text\":\"OLD ERROR\",\"failed\":true", at + 100)
-            if asked_ms > 100 { let _ = hooked(mut h, "Asked", "", at + asked_ms) }
+            if asked_ms < 100 { told(mut h, "Asked", new, "next", at + asked_ms) }
+            let _ = hooked(mut h, "Answered", "\"turn\":\"$old\",\"text\":\"OLD ERROR\",\"failed\":true", at + 100)
+            if asked_ms > 100 { told(mut h, "Asked", new, "next", at + asked_ms) }
             for ms in [350u64, 700, 12000] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
             assert says(mut h, CALM, at + 24000) == "Idle Plain" && h.due((at + 24000) * MS).is_empty()
-            assert hooked(mut h, "Answered", "\"text\":\"New.\"", at + 24200) == "Idle Plain"
+            assert hooked(mut h, "Answered", "\"turn\":\"$new\",\"text\":\"New.\"", at + 24200) == "Idle Plain"
             let done = h.due((at + 24200) * MS)
             assert done.len() == 1 && done[0].1.contains("\"text\":\"New.\"")
         }
@@ -135,6 +138,10 @@ test "an error of the turn before is never the answer to a message" {
 
 /// Like `WAIT_IDLE`, and takes the answer also when the agent has gone on since.
 priv const WAIT_GONE_ON: str = "{\"id\":\"t1\",\"until\":[\"Idle\"],\"answer\":true,\"gone_on\":true}"
+
+/// The same as `hooked`, with the id of the turn.
+priv fn told(mut h: Hub, what: str, turn: str, text: str, ms: u64)
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { let _ = hooked(mut h, what, "\"turn\":\"$turn\",\"text\":\"$text\"", ms) }
 
 /// The same as `ask` at `ms`, over connection `key`.
 priv fn ask_over(mut h: Hub, key: u64, method: str, params: str, ms: u64) -> str
@@ -146,23 +153,23 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
 test "who waits for a message does not get the answer of a turn that came in between" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         // Claude Code tells its agent that something has ended, or a person types.
-        for between in ["", "\"text\":\"by hand\""] {
+        for between in ["", "by hand"] {
             let tmp = std.test.TempDir.with_prefix("vein-answer")?
             defer std.test.TempDir.close_quiet(move tmp)
             let h = Hub.new("s", "0.14.0")
             defer Hub.close(move h)
             let at = start_agent(mut h, tmp)?
-            let _ = hooked(mut h, "Asked", "\"text\":\"by hand\"", at - 6000)
+            told(mut h, "Asked", "a", "by hand", at - 6000)
             assert says(mut h, BUSY, at - 5000) == "Working Plain"
             send_at(mut h, "next", at)
             assert ask(mut h, "thread.wait", WAIT_GONE_ON, at * MS) == "later"
-            let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 1900)
-            let _ = hooked(mut h, "Asked", between, at + 2000)
-            let _ = hooked(mut h, "Answered", "\"text\":\"Between.\"", at + 6000)
-            let _ = hooked(mut h, "Asked", "\"text\":\"next\"", at + 6100)
+            told(mut h, "Answered", "a", "One.", at + 1900)
+            told(mut h, "Asked", "b", between, at + 2000)
+            told(mut h, "Answered", "b", "Between.", at + 6000)
+            told(mut h, "Asked", "c", "next", at + 6100)
             assert h.due((at + 6100) * MS).is_empty()
             assert says(mut h, BUSY, at + 7000) == "Working Plain" && says(mut h, CALM, at + 20000) == "Idle Plain"
-            let _ = hooked(mut h, "Answered", "\"text\":\"Mine.\"", at + 20100)
+            told(mut h, "Answered", "c", "Mine.", at + 20100)
             let done = h.due((at + 20100) * MS)
             assert done.len() == 1 && done[0].1.contains("\"text\":\"Mine.\"")
         }
@@ -179,8 +186,8 @@ test "the end of a turn that nobody told of is not the answer to a message that 
         assert says(mut h, BUSY, at - 5000) == "Working Plain"
         send_at(mut h, "next", at)
         assert ask(mut h, "thread.wait", WAIT_GONE_ON, at * MS) == "later"
-        let _ = hooked(mut h, "Asked", "\"text\":\"next\"", at + 100)
-        let _ = hooked(mut h, "Answered", "\"text\":\"Old.\"", at + 200)
+        told(mut h, "Asked", "b", "next", at + 100)
+        told(mut h, "Answered", "a", "Old.", at + 200)
         assert h.due((at + 200) * MS).is_empty()
     }
 }
@@ -198,183 +205,34 @@ test "of two who send at once and wait then, each gets its own answer" {
             assert ask_over(mut h, 1, "thread.send", "{\"id\":\"t1\",\"text\":\"first\"}", at).contains("null")
             if second_ms == 0 { assert ask_over(mut h, 2, "thread.send", "{\"id\":\"t1\",\"text\":\"second\"}", at).contains("null") }
             assert ask_over(mut h, 1, "thread.wait", WAIT_GONE_ON, at) == "later"
-            let _ = hooked(mut h, "Asked", "\"text\":\"first\"", at + 100)
+            told(mut h, "Asked", "a", "first", at + 100)
             for ms in [1000u64, 3000] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
-            if second_ms == 5100 { let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 5000) }
+            if second_ms == 5100 { told(mut h, "Answered", "a", "One.", at + 5000) }
             if second_ms > 0 { assert ask_over(mut h, 2, "thread.send", "{\"id\":\"t1\",\"text\":\"second\"}", at + second_ms).contains("null") }
             assert ask_over(mut h, 2, "thread.wait", WAIT_GONE_ON, at + second_ms) == "later"
-            if second_ms < 5000 { let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 5000) }
-            let _ = hooked(mut h, "Asked", "\"text\":\"second\"", at + 5700)
+            if second_ms < 5000 { told(mut h, "Answered", "a", "One.", at + 5000) }
+            told(mut h, "Asked", "b", "second", at + 5700)
             let one = h.due((at + 5700) * MS)
             assert one.len() == 1 && one[0].0 == 1 && one[0].1.contains("\"text\":\"One.\"")
             assert says(mut h, BUSY, at + 7000) == "Working Plain" && says(mut h, CALM, at + 20000) == "Idle Plain"
-            let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 20100)
+            told(mut h, "Answered", "b", "Two.", at + 20100)
             let two = h.due((at + 20100) * MS)
             assert two.len() == 1 && two[0].0 == 2 && two[0].1.contains("\"text\":\"Two.\"")
             h.forget(1)
             h.forget(2)
-            assert h.threads[0].senders.is_empty()
+            assert !h.threads[0].awaited.sent.any({ m => m.conn is .Some(_) })
+            // Once the program has ended, only the last message is left.
+            for text in ["third", "fourth"] { send_at(mut h, text, at + 20200) }
+            assert ask(mut h, "thread.kill", "{\"id\":\"t1\"}", (at + 20300) * MS).contains("null") && step_until(mut h, "thread.list", "t1", "Exited")
+            h.forget(7)
+            let _ = h.step((at + 30000) * MS)
+            assert [m.n for m in h.threads[0].awaited.sent] == [4] && h.threads[0].awaited.answers.is_empty()
         }
     }
-}
-
-/// Sends "first", "second" and "third" over connections 1 to 3, which then wait, and begins the first turn.
-priv fn three_wait(mut h: Hub, dir: std.r#test.TempDir) -> u64
-needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
-    let at = start_agent(mut h, dir)?
-    let _ = says(mut h, CALM, at - 1000)
-    let texts = ["first", "second", "third"]
-    for i in 0..texts.len { assert ask_over(mut h, i + 1, "thread.send", "{\"id\":\"t1\",\"text\":\"${texts[i]}\"}", at).contains("null") }
-    for i in 0..texts.len { assert ask_over(mut h, i + 1, "thread.wait", WAIT_GONE_ON, at) == "later" }
-    let _ = hooked(mut h, "Asked", "\"text\":\"first\"", at + 100)
-    // All three are typed before the agent is seen to work.
-    for ms in [500u64, 1000, 1500, 2000, 4000] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
-    at + 5000
 }
 
 /// Who is answered at `ms`, and with what.
 priv fn answered(mut h: Hub, ms: u64) -> Vec<str> { ["${d.0} ${d.1.split("\"text\":\"")[1].split("\"")[0]}" for d in h.due(ms * MS)] }
-
-test "a message that is passed over is only answered with what its own turn can have said" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        // What is told after the first turn, how long after its end, and who is answered then.
-        let cases: Vec<Vec<(str, str, u64, Vec<str>)>> = [
-            // In order, and the two at the end share a turn.
-            [("Asked", "second", 700, ["1 One."]), ("Asked", "third", 720, [])]
-            // No prompt is told for the second one, such as `/cost`.
-            [("Asked", "third", 700, ["1 One."])]
-            // The two arrive the other way round.
-            [("Asked", "third", 700, ["1 One."]), ("Asked", "second", 720, [])]
-            // The second one has a turn, but looks different, and then the third one.
-            [("Asked", "half typed second", 700, ["1 One."]), ("Answered", "Two.", 3000, []), ("Asked", "third", 3700, ["2 Two."])]
-            // After that turn there is another one that is not about it either.
-            [("Asked", "half typed second", 700, ["1 One."]), ("Answered", "Two.", 3000, []), ("Asked", "", 3700, []), ("Answered", "Between.", 6000, []), ("Asked", "third", 6700, [])]
-            [("Asked", "", 700, ["1 One."]), ("Answered", "Between.", 3000, []), ("Asked", "third", 3700, [])]
-        ]
-        for steps in cases {
-            let tmp = std.test.TempDir.with_prefix("vein-answer")?
-            defer std.test.TempDir.close_quiet(move tmp)
-            let h = Hub.new("s", "0.14.0")
-            defer Hub.close(move h)
-            let at = three_wait(mut h, tmp)?
-            let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at)
-            let open: Vec<str> = ["1", "2", "3"]
-            for (what, text, ms, want) in steps {
-                let _ = hooked(mut h, what, "\"text\":\"$text\"", at + ms)
-                assert "$text at $ms: ${std.text.join(answered(mut h, at + ms), ", ")}" == "$text at $ms: ${std.text.join(want, ", ")}"
-                for w in want { open.retain { o => !w.starts_with(o) } }
-            }
-            for ms in [8000u64, 10000] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
-            assert says(mut h, CALM, at + 20000) == "Idle Plain"
-            let _ = hooked(mut h, "Answered", "\"text\":\"Rest.\"", at + 20100)
-            assert std.text.join(answered(mut h, at + 20100), ", ") == std.text.join(["$o Rest." for o in open], ", ")
-        }
-    }
-}
-
-test "an answer that was told keeps its turn, however soon the next one begins" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        // What begins the second turn: Claude Code itself, or a message that was waiting.
-        for next in ["", "second"] {
-            let tmp = std.test.TempDir.with_prefix("vein-answer")?
-            defer std.test.TempDir.close_quiet(move tmp)
-            let h = Hub.new("s", "0.14.0")
-            defer Hub.close(move h)
-            let at = start_agent(mut h, tmp)?
-            let _ = says(mut h, CALM, at - 1000)
-            let texts: Vec<str> = if next.is_empty() { ["first"] } else { ["first", next.clone()] }
-            for i in 0..texts.len() { assert ask_over(mut h, i + 1, "thread.send", "{\"id\":\"t1\",\"text\":\"${texts[i]}\"}", at).contains("null") }
-            for i in 0..texts.len() { assert ask_over(mut h, i + 1, "thread.wait", WAIT_GONE_ON, at) == "later" }
-            for ms in [300u64, 600, 900, 1200, 1500] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
-            let _ = hooked(mut h, "Asked", "\"text\":\"first\"", at + 1700)
-            let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 2050)
-            let _ = hooked(mut h, "Asked", "\"text\":\"$next\"", at + 2150)
-            let one = std.text.join(answered(mut h, at + 2150), ", ")
-            assert says(mut h, BUSY, at + 4000) == "Working Plain"
-            let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 6000)
-            let _ = says(mut h, CALM, at + 6100)
-            assert "$one; ${std.text.join(answered(mut h, at + 6100), ", ")}" == if next.is_empty() { "1 One.; " } else { "1 One.; 2 Two." }
-        }
-    }
-}
-
-test "a prompt that is only told out of order is no turn of a message without one" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        let tmp = std.test.TempDir.with_prefix("vein-answer")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let h = Hub.new("s", "0.14.0")
-        defer Hub.close(move h)
-        let at = three_wait(mut h, tmp)?
-        for (key, text) in [(4u64, "/cost"), (5, "fifth")] {
-            assert ask_over(mut h, key, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", at - 900).contains("null")
-            assert ask_over(mut h, key, "thread.wait", WAIT_GONE_ON, at - 900) == "later"
-        }
-        for ms in [700u64, 500, 300, 100] { assert says(mut h, BUSY, at - ms) == "Working Plain" }
-        let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at)
-        let _ = hooked(mut h, "Asked", "\"text\":\"third\"", at + 700)
-        let _ = hooked(mut h, "Asked", "\"text\":\"second\"", at + 720)
-        assert std.text.join(answered(mut h, at + 720), ", ") == "1 One."
-        let _ = hooked(mut h, "Answered", "\"text\":\"Both.\"", at + 4000)
-        let _ = hooked(mut h, "Asked", "\"text\":\"fifth\"", at + 4100)
-        assert std.text.join(answered(mut h, at + 4100), ", ") == "2 Both., 3 Both."
-    }
-}
-
-test "an answer that is told right after a message or a late prompt is that of the turn that goes on" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        // What is told or sent, when, and who is answered then. The first turn is that of a person.
-        let cases: Vec<Vec<(str, str, u64, str)>> = [
-            // The end of the first turn is told right after a message, and so is that of the second one.
-            [("Send", "second", 2500, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 2650, ""), ("Send", "third", 5000, ""), ("Answered", "One.", 5050, "1 One."), ("Asked", "second", 5250, "")]
-            // The beginning of the second one is told so late that its end follows at once.
-            [("Send", "second", 2500, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 3000, ""), ("Answered", "One.", 3450, ""), ("Asked", "", 4000, "1 One.")]
-            // The end of the first turn is never told, as when a person stops it.
-            [("Asked", "first", 2650, ""), ("Send", "second", 5000, ""), ("Answered", "One.", 5050, "1 One.")]
-            // The beginning is told late, and two messages share the turn.
-            [("Send", "second", 1000, ""), ("Answered", "Hand.", 2600, ""), ("Asked", "first", 3000, ""), ("Asked", "second", 3050, ""), ("Answered", "Both.", 3400, ""), ("Asked", "", 3550, "1 Both., 2 Both.")]
-        ]
-        for events in cases {
-            let tmp = std.test.TempDir.with_prefix("vein-answer")?
-            defer std.test.TempDir.close_quiet(move tmp)
-            let h = Hub.new("s", "0.14.0")
-            defer Hub.close(move h)
-            let at = start_agent(mut h, tmp)?
-            let _ = says(mut h, CALM, at - 1000)
-            assert ask_over(mut h, 1, "thread.send", "{\"id\":\"t1\",\"text\":\"first\"}", at).contains("null")
-            assert ask_over(mut h, 1, "thread.wait", WAIT_GONE_ON, at) == "later"
-            let _ = says(mut h, BUSY, at + 200)
-            let _ = hooked(mut h, "Asked", "\"text\":\"by hand\"", at + 400)
-            let ms = at + 400
-            for (what, text, after, who) in events {
-                while ms < at + after {
-                    assert says(mut h, BUSY, ms) == "Working Plain"
-                    ms += 50
-                }
-                if what == "Send" {
-                    assert ask_over(mut h, 2, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", ms).contains("null")
-                    assert ask_over(mut h, 2, "thread.wait", WAIT_GONE_ON, ms) == "later"
-                } else { let _ = hooked(mut h, what, "\"text\":\"$text\"", ms) }
-                assert "$after ${std.text.join(answered(mut h, ms), ", ")}" == "$after $who"
-            }
-        }
-    }
-}
-
-test "the late end of a turn is not the answer to any of the messages that begin right after it" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        for (one, two) in [("second", "third"), ("third", "second")] {
-            let tmp = std.test.TempDir.with_prefix("vein-answer")?
-            defer std.test.TempDir.close_quiet(move tmp)
-            let h = Hub.new("s", "0.14.0")
-            defer Hub.close(move h)
-            let at = three_wait(mut h, tmp)?
-            let _ = hooked(mut h, "Asked", "\"text\":\"$one\"", at)
-            let _ = hooked(mut h, "Asked", "\"text\":\"$two\"", at + 20)
-            let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 40)
-            assert answered(mut h, at + 40) == ["1 One."]
-        }
-    }
-}
 
 test "who begins to wait in a turn that a person began waits for that one" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
@@ -383,47 +241,31 @@ test "who begins to wait in a turn that a person began waits for that one" {
         let h = Hub.new("s", "0.14.0")
         defer Hub.close(move h)
         let at = start_agent(mut h, tmp)?
-        let _ = hooked(mut h, "Asked", "\"text\":\"by hand\"", at - 6000)
+        told(mut h, "Asked", "a", "by hand", at - 6000)
         for ms in [5000u64, 3000] { assert says(mut h, BUSY, at - ms) == "Working Plain" }
         assert ask_over(mut h, 1, "thread.wait", WAIT_GONE_ON, at - 1000) == "later"
-        let _ = hooked(mut h, "Asked", "\"text\":\"by hand too\"", at)
+        told(mut h, "Asked", "b", "by hand too", at)
         assert ask_over(mut h, 2, "thread.wait", WAIT_GONE_ON, at + 50) == "later"
-        let _ = hooked(mut h, "Answered", "\"text\":\"Old.\"", at + 100)
+        told(mut h, "Answered", "a", "Old.", at + 100)
         assert answered(mut h, at + 100) == ["1 Old."]
         // And it does get that answer, although the agent goes on again.
-        let _ = hooked(mut h, "Answered", "\"text\":\"New.\"", at + 3000)
-        let _ = hooked(mut h, "Asked", "\"text\":\"by hand again\"", at + 3100)
+        told(mut h, "Answered", "b", "New.", at + 3000)
+        told(mut h, "Asked", "c", "by hand again", at + 3100)
         assert answered(mut h, at + 3100) == ["2 New."]
     }
 }
 
-/// What `vein hook` tells of the long message number `i`.
-priv fn long_prompt(i: u64) -> str { "\"text\":\"m$i ${"x".repeat(3900)}…\"" }
-
-test "only so many messages are kept, none after the end, and those beyond wait on" {
+test "a prompt that is told after the end of its turn does not cost the answer" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let tmp = std.test.TempDir.with_prefix("vein-answer")?
         defer std.test.TempDir.close_quiet(move tmp)
         let h = Hub.new("s", "0.14.0")
         defer Hub.close(move h)
         let at = start_agent(mut h, tmp)?
-        let _ = says(mut h, BUSY, at - 1000)
-        for i in 1..=40 {
-            assert ask_over(mut h, i, "thread.send", "{\"id\":\"t1\",\"text\":\"m$i ${"x".repeat(9000)}\"}", at).contains("null")
-            assert ask_over(mut h, i, "thread.wait", WAIT_GONE_ON, at) == "later"
-        }
-        assert h.threads[0].unbegun.len() == 32 && !h.threads[0].unbegun.any({ u => u.text.len() > 4000 })
-        let _ = hooked(mut h, "Asked", long_prompt(31), at + 1000)
-        assert h.threads[0].unbegun.len() == 1
-        // Nothing tells what these are about, so nobody gets the answer of another one.
-        for i in 32..35 {
-            let ms = at + i * 1000
-            let _ = hooked(mut h, "Answered", "\"text\":\"To the one before $i.\"", ms - 100)
-            let _ = hooked(mut h, "Asked", long_prompt(i), ms)
-            assert answered(mut h, ms) == if i == 32 { ["$n To the one before 32." for n in 1..32] } else { [] }
-        }
-        assert ask(mut h, "thread.kill", "{\"id\":\"t1\"}", (at + 40000) * MS).contains("null")
-        assert step_until(mut h, "thread.list", "t1", "Exited") && h.threads[0].unbegun.is_empty()
+        assert says(mut h, BUSY, at - 5000) == "Working Plain" && says(mut h, CALM, at) == "Idle Plain"
+        told(mut h, "Answered", "a", "Done.", at + 100)
+        told(mut h, "Asked", "a", "by hand", at + 200)
+        for wait in [WAIT_IDLE, WAIT_GONE_ON] { assert ask(mut h, "thread.wait", wait, (at + 300) * MS).contains("\"text\":\"Done.\"") }
     }
 }
 
@@ -434,15 +276,15 @@ test "who has not asked for it is not told of a turn when the agent has gone on"
         let h = Hub.new("s", "0.14.0")
         defer Hub.close(move h)
         let at = start_agent(mut h, tmp)?
-        let _ = hooked(mut h, "Asked", "\"text\":\"by hand\"", at - 6000)
+        told(mut h, "Asked", "a", "by hand", at - 6000)
         assert says(mut h, BUSY, at - 5000) == "Working Plain"
         // An older `vein ask` takes any answer for a sign that the agent is ready.
         assert ask(mut h, "thread.wait", WAIT_IDLE, at * MS) == "later"
-        let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + 1900)
-        let _ = hooked(mut h, "Asked", "\"text\":\"again\"", at + 2000)
+        told(mut h, "Answered", "a", "One.", at + 1900)
+        told(mut h, "Asked", "b", "again", at + 2000)
         assert h.due((at + 2000) * MS).is_empty()
         assert says(mut h, BUSY, at + 3000) == "Working Plain" && says(mut h, CALM, at + 20000) == "Idle Plain"
-        let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 20100)
+        told(mut h, "Answered", "b", "Two.", at + 20100)
         let done = h.due((at + 20100) * MS)
         assert done.len() == 1 && done[0].1.contains("\"text\":\"Two.\"") && done[0].1.contains("Idle")
     }
@@ -460,27 +302,27 @@ test "a message that comes in the middle of a turn does not get the answer of th
             let _ = says(mut h, CALM, at - 9000)
             send_at(mut h, "first", at - 8000)
             assert ask(mut h, "thread.wait", WAIT_GONE_ON, (at - 8000) * MS) == "later"
-            let _ = hooked(mut h, "Asked", "\"text\":\"first\"", at - 7900)
+            told(mut h, "Asked", "a", "first", at - 7900)
             assert says(mut h, BUSY, at - 7000) == "Working Plain"
             for ms in [0u64, 100] {
                 send_at(mut h, "more", at + ms)
                 assert ask(mut h, "thread.wait", WAIT_GONE_ON, (at + ms) * MS) == "later"
             }
-            if end_ms < 2000 { let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + end_ms); assert h.due((at + end_ms) * MS).is_empty() }
-            let _ = hooked(mut h, "Asked", "\"text\":\"more\"", at + 2000)
-            if end_ms > 2000 { assert h.due((at + 2000) * MS).is_empty(); let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + end_ms) }
-            // Only who has waited since before the others were sent gets it, although the agent is at work again.
+            if end_ms < 2000 { told(mut h, "Answered", "a", "One.", at + end_ms) }
+            told(mut h, "Asked", "b", "more", at + 2000)
+            if end_ms > 2000 { assert h.due((at + 2000) * MS).is_empty(); told(mut h, "Answered", "a", "One.", at + end_ms) }
+            // Only who waits for the first message gets it, although the agent is at work again.
             let first = h.due((at + 2100) * MS)
             assert first.len() == 1 && first[0].1.contains("\"text\":\"One.\"") && first[0].1.contains("\"timed_out\":false") && first[0].1.contains("Working")
             assert says(mut h, BUSY, at + 3000) == "Working Plain"
-            let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 9000)
-            let _ = hooked(mut h, "Asked", "\"text\":\"more\"", at + 9100)
+            told(mut h, "Answered", "b", "Two.", at + 9000)
+            told(mut h, "Asked", "c", "more", at + 9100)
             let second = h.due((at + 9100) * MS)
             assert second.len() == 1 && second[0].1.contains("\"text\":\"Two.\"")
             // The screen goes calm before the end of the last turn is told.
             assert says(mut h, BUSY, at + 10000) == "Working Plain" && says(mut h, CALM, at + 20000) == "Idle Plain"
             assert h.due((at + 20000) * MS).is_empty()
-            let _ = hooked(mut h, "Answered", "\"text\":\"Three.\"", at + 20500)
+            told(mut h, "Answered", "c", "Three.", at + 20500)
             let third = h.due((at + 20500) * MS)
             assert third.len() == 1 && third[0].1.contains("\"text\":\"Three.\"")
         }

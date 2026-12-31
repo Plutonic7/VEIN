@@ -1,0 +1,126 @@
+/// Which answer is for which message. Claude Code gives each turn an id, and tells it with the prompt and with the end.
+/// Both come from programs of their own, so in any order and some never.
+///
+/// For each terminal the messages that it was sent are kept, each with its turn once that is known, and beside them the
+/// answers of the turns. Whoever waits for a message has its answer as soon as both are there. So what happens only
+/// adds to that, and nothing depends on the order:
+///
+/// - A message is sent: it is kept with its connection, and has no turn yet.
+/// - A prompt is told: the messages that it consists of have its turn. If there are none, a person or the agent itself
+///   has begun it, and it is kept as a message of nobody, for those who begin to wait during that turn.
+/// - An end is told: its answer is kept for the turn.
+/// - The agent is seen idle: after 2 seconds no hook is expected any more. Who still waits gets what was said last,
+///   but only if no turn is known for their message. Then messages without a turn and answers without a message go.
+/// - Its program ends: the same, at once.
+/// - A connection closes: nobody can ask for its message any more, which goes if nobody waits for it.
+///
+/// An older Claude Code gives no ids. No message has a turn then, and all wait until the agent is idle.
+namespace hub
+
+/// A prompt that is at least this long can have been cut by `vein hook`, which passes on 4000 bytes.
+priv const CUT_PROMPT: u64 = 3000
+/// So much of a text is compared, once it is packed, and so much is looked at for that.
+priv const MAX_COMPARED: u64 = 4000
+priv const MAX_LOOKED_AT: u64 = 20000
+/// The texts of so many messages without a turn are kept. Whoever sends more waits until the agent is idle.
+priv const MAX_UNBEGUN: u64 = 32
+/// So many answers are kept that belong to no message, because their prompt can still come.
+priv const MAX_EARLY: u64 = 8
+
+struct Awaited { sent: Vec<Sent> = [], answers: Vec<Answer> = [], last_n: u64 = 0 }
+
+/// Message number `n`. `text` is packed, and empty once no prompt is expected for it any more. `conn` is the connection
+/// that has sent it, unless that has closed or sent another one since.
+struct Sent { n: u64, conn: Option<u64>, text: str, turn: str }
+
+/// What was said at the end of a turn.
+struct Answer { turn: str, said: str }
+
+/// To be called when the agent is sent `text` over connection `conn`.
+fn Awaited.was_sent(mut a: Awaited, conn: u64, text: str) {
+    a.forgets(conn)
+    let unbegun = a.sent.count { s => !s.text.is_empty() }
+    a.last_n += 1
+    a.sent.push(Sent { n: a.last_n, conn: .Some(conn), text: if unbegun < MAX_UNBEGUN { packed(text) } else { "" }, turn: "" })
+}
+
+/// To be called when the agent tells that `prompt` begins turn `turn`, or was taken into it.
+fn Awaited.begins(mut a: Awaited, turn: str, prompt: str) {
+    if turn.is_empty() { return }
+    for i in a.parts_of(prompt) { a.sent[i] = Sent { text: "", turn: turn.clone(), ..a.sent[i].clone() } }
+    if a.sent.any({ s => s.turn == turn }) { return }
+    a.last_n += 1
+    a.sent.push(Sent { n: a.last_n, conn: .None, text: "", turn: turn.clone() })
+}
+
+/// To be called when the agent tells what it `said` at the end of turn `turn`.
+fn Awaited.ends(mut a: Awaited, turn: str, said: str) {
+    if turn.is_empty() { return }
+    a.answers.retain { x => x.turn != turn }
+    a.answers.push(Answer { turn: turn.clone(), said: said.clone() })
+    let early = [x.turn.clone() for x in a.answers if !a.sent.any({ s => s.turn == x.turn })]
+    if early.len() > MAX_EARLY { a.answers.retain { x => x.turn != early[0] } }
+}
+
+/// To be called when connection `conn` has closed.
+fn Awaited.forgets(mut a: Awaited, conn: u64) { for i in 0..a.sent.len() { if a.sent[i].conn == .Some(conn) { a.sent[i].conn = .None } } }
+
+/// Lets go of what nobody can wait for any more. `waited` are the messages that someone waits for, and `is_over` is
+/// whether no hook is expected any more. The last message stays, because everybody can ask for its answer.
+fn Awaited.tidy(mut a: Awaited, waited: Vec<u64>, is_over: bool) {
+    if is_over { for i in 0..a.sent.len() { a.sent[i].text = "" } }
+    let last_n = a.last_n
+    a.sent.retain { s => s.n == last_n || !s.text.is_empty() || (s.conn is .Some(_)) || waited.contains(s.n) }
+    if !is_over { return }
+    let turns = [s.turn.clone() for s in a.sent]
+    a.answers.retain { x => turns.contains(x.turn) }
+}
+
+/// The message whose answer connection `conn` waits for if it begins to now, or 0 if it waits only until the agent is
+/// idle. That is the last one that it has sent. If it has sent none and `goes_on` waiting while the agent does more, it
+/// is the last one of all, unless that has its answer already.
+fn Awaited.wanted_by(a: Awaited, conn: u64, goes_on: bool) -> u64 {
+    for s in a.sent { if s.conn == .Some(conn) { return s.n } }
+    if !goes_on || a.answer(a.last_n) is .Some(_) { 0 } else { a.last_n }
+}
+
+/// The turn of message `n`, or empty if none is known.
+fn Awaited.turn_of(a: Awaited, n: u64) -> str {
+    for s in a.sent { if s.n == n { return s.turn.clone() } }
+    ""
+}
+
+/// What was said in the turn of message `n`, if both are known.
+fn Awaited.answer(a: Awaited, n: u64) -> Option<str> {
+    let turn = a.turn_of(n)
+    for x in a.answers { if x.turn == turn { return .Some(x.said.clone()) } }
+    .None
+}
+
+/// `text` without white space and control characters, which a terminal and an agent can change.
+fn packed(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let some = text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), MAX_LOOKED_AT))].clone()
+    for b in std.bytes.of_str(some) { if b > 32 && b != 127 { out.push_byte(b) } }
+    let all = out.to_str() ?? ""
+    all[0..std.text.floor_char_boundary(all, std.num.min(all.len(), MAX_COMPARED))].clone()
+}
+
+/// Which of the messages without a turn `prompt` consists of: the first ones that make it up, because several that were
+/// waiting can become one. None if it is of someone else.
+priv fn Awaited.parts_of(a: Awaited, prompt: str) -> Vec<u64> {
+    let cut = prompt.len() >= CUT_PROMPT && prompt.ends_with("…")
+    let whole = packed(if cut { prompt[0..prompt.len() - 3] } else { prompt })
+    let open = [i for i in 0..a.sent.len() if !a.sent[i].text.is_empty()]
+    for from in 0..open.len() {
+        let rest = whole.clone()
+        let to = from
+        while to < open.len() && !rest.is_empty() {
+            let text = a.sent[open[to]].text.clone()
+            if rest.starts_with(text) { rest = rest[text.len()..rest.len()].clone() } else if cut && text.starts_with(rest) { rest = "" } else { break }
+            to += 1
+        }
+        if rest.is_empty() && to > from { return open.slice(from, to) }
+    }
+    []
+}
