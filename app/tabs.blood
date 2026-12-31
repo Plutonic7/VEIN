@@ -1,0 +1,371 @@
+/// Tabs: arrangements of panes in a space, which a person makes. An agent is in one of them, or in none.
+namespace app
+
+/// An arrangement of panes. That of the tab that is shown is in `App`, and here is what it was when it was last put
+/// away. `focus` is who has the focus in it, and `alone` who is shown alone, if any is. One without a `layout` was made
+/// empty. `named` says that a person gave it its name.
+@derive(Eq, Show, std.Json) struct Tab { name: str = "", named: bool = false, layout: Option<Tiles> = .None, focus: str = "", alone: str = "" }
+
+/// Who is in it, from the left and the top: threads, and subagents by their own ids.
+fn Tab.threads(t: Tab) -> Vec<str> {
+    match t.layout { .Some(l) => [e.0.clone() for e in l.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })], .None => [] }
+}
+
+fn Space.tab_of(s: Space, id: str) -> Option<u64> { s.tabs.find_index { t => t.threads().contains(id) } }
+
+/// Takes tab `at` away. If it was shown, the one before it is, else the next.
+priv fn Space.drop_tab(mut s: Space, at: u64) {
+    let _ = s.tabs.try_remove(at)
+    if s.shown > 0 && at <= s.shown { s.shown -= 1 }
+}
+
+/// Takes `id` out of the tab that it is in, which goes if nothing is left in it. The others there keep their places.
+fn Space.take_out(mut s: Space, id: str) {
+    let .Some(at) = s.tab_of(id) else { return }
+    let .Some(l) = s.tabs[at].layout else { return }
+    if s.tabs[at].focus == id { s.tabs[at].focus = l.heir(id) ?? "" }
+    s.tabs[at].layout = l.without(id)
+    if s.tabs[at].layout is .None { s.drop_tab(at) }
+}
+
+/// The space with what `change` leaves of its tabs, and where each of them is then. If the shown one goes, the one before
+/// it is shown, else the next.
+priv fn Space.sifted(s: Space, change: |Tab| -> Option<Tab>) -> (Space, Vec<Option<u64>>) {
+    let out = Space { tabs: [], shown: 0, ..s.clone() }
+    let now: Vec<Option<u64>> = []
+    for i in 0..s.tabs.len() {
+        if change(s.tabs[i]) is .Some(t) { now.push(.Some(out.tabs.len())); out.tabs.push(t.clone()) } else { now.push(.None) }
+        if i <= s.shown { out.shown = std.num.max(out.tabs.len(), 1) - 1 }
+    }
+    if s.shown >= s.tabs.len() { out.shown = 0 }
+    (out, now)
+}
+
+/// The space without the tabs that have nobody in them.
+fn Space.without_empty(s: Space) -> Space { s.sifted({ t => if t.layout is .Some(_) { .Some(t.clone()) } else { .None } }).0.clone() }
+
+/// The tab without those that are not in `known` or were in a tab before it. `seen` gets those that are left.
+priv fn Tab.cleaned(t: Tab, known: [str], mut seen: Vec<str>) -> Tab {
+    let out = t.clone()
+    let own = t.threads()
+    let good = true
+    for i in 0..own.len() { if !known.any({ k => k == own[i] }) || seen.contains(own[i]) || own.find_index({ o => o == own[i] }) != .Some(i) { good = false } }
+    if own.is_empty() { out.layout = .None } else if good { for id in own { seen.push(id.clone()) } } else if t.layout is .Some(l) { out.layout = l.mended(known, mut seen) }
+    let left = out.threads()
+    if left.len() < 2 || !left.contains(out.alone) { out.alone = "" }
+    // From a subagent the focus goes to its agent.
+    if !left.contains(out.focus) { out.focus = out.focus.split("/")[0].clone() }
+    if !left.contains(out.focus) { out.focus = match t.layout { .Some(l) => l.heir(t.focus) ?? "", .None => "" } }
+    if !left.contains(out.focus) { out.focus = "" }
+    out
+}
+
+/// What a tab with `ids` is called, as long as no person gives it a name.
+priv fn usual_name(ids: [str], threads: [(str, str)]) -> str {
+    let names: Vec<str> = []
+    for id in ids { for t in threads { if t.0 == id { names.push(t.1.clone()) } } }
+    match names.len() { 0 => "New tab", 1 => names[0].clone(), 2 => "${names[0]} + ${names[1]}", n => "${names[0]} + ${n - 1} more" }
+}
+
+/// See `tidied`. Also where each of the tabs is then.
+priv fn Space.put_right(s: Space, threads: [(str, str)]) -> (Space, Vec<Option<u64>>) {
+    let known = [t.0.clone() for t in threads]
+    let seen: Vec<str> = []
+    s.sifted { t =>
+        let out = t.cleaned(known.view_of(), mut seen)
+        // A blank name can only come from the file.
+        if out.name.trim().is_empty() { out.named = false }
+        if !out.named { out.name = usual_name(out.threads().view_of(), threads) }
+        // One that was made empty stays.
+        if (out.layout is .None) && !t.threads().is_empty() { .None } else { .Some(out) }
+    }
+}
+
+/// The space with its tabs as they have to be. `threads` are the ids and names of its threads, and then of their
+/// subagents. Nobody else is in a tab, nobody is in two, and a tab that has lost everybody goes.
+fn Space.tidied(s: Space, threads: [(str, str)]) -> Space { s.put_right(threads).0.clone() }
+
+/// Space `at` with what is shown of it at the moment, without empty panes.
+fn App.with_shown(a: App, at: u64) -> Space {
+    let s = a.spaces[at].clone()
+    let .Some(l) = a.layout else { return s }
+    if a.chosen != .Some(at) || s.shown >= s.tabs.len() { return s }
+    let own = [p.id.clone() for p in a.panes if p.empty is .None]
+    let seen: Vec<str> = []
+    s.tabs[s.shown] = (Tab { layout: .Some(l.clone()), focus: a.panes[a.focus].id.clone(), alone: (a.alone ?? "").clone(), ..s.tabs[s.shown].clone() }).cleaned(own.view_of(), mut seen)
+    s
+}
+
+/// The ids and names of the threads of space `at`.
+fn App.named_in(a: App, at: u64) -> Vec<(str, str)> { [(id.clone(), a.name_of(id)) for id in a.agents_in(at)] }
+
+/// The same with their subagents after them: all that can be in its tabs.
+priv fn App.all_in(a: App, at: u64) -> Vec<(str, str)> {
+    let out = a.named_in(at)
+    for s in a.subs { if a.space_of(s.thread) == .Some(at) { out.push((s.id.clone(), a.name_of(s.id))) } }
+    out
+}
+
+/// Makes the tabs as they have to be. What is shown stays as it is.
+fn App.tidy(mut a: App) {
+    for at in 0..a.spaces.len() {
+        let (next, now) = a.with_shown(at).put_right(a.all_in(at).view_of())
+        if a.chosen == .Some(at) { a.follow_tabs(now.view_of()) }
+        if next != a.spaces[at] { a.spaces[at] = next; a.moved = true }
+    }
+}
+
+/// The tabs of this space have other numbers: `now` has them by the old ones. One that is being named keeps that.
+priv fn App.follow_tabs(mut a: App, now: [Option<u64>]) {
+    if a.renaming is .Some((at, text)) { a.renaming = if at < now.len && now[at] is .Some(to) { .Some((to, text.clone())) } else { .None } }
+    if a.pressed_tab is .Some((at, then)) { a.pressed_tab = if at < now.len && now[at] is .Some(to) { .Some((to, then)) } else { .None } }
+}
+
+/// Takes tab `at` of this space away.
+priv fn App.remove_tab(mut a: App, at: u64) {
+    let .Some(space) = a.chosen else { return }
+    let now: Vec<Option<u64>> = []
+    for i in 0..a.spaces[space].tabs.len() { now.push(if i == at { .None } else { .Some(if i > at { i - 1 } else { i }) }) }
+    a.spaces[space].drop_tab(at)
+    a.follow_tabs(now.view_of())
+    a.moved = true
+}
+
+/// Makes the tabs as they have to be after a pane went. With its last pane the tab goes too, and another one is shown.
+fn App.refill(mut a: App, now_ns: u64) {
+    let over = a.panes.is_empty() && a.chosen is .Some(space) && !a.spaces[space].tabs.is_empty()
+    if over { a.remove_tab(a.spaces[a.chosen ?? 0].shown) }
+    a.tidy()
+    if over { a.show_stored(now_ns) }
+}
+
+/// Shows the tab of this space that is the shown one, in a window that shows no pane.
+fn App.show_stored(mut a: App, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    a.row_follows = true
+    let s = a.spaces[space].clone()
+    if s.shown >= s.tabs.len() { return }
+    let tab = s.tabs[s.shown].clone()
+    if tab.layout is .Some(l) { a.show_all(l, tab.threads().view_of(), tab, now_ns); return }
+    let id = a.empty_id()
+    a.show_in(.One { id: id.clone() }, id, now_ns)
+    a.panes[a.focus].empty = .Some(s.folder.clone())
+}
+
+/// Shows tab `at` of this space instead of what is shown, with the focus on `id` or where it was if that is empty.
+priv fn App.turn_to(mut a: App, at: u64, id: str, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    a.stow()
+    a.spaces[space].shown = at
+    a.spaces[space].seen = true
+    if !id.is_empty() { a.spaces[space].tabs[at].focus = id.clone() }
+    a.moved = true
+    a.show_stored(now_ns)
+}
+
+/// Shows `id` in a new tab at the right end.
+priv fn App.open_tab(mut a: App, space: u64, id: str, now_ns: u64) {
+    a.spaces[space].tabs.push(Tab { layout: .Some(.One { id: id.clone() }) })
+    a.turn_to(a.spaces[space].tabs.len() - 1, id, now_ns)
+}
+
+fn App.show_tab(mut a: App, at: u64, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    if at >= a.spaces[space].tabs.len() { return }
+    a.end_review()
+    if at != a.spaces[space].shown || a.panes.is_empty() { a.turn_to(at, "", now_ns) }
+    a.show_panes(now_ns)
+}
+
+/// The tab of this space that is shown. It has none if there are no tabs.
+fn App.shown_tab(a: App) -> Option<u64> { if a.chosen is .Some(space) && a.spaces[space].shown < a.spaces[space].tabs.len() { .Some(a.spaces[space].shown) } else { .None } }
+
+/// Shows the tab after tab `from` of this space, or the one before it. The row has no end.
+fn App.step_tab(mut a: App, from: u64, back: bool, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let n = a.spaces[space].tabs.len()
+    if n == 0 { return }
+    // The next press on a tab is the first one again.
+    a.pressed_tab = .None
+    a.show_tab((from + if back { n - 1 } else { 1 }) % n, now_ns)
+    a.reveal = true
+}
+
+/// Whether pane `at` is an empty one.
+priv fn App.is_empty(a: App, at: u64) -> bool { at < a.panes.len() && (a.panes[at].empty is .Some(_)) }
+
+/// The arrangement with `id` at the right of the pane `at`, else below it, if there is room.
+priv fn App.beside(a: App, at: u64, id: str) -> Option<Tiles> { match a.with_split(at, id, false) { .Some(l) => .Some(l), .None => a.with_split(at, id, true) } }
+
+/// Whether there is room for thread `id` beside the pane with the focus.
+fn App.can_join(a: App, id: str) -> bool { a.pane_of(id) is .None && (a.panes.is_empty() || a.is_empty(a.focus) || (a.beside(a.focus, id) is .Some(_))) }
+
+/// Shows the thread or subagent `id`. One that is open is shown in its tab. Any other goes into the empty pane that has
+/// the focus, else into a new tab. If `beside`, it comes out of its tab and beside the focused pane, or into that if it is
+/// empty, and nothing happens if there is no room.
+fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
+    // A subagent is where its thread is.
+    let thread = id.split("/")[0].clone()
+    if a.thread(thread) is .None || (id != thread && a.sub(id) is .None) { return }
+    if beside && a.chosen == a.space_of(thread) && a.pane_of(id) is .None && !a.can_join(id) { return }
+    a.end_review()
+    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
+    let .Some(space) = a.space_of(thread) else { a.to_open = .Some(id.clone()); return }
+    if a.chosen == .Some(space) { a.tidy() } else { a.enter(space) }
+    let tab = a.spaces[space].tab_of(id)
+    if id != thread && tab is .None {
+        a.open_sub(id, thread, space, now_ns)
+    } else if a.is_empty(a.focus) && (beside || tab is .None) {
+        a.pull_out(space, id)
+        a.replace(a.focus, id, now_ns)
+    } else if beside && a.beside(a.focus, id) is .Some(more) {
+        a.pull_out(space, id)
+        a.show_in(more, id, now_ns)
+    } else if tab is .Some(at) { a.turn_to(at, id, now_ns) } else { a.open_tab(space, id, now_ns) }
+    a.tidy()
+}
+
+/// Takes `id` out of its tab. The tabs can have other numbers then, so the next press is the first one again.
+priv fn App.pull_out(mut a: App, space: u64, id: str) {
+    a.spaces[space].take_out(id)
+    a.pressed_tab = .None
+}
+
+/// Shows the conversation of a subagent of `thread`, which is in no tab: beside its agent in the tab of that, which is made
+/// if there is none. Without room it takes the place of another subagent there, else it gets a tab of its own.
+priv fn App.open_sub(mut a: App, id: str, thread: str, space: u64, now_ns: u64) {
+    let tab = a.spaces[space].tab_of(thread)
+    if tab is .Some(at) {
+        if a.pane_of(thread) is .None { a.turn_to(at, thread, now_ns) }
+    } else if a.has_room(.One { id: thread.clone() }, thread, id) { a.open_tab(space, thread, now_ns) }
+    if a.pane_of(thread) is .Some(at) {
+        if a.is_empty(a.focus) { a.replace(a.focus, id, now_ns); return }
+        if a.beside(at, id) is .Some(more) { a.show_in(more, id, now_ns); return }
+        if a.panes.find_index({ p => a.sub(p.id) is .Some(_) }) is .Some(other) { a.replace(other, id, now_ns); return }
+    }
+    a.open_tab(space, id, now_ns)
+}
+
+/// Whether a pane `new` has room at the right of the pane `id` of `l`, or below it.
+priv fn App.has_room(a: App, l: Tiles, id: str, new: str) -> bool { (a.divided(l, id, new, false) is .Some(_)) || (a.divided(l, id, new, true) is .Some(_)) }
+
+/// Closes pane `at`, and its agent runs on in no tab.
+fn App.close_pane(mut a: App, at: u64, now_ns: u64) {
+    if at >= a.panes.len() { return }
+    a.leave(at)
+    a.drop_pane(at, now_ns)
+    a.refill(now_ns)
+}
+
+/// Moves pane `at` to a tab of its own right after this one, and shows that. The others keep their places. If all of them
+/// are empty, this tab is its own already, and only they go.
+fn App.own_tab(mut a: App, at: u64, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    if at >= a.panes.len() || a.panes.len() < 2 { return }
+    let id = a.panes[at].id.clone()
+    let new = if a.is_empty(at) { Tab {} } else { Tab { layout: .Some(.One { id: id.clone() }), focus: id.clone() } }
+    a.end_review()
+    a.stow()
+    let from = a.spaces[space].shown
+    if a.spaces[space].tabs[from].threads() != [id.clone()] {
+        a.pull_out(space, id)
+        a.spaces[space].tabs.insert(from + 1, new) ?? ()
+        a.spaces[space].shown = from + 1
+    }
+    a.moved = true
+    a.tidy()
+    a.show_stored(now_ns)
+    a.show_panes(now_ns)
+}
+
+/// Whether a person can change the tabs of this space now.
+fn App.makes_tabs(a: App) -> bool { a.link == .Live && (a.chosen is .Some(_)) }
+
+/// What a press on tab `at` does. The second one of a double press is for its name, if the pointer made both.
+fn App.press_tab(mut a: App, at: u64, now_ns: u64) {
+    let by_pointer = a.down is .Some(_)
+    let twice = by_pointer && a.pressed_tab is .Some((last, then)) && last == at && now_ns - std.num.min(then, now_ns) <= a.double_ns
+    a.pressed_tab = if twice || !by_pointer { .None } else { .Some((at, now_ns)) }
+    a.rest = std.mem.take(mut a.down)
+    a.shown_by = a.rest
+    a.on_tab = false
+    a.show_tab(at, now_ns)
+    if twice { a.rename_tab(at) }
+}
+
+/// Whether `p` is the second one of a double press that began on a tab. It is for the name, wherever the row is now.
+fn App.is_for_name(a: App, p: Option<Press>) -> bool { p is .Some(now) && now.doubles(a.shown_by, a.double_ns) }
+
+/// What a press on the cross of tab `at` does. The second one of a double press closes nothing: the row has moved, and
+/// under the pointer is another tab.
+fn App.press_cross(mut a: App, at: u64, p: Option<Press>, now_ns: u64) {
+    if p is .Some(now) && now.doubles(a.closed, a.double_ns) { return }
+    a.closed = p
+    a.close_tab(at, now_ns)
+}
+
+/// Makes an empty tab and shows it.
+fn App.new_tab(mut a: App, now_ns: u64) {
+    if !a.makes_tabs() { return }
+    let .Some(space) = a.chosen else { return }
+    a.end_review()
+    a.spaces[space].tabs.push(Tab {})
+    a.turn_to(a.spaces[space].tabs.len() - 1, "", now_ns)
+    a.tidy()
+    a.show_panes(now_ns)
+    a.reveal = true
+}
+
+/// Closes tab `at`, and its agents run on in none. If it was shown, the one before it is, else the next, else nothing.
+fn App.close_tab(mut a: App, at: u64, now_ns: u64) {
+    if !a.makes_tabs() { return }
+    let .Some(space) = a.chosen else { return }
+    if at >= a.spaces[space].tabs.len() { return }
+    let was_shown = at == a.spaces[space].shown
+    if was_shown { a.end_review(); a.stow() }
+    a.remove_tab(at)
+    a.tidy()
+    if was_shown { a.show_stored(now_ns); a.show_panes(now_ns) }
+}
+
+/// Lets the person type a name for tab `at`.
+fn App.rename_tab(mut a: App, at: u64) {
+    a.take_name()
+    if !a.makes_tabs() { return }
+    let .Some(space) = a.chosen else { return }
+    if at >= a.spaces[space].tabs.len() { return }
+    a.renaming = .Some((at, a.spaces[space].tabs[at].name.clone()))
+    a.select_name = true
+    a.typed_in = .None
+    a.row_follows = true
+}
+
+/// Uses the name that was typed. Without one the tab is called by its agents again.
+fn App.take_name(mut a: App) {
+    let .Some((at, text)) = std.mem.replace(mut a.renaming, .None) else { return }
+    let .Some(space) = a.chosen else { return }
+    let name = text.trim()
+    if at >= a.spaces[space].tabs.len() || name == a.spaces[space].tabs[at].name { return }
+    a.spaces[space].tabs[at].named = !name.is_empty()
+    a.spaces[space].tabs[at].name = name.clone()
+    a.moved = true
+    a.tidy()
+}
+
+/// Where the name of tab `at` is typed.
+fn name_field(at: u64) -> ui.Id { tab_part(at).child("field") }
+
+/// Takes the name that is being typed if a press at this place is not in its field.
+fn App.press_beside_name(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32) {
+    let .Some((at, _)) = a.renaming else { return }
+    if !(w.rect_of(name_field(at)) is .Some(r) && holds(r, x, y)) { a.take_name() }
+}
+
+/// Takes the name that is being typed once its field has lost the keyboard. `focused` is what has it now.
+fn App.watch_name(mut a: App, focused: ui.Id) {
+    let .Some((at, _)) = a.renaming else { a.typed_in = .None; return }
+    if focused == name_field(at) { a.typed_in = .Some(at); return }
+    // The tab can have got another number, and its field has not had the keyboard then.
+    if a.typed_in == .Some(at) { a.take_name(); a.stale = true }
+    a.typed_in = .None
+}

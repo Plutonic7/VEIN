@@ -63,18 +63,69 @@ test "threads that are gone and empty panes are left out" {
     a.update(.Split { at: 0, down: true }, 0)
     let .Some(s) = a.to_save() else { assert false; return }
     let b = reopened(.Some(s.clone()), ["t1", "t3"])
-    assert seen(b) == ["t1 240 0 497 700", "t3 743 0 497 700"]
+    assert seen(b) == ["t1 240 36 497 664", "t3 743 36 497 664"]
+    // Nobody is opened in place of them.
     let c = reopened(.Some(s.clone()), ["t7"])
-    assert c.panes.len() == 1 && c.panes[0].id == "t7"
+    assert c.chosen == .Some(0) && c.panes.is_empty() && c.spaces[0].tabs.is_empty()
 }
 
-test "closing everything is remembered as nothing" {
+test "a space in which everything was closed is remembered" {
     let a = three()
     a.server_id = "s1"
     a.update(.Open { id: "t1" }, 0)
+    a.update(.Open { id: "t2" }, 0)
+    a.update(.ClosePane { at: 0 }, 0)
     a.update(.ClosePane { at: 0 }, 0)
     let .Some(s) = a.to_save() else { assert false; return }
-    assert s.spaces[0].tabs[0].layout is .None && reopened(.Some(s.clone()), ["t1"]).panes.len() == 1
+    assert s.spaces[0].tabs.is_empty() && s.spaces[0].seen
+    let b = reopened(read(s.text()), ["t1", "t2"])
+    assert b.chosen == .Some(0) && b.panes.is_empty() && b.empty_words().0 == "Nothing is open in code" && b.to_save() is .None
+    // Any of them can be opened.
+    b.update(.Open { id: "t1" }, S)
+    assert open_ids(b) == ["t1"]
+}
+
+test "empty panes, empty tabs and subagents are not in the file, and the same tab is shown" {
+    // Which tab is shown, and which one that is in the file. In place of one that is left out it is the one before.
+    for (shown, want) in [(0u64, 0u64), (1, 1), (2, 1), (3, 1), (4, 2)] {
+        let a = three()
+        a.server_id = "s1"
+        for id in ["t2/a", "t2/b"] { a.know_sub(sub(id, "t2")) }
+        a.spaces[0] = with_tabs(["t1", "t2/a t2", "t2/b", "", "t3"], 0)
+        a.update(.ShowTab { at: shown }, S)
+        a.update(.Split { at: 0, down: true }, S)
+        let .Some(s) = a.to_save() else { assert false; return }
+        let kept = s.spaces[0]
+        assert [t.threads() for t in kept.tabs] == [["t1"], ["t2"], ["t3"]] && [t.name.clone() for t in kept.tabs] == ["name-t1", "name-t2", "name-t3"] && kept.shown == want
+        // The focus was on the subagent, and is on its agent.
+        if shown == 1 { assert kept.tabs[1].focus == "t2" }
+        for no in ["empty", "t2/"] { assert !s.text().contains(no) }
+        // The window itself goes on with all of them.
+        assert a.with_shown(0).tabs.len() == 5
+    }
+}
+
+test "a file from 0.14 has a tab for each space, and one with tabs has been shown" {
+    let (app, web) = (std.json.encode(APP), std.json.encode(WEB))
+    let one = "{\"layout\":{\"One\":{\"id\":\"t1\"}},\"focus\":\"t1\"}"
+    let homes = "[{\"thread\":\"t1\",\"folder\":$app},{\"thread\":\"t2\",\"folder\":$app},{\"thread\":\"t3\",\"folder\":$web}]"
+    // What the second space has there, and who is open in it then: it was never shown, or everything was closed.
+    for (tabs, want) in [("[]", "t3"), ("[{\"name\":\"\",\"focus\":\"\"}]", "")] {
+        let a = again(read("{\"server\":\"s1\",\"chosen\":$app,\"spaces\":[{\"folder\":$app,\"tabs\":[$one],\"shown\":0},{\"folder\":$web,\"tabs\":$tabs,\"shown\":0}],\"homes\":$homes}"), "s1")
+        assert laid(a) == [">t1"] && a.spaces[0].seen && a.spaces[1].seen == want.is_empty() && a.spaces[1].tabs.is_empty()
+        a.update(.Space { at: 1 }, S)
+        assert std.text.join(open_ids(a), " ") == want
+    }
+}
+
+test "a tab with a blank name in the file is called by its agents" {
+    let app = std.json.encode(APP)
+    let homes = std.text.join(["{\"thread\":\"$id\",\"folder\":$app}" for id in ["t1", "t2", "t3"]], ",")
+    for name in ["", "  "] {
+        let tab = "{\"name\":\"$name\",\"named\":true,\"layout\":{\"One\":{\"id\":\"t1\"}},\"focus\":\"t1\"}"
+        let a = again(read("{\"server\":\"s1\",\"chosen\":$app,\"spaces\":[{\"folder\":$app,\"tabs\":[$tab],\"shown\":0}],\"homes\":[$homes]}"), "s1")
+        assert a.spaces[0].tabs[0].name == a.name_of("t1") && !a.spaces[0].tabs[0].named && !a.name_of("t1").is_empty()
+    }
 }
 
 test "the arrangement of another server is not used" {
@@ -104,13 +155,17 @@ priv fn kept_in(s: Saved) -> App {
 
 test "a damaged file is ignored, and bad shares and repeated threads are mended" {
     for text in ["", "{", "[]", "4", "\0\0"] { assert read(text) is .None }
-    let even = ["t1 240 0 497 700", "t2 743 0 497 700"]
+    let even = ["t1 240 36 497 664", "t2 743 36 497 664"]
     assert seen(with([part("t1", -1.0), part("t2", 0.5)])) == even
     assert seen(with([part("t1", 0.0), part("t2", 0.0)])) == even
     assert seen(with([part("t1", 40.0), part("t2", 40.0)])) == even
     assert seen(with([part("t1", 0.5), part("t1", 0.2), part("t2", 0.5)])) == even
     assert with([part("t1", 0.5), part("t2", 0.5)]).focus == 0
-    assert with([]).panes.len() == 1
+    // One that has nothing in it is none, and the space was shown only if that is known.
+    let none: Tiles = .Split { down: false, parts: [] }
+    assert reopened(.Some(old("nobody", none)), ["t1", "t2", "t3"]).panes.len() == 1
+    let b = reopened(.Some(Saved { server: "s1", chosen: "C:\\code", spaces: [Space { folder: "C:\\code", tabs: [Tab { layout: .Some(none) }] }], homes: [], unfolded: [] }), ["t1", "t2", "t3"])
+    assert b.panes.is_empty() && b.spaces[0].tabs.is_empty()
 }
 
 /// Two projects as in `two_projects`, on server "s1", with `t3` shown in the second and the first one chosen.
@@ -243,4 +298,27 @@ test "nothing is saved before what was kept has been used" {
     git_says(mut b, WEB, WEB, WEB)
     let .Some(s) = b.to_save() else { assert false; return }
     assert folder_key(s.chosen) == folder_key(WEB)
+}
+
+/// A part as it stands in the file.
+priv fn part_of(what: str) -> str { "{\"share\":1.0,\"what\":$what}" }
+
+test "arrangements in the file that make no sense do not end the program" {
+    let one = std.json.encode(Tiles.One { id: "t1" })
+    let none = "{\"Split\":{\"down\":true,\"parts\":[]}}"
+    for parts in [part_of(one), "${part_of(one)},${part_of(none)}", "${part_of(none)},${part_of(one)}", part_of("{\"Split\":{\"down\":true,\"parts\":[${part_of(one)}]}}")] {
+        let bad = "{\"Split\":{\"down\":false,\"parts\":[$parts]}}"
+        for shown in 0..2 {
+            let tabs = "[{\"layout\":{\"One\":{\"id\":\"t2\"}},\"focus\":\"t2\"},{\"layout\":$bad,\"focus\":\"t1\"}]"
+            let folder = std.json.encode(APP)
+            let homes = "[{\"thread\":\"t1\",\"folder\":$folder},{\"thread\":\"t2\",\"folder\":$folder}]"
+            let a = again(Saved.parse("{\"server\":\"s1\",\"chosen\":$folder,\"spaces\":[{\"folder\":$folder,\"shown\":$shown,\"tabs\":$tabs}],\"homes\":$homes}"), "s1")
+            for f in [APP, WEB] { git_says(mut a, f, f, f) }
+            assert open_ids(a) == [if shown == 0 { "t2" } else { "t1" }]
+            a.update(.OpenBeside { id: if shown == 0 { "t1" } else { "t2" } }, S)
+            assert a.panes.len() == 2
+            a.update(.ClosePane { at: 0 }, S)
+            assert a.panes.len() == 1 && a.areas()[0].w > 0.0
+        }
+    }
 }

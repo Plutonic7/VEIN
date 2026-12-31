@@ -1,7 +1,8 @@
-# Checks the spaces in the real window: which agents share one, dropdowns, going from one to another and coming back.
+# Checks the spaces and tabs in the real window: which agents share a space, dropdowns, the tabs in the top row, going
+# from one space to another and coming back.
 #
 # Uses a temporary VEIN_HOME with folders of its own, keeps the window below every screen, and stops only
-# the window and the server that it started. Ctrl and Alt are held down in that window's own keyboard state only.
+# the window and the server that it started. Ctrl, Alt and Shift are held down in that window's own keyboard state only.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe'),
@@ -29,12 +30,22 @@ Add-Type -Namespace VeinSpaces -Name Win -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 public struct Rect { public int Left, Top, Right, Bottom; }
 // All in one go, so that the script cannot be on another thread in the middle.
-public static void CtrlAlt(IntPtr window, int key) {
+public static void Shortcut(IntPtr window, int key, bool alt) {
     uint me = GetCurrentThreadId(), it = GetWindowThreadProcessId(window, IntPtr.Zero);
     if (!AttachThreadInput(me, it, true)) throw new System.Exception("the window's keyboard could not be reached");
     byte[] keys = new byte[256];
-    keys[0x11] = 0x80; keys[0xA2] = 0x80; keys[0x12] = 0x80; keys[0xA4] = 0x80;
-    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)0x1000001); System.Threading.Thread.Sleep(200); }
+    keys[0x11] = 0x80; keys[0xA2] = 0x80;
+    if (alt) { keys[0x12] = 0x80; keys[0xA4] = 0x80; } else { keys[0x10] = 0x80; keys[0xA0] = 0x80; }
+    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)(alt ? 0x1000001 : 1)); System.Threading.Thread.Sleep(200); }
+    finally { SetKeyboardState(new byte[256]); AttachThreadInput(me, it, false); }
+}
+// The same with Ctrl alone.
+public static void Control(IntPtr window, int key) {
+    uint me = GetCurrentThreadId(), it = GetWindowThreadProcessId(window, IntPtr.Zero);
+    if (!AttachThreadInput(me, it, true)) throw new System.Exception("the window's keyboard could not be reached");
+    byte[] keys = new byte[256];
+    keys[0x11] = 0x80; keys[0xA2] = 0x80;
+    try { SetKeyboardState(keys); PostMessage(window, 0x100, (IntPtr)key, (IntPtr)1); System.Threading.Thread.Sleep(200); }
     finally { SetKeyboardState(new byte[256]); AttachThreadInput(me, it, false); }
 }
 '@
@@ -109,6 +120,29 @@ function Wait-Kept([scriptblock]$Right, [string]$What) {
     } $What
 }
 
+# How many columns a thread has, asked in its own terminal.
+function Get-ThreadWidth([string]$Of) {
+    $mark = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    & $Vein send $Of "'$mark ' + [Console]::WindowWidth" | Out-Null
+    [int]((Wait-Until { Read-Lines $Of "^$mark \d+$" } "the width of $Of") -split ' ')[1]
+}
+
+# Moves the pointer to a place in the window, given in points, and presses the middle button there.
+function Press-Middle([int]$X, [int]$Y) {
+    $h = $window.MainWindowHandle
+    $k = 1.1 * [VeinSpaces.Win]::GetDpiForWindow($h) / 96
+    $at = [IntPtr](([int]($Y * $k) -shl 16) -bor [int]($X * $k))
+    foreach ($message in @(0x200, 0), @(0x207, 0x10), @(0x208, 0)) { [void][VeinSpaces.Win]::PostMessage($h, $message[0], [IntPtr]$message[1], $at); Start-Sleep -Milliseconds 50 }
+    Start-Sleep -Milliseconds 200
+}
+
+# The tabs of a space, such as "t1 | t2+t3 (1) t2": who is in them, which one is shown, and who has the focus in it.
+function Get-Tabs($Kept, [string]$Name = 'shop') {
+    $space = @($Kept.spaces | Where-Object { (Split-Path $_.folder -Leaf) -eq $Name })[0]
+    $all = foreach ($tab in $space.tabs) { ([regex]::Matches(($tab.layout | ConvertTo-Json -Depth 20 -Compress), '"id":"([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join '+' }
+    "$($all -join ' | ') ($($space.shown)) $(@($space.tabs)[$space.shown].focus)"
+}
+
 function Get-Home($Kept, [string]$Id) { Split-Path (@($Kept.homes | Where-Object { $_.thread -eq $Id })[0].folder) -Leaf }
 
 # Starts a shell in a folder, as if agent $By had done it.
@@ -145,6 +179,7 @@ try {
     $tests = Start-Shell 'login tests' (Join-Path $root 'shop') $login
     $search = Start-Shell 'add search' (Join-Path $root 'trees\search')
     $theme = Start-Shell 'new theme' (Join-Path $root 'blog')
+    $post = Start-Shell 'first post' (Join-Path $root 'blog')
     $list = Start-Shell 'sort notes' (Join-Path $root 'notes')
     foreach ($agent in 'a1', 'a2', 'a3') { Send-Hook $login 'SubagentStart' $agent }
     Send-Hook $login 'SubagentStop' 'a3'
@@ -153,7 +188,7 @@ try {
     Wait-Until { @(& $Vein ls --json | ConvertFrom-Json) | ForEach-Object { $_ } | Where-Object { $_.id -eq $theme -and $_.status -eq 'Blocked' } } 'the agent that waits' | Out-Null
 
     Open-Window
-    $kept = Wait-Kept { param($k) @($k.homes).Count -eq 5 -and $k.chosen } 'the spaces'
+    $kept = Wait-Kept { param($k) @($k.homes).Count -eq 6 -and $k.chosen } 'the spaces'
     if (@($kept.spaces).Count -ne 3) { throw "there are $(@($kept.spaces).Count) spaces: $($kept | ConvertTo-Json -Depth 9 -Compress)" }
     foreach ($id in $login, $tests, $search) { if ((Get-Home $kept $id) -ne 'shop') { throw "$id is in $(Get-Home $kept $id)" } }
     if ((Get-Home $kept $list) -ne 'notes' -or (Split-Path $kept.chosen -Leaf) -ne 'blog') { throw "the window shows $($kept.chosen), and $list is in $(Get-Home $kept $list)" }
@@ -178,7 +213,7 @@ try {
     Start-Sleep -Milliseconds 700
     Send-Line "'in ' + 'shop'"
     Wait-Until { Read-Lines $search '^in shop$' } 'the line in the first space' | Out-Null
-    foreach ($id in $login, $tests, $search, $theme, $list) {
+    foreach ($id in $login, $tests, $search, $theme, $post, $list) {
         $want = if ($id -eq $search) { 'in shop' } elseif ($id -eq $list) { 'in notes' } else { '' }
         $got = @(Read-Lines $id '^in (shop|notes)$')
         if (($got -join ',') -ne $want) { throw "$id got '$($got -join ',')' and not '$want'" }
@@ -186,19 +221,68 @@ try {
     # The keys: Page Down twice, and Page Up around the start of the list.
     $h = $window.MainWindowHandle
     foreach ($step in @(0x22, 'blog'), @(0x22, 'notes'), @(0x21, 'blog'), @(0x21, 'shop'), @(0x21, 'notes'), @(0x22, 'shop')) {
-        [VeinSpaces.Win]::CtrlAlt($h, $step[0])
+        [VeinSpaces.Win]::Shortcut($h, $step[0], $true)
         Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq $step[1] } "the space $($step[1]) by its key" | Out-Null
     }
-    $kept = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
+
+    # A press in the list opens each in a tab of its own, with the whole width.
+    Press 60 230
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $login (1) $login" } 'a tab for the first agent' | Out-Null
+    Press 60 276
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $login | $tests (2) $tests" } 'a tab for the second agent' | Out-Null
+    Start-Sleep -Milliseconds 500
+    $wide = Get-ThreadWidth $tests
+    # Its tab closed with the middle button, the first one runs on and goes into the empty pane beside the second one.
+    Press-Middle 430 18
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $tests (1) $tests" } 'the tab to close' | Out-Null
+    if ((Get-ThreadWidth $login) -ne $wide) { throw "one agent alone has $wide columns, and another had $(Get-ThreadWidth $login)" }
+    [VeinSpaces.Win]::Shortcut($h, 0x44, $false)
+    Start-Sleep -Milliseconds 500
+    Press 60 230
+    $both = (@($login, $tests) | Sort-Object) -join '+'
+    Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $both (1) $login" } 'the tab that they share' | Out-Null
+    Start-Sleep -Milliseconds 500
+    $half = Get-ThreadWidth $tests
+    if ([Math]::Abs((Get-ThreadWidth $login) - $half) -gt 1 -or $half -gt $wide / 2) { throw "beside each other they have $half and $(Get-ThreadWidth $login) of $wide columns" }
+    # The focus goes to the pane at the left. The next space gets two tabs, and its first one is shown.
+    [VeinSpaces.Win]::Shortcut($h, 0x25, $true)
+    $mine = "$search | $both (1) $tests"
+    Wait-Kept { param($k) (Get-Tabs $k) -eq $mine } 'the focus in the pane at the left' | Out-Null
+    [VeinSpaces.Win]::Shortcut($h, 0x22, $true)
+    Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq 'blog' } 'the space with two more agents' | Out-Null
+    Press 60 276
+    Wait-Kept { param($k) (Get-Tabs $k 'blog') -eq "$theme | $post (1) $post" } 'its second tab' | Out-Null
+    [VeinSpaces.Win]::Control($h, 0x09)
+    $other = "$theme | $post (0) $theme"
+    Wait-Kept { param($k) (Get-Tabs $k 'blog') -eq $other } 'its first tab, by the key' | Out-Null
+    # There and back, both spaces are as they were, and what is typed goes to who had the focus.
+    $kept = $null
+    foreach ($step in @(0x21, 'shop'), @(0x22, 'blog'), @(0x21, 'shop')) {
+        [VeinSpaces.Win]::Shortcut($h, $step[0], $true)
+        $kept = Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq $step[1] } "the space $($step[1]) again"
+        if ((Get-Tabs $kept) -ne $mine -or (Get-Tabs $kept 'blog') -ne $other) { throw "in $($step[1]) the tabs are $(Get-Tabs $kept) and $(Get-Tabs $kept 'blog')" }
+    }
+    Start-Sleep -Milliseconds 700
+    Send-Line "'back ' + 'again'"
+    Wait-Until { Read-Lines $tests '^back again$' } 'the line in the pane that had the focus' | Out-Null
+    if ((Get-ThreadWidth $tests) -ne $half -or @(Read-Lines $login '^back again$').Count) { throw 'the panes are not as they were' }
+    Save-Picture
     Close-Window
 
     Open-Window
     Start-Sleep -Milliseconds 700
     $again = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
     if ($again.chosen -ne $kept.chosen -or @($again.unfolded).Count -ne 1) { throw "the window came back with $($again.chosen)" }
+    if ((Get-Tabs $again) -ne $mine -or (Get-Tabs $again 'blog') -ne $other -or (Get-ThreadWidth $tests) -ne $half) { throw "the tabs came back as $(Get-Tabs $again) and $(Get-Tabs $again 'blog')" }
+    # A double press on the first tab, and a name for it.
+    Press 300 18
+    Press 300 18
+    Start-Sleep -Milliseconds 300
+    Send-Line 'Search'
+    Wait-Kept { param($k) @($k.spaces | ForEach-Object { $_.tabs } | Where-Object { $_.name -eq 'Search' -and $_.named }).Count -eq 1 } 'the name of the tab' | Out-Null
     Close-Window
-    if (@(& $Vein ls --json | ConvertFrom-Json | ForEach-Object { $_ }).Count -ne 5) { throw 'a thread ended with the window' }
-    Write-Output "ok: agents share the space of their repository, get what is typed there, and all came back"
+    if (@(& $Vein ls --json | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.status -ne 'Exited' }).Count -ne 6) { throw 'a thread ended with the window' }
+    Write-Output "ok: agents share the space of their repository, get what is typed there, have tabs or share one, and all came back"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

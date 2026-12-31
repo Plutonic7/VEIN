@@ -218,7 +218,7 @@ test "choosing the space that is shown changes nothing" {
 
 test "a message that was being written is still there in its space" {
     let a = two_projects()
-    a.set_threads([proto.ThreadInfo { chat: true, ..works_in("t1", APP) }, works_in("t3", WEB)], S)
+    a.set_threads([proto.ThreadInfo { chat: true, ..works_in("t1", APP) }, works_in("t2", APP), works_in("t3", WEB)], S)
     a.update(.ClosePane { at: 0 }, S)
     a.update(.Open { id: "t1" }, S)
     a.update(.Talk { id: "t1", sub: .Line("not sent yet") }, S)
@@ -228,7 +228,7 @@ test "a message that was being written is still there in its space" {
     assert a.panes[i].talk is .Some(t) && t.line == "not sent yet"
 }
 
-test "an empty pane and the conversation of a subagent are not kept" {
+test "an empty pane is not kept when another space is shown, and the conversation of a subagent is" {
     let a = two_projects()
     a.know_sub(proto.SubInfo { id: "t1/s1", thread: "t1", parent: "t1", kind: "", task: "look", done: false })
     a.update(.Split { at: 1, down: true }, S)
@@ -237,7 +237,9 @@ test "an empty pane and the conversation of a subagent are not kept" {
     assert a.panes.len() == 4
     a.update(.Space { at: 1 }, S)
     a.update(.Space { at: 0 }, S)
-    assert open_ids(a) == ["t1", "t2"]
+    let ids = open_ids(a)
+    ids.sort()
+    assert ids == ["t1", "t1/s1", "t2"] && a.panes[a.focus].id != "t2"
 }
 
 test "a space that is shown for the first time opens who most needs a person" {
@@ -249,11 +251,50 @@ test "a space that is shown for the first time opens who most needs a person" {
 
 test "a space in which everything was closed stays that way" {
     let a = two_projects()
+    assert !a.spaces[1].seen
     a.update(.Space { at: 1 }, S)
+    assert a.spaces[1].seen && open_ids(a) == ["t3"]
     a.update(.ClosePane { at: 0 }, S)
     a.update(.Space { at: 0 }, S)
     a.update(.Space { at: 1 }, S)
-    assert a.panes.is_empty() && a.chosen == .Some(1)
+    assert a.panes.is_empty() && a.spaces[1].tabs.is_empty() && a.chosen == .Some(1) && a.empty_words().0 == "Nothing is open in web"
+}
+
+test "a space in which nothing was ever open is not one in which everything was closed" {
+    let a = two_projects()
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Exited, ..works_in("t3", WEB) })), S)
+    a.update(.Space { at: 1 }, S)
+    // Nobody there is worth opening yet.
+    assert a.panes.is_empty() && !a.spaces[1].seen
+    a.update(.Space { at: 0 }, S)
+    a.receive(note("thread.changed", std.json.encode(works_in("t3", WEB))), S)
+    a.update(.Space { at: 1 }, S)
+    assert open_ids(a) == ["t3"] && a.spaces[1].seen
+}
+
+test "a space that had no agent yet opens its first one when it is shown again" {
+    let a = two_projects()
+    let new = a.space_for("C:\\code\\new")
+    a.update(.Space { at: new }, S)
+    a.receive(note("thread.changed", std.json.encode(works_in("t4", "C:\\code\\new"))), S)
+    git_says(mut a, "C:\\code\\new", "C:/code/new", "C:/code/new")
+    assert a.panes.is_empty()
+    a.update(.Space { at: 0 }, S)
+    a.update(.Space { at: new }, S)
+    assert open_ids(a) == ["t4"]
+}
+
+test "closing the first agent that was opened in a space counts as closing everything" {
+    let a = two_projects()
+    let new = a.space_for("C:\\code\\new")
+    a.update(.Space { at: new }, S)
+    a.receive(note("thread.changed", std.json.encode(works_in("t4", "C:\\code\\new"))), S)
+    git_says(mut a, "C:\\code\\new", "C:/code/new", "C:/code/new")
+    a.update(.Open { id: "t4" }, S)
+    a.update(.ClosePane { at: 0 }, S)
+    a.update(.Space { at: 0 }, S)
+    a.update(.Space { at: new }, S)
+    assert a.panes.is_empty() && a.spaces[new].tabs.is_empty()
 }
 
 test "opening an agent of another space shows that space" {
@@ -328,11 +369,14 @@ test "changing the space ends a drag" {
     assert a.areas() == before
 }
 
-test "the keys go through the agents of this space, and to who waits in any" {
+test "the keys go through the tabs of this space, and to who waits in any" {
     let a = two_projects()
-    a.shortcut(.NextThread, S)
-    a.shortcut(.NextThread, S)
-    assert a.chosen == .Some(0) && a.focus == 1
+    a.update(.OwnTab { at: 0 }, S)
+    // t2 has the first tab and t1 the second. The keys go round these two, and never to the tab of the other space.
+    for (key, id) in [(Shortcut.NextTab, "t2"), (.NextTab, "t1"), (.PrevTab, "t2")] {
+        a.shortcut(key, S)
+        assert a.chosen == .Some(0) && open_ids(a) == [id.clone()]
+    }
     a.set_threads([proto.ThreadInfo { status: .Blocked, ..works_in("t1", APP) }, works_in("t2", APP), proto.ThreadInfo { status: .Blocked, ..works_in("t3", WEB) }], S)
     // First the one in this space, though it is above the focus. From one that waits it goes on to the next.
     for (space, id) in [(0u64, "t1"), (1, "t3"), (0, "t1")] {

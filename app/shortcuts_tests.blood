@@ -9,7 +9,8 @@ fn key(code: i32, mods: u32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind
 test "every shortcut is recognised, whatever the case of its letter" {
     let both = CTRL | SHIFT
     assert shortcut(key(78, both), AtHand {}) == .Some(.NewThread) && shortcut(key(110, both), AtHand {}) == .Some(.NewThread)
-    assert shortcut(key(9, CTRL), AtHand {}) == .Some(.NextThread) && shortcut(key(9, both), AtHand {}) == .Some(.PrevThread)
+    assert shortcut(key(9, CTRL), AtHand {}) == .Some(.NextTab) && shortcut(key(9, both), AtHand {}) == .Some(.PrevTab)
+    assert shortcut(key(84, both), AtHand {}) == .Some(.NewTab) && shortcut(key(116, both), AtHand {}) == .Some(.NewTab)
     assert shortcut(key(106, both), AtHand {}) == .Some(.NextBlocked) && shortcut(key(119, both), AtHand {}) == .Some(.ClosePane) && shortcut(key(114, both), AtHand {}) == .Some(.Review) && shortcut(key(103, both), AtHand {}) == .Some(.Tree)
     assert shortcut(key(99, CTRL), AtHand { selection: true }) == .Some(.Copy) && shortcut(key(99, both), AtHand {}) == .Some(.Copy)
     assert shortcut(key(118, CTRL), AtHand { clipboard: true }) == .Some(.Paste) && shortcut(key(118, both), AtHand {}) == .Some(.Paste)
@@ -28,7 +29,7 @@ test "panes are split and changed with keys, and the arrows stay with the progra
 test "plain control keys still reach the program" {
     assert shortcut(key(99, CTRL), AtHand { clipboard: true }) == .None
     assert shortcut(key(118, CTRL), AtHand { selection: true }) == .None
-    for code in [110i32, 119, 106, 114, 100, 115, 103] { assert shortcut(key(code, CTRL), AtHand { selection: true, clipboard: true }) == .None }
+    for code in [110i32, 119, 106, 114, 100, 115, 103, 116] { assert shortcut(key(code, CTRL), AtHand { selection: true, clipboard: true }) == .None }
     assert shortcut(key(9, 0), AtHand { selection: true, clipboard: true }) == .None && shortcut(key(9, SHIFT), AtHand { selection: true, clipboard: true }) == .None
     // With Alt it is another key, and on many keyboards Ctrl+Alt types a character.
     assert shortcut(key(118, CTRL | 4), AtHand { selection: true, clipboard: true }) == .None
@@ -61,4 +62,283 @@ test "the keys for the spaces stay with the program when there is one space" {
 test "Ctrl, Shift and Y is for sync, and Ctrl and Y stays with the program" {
     for code in [89i32, 121] { assert shortcut(key(code, CTRL | SHIFT), AtHand {}) == .Some(.Sync) }
     for mods in [0u32, SHIFT, CTRL, CTRL | ALT] { assert shortcut(key(121, mods), AtHand { panes: true, selection: true, clipboard: true }) == .None }
+}
+
+priv fn held_down(key: i32, again: bool) -> ui.engine.HostEvent { ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: if again { ui.engine.MOD_REPEAT } else { 0 }, a: key, b: 0, t_ns: 0 } }
+
+test "a key that is held down does not go on to who has the keyboard next" {
+    let (enter, letter) = (ui.engine.HOST_KEY_ENTER, 120i32)
+    let a = three()
+    a.update(.Open { id: "t1" }, S)
+    let (field, other) = (ui.key("field"), ui.key("other"))
+    // A dialog closes, and the terminal has the keyboard again.
+    a.settings_msg(.Toggle)
+    for key in [enter, ui.engine.HOST_KEY_ESCAPE, letter] {
+        assert a.goes_on(held_down(key, false), field) && a.goes_on(held_down(key, true), field)
+        let box = std.mem.replace(mut a.dialog, .None)
+        assert a.typing_in() is .Some(_) && !a.goes_on(held_down(key, true), field)
+        // Pressed again, it is meant for the terminal.
+        assert a.goes_on(held_down(key, false), field) && a.goes_on(held_down(key, true), field)
+        a.dialog = move box
+    }
+    // From one button to the next one.
+    assert a.goes_on(held_down(enter, false), field) && !a.goes_on(held_down(enter, true), other)
+    // Tab and the arrows are held down to go through the controls.
+    assert a.goes_on(held_down(ui.engine.HOST_KEY_TAB, false), field) && a.goes_on(held_down(ui.engine.HOST_KEY_TAB, true), other)
+    // From one agent to another.
+    a.dialog = .None
+    assert a.goes_on(held_down(letter, false), field)
+    a.update(.Open { id: "t2" }, S)
+    assert !a.goes_on(held_down(letter, true), field)
+    // What the window did not see being pressed goes on, and so does everything that is no press.
+    assert a.goes_on(held_down(enter, true), field)
+    assert a.goes_on(ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, ..held_down(letter, true) }, field)
+}
+
+test "a key that is held down makes one tab, and closes one pane" {
+    let a = pair()
+    let more = held_down(116, true)
+    for ev in [held_down(116, false), more, more] { a.press_shortcut(ev, .NewTab, S) }
+    assert laid(a) == ["t3", "t1 t2", ">"]
+    a.shortcut(.PrevTab, S)
+    for ev in [held_down(119, false), held_down(119, true), held_down(119, true)] { a.press_shortcut(ev, .ClosePane, S) }
+    assert laid(a) == ["t3", ">t1", ""]
+    // The others go on for as long as they are held.
+    for _ in 0..2 { a.press_shortcut(more, .NextTab, S) }
+    assert laid(a) == [">t3", "t1", ""]
+}
+
+test "Ctrl and Tab go round the tabs of this space, and end a review" {
+    let a = pair()
+    a.update(.NewTab, S)
+    let _ = asked_for(mut a)
+    for want in [">t3", ">t1 t2", ">", ">t3"] { a.shortcut(.NextTab, S); assert laid(a).contains(want) && a.reveal }
+    for want in [">", ">t1 t2", ">t3"] { a.shortcut(.PrevTab, S); assert laid(a).contains(want) }
+    // The panes and the focus are as they were.
+    a.shortcut(.NextTab, S)
+    assert open_ids(a) == ["t1", "t2"] && focused(a) == "t2"
+    let _ = asked_for(mut a)
+    a.update(.Review(.Open { id: "t2" }), S)
+    a.spaces[0].seen = false
+    a.shortcut(.PrevTab, S)
+    assert a.review is .None && laid(a)[0] == ">t3" && a.spaces[0].seen
+    // Also when the one tab is the next one.
+    let b = three()
+    b.update(.Open { id: "t1" }, S)
+    b.update(.Review(.Open { id: "t1" }), S)
+    b.shortcut(.NextTab, S)
+    assert b.review is .None && open_ids(b) == ["t1"] && b.typing_in() == .Some(0)
+}
+
+test "without tabs the keys for them do nothing, but for the one that makes one" {
+    let a = three()
+    for s in [Shortcut.NextTab, .PrevTab, .ClosePane] { a.shortcut(s, S) }
+    assert a.panes.is_empty() && a.spaces[0].tabs.is_empty() && !a.spaces[0].seen && done(mut a).is_empty()
+    a.shortcut(.NewTab, S)
+    assert laid(a) == [">"] && (a.panes[0].empty is .Some(_)) && a.focus == 0 && a.key_target() == .Some(new_agent_id(a.panes[0].id))
+    // Not behind a dialog, and not without a server.
+    a.update(.NewThread, S)
+    a.shortcut(.NewTab, S)
+    assert a.spaces[0].tabs.len() == 1
+    a.lost("gone")
+    for s in [Shortcut.NewTab, .NextTab, .PrevTab] { a.shortcut(s, S) }
+    assert a.panes.is_empty() && a.spaces[0].tabs.is_empty()
+}
+
+test "the key for a new tab puts it at the end, and the one for closing takes a pane and then the tab" {
+    let a = pair()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    a.shortcut(.NewTab, S)
+    assert laid(a) == ["t3", "t1 t2", ">"] && (a.panes[a.focus].empty is .Some(_))
+    a.shortcut(.ClosePane, S)
+    assert laid(a) == ["t3", ">t1 t2"]
+    a.shortcut(.ClosePane, S)
+    assert laid(a) == ["t3", ">t1"] && focused(a) == "t1"
+    a.shortcut(.ClosePane, S)
+    assert laid(a) == [">t3"] && a.threads.len() == 3
+}
+
+test "the key for who waits finds them in another tab, in none and in another space, those of this space first" {
+    let a = two_projects()
+    a.set_threads([works_in("t1", APP), works_in("t2", APP), works_in("t3", WEB), works_in("t4", APP)], S)
+    a.update(.OwnTab { at: 1 }, S)
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    a.update(.Review(.Open { id: "t1" }), S)
+    assert laid(a) == [">t1", "t2"]
+    for i in 1..4 { a.threads[i].status = .Blocked }
+    a.shortcut(.NextBlocked, S)
+    assert a.chosen == .Some(0) && laid(a) == ["t1", ">t2"] && a.review is .None
+    a.shortcut(.NextBlocked, S)
+    assert a.chosen == .Some(0) && laid(a) == ["t1", "t2", ">t4"]
+    a.shortcut(.NextBlocked, S)
+    assert a.chosen == .Some(1) && focused(a) == "t3"
+    a.shortcut(.NextBlocked, S)
+    assert a.chosen == .Some(0) && laid(a) == ["t1", ">t2", "t4"]
+}
+
+/// The conversations t1 and t2 and the terminal t3, each in its own tab. The last one is shown.
+priv fn talks_and_terminal() -> App {
+    let a = three()
+    for i in 0..2 { a.threads[i].chat = true }
+    for id in ["t1", "t2", "t3"] { a.update(.Open { id: id.clone() }, S) }
+    a
+}
+
+test "left and right on a tab go to the one beside it, and the keyboard goes along" {
+    let a = talks_and_terminal()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    let (w, sh) = row_scene(mut a)
+    assert a.key_target() == a.message_field() && a.message_field() is .Some(_)
+    w.input_with(mut a, .Focus { id: tab_button(0) }, draw, on)
+    a.update(.Review(.Open { id: "t1" }), S)
+    key_in_row(mut a, mut w, mut sh, .Right)
+    assert shown_at(a) == 1 && a.review is .None && a.key_target() == .Some(tab_button(1)) && w.focused() == tab_button(1)
+    key_in_row(mut a, mut w, mut sh, .Left)
+    assert shown_at(a) == 0 && w.focused() == tab_button(0)
+    // Another way to a tab brings the keyboard into its pane, and so does Enter on it.
+    a.shortcut(.NextTab, S)
+    assert shown_at(a) == 1 && a.key_target() == a.message_field()
+    w.input_with(mut a, .Focus { id: tab_button(1) }, draw, on)
+    key_in_row(mut a, mut w, mut sh, .Left)
+    key_in_row(mut a, mut w, mut sh, .Enter)
+    assert shown_at(a) == 0 && a.key_target() == a.message_field()
+    // From one that is not shown it is the one beside that, and after the first comes the last.
+    w.input_with(mut a, .Focus { id: tab_button(2) }, draw, on)
+    key_in_row(mut a, mut w, mut sh, .Left)
+    assert shown_at(a) == 1
+    key_in_row(mut a, mut w, mut sh, .Left)
+    key_in_row(mut a, mut w, mut sh, .Left)
+    assert shown_at(a) == 2 && a.typing_in() == .Some(0)
+}
+
+test "a press on the shown tab, by a key or the pointer, gives the keyboard to its pane" {
+    let a = talks_and_terminal()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    let (w, sh) = row_scene(mut a)
+    let field = a.message_field() ?? ui.NO_KEY
+    assert field != ui.NO_KEY
+    for key in [ui.KeyIn.Enter, .Space] {
+        w.input_with(mut a, .Focus { id: tab_button(0) }, draw, on)
+        key_in_row(mut a, mut w, mut sh, key)
+        assert shown_at(a) == 0 && w.focused() == field && a.key_target() == .Some(field)
+    }
+    press(mut w, mut a, tab_button(0))
+    assert w.focused() == field
+}
+
+test "once the pointer has pressed something in the row, what is typed is for the pane again" {
+    let a = talks_and_terminal()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    let (w, sh) = row_scene(mut a)
+    // The cross of the second tab. The third one is there afterwards, and its cross has the keyboard.
+    hover_on(mut a, mut w, mut sh, tab_button(1))
+    let mid = rect_of(w, cross_button(1))
+    let (x, y) = (mid.x + mid.w / 2.0, mid.y + mid.h / 2.0)
+    let _ = a.pointer(ui.engine.EV_DOWN, x, y, 9 * S)
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    assert w.focused() == cross_button(1) && !a.row_is_done(w.focused(), w.focus_visible())
+    let _ = a.pointer(ui.engine.EV_UP, x, y, 9 * S)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+    assert laid(a) == [">t1", "t3"] && w.focused() == cross_button(1)
+    assert a.row_is_done(w.focused(), w.focus_visible())
+    for key in ["new", "back", "forward"] { assert a.row_is_done(top_part(key).child("press"), false) }
+    // What a key led to keeps the keyboard, and so does everything outside the row.
+    assert !a.row_is_done(cross_button(1), true) && !a.row_is_done(a.message_field() ?? ui.NO_KEY, false) && !a.row_is_done(ui.NO_KEY, false)
+    a.on_tab = true
+    assert !a.row_is_done(tab_button(0), false) && a.row_is_done(tab_button(1), false)
+}
+
+test "Enter or Space held on something in the row does it once" {
+    let a = talks_and_terminal()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    for key in [ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_SPACE] {
+        for part in [cross_button(1), tab_button(1), top_part("new").child("press"), top_part("forward").child("press")] {
+            // The next tab has a cross in the same place, with the same id.
+            assert a.goes_on(held_down(key, false), part) && !a.goes_on(held_down(key, true), part)
+        }
+        for field in [ui.key("field"), name_field(0)] { assert a.goes_on(held_down(key, false), field) && a.goes_on(held_down(key, true), field) }
+    }
+    // Others go on, and in a terminal all do.
+    let tab = ui.engine.HOST_KEY_TAB
+    assert a.goes_on(held_down(tab, false), cross_button(1)) && a.goes_on(held_down(tab, true), cross_button(1))
+    a.update(.ShowTab { at: 2 }, 6 * S)
+    let enter = ui.engine.HOST_KEY_ENTER
+    assert a.goes_on(held_down(enter, false), cross_button(1)) && a.goes_on(held_down(enter, true), cross_button(1))
+}
+
+test "two quick keys on a shown tab do not name it, and two presses of the pointer do" {
+    // Its agent has asked something, so the keyboard stays on the tab.
+    let a = talks_and_terminal()
+    a.update(.ShowTab { at: 0 }, 5 * S)
+    a.threads[0].status = .Blocked
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t1", first: 1, entries: [], ask: .Some(approve("q1", "rm a")), queued: [], whole: true })), 5 * S)
+    let press = Press { x: 300.0, y: 18.0, t_ns: 0 }
+    // Whether each of two presses is one of the pointer.
+    for (first, second) in [(false, false), (true, false), (false, true), (true, true)] {
+        a.pressed_tab = .None
+        a.down = if first { .Some(press) } else { .None }
+        a.update(.ShowTab { at: 0 }, 9 * S)
+        a.down = if second { .Some(press) } else { .None }
+        a.update(.ShowTab { at: 0 }, 9 * S + S / 10)
+        assert (a.renaming is .Some(_)) == (first && second)
+    }
+    // A press of the pointer that was for something else is not taken for one on the tab.
+    a.renaming = .None
+    for t in [20 * S, 20 * S + S / 10] {
+        a.down = .Some(press)
+        assert a.goes_on(held_down(ui.engine.HOST_KEY_ENTER, false), tab_button(0))
+        a.update(.ShowTab { at: 0 }, t)
+    }
+    assert a.renaming is .None
+}
+
+test "whatever is in the pane, a space after the cross of a tab does not close the next one" {
+    let left: Vec<str> = []
+    for how in ["message", "question", "review", "subagent"] {
+        let a = talks_and_terminal()
+        a.update(.ShowTab { at: 0 }, 5 * S)
+        if how == "question" {
+            a.threads[0].status = .Blocked
+            a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t1", first: 1, entries: [], ask: .Some(approve("q1", "rm a")), queued: [], whole: true })), 5 * S)
+        }
+        if how == "review" { a.update(.Review(.Open { id: "t1" }), S) }
+        if how == "subagent" { a.know_sub(sub("t1/a", "t1")); a.update(.Open { id: "t1/a" }, S) }
+        assert (a.key_target() is .Some(_)) == (how == "message") && a.typing_in() is .None && shown_at(a) == 0
+        let (w, sh) = row_scene(mut a)
+        hover_on(mut a, mut w, mut sh, tab_button(1))
+        press(mut w, mut a, cross_button(1))
+        assert laid(a).len() == 2 && w.focused() == cross_button(1)
+        if a.next_focus(a.key_target(), w.focused(), w.focus_visible()) is .Some(id) { w.input_with(mut a, .Focus { id }, draw, on) }
+        w.input_with(mut a, .Key { key: .Space }, draw, on)
+        left.push("$how ${laid(a).len()}")
+        // It is where typing belongs now, or nowhere, and stays there.
+        if laid(a).len() == 2 { assert w.focused() == (a.key_target() ?? ui.NO_KEY) && a.next_focus(a.key_target(), w.focused(), w.focus_visible()) is .None }
+    }
+    assert left == ["message 2", "question 2", "review 2", "subagent 2"]
+}
+
+test "in a terminal left, right and F2 are for the program" {
+    let all = AtHand { selection: true, clipboard: true, panes: true, spaces: true }
+    let keys = [ui.engine.HOST_KEY_LEFT, ui.engine.HOST_KEY_RIGHT, ui.engine.HOST_KEY_F1 + 1]
+    for code in keys { for mods in [0u32, SHIFT, CTRL, ALT] { assert shortcut(key(code, mods), all) == .None } }
+    // It has the keyboard although a tab was pressed, or led to it, and no tab looks as if it had it.
+    let a = talks_and_terminal()
+    for how in 0..2 {
+        a.update(.ShowTab { at: 1 }, (10 + 10 * how) * S)
+        assert a.typing_in() is .None && !a.leaves_row(tab_button(1))
+        if how == 0 { a.update(.ShowTab { at: 2 }, 15 * S) } else { a.update(.TabBeside { at: 1, back: false }, 25 * S) }
+        assert a.typing_in() == .Some(0) && a.key_target() is .None
+        assert a.leaves_row(tab_button(1)) && a.leaves_row(top_part("new").child("press")) && !a.leaves_row(ui.key("other"))
+    }
+}
+
+test "a tab that an arrow leads to is in view and has the keyboard, however far it was" {
+    let a = tabs_of(40, 860.0, 560.0, false)
+    for i in 0..40 { a.threads[i].chat = true; a.update(.Open { id: "t${i + 1}" }, S) }
+    let (w, sh) = row_scene(mut a)
+    w.input_with(mut a, .Focus { id: tab_button(39) }, draw, on)
+    for (key, want) in [(ui.KeyIn.Right, 0u64), (ui.KeyIn.Left, 39), (ui.KeyIn.Left, 38)] {
+        key_in_row(mut a, mut w, mut sh, key)
+        assert shown_at(a) == want && tab_in_view(w, want) && w.focused() == tab_button(want)
+    }
 }
