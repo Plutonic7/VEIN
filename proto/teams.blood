@@ -1,0 +1,313 @@
+/// What a team is: how one is set up, the presets that come with Vein, and the rules that need no server.
+namespace proto
+
+priv const MOST_MEMBERS: u64 = 64
+priv const MOST_MODEL: u64 = 80
+priv const MOST_MEMBER_TASK: u64 = 8000
+priv const MOST_WHY: u64 = 300
+
+/// How much a team may use.
+@derive(Copy, Eq, Show, std.Json) pub enum Use { Sparing, Balanced, Thorough }
+
+/// Who checks what comes of the work: the leader, one review for each branch of work, or another agent every result.
+@derive(Copy, Eq, Show, std.Json) pub enum Checking { Leader, Branch, Every }
+
+/// `AsSet` is the effort that the person has set in the agent.
+@derive(Copy, Eq, Show, std.Json) pub enum Effort { Medium, AsSet, High }
+
+/// An agent, such as `claude`, and the model that it runs.
+@derive(Eq, Show, std.Json) pub struct Model { pub agent: str, pub model: str }
+
+/// A kind of work and who does it.
+@derive(Eq, Show, std.Json) pub struct Kind { pub name: str, pub model: Model }
+
+/// What may happen without the person.
+@derive(Copy, Eq, Show, std.Json)
+pub struct May {
+    /// Members edit and commit in the team's own worktrees.
+    pub edit: bool = true,
+    /// The leader answers its team's questions about the work.
+    pub answer: bool = true,
+    /// The leader allows safe commands inside the team's own worktrees.
+    pub allow: bool = true,
+    /// The team starts without being shown first.
+    pub start: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Setup {
+    pub name: str,
+    /// What it is for, in a line.
+    pub about: str = "",
+    pub uses: Use,
+    /// How many may run at the same time, without the leader.
+    pub agents: u64,
+    /// How many levels there may be below the leader.
+    pub levels: u64,
+    pub checking: Checking,
+    pub effort: Effort,
+    pub leader: Model,
+    /// Whether the leader is a chat and not a terminal.
+    pub chat: bool = false,
+    pub kinds: Vec<Kind>,
+    /// What the person wants the leader to know.
+    pub notes: str = "",
+    pub may: May,
+}
+
+/// Another model that the leader suggests for a member.
+@derive(Eq, Show, std.Json) pub struct Hint { pub model: Model, pub why: str }
+
+/// One of the team below the leader.
+@derive(Eq, Show, std.Json)
+pub struct Member {
+    pub name: str,
+    /// The member that it is under, or empty directly below the leader.
+    pub under: str = "",
+    /// The name of its kind of work.
+    pub kind: str,
+    pub task: str,
+    /// It is not to change files.
+    pub reads: bool = false,
+    /// It gets a worktree of its own.
+    pub own: bool = false,
+    /// What the person has set, or has taken from `hint`.
+    pub model: Model,
+    pub hint: Option<Hint> = .None,
+    /// The thread that it is, or empty before it has started.
+    pub thread: str = "",
+    /// What it was told when it was started.
+    pub text: str = "",
+}
+
+/// A team as the leader proposes it. `n` counts up with every proposal.
+@derive(Eq, Show, std.Json) pub struct Proposal { pub n: u64, pub members: Vec<Member> }
+
+@derive(Eq, Show, std.Json)
+pub struct Team {
+    /// The thread of the leader.
+    pub id: str,
+    pub setup: Setup,
+    /// The worktree of the leader.
+    pub tree: Option<Tree> = .None,
+    /// Those that the person has agreed to.
+    pub members: Vec<Member>,
+    /// The proposal that waits for the person.
+    pub open: Option<Proposal> = .None,
+    /// The person has ended it.
+    pub over: bool = false,
+}
+
+/// What is wrong with a proposal, and in which line of it, from 1.
+@derive(Eq, Show) pub struct TeamFault { pub at: u64, pub why: str }
+
+priv fn model_of(agent: str, model: str) -> Model { Model { agent: agent.clone(), model: model.clone() } }
+
+priv fn preset(name: str, about: str, uses: Use, agents: u64, levels: u64, checking: Checking, effort: Effort) -> Setup {
+    let kinds: Vec<Kind> = [
+        Kind { name: "Hard thinking", model: model_of("claude", "opus") },
+        Kind { name: "Design", model: model_of("codex", "gpt-6.3-astra") },
+        Kind { name: "Reviewing", model: model_of("claude", "opus") },
+        Kind { name: "Easier tasks", model: model_of("claude", "sonnet") },
+        Kind { name: "Small, fast tasks", model: model_of("agy", "gemini-helium") },
+    ]
+    Setup { name: name.clone(), about: about.clone(), uses, agents, levels, checking, effort, leader: model_of("claude", "opus"), kinds: move kinds, may: May {} }
+}
+
+/// The setups that come with Vein.
+pub fn presets() -> Vec<Setup> {
+    [
+        preset("Quick fix", "A small job, with as few agents as will do", .Sparing, 2, 1, .Leader, .Medium),
+        preset("Everyday", "Most jobs, with one review for each branch of work", .Balanced, 6, 2, .Branch, .AsSet),
+        preset("Big feature", "Large work, where every result is checked", .Thorough, 10, 3, .Every, .High),
+    ]
+}
+
+/// The preset of that name, however it is written, also with `-` for a space.
+pub fn preset_named(name: str) -> Option<Setup> {
+    let wanted = std.text.lower(name).replace("-", " ")
+    for s in presets() { if std.text.lower(s.name) == wanted { return .Some(s.clone()) } }
+    .None
+}
+
+/// The members that `text` proposes, a line for each, and a line for each model that the leader suggests.
+pub fn read_proposal(text: str, s: Setup) -> Vec<Member> fails { TeamFault } {
+    let members: Vec<Member> = []
+    // The line of each member.
+    let at: Vec<u64> = []
+    // Read at the end, because a suggestion may stand before its member.
+    let suggestions: Vec<(u64, str)> = []
+    let n: u64 = 0
+    // PowerShell writes a mark at the start of its files.
+    for l in text.replace("\u{feff}", "").lines() {
+        n += 1
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words = std.text.split_whitespace(line)
+        // `suggest [Design]: ...` is a member with a name that none may have.
+        if words.len() > 1 && words[0] == "suggest" && !words[1].starts_with("[") {
+            suggestions.push((n, line.clone()))
+            continue
+        }
+        let m = read_member(line, n, s)?
+        if members.any({ o => std.text.lower(o.name) == std.text.lower(m.name) }) { fail TeamFault { at: n, why: "there are two members called ${m.name}" } }
+        if members.len() == MOST_MEMBERS { fail TeamFault { at: n, why: "a team has at most $MOST_MEMBERS members" } }
+        members.push(move m)
+        at.push(n)
+    }
+    if members.is_empty() { fail TeamFault { at: 1, why: "there is no member in it" } }
+    for i in 0..members.len() {
+        let under = members[i].under.clone()
+        if under.is_empty() { continue }
+        let .Some(above) = members.find_index({ o => std.text.lower(o.name) == std.text.lower(under) }) else {
+            fail TeamFault { at: at[i], why: "${members[i].name} is under ${in_a_line(under, MOST_TASK_ID)}, but there is no such member" }
+        }
+        members[i].under = members[above].name.clone()
+    }
+    for i in 0..members.len() {
+        let name = members[i].name.clone()
+        let way = way_up(members, name)
+        if members.any({ o => o.name == way[way.len() - 1] && o.under == name }) {
+            way.push(name.clone())
+            fail TeamFault { at: at[i], why: "these members are under each other in a circle: ${std.text.join(way, ", ")}" }
+        }
+    }
+    for i in 0..members.len() {
+        let level = level_of(members, members[i].name)
+        let were = if s.levels == 1 { "was" } else { "were" }
+        if level > s.levels { fail TeamFault { at: at[i], why: "${members[i].name} would be $level levels below the leader, and ${s.levels} $were set" } }
+    }
+    for (line_n, line) in suggestions { take_suggestion(mut members, line, line_n, s)? }
+    members
+}
+
+/// The member of line `n`, such as `tests under build [Easier tasks] own: Tests for the switch`.
+priv fn read_member(line: str, n: u64, s: Setup) -> Member fails { TeamFault } {
+    let form = "a member looks like `tests under build [Easier tasks] own: Tests for the switch`"
+    // A kind's name can have spaces, commas and colons, so the brackets are found first.
+    let open = line.find("[") ?? line.len()
+    if open == line.len() { fail TeamFault { at: n, why: form.clone() } }
+    let close = line.find_from("]", open) ?? line.len()
+    if close == line.len() { fail TeamFault { at: n, why: form.clone() } }
+    let colon = line.find_from(":", close) ?? line.len()
+    if colon == line.len() { fail TeamFault { at: n, why: form.clone() } }
+    let head = std.text.split_whitespace(line[0..open])
+    if head.len() == 2 && head[1] != "under" { fail bad_name("${head[0]} ${head[1]}", n) }
+    if head.len() != 1 && !(head.len() == 3 && head[1] == "under") { fail TeamFault { at: n, why: form.clone() } }
+    let name = head[0].clone()
+    if !is_task_id(name) || std.text.lower(name) == "suggest" || std.text.lower(name) == "leader" { fail bad_name(name, n) }
+    let reads = false
+    let own = false
+    for w in std.text.split_whitespace(line[close + 1..colon]) {
+        if w == "reads" { reads = true } else if w == "own" { own = true } else { fail TeamFault { at: n, why: form.clone() } }
+    }
+    let wanted = line[open + 1..close].trim()
+    let .Some(k) = s.kinds.find_index({ k => std.text.lower(k.name) == std.text.lower(wanted) }) else {
+        fail TeamFault { at: n, why: "there is no kind of work called ${in_a_line(wanted, MOST_TASK_ID)}; there are ${std.text.join([k.name.clone() for k in s.kinds], ", ")}" }
+    }
+    let task = in_a_line(line[colon + 1..line.len()], MOST_MEMBER_TASK)
+    if task.is_empty() { fail TeamFault { at: n, why: "$name does not say what it is to do" } }
+    Member { name: name.clone(), under: if head.len() == 3 { head[2].clone() } else { "" }, kind: s.kinds[k].name.clone(), task: move task, reads, own, model: s.kinds[k].model.clone() }
+}
+
+priv fn bad_name(name: str, n: u64) -> TeamFault {
+    TeamFault { at: n, why: "a member cannot be called \"${in_a_line(name, MOST_TASK_ID)}\"; use letters, digits, - and _, at most $MOST_TASK_ID, and not suggest or leader" }
+}
+
+/// Puts the suggestion of line `n`, such as `suggest review claude sonnet: Two small changes`, to its member.
+priv fn take_suggestion(mut members: Vec<Member>, line: str, n: u64, s: Setup) fails { TeamFault } {
+    let form = "a suggestion looks like `suggest review claude sonnet: Two small changes`"
+    // A model may have colons in it, so the one that ends it is the first with a space after it.
+    let colon = std.num.min(line.find(": ") ?? line.len(), line.find(":\t") ?? line.len())
+    if colon == line.len() { colon = line.find(":") ?? line.len() }
+    if colon == line.len() { fail TeamFault { at: n, why: form.clone() } }
+    let head = std.text.split_whitespace(line[0..colon])
+    let why = in_a_line(line[colon + 1..line.len()], MOST_WHY)
+    if head.len() != 4 || why.is_empty() { fail TeamFault { at: n, why: form.clone() } }
+    let .Some(i) = members.find_index({ m => std.text.lower(m.name) == std.text.lower(head[1]) }) else {
+        fail TeamFault { at: n, why: "the suggestion is for ${in_a_line(head[1], MOST_TASK_ID)}, but there is no such member" }
+    }
+    let model = model_of(head[2], head[3])
+    // haiku is offered for small things, also when no kind of work has it.
+    if model != s.leader && model != model_of("claude", "haiku") && !s.kinds.any({ k => k.model == model }) {
+        fail TeamFault { at: n, why: "${in_a_line("${model.agent} ${model.model}", MOST_MODEL)} is not offered; a suggestion takes a model of the setup, or claude haiku" }
+    }
+    if members[i].hint is .Some(_) { fail TeamFault { at: n, why: "there are two suggestions for ${members[i].name}" } }
+    members[i].hint = .Some(Hint { model: move model, why: move why })
+}
+
+/// The names from `name` up to the member directly below the leader, or none if it is not there. Ends also in a
+/// circle, before a name comes twice.
+priv fn way_up(members: [Member], name: str) -> Vec<str> {
+    let way: Vec<str> = []
+    let next = name.clone()
+    while !next.is_empty() && !way.contains(next) {
+        let .Some(at) = members.find_index({ m => m.name == next }) else { break }
+        way.push(next.clone())
+        next = members[at].under.clone()
+    }
+    way
+}
+
+/// How far below the leader `name` is: 1 directly below, and 0 if it is not there.
+pub fn level_of(members: [Member], name: str) -> u64 { way_up(members, name).len() }
+
+/// The member directly below the leader that `name` belongs to, or empty if it is not there.
+pub fn branch_of(members: [Member], name: str) -> str {
+    let way = way_up(members, name)
+    if way.is_empty() { "" } else { way[way.len() - 1].clone() }
+}
+
+/// Whether `name` can be given to an agent as the name of a model, on its command line.
+pub fn is_model(name: str) -> bool {
+    if name.is_empty() || name.len() > MOST_MODEL || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' || b == '/' || b == ':' || b == '[' || b == ']') { return false }
+    }
+    true
+}
+
+/// The arguments with which an agent of a team is started. With `edit` it changes files without asking, and
+/// with `reads` it is kept from changing them as far as its program can do that.
+pub fn agent_args(m: Model, e: Effort, edit: bool, reads: bool, prompt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.agent == "claude" {
+        out.push("--model")
+        out.push(m.model.clone())
+        if e != .AsSet {
+            out.push("--effort")
+            out.push(if e == .High { "high" } else { "medium" })
+        }
+        if reads {
+            // With `=`, because the option takes several values and would take the prompt as one.
+            out.push("--disallowedTools=Edit,Write,NotebookEdit")
+        } else if edit {
+            out.push("--permission-mode")
+            out.push("acceptEdits")
+        }
+    } else if m.agent == "codex" {
+        out.push("-m")
+        out.push(m.model.clone())
+        if e != .AsSet {
+            out.push("-c")
+            out.push(if e == .High { "model_reasoning_effort=high" } else { "model_reasoning_effort=medium" })
+        }
+        if reads || edit {
+            out.push("--sandbox")
+            out.push(if reads { "read-only" } else { "workspace-write" })
+        }
+    } else if m.agent == "agy" {
+        // Its effort is part of the name of the model.
+        let named = m.model.ends_with("-low") || m.model.ends_with("-medium") || m.model.ends_with("-high") || m.model.ends_with("-xhigh")
+        out.push("--model")
+        out.push(if named { m.model.clone() } else if e == .High { "${m.model}-high" } else { "${m.model}-medium" })
+        if reads || edit {
+            out.push("--mode")
+            out.push(if reads { "plan" } else { "accept-edits" })
+        }
+        out.push("--prompt-interactive")
+    }
+    out.push(prompt.clone())
+    out
+}
