@@ -13,11 +13,14 @@ priv const REST_MS: u64 = 10_000
 struct News { boxes: Vec<Inbox> = [], seen: Vec<Watched> = [] }
 
 /// What waits for the agent in thread `id`, and how many lines before that were left out.
-struct Inbox { id: str, lines: Vec<str> = [], left: u64 = 0 }
+struct Inbox { id: str, lines: Vec<NewsLine> = [], left: u64 = 0 }
 
-/// Thread `id` of member `name`, as it was called when it started. `rested` is whether somebody was told that it rests since it last worked, and
-/// `ended` is who knows that it has ended, or empty if nobody has to. `stopped_by` is the agent that has stopped it,
-/// or empty.
+/// `ended` is the thread of the member whose end this comes from, or empty.
+struct NewsLine { text: str, ended: str = "" }
+
+/// Thread `id` of member `name`, as it was called when it started. `rested` is whether somebody was told that it
+/// rests since it last worked, and `ended` is who was told that it has ended, or empty if nobody had to be.
+/// `stopped_by` is the agent that has stopped it, or empty.
 struct Watched { id: str, name: str, rested: bool = false, ended: Option<str> = .None, stopped_by: str = "" }
 
 /// An unanswered `team.wait` of the agent in thread `id`.
@@ -29,9 +32,13 @@ struct Given { conn: u64, news: Inbox }
 /// Answers with the news of `p.id` as soon as there are any. A new wait takes the place of the one before it.
 fn Hub.wait_for_news(mut h: Hub, conn: u64, r: jsonrpc.Request, now_ns: u64) -> Reply fails { jsonrpc.RpcError } {
     let p = r.decode_params<proto.TeamWait>()?
-    let t = h.teams.all[h.open_team(p.id)?].team
+    let at = h.open_team(p.id)?
+    let t = h.teams.all[at].team
     let id = thread_in(p.id)
-    if role_of(t, id) == .Helper && t.members.find_index({ m => m.thread == id }) is .Some(i) { fail refused("nobody is below ${t.members[i].name}, so it has nothing to wait for") }
+    if !h.is_up(id) { fail refused("$id has ended") }
+    // One that others were below until a new proposal can still have some.
+    let unread = h.teams.all[at].news.boxes.any({ b => b.id == id && !b.lines.is_empty() })
+    if !unread && role_of(t, id) == .Helper && t.members.find_index({ m => m.thread == id }) is .Some(i) { fail refused("nobody is below ${t.members[i].name}, so it has nothing to wait for") }
     for w in h.teams.news_waits { if w.id == id { h.teams.over.push((w.conn, result_line(w.request, proto.TeamNews { lines: [] }))) } }
     h.teams.news_waits.retain { w => w.id != id }
     let deadline: Option<u64> = if p.timeout_ms == 0 { .None } else { .Some(now_ns + std.num.min(p.timeout_ms, MAX_TIMEOUT_MS) * NS_PER_MS) }
@@ -61,7 +68,7 @@ fn Hub.answer_news(mut h: Hub, now_ns: u64) {
         let _ = h.teams.news_waits.try_remove(i)
         let lines: Vec<str> = []
         if news.left > 0 { lines.push("${news.left} earlier line${if news.left == 1 { "" } else { "s" }} left out") }
-        for l in news.lines { lines.push(l.clone()) }
+        for l in news.lines { lines.push(l.text.clone()) }
         h.teams.over.push((w.conn, result_line(w.request, proto.TeamNews { lines, timed_out: news.lines.is_empty() })))
         if !news.lines.is_empty() { h.teams.given.push(Given { conn: w.conn, news }) }
     }
@@ -95,7 +102,7 @@ fn Hub.tell_decision(mut h: Hub, at: u64, agreed: bool, why: str) {
     let reason = proto.in_a_line(why, MOST_NEWS_TEXT)
     let line = if agreed { "The person agreed to the team." } else if reason.is_empty() { "The person said not yet." } else { "The person said not yet: $reason" }
     match h.teams.waits.find_index({ w => w.team == id }) {
-        .Some(n) => h.teams.given.push(Given { conn: h.teams.waits[n].conn, news: Inbox { id, lines: [line] } })
+        .Some(n) => h.teams.given.push(Given { conn: h.teams.waits[n].conn, news: Inbox { id, lines: [NewsLine { text: line }] } })
         .None => h.add_news(at, id, line)
     }
 }
@@ -109,16 +116,20 @@ fn Hub.tell_over(mut h: Hub, p: proto.Plan, over: Vec<u64>) {
     let id = thread_in(p.id)
     for i in over {
         let t = p.tasks[i]
-        if h.knows_end(at, id, t) { continue }
+        let ended = h.lost_with(at, t)
+        if ended is .Some(w) && w.name == t.id && w.ended == .Some(h.hears(at, id)) { continue }
         let how = if t.state == .Done { "done" } else { "failed" }
-        h.add_news(at, id, if t.result.is_empty() { "${t.id}: $how" } else { "${t.id}: $how. ${t.result}" })
+        let text = if t.result.is_empty() { "${t.id}: $how" } else { "${t.id}: $how. ${t.result}" }
+        h.add_news(at, id, text, if ended is .Some(w) { w.id } else { "" })
     }
 }
 
-/// Whether `t` has failed because its member has ended, and the one who hears of the plan of `id` knows that.
-priv fn Hub.knows_end(h: Hub, at: u64, id: str, t: proto.PlanTask) -> bool {
-    let to = h.hears(at, id)
-    t.state == .Failed && t.result == ENDED_EARLY && h.teams.all[at].news.seen.any({ s => s.name == t.id && proto.is_part_of(t.by, s.id) && (s.ended == .Some(to.clone()) || s.stopped_by == to) })
+/// The member of team `at` because of whose end `t` has failed, if that is why.
+priv fn Hub.lost_with(h: Hub, at: u64, t: proto.PlanTask) -> Option<Watched> {
+    if t.state != .Failed || t.result != ENDED_EARLY { return .None }
+    let seen = h.teams.all[at].news.seen
+    let .Some(n) = seen.find_index({ s => proto.is_part_of(t.by, s.id) && (s.ended is .Some(_)) }) else { return .None }
+    .Some(seen[n].clone())
 }
 
 /// Looks which members have ended and which ones rest. Has to come before `step_plans`, which would fail the tasks
@@ -142,34 +153,39 @@ fn Hub.step_news(mut h: Hub, now_ns: u64) {
 
 priv fn Hub.see_rest(mut h: Hub, at: u64, i: u64) {
     let s = h.watched(at, i)
-    if h.teams.all[at].news.seen[s].rested || h.is_done(at, s) { return }
+    let w = h.teams.all[at].news.seen[s]
+    if w.rested || (w.ended is .Some(_)) || h.is_done(at, s) { return }
     h.teams.all[at].news.seen[s].rested = true
     let m = h.teams.all[at].team.members[i]
     let line = "${m.name} (${m.thread}) rests, but its task is not over; look with vein read ${m.thread} before you write to it: it may be waiting for the person"
     h.add_news(at, thread_above(h.teams.all[at].team, m), line)
 }
 
-/// To be called when the thread of member `i` has ended, or when it gets another one. What waited for it goes on to
-/// the leader.
+/// To be called when the thread of member `i` has ended, was stopped or gives way to another one. What waited for it
+/// goes on to the leader, and its own wait ends.
 fn Hub.see_end(mut h: Hub, at: u64, i: u64) {
     if h.teams.all[at].team.members[i].thread.is_empty() { return }
     let s = h.watched(at, i)
     if h.teams.all[at].news.seen[s].ended is .Some(_) { return }
     let (t, m) = (h.teams.all[at].team.clone(), h.teams.all[at].team.members[i].clone())
+    for w in h.teams.news_waits { if w.id == m.thread { h.teams.over.push((w.conn, error_line(w.request, refused("${m.name} has ended")))) } }
+    h.teams.news_waits.retain { w => w.id != m.thread }
     let unread = h.take_news(m.thread)
     if !unread.lines.is_empty() { h.put_news(at, t.id, unread) }
     let to = if h.is_done(at, s) { "" } else { h.hears(at, thread_above(t, m)) }
     h.teams.all[at].news.seen[s].ended = .Some(to.clone())
-    if to.is_empty() || to == h.teams.all[at].news.seen[s].stopped_by { return }
+    if to.is_empty() { return }
     let info = h.info_of(m.thread)
     let code = if info is .Some(x) && x.exit_code is .Some(n) { ", exit code $n" } else { "" }
-    h.add_news(at, to, "${m.name} (${m.thread}) has ended before its task was done$code")
+    h.add_news(at, to, "${m.name} (${m.thread}) has ended before its task was done$code", m.thread)
 }
 
-/// Notes that agent `by` has stopped member `i`, so that it does not hear of what it knows.
-fn Hub.note_stop(mut h: Hub, at: u64, i: u64, by: str) {
+/// The same for one that agent `by` has just stopped. Its program may still run for a moment, but by then the member
+/// can be out of the team.
+fn Hub.see_stop(mut h: Hub, at: u64, i: u64, by: str) {
     let s = h.watched(at, i)
     h.teams.all[at].news.seen[s].stopped_by = thread_in(by)
+    h.see_end(at, i)
 }
 
 /// What `see_end` does, for thread `id`, which is about to be removed, if it is that of a member.
@@ -207,13 +223,18 @@ priv fn Hub.hears(h: Hub, at: u64, id: str) -> str { if h.is_up(id) { id.clone()
 /// The thread that agent `id` is in.
 priv fn thread_in(id: str) -> str { id.split("/")[0].clone() }
 
-priv fn Hub.add_news(mut h: Hub, at: u64, id: str, line: str) { h.put_news(at, h.hears(at, id), Inbox { id: "", lines: [line.clone()] }) }
+priv fn Hub.add_news(mut h: Hub, at: u64, id: str, text: str, ended: str = "") {
+    h.put_news(at, h.hears(at, id), Inbox { id: "", lines: [NewsLine { text: text.clone(), ended: ended.clone() }] })
+}
 
-/// Puts `news` to what waits for thread `id`, at the end or `before` all else.
+/// Puts `news` to what waits for thread `id`, at the end or `before` all else. What comes from the end of a member
+/// that `id` has stopped itself is left out, because it knows that.
 priv fn Hub.put_news(mut h: Hub, at: u64, id: str, news: Inbox, before: bool = false) {
     let was = h.take_news(id)
-    let lines = if before { news.lines.clone() } else { was.lines.clone() }
-    for l in if before { was.lines } else { news.lines } { lines.push(l.clone()) }
+    let seen = h.teams.all[at].news.seen
+    let new = [l.clone() for l in news.lines if !seen.any({ s => s.id == l.ended && s.stopped_by == id })]
+    let lines = if before { new.clone() } else { was.lines.clone() }
+    for l in if before { was.lines } else { new } { lines.push(l.clone()) }
     let over = lines.len() - std.num.min(lines.len(), MOST_NEWS)
     h.teams.all[at].news.boxes.push(Inbox { id: id.clone(), lines: lines.slice(over, lines.len()), left: was.left + news.left + over })
 }
