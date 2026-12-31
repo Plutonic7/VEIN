@@ -1,8 +1,8 @@
 # Checks the real window: typing, resizing, its own top row, closing and coming back, also with two panes.
 #
 # Keys are posted to Vein's own window only, so it does not need the keyboard. Uses a temporary
-# VEIN_HOME, and stops only the window and the server that it started. The window comes to the front for a moment;
-# on-own-desktop.ps1 is there to keep it away from whoever is at the computer, but says what is in the way of that.
+# VEIN_HOME, and stops only the window and the server that it started. The window still
+# takes the keyboard when it opens. Run this through on-own-desktop.ps1 while someone is at the computer.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe'),
@@ -17,6 +17,7 @@ $window = $null
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -Namespace VeinSmoke -Name Win -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern short VkKeyScanW(char c);
 [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
 [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
@@ -52,10 +53,18 @@ function Open-Window {
     Start-Sleep -Milliseconds 700
 }
 
+# Types a line. Each key is let go again, or the terminal takes the same one twice for a key that is held, and what
+# reaches the shell can have a character too many or too few.
 function Send-Line([string]$Text) {
     $h = $window.MainWindowHandle
-    foreach ($c in $Text.ToCharArray()) { [void][VeinSmoke.Win]::PostMessage($h, 0x102, [IntPtr][int]$c, [IntPtr]1); Start-Sleep -Milliseconds 5 }
+    $up = [IntPtr]0xC0000001L
+    foreach ($c in $Text.ToCharArray()) {
+        [void][VeinSmoke.Win]::PostMessage($h, 0x102, [IntPtr][int]$c, [IntPtr]1)
+        [void][VeinSmoke.Win]::PostMessage($h, 0x101, [IntPtr]([VeinSmoke.Win]::VkKeyScanW($c) -band 0xFF), $up)
+        Start-Sleep -Milliseconds 5
+    }
     [void][VeinSmoke.Win]::PostMessage($h, 0x100, [IntPtr]0x0D, [IntPtr]1)
+    [void][VeinSmoke.Win]::PostMessage($h, 0x101, [IntPtr]0x0D, $up)
 }
 
 function Close-Window {
