@@ -26,7 +26,7 @@ struct Find {
     typed: str = "",
     at: str = "",
     narrow: Narrow = .All,
-    /// The pane that had the focus when it was last searched, and its space.
+    /// The pane that had the focus when the field opened, and its space. What is done to a pane is for that one.
     from: str = "",
     /// The keys of the lines as they stand. They keep their places until something else is typed, and what comes
     /// meanwhile stands below them.
@@ -52,9 +52,10 @@ enum FindMsg {
 }
 
 /// A line below the field. `second` is the weaker text after its name: where an agent works, or why something cannot be done
-/// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab. Only an agent has a `status`.
+/// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab. Only an agent has a `status`, and
+/// `agent` is its program.
 struct Finding {
-    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None,
+    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None, agent: str = "",
     /// How well it fits, or without letters how much it matters. Then how long ago it was used, and its place before all that.
     score: u64 = 0, used: u64 = std.u64.MAX, place: u64 = 0,
     /// Where it stands already.
@@ -157,7 +158,7 @@ priv fn fits(words: [str], name: str, rest: str) -> Option<u64> {
     fit_words(words, "$name\n$rest")
 }
 
-/// What the field shows.
+/// What the field finds now. A frame shows what was found before it, in `finds`, and whatever does something looks here.
 fn App.found(a: App) -> Vec<Finding> {
     let out: Vec<Finding> = []
     let .Find(f) = a.dialog else { return out }
@@ -199,13 +200,20 @@ priv fn App.find_deeds(a: App, typed: str, mut out: Vec<Finding>) {
     }
 }
 
-/// What can be done from the field. If the focus has gone to another pane by itself, that is only what does not depend on it:
-/// nobody has seen for which agent the rest would be now.
-priv fn App.deeds(a: App) -> Vec<Action> { if a.dialog is .Find(f) && f.from != a.focus_place() { a.window_actions() } else { a.actions() } }
+/// What can be done from the field. If the focus has gone to another pane by itself since it opened, that is only what does not
+/// depend on it: nobody has asked for the rest with that agent in mind.
+fn App.deeds(a: App) -> Vec<Action> { if a.dialog is .Find(f) && f.from != a.focus_place() { a.window_actions() } else { a.actions() } }
 
 priv fn App.focus_place(a: App) -> str {
     let space = match a.chosen { .Some(at) => a.spaces[at].folder.clone(), .None => "" }
     if a.focus < a.panes.len() { "$space|${a.panes[a.focus].id}" } else { space }
+}
+
+/// What the agent with this program is called.
+priv fn kind_of(program: str) -> str {
+    let name = proto.agent_name(program)
+    if chat.agent_of(name) is .Some(a) { return a.label() }
+    match CHOICES.find_index({ c => c.1 == name && !name.is_empty() }) { .Some(i) => CHOICES[i].0.clone(), .None => name }
 }
 
 /// The agents that fit, of every space. All that is asked for more than once is looked up before.
@@ -238,12 +246,11 @@ priv fn App.find_agents(a: App, f: Find, mut out: Vec<Finding>) {
         let place = match at { .Some(i) => if folder == home { names[i].clone() } else { "${names[i]} · ${last_part(folder)}" }, .None => last_part(t.cwd) }
         let score = weight(t.status)
         if !none {
-            let kind = match CHOICES.find_index({ c => c.1 == t.agent }) { .Some(i) => CHOICES[i].0.clone(), .None => "" }
             let branch = match t.tree { .Some(tree) => tree.branch.clone(), .None => "" }
-            let .Some(n) = fits(words.view_of(), t.name, "${t.id}\n$place\n${last_part(t.cwd)}\n$branch\n${t.agent}\n$kind\n${tasks.get_cloned(t.id) ?? ""}") else { continue }
+            let .Some(n) = fits(words.view_of(), t.name, "${t.id}\n$place\n${last_part(t.cwd)}\n$branch\n${t.agent}\n${kind_of(t.agent)}\n${tasks.get_cloned(t.id) ?? ""}") else { continue }
             score = n
         }
-        out.push(Finding { key: "agent ${t.id}", label: t.name.clone(), second: place, right: if open.contains(t.id) { "Open" } else { "" }, status: .Some(t.status), score })
+        out.push(Finding { key: "agent ${t.id}", label: t.name.clone(), second: place, right: if open.contains(t.id) { "Open" } else { "" }, status: .Some(t.status), agent: t.agent.clone(), score })
     }
 }
 
@@ -266,12 +273,13 @@ fn App.toggle_find(mut a: App, agents: bool) {
     if a.dialog != .None { return }
     a.take_name()
     a.goes_back = false
-    a.look_for(Find { agents })
+    a.look_for(Find { agents, from: a.focus_place() })
 }
 
 /// Closes the field. The keyboard goes back to where it was, unless the pointer has closed it: then it is for the pane.
 fn App.close_find(mut a: App) {
     a.dialog = .None
+    a.finds = []
     a.tip = .None
     a.goes_back = a.down is .None
 }
@@ -279,11 +287,11 @@ fn App.close_find(mut a: App) {
 /// Finds anew for `f`, and chooses the first line.
 priv fn App.look_for(mut a: App, f: Find) {
     a.tip = .None
-    let from = a.focus_place()
-    a.dialog = .Find(Find { from: from.clone(), lines: [], at: "", place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
-    let lines = [x.key.clone() for x in a.found()]
+    a.dialog = .Find(Find { lines: [], at: "", place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
+    a.finds = a.found()
+    let lines = [x.key.clone() for x in a.finds]
     let at = if lines.is_empty() { "" } else { lines[0].clone() }
-    a.dialog = .Find(Find { from, lines, at, place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
+    a.dialog = .Find(Find { lines, at, place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
 }
 
 fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
@@ -293,8 +301,11 @@ fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
         .Type(text) => if text != f.typed { a.look_for(Find { typed: text.clone(), ..f }) }
         .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: f.narrow.next(back), ..f }) }
         .Move { down } => {
-            let all = [x.key.clone() for x in a.found()]
+            a.finds = a.found()
+            let all = [x.key.clone() for x in a.finds]
             if all.is_empty() { return }
+            // For the pointer the others have moved up, also before the next frame.
+            if f.lines.any({ k => !all.contains(k) }) { f.since_ns = now_ns }
             // From a line that has gone, the next one is the one in its place.
             let to = match all.find_index({ k => k == f.at }) { .Some(at) => if down { at + 1 } else { std.num.max(at, 1) - 1 }, .None => if down { f.place } else { std.num.max(f.place, 1) - 1 } }
             f.place = std.num.min(to, all.len() - 1)
@@ -321,8 +332,8 @@ fn App.meant(mut a: App, move m: Msg, now_ns: u64) -> Option<Msg> {
         .Pick { key } => if f.since_ns > 0 && now_ns < f.since_ns + TOO_SOON_NS { return .None } else { key.clone() }
         _ => return .Some(m)
     }
-    // The line can have gone, although what it was for is still there.
-    if !f.lines.contains(key) { return .None }
+    // The line can have gone, although what it was for is still there, and also since the last frame.
+    if !f.lines.contains(key) || !a.found().any({ x => x.key == key }) { return .None }
     let .Some(does) = a.deed_for(key) else { return .None }
     a.close_find()
     // What it does is not a press of the pointer on a tab or its cross.
@@ -339,12 +350,13 @@ priv fn App.deed_for(a: App, key: str) -> Option<Msg> {
     .None
 }
 
-/// Notices before a frame which lines have come and gone by themselves. When the chosen one goes, nothing is chosen until
-/// what stands there now has done so for long enough to be meant.
+/// Finds anew for a frame, and notices which lines have come and gone by themselves. When the chosen one goes, nothing is
+/// chosen until what stands there now has done so for long enough to be meant.
 fn App.step_find(mut a: App, now_ns: u64) {
     let .Find(old) = a.dialog else { return }
     let f = old.clone()
-    let all = [x.key.clone() for x in a.found()]
+    a.finds = a.found()
+    let all = [x.key.clone() for x in a.finds]
     let gone = f.lines.any({ k => !all.contains(k) })
     if all != f.lines {
         if gone || !all.contains(f.at) { f.since_ns = now_ns }
@@ -417,6 +429,7 @@ fn Finding.spoken(x: Finding) -> str {
     let parts: Vec<str> = [x.label.clone()]
     if x.status is .Some(s) { parts.push(match s { .Working => "Working", .Blocked => "Needs you", .Idle => "Idle", .Exited => "Ended" }) }
     if !x.second.is_empty() { parts.push(x.second.clone()) }
+    if !x.agent.is_empty() { parts.push(kind_of(x.agent)) }
     if !x.right.is_empty() { parts.push(x.right.clone()) }
     std.text.join(parts, ", ")
 }
@@ -426,9 +439,8 @@ fn Finding.spoken(x: Finding) -> str {
 
 fn App.find_says(a: App) -> FindSays {
     let .Find(f) = a.dialog else { return FindSays {} }
-    let all = a.found()
-    let line = match all.find_index({ x => x.key == f.at }) { .Some(at) => "${all[at].spoken()}${if all[at].why.is_empty() { "" } else { ", cannot be done now" }}", .None => "" }
-    FindSays { count: a.find_told(all.len()), line }
+    let line = match a.finds.find_index({ x => x.key == f.at }) { .Some(at) => "${a.finds[at].spoken()}${if a.finds[at].why.is_empty() { "" } else { ", cannot be done now" }}", .None => "" }
+    FindSays { count: a.find_told(a.finds.len()), line }
 }
 
 /// What the field says of its lines, of which there are `n`.

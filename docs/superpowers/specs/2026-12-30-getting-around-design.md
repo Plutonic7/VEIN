@@ -62,8 +62,8 @@ behind it does not change its size.
   Enter does nothing. It stands below what can be done.
 - **An agent's line** has its sign for the state, its name, its space and folder, and its kind. "Open" stands at the right if it is
   in a tab.
-- **Letters.** The words that were typed must all be found, in any order: at the start of a word, inside one, or as first letters in
-  order ("cts" finds "Close tab · shop"). Upper and lower case are the same. For an agent they look at name, id, space, folder, branch,
+- **Letters.** The words that were typed must all be found, in any order: at the start of a word, inside one, or as the first letters of
+  words that stand next to each other, in order ("cts" finds "Close tab · shop", "cs" does not). Upper and lower case are the same. For an agent they look at name, id, space, folder, branch,
   kind, and the first line of its task. The best match is first; between equals, what was used last, then agents that need the person.
 - **Without letters** the field shows the agents that need the person and then the last five actions. Agents only: all of them, in the order of urgency
   need, failed or asks, working, idle, ended.
