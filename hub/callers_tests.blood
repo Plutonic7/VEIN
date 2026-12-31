@@ -16,6 +16,9 @@ priv struct Acted {
     mixed: Vec<str> = [],
     /// What the hooks are about to tell.
     tells: Vec<Happens> = [],
+    /// Until when the screen shows that it rests, although it does not, and how often it did.
+    calm_until_ms: u64 = 0,
+    calms: u64 = 0,
 }
 
 /// The agent gets `text` at `ms`.
@@ -49,13 +52,24 @@ priv fn Acted.goes_on(mut a: Acted, mut seed: u64, ms: u64) -> str {
     ""
 }
 
+/// Whether the screen shows for a moment that it rests, while a turn runs or, if one `has_ended`, before the next one. That
+/// is for less than the 500 ms which count as a rest.
+priv fn Acted.looks_calm(mut a: Acted, mut seed: u64, has_ended: bool, ms: u64) -> bool {
+    if !a.busy { return false }
+    if ms >= a.calm_until_ms + 200 && dice(mut seed, if has_ended { 2 } else { 60 }) == 0 {
+        a.calm_until_ms = ms + 50 + dice(mut seed, 8) * 50
+        a.calms += 1
+    }
+    ms < a.calm_until_ms
+}
+
 /// Someone who runs `vein ask`. `state` is 0 before that, 1 while they wait to send, 2 once they were let go, 3 while they
 /// wait for the answer, and 4 when they have gone. `at_ms` is when they do the next thing by themselves.
 @derive(Copy) priv struct Caller { state: u64 = 0, at_ms: u64, is_killed: bool, is_slow: bool, timeout_ms: u64 }
 
 /// Lets five callers ask an agent something while a person types now and then. Gives what went wrong, or nothing.
 /// `counts` are those who had their answer, who waited too long to send, and whose answer was unclear, and who
-/// may have had that of a later message.
+/// may have had that of a later message. The last one is how often the screen showed a rest that was none.
 priv fn calls(mut seed: u64, mut h: Hub, at: u64, round: u64, mut counts: Vec<u64>) -> str
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
     let a = Acted { n: round * 1000 }
@@ -98,9 +112,10 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
         }
         for t in a.tells { if t.ms == ms { log.push("\n$ms ${t.what} ${t.turn} ${t.text}"); told(mut h, t.what, t.turn, t.text, at + ms) } }
         a.tells.retain { t => t.ms > ms }
-        let was_busy = a.busy
+        let (was_busy, was_n) = (a.busy, a.n)
         let shows = a.goes_on(mut seed, ms)
-        let _ = says(mut h, if shows.is_empty() && was_busy { BUSY } else { shows }, at + ms)
+        let looks_calm = a.looks_calm(mut seed, a.n != was_n, ms)
+        let _ = says(mut h, if looks_calm { CALM } else if shows.is_empty() && was_busy { BUSY } else { shows }, at + ms)
         let state = state_now(h)
         if state != seen { log.push("\n$ms: $state"); seen = state }
         // At the end of a turn its caller has the answer, and the next one can send.
@@ -130,6 +145,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             if who[i].is_slow { who[i].at_ms += 1300 }
         }
     }
+    counts[4] += a.calms
     if who.any({ w => w.state != 4 }) { "$log\nsomeone still waits" } else { "" }
 }
 
@@ -142,17 +158,17 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
     defer Hub.close(move h)
     let at = start_agent(mut h, tmp)?
     let _ = says(mut h, CALM, at)
-    let counts = [0u64, 0, 0, 0].to_vec()
+    let counts = [0u64, 0, 0, 0, 0].to_vec()
     for round in 0..rounds {
         at += 100000
         let wrong = calls(mut seed, mut h, at, round, mut counts)
         if !wrong.is_empty() { std.sys.Stdio.eprintln(wrong); return false }
     }
-    let often = counts[0] > rounds && counts[1] > rounds / 8 && counts[2] + counts[3] < counts[0] / 6
+    let often = counts[0] > rounds && counts[1] > rounds / 8 && counts[2] + counts[3] < counts[0] / 6 && counts[4] > rounds
     if !often { std.sys.Stdio.eprintln("$counts") }
     often
 }
 
 test "of many who ask at once, each gets the answer to its own question, one after the other" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { assert all_called(3, 40)? }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } { assert all_called(3, 60)? }
 }

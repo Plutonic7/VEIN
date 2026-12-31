@@ -16,6 +16,11 @@ priv fn happens(mut h: Hub, at: u64, e: Happens) -> Vec<str> needs { pty.PtySys,
             let got = ask_over(mut h, e.key, "thread.wait", WAIT_GONE_ON, ms)
             if got != "later" { return [said_to(e.key, got)] }
         }
+        // Someone who waits until they can send a message.
+        "Ask" => {
+            let got = ask_over(mut h, e.key, "thread.wait", wait_to_send(0), ms)
+            if got != "later" { return [said_to(e.key, got)] }
+        }
         "Send" => {
             assert ask_over(mut h, e.key, "thread.send", "{\"id\":\"t1\",\"text\":\"${e.text}\"}", ms).contains("null")
             assert ask_over(mut h, e.key, "thread.wait", if e.key == OLDER { WAIT_IDLE } else { WAIT_GONE_ON }, ms) == "later"
@@ -304,5 +309,63 @@ test "a message that waits until the end of a turn does not get the answer of th
             Happens { ms: 6100, what: "Looks", text: CALM }, Happens { ms: 6110, what: "Resting", turn: "a9c405e5", text: "fig" }
         ]
         assert played(queued)? == "5190: 1 Snow falls.\n6100: Idle Plain\n6110: 2 fig"
+    }
+}
+
+/// Message 2 comes during turn `aaaa`, which ends at 5000, and is answered after it in `bbbb`, of which only the end is
+/// told. Message 3 comes during that, or a notice if `has_third` is false, and is answered after it in `cccc`. From
+/// `idle_ms` on, the screen shows for `idles_ms` that the agent rests.
+priv fn one_after_the_other(has_third: bool, idle_ms: u64, idles_ms: u64) -> Vec<Happens> {
+    let events: Vec<Happens> = [
+        Happens { ms: 0, what: "Send", key: 1, text: "Write about snow" }, Happens { ms: 60, what: "Looks", text: BUSY }
+        Happens { ms: 240, what: "Asked", turn: "aaaa", text: "Write about snow" }
+        Happens { ms: 2030, what: "Send", key: 2, text: "Say fig" }, Happens { ms: 2250, what: "Asked", turn: "aaaa", text: "Say fig" }
+        Happens { ms: 5000, what: "Resting", turn: "aaaa", text: "Snow falls." }
+        Happens { ms: 6200, what: "Asked", turn: "bbbb", text: if has_third { "Say plum" } else { "" } }
+        Happens { ms: 8000, what: "Resting", turn: "bbbb", text: "fig" }
+        Happens { ms: idle_ms, what: "Looks", text: CALM }, Happens { ms: idle_ms + idles_ms, what: "Looks", text: BUSY }
+        Happens { ms: if has_third { 9500 } else { 8010 }, what: "Looks", text: CALM }
+    ]
+    if has_third {
+        events.push(Happens { ms: 6000, what: "Send", key: 3, text: "Say plum" })
+        events.push(Happens { ms: 9490, what: "Resting", turn: "cccc", text: "plum" })
+    }
+    events.sort_by({ a, b => a.ms.cmp(b.ms) })
+    events
+}
+
+/// The rows of `played` that say who got what.
+priv fn who_got(played: str) -> Vec<str> { [l.split(": ")[1].clone() for l in played.split("\n") if !l.contains(": Idle")] }
+
+test "a short idle moment is no rest, so nobody gets the answer of another message" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // Between the turns, and while the first or the second one runs.
+        for (idle_ms, idles_ms) in [(5010u64, 200u64), (5010, 400), (3000, 60), (5500, 60)] {
+            assert who_got(played(one_after_the_other(true, idle_ms, idles_ms))?) == ["1 Snow falls.", "2 ?", "3 ?"]
+            // The same with one message, and a notice that comes during the turn which answers it.
+            assert who_got(played(one_after_the_other(false, idle_ms, idles_ms))?) == ["1 Snow falls.", "2 ?"]
+        }
+    }
+}
+
+test "an agent that is told of something again and again does not keep anybody waiting" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let events: Vec<Happens> = [
+            Happens { ms: 0, what: "Send", key: 1, text: "Write about snow" }, Happens { ms: 60, what: "Looks", text: BUSY }
+            Happens { ms: 240, what: "Asked", turn: "aaaa", text: "Write about snow" }
+            Happens { ms: 1500, what: "Send", key: 2, text: "Say fig" }, Happens { ms: 1700, what: "Asked", turn: "aaaa", text: "Say fig" }
+            Happens { ms: 2000, what: "Ask", key: 5 }
+            Happens { ms: 3000, what: "Resting", turn: "aaaa", text: "Snow falls, fig." }, Happens { ms: 3010, what: "Looks", text: CALM }
+        ]
+        // A notice every 3 seconds, with a rest of 1.5 seconds between them.
+        for n in 0u64..6 {
+            let ms = 4500 + n * 3000
+            events.push(Happens { ms, what: "Looks", text: BUSY })
+            events.push(Happens { ms: ms + 10, what: "Asked", turn: "n$n" })
+            events.push(Happens { ms: ms + 1490, what: "Resting", turn: "n$n", text: "Notice $n." })
+            events.push(Happens { ms: ms + 1500, what: "Looks", text: CALM })
+        }
+        // It rests from 3050 on, so what is told of that is there at 5050. The next one can send when it rests again.
+        assert who_got(played(events)?) == ["1 Snow falls, fig.", "2 Snow falls, fig.", "5 Notice 0."]
     }
 }

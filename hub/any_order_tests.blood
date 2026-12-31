@@ -23,12 +23,21 @@ priv struct Story {
     /// How often messages that came during a turn were answered in one of their own after it, and in one in its place.
     own_turns: u64 = 0,
     replaced: u64 = 0,
+    /// How often the screen showed for a moment that the agent rests, although it did not.
+    calms: u64 = 0,
     /// The turns with more than one prompt.
     crowded: Vec<u64> = [],
 }
 
 /// How late a hook tells something, in milliseconds. An end is in time for the 2 seconds after the last turn.
 priv const LATE: [u64; 8] = [0, 20, 50, 200, 700, 1500, 1950, 4000]
+
+/// The screen shows from `ms` on that the agent rests, and works again before that counts as a rest.
+priv fn Story.looks_calm(mut s: Story, mut seed: u64, ms: u64) {
+    s.calms += 1
+    s.events.push(Happens { ms, what: "Looks", text: CALM })
+    s.events.push(Happens { ms: ms + [60u64, 200, 400][dice(mut seed, 3)], what: "Looks", text: BUSY })
+}
 
 /// Round `round`: some callers send messages, a person types, commands run that no prompt is told of, and the agent
 /// gives itself turns. Some turns end twice, some without a word and some with a question or an error, and some are
@@ -68,7 +77,7 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         s.turns += 1
         let is_twice = dice(mut seed, 4) == 0
         // Who has stopped a turn takes a moment to type the next thing.
-        if is_other && s.last_stopped { begins += [0u64, 300, 900][dice(mut seed, 3)] }
+        if is_other && s.last_stopped { begins += [300u64, 900, 1500][dice(mut seed, 3)] }
         let ends = begins + 700 + dice(mut seed, 12) * 200
         if is_other {
             others -= 1
@@ -90,6 +99,10 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         // It is only seen to rest if there is nothing to do for a while.
         if begins > now + 200 { s.events.push(Happens { ms: now + 100, what: "Looks", text: CALM }) }
         s.events.push(Happens { ms: begins, what: "Looks", text: "$BUSY${if prompts.is_empty() { "! ping\r\n" } else { "" }}" })
+        if ends >= begins + 900 && dice(mut seed, 3) == 0 {
+            let calm_ms = begins + 300 + dice(mut seed, (ends - begins - 800) / 100) * 100
+            s.looks_calm(mut seed, calm_ms)
+        }
         let end_ms = ends + LATE[dice(mut seed, 7)]
         s.last_stopped = !prompts.is_empty() && dice(mut seed, 6) == 0
         s.last_lost = false
@@ -127,6 +140,7 @@ priv fn a_story(mut seed: u64, round: u64) -> Story {
         now = ends
         if !goes_on { continue }
         s.turns += 1
+        if dice(mut seed, 2) == 0 { s.looks_calm(mut seed, now + 50) }
         now += 700 + dice(mut seed, 6) * 200
         s.last_lost = loses && dice(mut seed, 6) == 0
         let answer = if dice(mut seed, 3) == 0 { "Is r${round}T${s.turns} right?" } else { "r${round}T${s.turns}." }
@@ -152,8 +166,8 @@ priv fn state_after(e: Happens) -> str { if e.what == "Failed" { "Idle Failed ${
 priv fn Story.told_of(s: Story, round: u64, n: u64) -> Vec<Happens> { [e.clone() for e in s.events if e.turn == "r${round}t$n"] }
 
 /// Whether turn `n` has ended, or the screen shows before `end_ms`, after all of its prompts were told, that it does not
-/// run: the agent works again after a rest, or rests for long. If a prompt is told only when it rests already, that does
-/// not count. Vein does not look at the screen right after a message.
+/// run: the agent works again after a rest that is no short moment, or rests for long. If a prompt is told only when it
+/// rests already, that does not count. Vein does not look at the screen right after a message.
 priv fn Story.is_seen_stopped(s: Story, round: u64, n: u64, end_ms: u64) -> bool {
     let told = s.told_of(round, n)
     if told.is_empty() || told[told.len() - 1].what != "Asked" { return !told.is_empty() }
@@ -163,7 +177,8 @@ priv fn Story.is_seen_stopped(s: Story, round: u64, n: u64, end_ms: u64) -> bool
     for i in 0..s.events.len() {
         let e = s.events[i].clone()
         if e.ms <= from || !e.text.starts_with(CALM) { continue }
-        let until = e.ms + 150
+        // Before that it is no rest yet.
+        let until = e.ms + 600
         if !s.events.any({ x => (x.ms >= e.ms && x.ms < until && x.text.starts_with(BUSY)) || (x.what == "Send" && x.ms + 1600 > e.ms && x.ms < until) }) && (e.ms + 2050 < end_ms || s.events.any({ x => x.ms > e.ms && x.ms + 50 < end_ms && x.text.starts_with(BUSY) })) { return true }
     }
     false
@@ -243,7 +258,7 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
     defer Hub.close(move h)
     let at = start_agent(mut h, tmp)?
     let (shared, swapped, lost, slashes, stopped, twice, unclear, certain, textless, bangs): (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-    let (own_turns, replaced, several, mistaken): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (own_turns, replaced, several, mistaken, calms): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
     for round in 0..rounds {
         let story = a_story(mut seed, round)
         shared += story.shared
@@ -253,6 +268,7 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
         twice += story.twice
         own_turns += story.own_turns
         replaced += story.replaced
+        calms += story.calms
         slashes += story.turn_of.count { n => n == 0 }
         let log = "round $round:"
         let (was_over, state_before) = (h.threads[0].turn.over, state_now(h))
@@ -374,8 +390,8 @@ needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys
         at += end + 5000
     }
     // So that this does not become a test of nothing.
-    let often = [shared, swapped, slashes, stopped, twice].to_vec().all { n => n > rounds / 4 } && lost > rounds / 8 && (!ids || (unclear > rounds / 8 && certain > rounds / 4 && textless > rounds && bangs > rounds / 200 && own_turns > rounds / 25 && replaced > rounds / 40 && mistaken < several / 4))
-    if !often { std.sys.Stdio.eprintln("shared $shared, swapped $swapped, slashes $slashes, stopped $stopped, twice $twice, lost $lost, unclear $unclear, certain $certain, textless $textless, bangs $bangs, own turns $own_turns, replaced $replaced, several $several, mistaken $mistaken") }
+    let often = [shared, swapped, slashes, stopped, twice].to_vec().all { n => n > rounds / 4 } && lost > rounds / 8 && (!ids || (unclear > rounds / 8 && certain > rounds / 4 && textless > rounds && bangs > rounds / 200 && own_turns > rounds / 25 && replaced > rounds / 40 && mistaken < several / 4 && calms > rounds / 4))
+    if !often { std.sys.Stdio.eprintln("shared $shared, swapped $swapped, slashes $slashes, stopped $stopped, twice $twice, lost $lost, unclear $unclear, certain $certain, textless $textless, bangs $bangs, own turns $own_turns, replaced $replaced, several $several, mistaken $mistaken, calms $calms") }
     often
 }
 

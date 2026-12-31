@@ -202,8 +202,10 @@ errors, Vein starts Claude Code with `--settings` and a file of hooks in Vein's 
 in the background when you send a prompt, when a turn ends or fails, when a subagent starts or ends, and after
 Claude Code has used its tools for starting and writing to agents. Claude Code does not wait for them, and they add
 nothing to what the model reads. The server keeps the start of a prompt, at most 200 characters, and what was said
-last in memory only, and a message from `vein ask` or `vein send` until its answer is known. Your own settings and
-hooks keep working, and starting a thread changes none of them. Only `vein sync` does, for what you say yes to.
+last in memory only. It keeps a message from `vein ask` or `vein send` there until Claude Code has told of it or rests,
+and the last one of each thread until the next one comes. The last 500 between agents stay too, with at most 4000
+characters each. Your own settings and hooks keep working, and starting a thread changes none of them. Only `vein sync`
+does, for what you say yes to.
 
 - If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown. Then nothing
   tells either that the agent has failed, asks you something or is busy in the background.
@@ -472,9 +474,12 @@ an agent that asks another one two commands and most of the text it would have t
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
 after the message, which can include parts of their screen such as the line where you type. If the screen can
 also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
-prints no answer, says so and ends with code 1. `vein ask t1` without a text prints what the agent said last. When
-an error stops the turn, that is the answer, with code 0, and `vein ls` says that the agent has failed. Questions
-that several callers ask one agent are taken one after the other.
+prints no answer, says so and ends with code 1. One case it cannot see: if several messages reach Claude Code during
+one turn, and it answers some of them there and a later one after it, all of them get the later answer.
+
+`vein ask t1` without a text prints what the agent said last. When an error stops the turn, that is the answer, with
+code 0, and `vein ls` says that the agent has failed. Questions that several callers ask one agent are taken one after
+the other.
 
 What you have typed in a terminal and not sent yet stays in front of a message that comes from `vein ask` or `vein send`,
 and goes to the agent with it.
