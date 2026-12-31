@@ -2,25 +2,29 @@
 /// a person can type too, and it gives itself a turn when something in the background has ended.
 namespace hub
 
-/// A prompt that is at least this long can have been cut by `vein hook`.
+/// A prompt that is at least this long can have been cut by `vein hook`, which passes on 4000 bytes.
 priv const CUT_PROMPT: u64 = 3000
-/// More of a message is not compared.
-priv const MAX_COMPARED: u64 = 8000
+/// So much of a text is compared, once it is packed, and so much is looked at for that.
+priv const MAX_COMPARED: u64 = 4000
+priv const MAX_LOOKED_AT: u64 = 20000
+/// So many messages are kept. The last one has no text then and stands for all that come after it.
+priv const MAX_UNBEGUN: u64 = 32
 
-/// A message with which no turn has begun yet. `text` is packed, and `n` its number among all messages of the server.
+/// A message with which no turn has begun yet. `text` is packed, and `n` its number.
 struct Unbegun { text: str, n: u64 }
 
 /// `text` without white space and control characters, which a terminal and an agent can change.
 fn packed(text: str) -> str {
     let out = std.bytes.Bytes.new()
-    let some = text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), MAX_COMPARED))].clone()
+    let some = text[0..std.text.floor_char_boundary(text, std.num.min(text.len(), MAX_LOOKED_AT))].clone()
     for b in std.bytes.of_str(some) { if b > 32 && b != 127 { out.push_byte(b) } }
-    out.to_str() ?? ""
+    let all = out.to_str() ?? ""
+    all[0..std.text.floor_char_boundary(all, std.num.min(all.len(), MAX_COMPARED))].clone()
 }
 
-/// Takes the messages that `prompt` consists of off the list, and those before them, whose turns have begun without a
-/// word. Gives the number of the first one that it consists of, or `.None` if it is of someone else.
-fn take_begun(mut all: Vec<Unbegun>, prompt: str) -> Option<u64> {
+/// Takes the messages that `prompt` consists of off the list, and those before them. Gives the number of the first one
+/// that it consists of and how many were passed over, or `.None` if it is of someone else.
+fn take_begun(mut all: Vec<Unbegun>, prompt: str) -> Option<(u64, u64)> {
     let cut = prompt.len() >= CUT_PROMPT && prompt.ends_with("…")
     let whole = packed(if cut { prompt[0..prompt.len() - 3] } else { prompt })
     if whole.is_empty() { return .None }
@@ -36,31 +40,54 @@ fn take_begun(mut all: Vec<Unbegun>, prompt: str) -> Option<u64> {
         if !rest.is_empty() { continue }
         let n = all[i].n
         for _ in 0..to { let _ = all.try_remove(0) }
-        return .Some(n)
+        return .Some((n, i))
     }
     .None
+}
+
+/// A turn of thread `at` begins with `prompt`. Whoever waits for the answer to a message before the number that this gives
+/// waits for that of an earlier turn. A message that is passed over may never have had a turn, so it waits on, unless
+/// just one turn has begun meanwhile, with an unknown prompt. That is taken for its own.
+fn Hub.begun_with(mut h: Hub, at: u64, prompt: str) -> u64 {
+    if h.threads[at].unbegun.is_empty() { h.last_n += 1; return h.last_n }
+    let first = h.threads[at].unbegun[0].clone()
+    if take_begun(mut h.threads[at].unbegun, prompt) is .Some((n, passed)) {
+        let had_turn = passed == 1 && h.threads[at].unknown == 1 && !first.text.is_empty()
+        h.threads[at].unknown = 0
+        return if passed == 0 || had_turn { n } else { first.n }
+    }
+    // An empty prompt is none that anybody has written.
+    if h.threads[at].unknown > 0 || !prompt.trim().is_empty() { h.threads[at].unknown += 1 }
+    first.n
+}
+
+/// To be called when nothing that was sent can begin a turn any more.
+fn Thread.forgets_unbegun(mut t: Thread) {
+    t.unbegun.clear()
+    t.unknown = 0
 }
 
 /// To be called before thread `at` is sent `text` over connection `conn`. What the agent has said until now is for those
 /// who have waited since before that.
 fn Hub.notes_message(mut h: Hub, at: u64, conn: u64, text: str) {
     if h.threads[at].reply is .Some(said) && !h.threads[at].hasty { h.hand_over(at, said.clone(), h.first_unbegun(at)) }
-    h.sent_n += 1
-    let n = h.sent_n
-    if h.threads[at].info.subagents { h.threads[at].unbegun.push(Unbegun { text: packed(text), n }) }
+    h.last_n += 1
+    let n = h.last_n
+    let kept = h.threads[at].unbegun.len()
+    if h.threads[at].info.subagents && kept < MAX_UNBEGUN { h.threads[at].unbegun.push(Unbegun { text: if kept + 1 < MAX_UNBEGUN { packed(text) } else { "" }, n }) }
     h.threads[at].senders.retain { s => s.0 != conn }
     h.threads[at].senders.push((conn, n))
 }
 
 /// The number of the first message with which thread `at` has yet to begin a turn, or else that of the next one.
-fn Hub.first_unbegun(h: Hub, at: u64) -> u64 { if h.threads[at].unbegun.is_empty() { h.sent_n + 1 } else { h.threads[at].unbegun[0].n } }
+fn Hub.first_unbegun(h: Hub, at: u64) -> u64 { if h.threads[at].unbegun.is_empty() { h.last_n + 1 } else { h.threads[at].unbegun[0].n } }
 
 /// The message whose answer connection `conn` waits for if it begins to now: the last one that it has sent there, or else
-/// the last one of all.
+/// the last one of all, which is also the turn that goes on if a person began that.
 fn Hub.awaited_by(h: Hub, conn: u64, id: str) -> u64 {
-    let .Some(at) = h.find(id) else { return h.sent_n }
+    let .Some(at) = h.find(id) else { return h.last_n }
     for s in h.threads[at].senders { if s.0 == conn { return s.1 } }
-    h.sent_n
+    h.last_n
 }
 
 /// Gives `said` to those who wait for the answer to a message before number `before` of thread `at`.
