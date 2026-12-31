@@ -7,8 +7,6 @@ namespace hub
 
 /// How long Claude Code may take to tell that a message has begun a turn. Not every message does, such as `/clear`.
 priv const BEGIN_MS: u64 = 5000
-/// How long an agent may take to stop its turn after a key.
-priv const STOP_MS: u64 = 5000
 
 /// What is known of the turn of an agent.
 struct Turn {
@@ -18,36 +16,43 @@ struct Turn {
     began_ns: u64 = 0,
     /// When it was sent a message, until it tells that a turn has begun.
     sent_ns: Option<u64> = .None,
-    /// When a key was typed that stops a turn.
-    stopped_ns: Option<u64> = .None,
     /// How many commands ran in the background at the end of the turn, and whether the program has listed since then
     /// what it runs there.
     commands: u64 = 0,
     listed: bool = false,
     /// The question at the end of its answer, or empty.
     asks: str = "",
+    /// The error with which it ended, unless a person has put it away.
+    problem: Option<str> = .None,
 }
 
 /// To be called when Vein sends the agent a message.
 fn Turn.was_sent(mut t: Turn, now_ns: u64) {
     t.sent_ns = .Some(now_ns)
     t.began_ns = now_ns
+    t.goes_on()
+}
+
+/// To be called when the agent works again: what stood beside its status is over.
+fn Turn.goes_on(mut t: Turn) {
     t.asks = ""
+    t.problem = .None
 }
 
 /// To be called when the agent tells that a turn begins.
 fn Turn.begins(mut t: Turn, now_ns: u64) {
     t.was_sent(now_ns)
     t.sent_ns = .None
-    t.stopped_ns = .None
     t.over = false
 }
 
 /// Takes what the agent tells at the end of its turn.
 fn Turn.ends(mut t: Turn, p: proto.Report, now_ns: u64) {
-    if ms_between(t.began_ns, now_ns) < LEAST_TURN_MS { return }
+    // An answer so soon is that of the turn before. An error can come at once.
+    if !p.failed && ms_between(t.began_ns, now_ns) < LEAST_TURN_MS { return }
     t.over = true
-    t.stopped_ns = .None
+    t.goes_on()
+    if p.failed { t.problem = .Some(gist(p.text, WHY_CHARS)); return }
     t.commands = p.commands
     t.listed = false
     // That of a long answer comes beside it, and is made fit to be shown here too.
@@ -59,31 +64,21 @@ priv fn Turn.is_over(t: Turn, now_ns: u64) -> bool { t.over && !(t.sent_ns is .S
 
 /// Whether the agent of `t` only waits for what it runs in the background, whatever it says itself. `subs` is how many
 /// subagents of it are at work. If nothing is known to run, it is right that it works: it goes on by itself, or its
-/// next report is on its way.
+/// next report is on its way. Not every turn is told of, such as one that begins with a command that a person types
+/// after a `!`, but the screen shows all of them.
 fn Thread.is_waiting(mut t: Thread, subs: u64, now_ns: u64) -> bool {
     let listed = t.reports.at_work()
     t.turn.listed = t.turn.listed || listed > 0
-    if t.has_stopped(listed, now_ns) {
+    // No hook tells that a person has stopped a turn, but the program says that it is idle, also beside a command.
+    if t.info.subagents && listed > 0 && t.reports.state() is .Some(.Idle | .Done) {
         t.turn.over = true
         t.turn.commands = listed - std.num.min(listed, subs)
     }
-    t.turn.is_over(now_ns) && (subs > 0 || listed > 0 || t.commands() > 0)
+    t.turn.is_over(now_ns) && (subs > 0 || listed > 0 || t.commands() > 0) && !t.is_seen_working()
 }
 
-/// Whether a person has stopped the turn. No hook tells that. An agent that has nothing in the background says that it
-/// is idle then, and of the others only the screen shows it.
-priv fn Thread.has_stopped(t: Thread, listed: u64, now_ns: u64) -> bool {
-    let .Some(at) = t.turn.stopped_ns else { return false }
-    if t.turn.over || !t.info.subagents || listed == 0 || ms_between(at, now_ns) >= STOP_MS || !(t.reports.state() is .Some(.Working)) { return false }
-    detect(t.info.agent, Screen { title: t.term.title().clone(), text: t.text(STATUS_LINES), quiet_ms: 0 }) == .Idle
-}
-
-/// To be called when `bytes` are typed that are no message.
-fn Thread.has_pressed(mut t: Thread, bytes: [u8], now_ns: u64) {
-    for name in ["esc", "ctrl+c"] {
-        if parse_key(name) is .Some(key) && std.bytes.eq(t.term.encode_key(key, .None).view_of(), bytes) { t.turn.stopped_ns = .Some(now_ns) }
-    }
-}
+/// Whether the title or the screen of `t` is that of an agent in the middle of a turn.
+priv fn Thread.is_seen_working(t: Thread) -> bool { detect(t.info.agent, Screen { title: t.term.title().clone(), text: t.text(STATUS_LINES), quiet_ms: 0 }) == .Working }
 
 /// How many commands run in the background as far as is known. The program can only take that back as a whole,
 /// because nothing says which of the things that it lists are commands.
@@ -95,7 +90,7 @@ priv fn Thread.shown(t: Thread, subs: u64) -> proto.ThreadInfo {
         .Working => t.info.clone()
         .Blocked => beside(t.info, .Plain, if t.reports.state() is .Some(.Waiting) { t.reports.why() } else { "" })
         .Exited => with_end(t.info)
-        .Idle => if t.reports.has_failed() { beside(t.info, .Failed, t.reports.why()) } else { at_rest(t.info, t.turn.asks, t.commands(), subs) }
+        .Idle => if t.reports.has_failed() { beside(t.info, .Failed, t.reports.why()) } else { at_rest(t.info, t.turn, t.commands(), subs) }
     }
 }
 
@@ -103,7 +98,7 @@ priv fn Chat.shown(c: Chat, subs: u64) -> proto.ThreadInfo {
     match c.info.status {
         .Working | .Blocked => c.info.clone()
         .Exited => with_end(c.info)
-        .Idle => at_rest(c.info, c.turn.asks, c.turn.commands, subs)
+        .Idle => if c.talk.problem() is .Some(why) { beside(c.info, .Failed, gist(why, WHY_CHARS)) } else { at_rest(c.info, c.turn, c.turn.commands, subs) }
     }
 }
 
@@ -114,8 +109,9 @@ priv fn with_end(info: proto.ThreadInfo) -> proto.ThreadInfo {
     if info.exit_code is .Some(code) && code != 0 { beside(info, .Failed, "exit code $code") } else { info.clone() }
 }
 
-priv fn at_rest(info: proto.ThreadInfo, asks: str, commands: u64, subs: u64) -> proto.ThreadInfo {
-    if !asks.is_empty() { return beside(info, .Asks, asks) }
+priv fn at_rest(info: proto.ThreadInfo, turn: Turn, commands: u64, subs: u64) -> proto.ThreadInfo {
+    if turn.problem is .Some(why) { return beside(info, .Failed, why) }
+    if !turn.asks.is_empty() { return beside(info, .Asks, turn.asks) }
     let parts: Vec<str> = []
     if commands > 0 { parts.push(if commands == 1 { "1 command" } else { "$commands commands" }) }
     if subs > 0 { parts.push(if subs == 1 { "1 subagent" } else { "$subs subagents" }) }
@@ -173,8 +169,9 @@ fn Hub.turn_ends(mut h: Hub, p: proto.Report, now_ns: u64) {
     if h.find_chat(p.thread) is .Some(at) {
         let asks = h.chats[at].turn.asks.clone()
         h.chats[at].turn.ends(p, now_ns)
-        // What a chat has said stands in the conversation.
+        // What a chat has said and why it has failed stands in the conversation.
         h.chats[at].turn.asks = asks
+        h.chats[at].turn.problem = .None
     }
 }
 
@@ -182,9 +179,12 @@ fn Hub.turn_ends(mut h: Hub, p: proto.Report, now_ns: u64) {
 fn Hub.dismiss(mut h: Hub, id: str) fails { jsonrpc.RpcError } {
     let .Some(info) = h.shown(id) else { fail no_thread(id) }
     if info.status != .Idle || !(info.detail == .Failed || info.detail == .Asks) { return }
-    if h.find_chat(id) is .Some(at) { h.chats[at].turn.asks = "" }
+    if h.find_chat(id) is .Some(at) {
+        h.chats[at].turn.goes_on()
+        h.chats[at].talk.put_away()
+    }
     if h.find(id) is .Some(at) {
-        h.threads[at].turn.asks = ""
+        h.threads[at].turn.goes_on()
         h.threads[at].reports.put_away()
     }
 }

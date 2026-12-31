@@ -8,7 +8,8 @@ Every list, sound and wait in Vein rests on what an agent does just now. Vein re
 
 ## What is known
 
-- Programs can say their state themselves, with OSC 7501 (Program Status Protocol, revision 0.4). Claude Code does since a while; 2.1.358 also lists its background commands there. `vt` parses these reports as `Event.OscExt(.ProgramStatus { .. })` and answers the question whether they are understood, so Claude Code sends them to Vein already, and `Thread.pump` drops them.
+- Programs can say their state themselves, with OSC 7501 (Program Status Protocol, revision 0.4). Claude Code does since a while; 2.1.358 also lists its background commands there. `vt` parses these reports as `Event.OscExt(.ProgramStatus { .. })` and answers the question whether they are understood.
+- **Claude Code does not send them to Vein on Windows** (seen with 2.1.358 on Windows 11, build 26300). It asks first, and Windows' ConPTY keeps back the answer; and behind the question Claude Code asks for the kind of terminal, which ConPTY answers itself, before Vein can say anything. Claude Code takes that for the end and never reports. So of Claude Code, Vein knows what the hooks, the title and the screen tell. With the answer put into its input early enough it does report, which is how the rules below were checked. They count for each program that reports without asking.
 - No such report of Codex is known. It keeps the reading of the screen, as does every program that reports nothing.
 - The `Stop` hook of Claude Code has the whole last answer (up to 80,000 bytes) and the list of background tasks, of which Vein keeps only the subagents.
 
@@ -39,9 +40,11 @@ If several hold, the first of Failed, Asks, Background counts. Whether a person 
 An agent whose turn is over is `Idle` also while its background commands run, although Claude Code reports `working` then. Otherwise `vein ask` and `vein wait` would wait for a development server for ever.
 
 - The hooks tell when a turn begins and ends. A program without hooks is as it says itself.
+- `StopFailure` comes instead of `Stop` when an API error ends the turn: Idle and Failed, with its message, also if the program reports nothing itself. A chat has failed when its agent says that the turn ended with an error or for want of something, but not when someone has stopped it.
 - `working` after the end of a turn means Idle only while something is known to run in the background: commands that the hook counted, subagents, or what the program lists as working in its own reports. If nothing is, the agent works: it goes on by itself.
+- Some turns begin without a hook, such as one with `!command`. Title and screen show those (`esc to interrupt` stands there only during a turn), so an agent that looks at work is Working also beside something in the background.
 - A message that Vein sends begins a turn, but not every message does, such as `/clear`. If no hook has told of a turn after 5 seconds, the last one is still over.
-- No hook tells that a person has stopped a turn. After Escape or Ctrl+C, an agent that says it works, lists something in the background and has a screen that shows no work is Idle too.
+- No hook tells that a person has stopped a turn. Claude Code reports `idle` then, also beside something in the background, and what it lists as working still runs.
 - The number of commands comes from the hook. Once the program has listed what it runs and lists nothing more, there are none.
 
 ## Reports of programs
@@ -49,7 +52,7 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 - The server keeps the records of each terminal as the protocol says: one for each id, replaced as a whole, removed with everything below it by `clear`, at most 64, the one that was changed longest ago goes first. `ESC c` removes all. The end of the program and a new prompt of a shell (OSC 133 A) remove `working` and `blocked`.
 - While there is a root record, it decides: `working` is Working, `blocked` is Blocked, `idle` and `done` are Idle, `error` is Idle with Failed. The title and single phrases on the screen are not asked, because an answer can hold those as text. Two things are Blocked in any case: a question that Vein can read for certain, with its choices, and a menu that it cannot read, known by its keys (`esc to cancel` with `enter to confirm`, `enter to select`, `tab to amend` or `do you want to`; `enter continue` with `esc skip`). `vein send` types a text and Enter, which could choose something there, and not every program reports each menu: older versions of Claude Code did not report the question whether to trust a folder.
 - Without a root record all is as today.
-- In a shell, an agent can end without a word, and not every shell marks its prompts. So in a terminal whose own program is no known agent, `working` goes when nothing was printed for 60 seconds, and `working` and `blocked` go when a key or a message was typed and no report has come within 5 seconds after it. The screen decides then.
+- In a shell, an agent can end without a word, and not every shell marks its prompts. So in a terminal whose own program is no known agent, `working` goes when nothing was printed for 60 seconds, and `working` and `blocked` go when a key or a message was typed and no report has come within 5 seconds after it. The screen decides then. There, `esc to interrupt` counts only while something was printed in the last 5 seconds: an agent that was killed leaves it behind.
 - A known agent that has drawn nothing yet is starting. Only `working` and `blocked` end that.
 - `settle` stays: an agent that was just sent something is not called idle before it has had time to react.
 - The texts come from the program. They are only shown, in one line, without control characters and without marks that turn the direction of the text, and nothing is ever done because of them.
