@@ -13,10 +13,15 @@ struct Teams {
     /// The answers for waits that are over, not sent yet, each with its connection's key.
     over: Vec<(u64, str)>,
     places: Vec<Place>,
+    /// The threads of members that were stopped, until their programs have ended.
+    stopped: Vec<str> = [],
+    news_waits: Vec<NewsWaiter> = [],
+    given: Vec<Given> = [],
 }
 
-/// A team, how many proposals there have been for it, and the threads of members that got a worktree of their own.
-struct Crew { team: proto.Team, proposed: u64 = 0, own: Vec<str> = [] }
+/// A team, how many proposals there have been for it, the threads of members that got a worktree of their own, and
+/// its news.
+struct Crew { team: proto.Team, proposed: u64 = 0, own: Vec<str> = [], news: News = News {} }
 
 /// An unanswered `team.propose` for the open proposal of `team`.
 struct TeamWaiter { conn: u64, request: jsonrpc.Id, team: str, deadline_ns: Option<u64> }
@@ -134,6 +139,7 @@ fn Hub.decide(mut h: Hub, p: proto.TeamDecide) fails { jsonrpc.RpcError } {
         new.members = taken_over(new.members, open.members)
     }
     h.keep_team(at, new)
+    h.tell_decision(at, p.agreed, p.why)
     h.end_team_waits(new, p.agreed, p.why)
 }
 
@@ -200,6 +206,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     let above = h.above_member(new, m)?
     let plan = h.plan_with(above.id, m.name)?
     let info = h.run(proto.RunParams { program: p.program.clone(), args: team_args(new, .Some(m.clone()), own_path()), cwd: p.cwd.clone(), name: m.name.clone(), parent: .Some(above.id), tree: p.tree.clone() }, now_ns, role_in(new, m), access_of(new, .Some(m.clone())))?
+    h.see_end(at, i)
     new.members[i].thread = info.id.clone()
     new.members[i].text = got.member.text.clone()
     if got.own && p.tree is .Some(_) { h.teams.all[at].own.push(info.id.clone()) }
@@ -244,6 +251,21 @@ fn Hub.check_send(h: Hub, p: proto.SendParams) fails { jsonrpc.RpcError } {
     if h.team_of(p.from) is .Some(at) && h.team_of(p.id) != .Some(at) { fail refused("${p.id} is not in your team") }
 }
 
+/// Ends the program of a member. Its place is free at once.
+fn Hub.stop_member(mut h: Hub, p: proto.TeamStop) needs { pty.PtySys, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let at = h.open_team(p.id)?
+    let t = h.teams.all[at].team.clone()
+    let .Some(i) = named(t.members, p.name) else { fail refused("${proto.in_a_line(p.name, MOST_NAMED)} is not in the team") }
+    let m = t.members[i]
+    if !is_above(t, p.id, m.name) { fail refused("only the leader and those above ${m.name} can stop it") }
+    if !h.has_place(t.id, m) { fail refused("${m.name} does not run") }
+    h.teams.places.retain { o => o.team != t.id || !is_called(o.member.name, m.name) }
+    if h.is_running(m) {
+        h.end_program(m.thread)
+        h.teams.stopped.push(m.thread.clone())
+    }
+}
+
 /// Ends the programs of the team that `id` is in. Its threads and worktrees stay.
 fn Hub.end_team(mut h: Hub, id: str) needs { pty.PtySys, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     let at = h.team_at(id)?
@@ -256,6 +278,7 @@ fn Hub.end_team(mut h: Hub, id: str) needs { pty.PtySys, std.sys.Process, HubSys
     new.over = true
     h.keep_team(at, new)
     h.end_team_waits(new, false, "the team is over")
+    h.end_news_waits(new, "the team is over")
 }
 
 priv fn Hub.end_program(mut h: Hub, id: str) needs { pty.PtySys, std.sys.Process, HubSys } {
@@ -270,6 +293,7 @@ fn Hub.teams_due(mut h: Hub, now_ns: u64) -> Vec<(u64, str)> {
         if w.deadline_ns is .Some(d) && now_ns >= d && h.team_of(w.team) is .Some(at) { h.teams.over.push((w.conn, result_line(w.request, proto.TeamDecided { team: h.teams.all[at].team.clone(), agreed: false, timed_out: true }))) }
     }
     h.teams.waits.retain { w => match w.deadline_ns { .Some(d) => now_ns < d, .None => true } }
+    h.answer_news(now_ns)
     std.mem.take(mut h.teams.over)
 }
 
@@ -278,6 +302,7 @@ fn Hub.forget_team_waits(mut h: Hub, key: u64) {
     h.teams.waits.retain { w => w.conn != key }
     h.teams.over.retain { o => o.0 != key }
     h.teams.places.retain { p => p.conn != key }
+    h.forget_news_waits(key)
 }
 
 /// Forgets the team of `id`, which has been removed, or that a member was `id`.
@@ -293,6 +318,7 @@ fn Hub.forget_team(mut h: Hub, id: str) {
     for w in h.teams.waits { if w.team == id { h.teams.over.push((w.conn, error_line(w.request, refused("the leader of this team was removed")))) } }
     h.teams.waits.retain { w => w.team != id }
     h.teams.places.retain { p => p.team != id }
+    h.end_news_waits(new, "the leader of this team was removed")
 }
 
 priv fn Hub.end_team_waits(mut h: Hub, t: proto.Team, agreed: bool, why: str) {
@@ -321,10 +347,16 @@ priv fn Hub.team_at(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
     fail if h.is_agent(id) { refused("$id is not in a team") } else { nobody(id) }
 }
 
-/// The team of `id`, if someone still leads it.
-priv fn Hub.led_team(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+/// The team of `id`, if the person has not ended it.
+fn Hub.open_team(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
     let at = h.team_at(id)?
     if h.teams.all[at].team.over { fail refused("the team is over") }
+    at
+}
+
+/// The team of `id`, if someone still leads it.
+priv fn Hub.led_team(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
+    let at = h.open_team(id)?
     if h.has_ended(h.teams.all[at].team.id) ?? true { fail refused("the leader of this team has ended") }
     at
 }
@@ -332,7 +364,10 @@ priv fn Hub.led_team(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
 /// Whether member `m` of `team` counts as one that runs.
 priv fn Hub.has_place(h: Hub, team: str, m: proto.Member) -> bool { h.is_running(m) || h.is_held(team, m.name) }
 
-priv fn Hub.is_running(h: Hub, m: proto.Member) -> bool { !m.thread.is_empty() && h.has_ended(m.thread) == .Some(false) }
+priv fn Hub.is_running(h: Hub, m: proto.Member) -> bool { !m.thread.is_empty() && h.is_up(m.thread) }
+
+/// Whether the program of thread `id` runs and was not told to end.
+fn Hub.is_up(h: Hub, id: str) -> bool { !h.teams.stopped.contains(id) && h.has_ended(id) == .Some(false) }
 
 priv fn Hub.is_held(h: Hub, team: str, name: str) -> bool { h.teams.places.any({ p => p.team == team && is_called(p.member.name, name) }) }
 
