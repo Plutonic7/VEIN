@@ -17,7 +17,7 @@ fn three() -> App {
 }
 
 /// Lets the window know that all of `info`'s threads work in one project, so that it does not have to ask git.
-fn one_project(mut a: App) { for n in 1..10 { a.roots.push(("c:\\code\\t$n", .Some("C:\\code"))) } }
+fn one_project(mut a: App) { for n in 1..10 { a.roots.push(("c:\\code\\t$n", .Some(Root { repo: "C:\\code", top: "C:\\code" }))) } }
 
 /// The effects since the last call, one word each.
 fn done(mut a: App) -> Vec<str> {
@@ -92,17 +92,7 @@ test "beside goes below when there is no room to the right" {
     a.update(.OpenBeside { id: "t2" }, 0)
     a.update(.OpenBeside { id: "t3" }, 0)
     let r = a.areas()
-    assert r.len() == 3 && r[2].x == r[1].x && r[2].y > r[1].y && r[0].h == 700.0
-}
-
-test "a thread that would make the panes too small replaces the focused one" {
-    let a = three()
-    a.resized(900.0, 300.0, 0)
-    a.update(.Open { id: "t1" }, 0)
-    a.update(.OpenBeside { id: "t2" }, 0)
-    let _ = done(mut a)
-    a.update(.OpenBeside { id: "t3" }, 0)
-    assert a.panes.len() == 2 && done(mut a) == ["detach t2", "attach t3"]
+    assert r.len() == 3 && r[2].x == r[1].x && r[2].y > r[1].y && r[0].h == 664.0
 }
 
 test "a pane that shares its width tells the program" {
@@ -143,7 +133,7 @@ test "thread changes and removals update the list, and a removed thread closes i
     a.receive(note("thread.changed", std.json.encode(info("t4", .Idle))), 0)
     assert a.threads.len() == 4 && a.threads[1].status == .Blocked && a.threads[3].id == "t4"
     a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
-    assert a.threads.len() == 3 && a.panes.is_empty()
+    assert a.threads.len() == 3 && a.pane_of("t2") is .None
 }
 
 test "a child is listed under its parent" {
@@ -173,7 +163,7 @@ test "each status has its own words" {
     let words: Vec<str> = []
     for r in a.rows() { words.push(r.word.clone()) }
     assert words == ["Working", "Needs you", "Idle", "Ended", "Ended (1)"]
-    assert a.rows()[0].title == "name-t1" && a.rows()[0].detail == "t1"
+    assert a.rows()[0].title == "name-t1" && a.rows()[0].path == "C:\\code\\t1"
 }
 
 test "the menu closes with whatever is chosen in it, and takes the keyboard meanwhile" {
@@ -192,12 +182,14 @@ test "the menu closes with whatever is chosen in it, and takes the keyboard mean
     // Its thread can go away while it is open.
     a.update(.Menu { id: "t1" }, 0)
     a.receive(note("thread.removed", "{\"id\":\"t1\"}"), 0)
-    assert a.dialog == .None && a.panes.is_empty()
+    assert a.dialog == .None && a.pane_of("t1") is .None
 }
 
 test "a pane shows its buttons when it has the focus or the pointer is over it" {
     let a = three()
     a.update(.Open { id: "t1" }, 0)
+    // A single one has no header to show them in.
+    assert a.tools(0) == Tools {}
     a.update(.OpenBeside { id: "t2" }, 0)
     assert !a.tools(0).more && a.tools(1).more
     let r = a.areas()[0]
@@ -281,6 +273,86 @@ priv fn two() -> App {
     a
 }
 
+test "the panes begin below the top row, and only several of them have headers" {
+    let all = ui.Rect { x: SIDE_W, y: TOP_H, w: 1000.0, h: 664.0 }
+    let a = three()
+    assert a.main_area() == all && a.head_h() == 0.0
+    // An empty pane and an agent alone in a tab: the terminal is as high as it was below a header.
+    a.update(.NewTab, 0)
+    assert a.panes[0].empty is .Some(_) && a.head_h() == 0.0 && a.screens() == [all]
+    a.update(.Open { id: "t1" }, 0)
+    assert a.panes.len() == 1 && a.head_h() == 0.0 && a.areas() == [all] && a.screens() == [all]
+    // Side by side, and then one below the other: 664 without the gap is 658, and each has half of that.
+    a.update(.OpenBeside { id: "t2" }, 0)
+    a.update(.Split { at: 1, down: true }, 0)
+    assert a.head_h() == HEAD_H && a.areas() == [ui.Rect { x: 240.0, y: 36.0, w: 497.0, h: 664.0 }, ui.Rect { x: 743.0, y: 36.0, w: 497.0, h: 329.0 }, ui.Rect { x: 743.0, y: 371.0, w: 497.0, h: 329.0 }]
+    assert a.screens() == [ui.Rect { x: 240.0, y: 72.0, w: 497.0, h: 628.0 }, ui.Rect { x: 743.0, y: 72.0, w: 497.0, h: 293.0 }, ui.Rect { x: 743.0, y: 407.0, w: 497.0, h: 293.0 }]
+    // One of them alone keeps its header, because there is the way back.
+    a.update(.Alone { at: 0 }, 0)
+    assert a.head_h() == HEAD_H && a.areas()[0] == all && a.screens()[0] == ui.Rect { x: SIDE_W, y: 72.0, w: 1000.0, h: 628.0 }
+}
+
+test "a second pane and its end each tell a terminal its new size once" {
+    for down in [false, true] {
+        let a = three()
+        a.update(.Open { id: "t1" }, 0)
+        a.tick(S)
+        let _ = done(mut a)
+        let sizes: Vec<(f32, f32)> = [(a.panes[0].w, a.panes[0].h)]
+        a.update(.Split { at: 0, down }, S)
+        a.update(.Open { id: "t2" }, S)
+        a.tick(3 * S)
+        let r = a.screens()
+        for e in a.effects {
+            if e is .Attach { rows, cols, .. } { let g = a.metrics.grid_for(r[1].w, r[1].h); assert rows.to_u64() == g.rows && cols.to_u64() == g.cols }
+            if e is .Resize { rows, cols, .. } { let g = a.metrics.grid_for(r[0].w, r[0].h); assert rows.to_u64() == g.rows && cols.to_u64() == g.cols }
+        }
+        assert done(mut a) == ["attach t2", "resize t1"] && a.panes[0].h == r[0].h && r[0].h < 664.0
+        a.update(.ClosePane { at: 1 }, 3 * S)
+        a.tick(5 * S)
+        assert done(mut a) == ["detach t2", "resize t1"] && (a.panes[0].w, a.panes[0].h) == sizes[0]
+    }
+}
+
+test "a new agent starts with the size that its pane then has" {
+    // Nothing is open, one agent, two, an empty tab, and an empty pane beside another or below it.
+    let ways: Vec<Vec<Msg>> = [[], [.Open { id: "t1" }], [.Open { id: "t1" }, .OpenBeside { id: "t2" }], [.NewTab], [.Open { id: "t1" }, .Split { at: 0, down: false }], [.Open { id: "t1" }, .Split { at: 0, down: true }]]
+    // The tree leaves one pane another width than two: at 1240 it gets wider, at 1000 it no longer lies over them,
+    // and at 800 it lies over one as well and goes.
+    for (width, tree) in [(1240.0f32, false), (1240.0f32, true), (1000.0f32, true), (800.0f32, true)] {
+        for way in ways {
+            let a = three()
+            a.resized(width, 700.0, 0)
+            for m in way { a.update(m.clone(), 0) }
+            if tree { a.update(.Tree(.Toggle), 0) }
+            let next = a.next_screen()
+            a.update(.NewThread, 0)
+            a.update(.Create, 0)
+            a.ran(.Ok(info("t4", .Working)), 0)
+            assert a.panes[a.focus].id == "t4" && a.screens()[a.focus] == next && next.h > 0.0
+            assert a.panes[a.focus].w == next.w && a.panes[a.focus].h == next.h
+        }
+    }
+}
+
+test "the first line of a single terminal takes a press, and the top row above it does not" {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, TOP_H, 0) == .Pane { at: 0 } && a.over == .Some("t1")
+    let _ = a.pointer(ui.engine.EV_UP, 300.0, TOP_H, 0)
+    for x in [241.0f32, 300.0, 1239.0] {
+        assert a.pointer(ui.engine.EV_DOWN, x, TOP_H - 1.0, 0) == .Controls && a.over is .None
+        let _ = a.pointer(ui.engine.EV_UP, x, TOP_H - 1.0, 0)
+    }
+    // With a second one its header is between them. A press on that gives the focus, and one in the row does not.
+    a.update(.OpenBeside { id: "t2" }, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, TOP_H - 1.0, 0) == .Controls && a.focus == 1
+    let _ = a.pointer(ui.engine.EV_UP, 300.0, TOP_H - 1.0, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, TOP_H, 0) == .Controls && a.focus == 0
+    let _ = a.pointer(ui.engine.EV_UP, 300.0, TOP_H, 0)
+    assert a.pointer(ui.engine.EV_DOWN, 300.0, TOP_H + HEAD_H, 0) == .Pane { at: 0 }
+}
+
 test "a drag stays with the pane it began in" {
     let a = two()
     assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Pane { at: 0 } && a.focus == 0
@@ -293,26 +365,30 @@ test "a drag stays with the pane it began in" {
 
 test "a dialog keeps the pointer and the keys from the terminals" {
     let a = two()
+    // Another tab, for the keys to go to.
+    a.update(.NewTab, 0)
+    a.shortcut(.PrevTab, 0)
+    let _ = done(mut a)
     a.update(.AskStop { id: "t1" }, 0)
     assert a.pointer(ui.engine.EV_DOWN, 300.0, 300.0, 0) == .Controls && a.focus == 1
     assert a.typing_in() == .None
     a.shortcut(.ClosePane, 0)
-    a.shortcut(.NextThread, 0)
+    a.shortcut(.NextTab, 0)
     a.shortcut(.Paste, 0)
-    assert done(mut a).is_empty() && a.panes.len() == 2
+    assert done(mut a).is_empty() && a.panes.len() == 2 && a.spaces[0].tabs.len() == 2 && a.spaces[0].shown == 0
     a.update(.CloseDialog, 0)
     assert a.typing_in() == .Some(1)
 }
 
-test "the thread keys go round the list" {
+test "the tab keys go round the tabs, and open nobody who is in none" {
     let a = three()
-    a.update(.Open { id: "t1" }, 0)
+    for id in ["t2", "t1"] { a.update(.Open { id: id.clone() }, 0) }
     let open: Vec<str> = []
-    for s in [Shortcut.NextThread, .NextThread, .NextThread, .PrevThread] {
+    for s in [Shortcut.NextTab, .NextTab, .NextTab, .PrevTab] {
         a.shortcut(s, 0)
         open.push(a.panes[0].id.clone())
     }
-    assert open == ["t2", "t3", "t1", "t3"]
+    assert open == ["t2", "t1", "t2", "t1"]
 }
 
 test "next blocked goes round the list" {
@@ -399,14 +475,14 @@ test "a new thread starts in the folder of the space, else at home" {
     assert form(a).folder == "C:\\home"
 }
 
-test "create sends the size of the pane it will open in" {
+test "create sends the size of the whole room, which the new agent will have" {
     let a = two()
     a.update(.NewThread, 0)
     a.update(.Folder(" \"C:\\my code\" "), 0)
     a.update(.Name(" fix login "), 0)
     a.update(.Create, 0)
     let .Run(p) = a.effects[0] else { assert false; return }
-    let grid = a.metrics.grid_for(498.0, 664.0)
+    let grid = a.metrics.grid_for(1000.0, 664.0)
     assert p.rows.to_u64() == grid.rows && p.cols.to_u64() == grid.cols
     assert done(mut a) == ["run claude[] in C:\\my code as 'fix login'"]
     // A second Enter while the server works must not start a second agent.
@@ -610,9 +686,10 @@ test "a worktree whose form was closed meanwhile is not opened" {
     assert a.dialog == .Notice { why: "it broke" }
 }
 
-test "a thread in a worktree shows its branch" {
+test "a thread in a worktree stands below a folder with its branch" {
     let rows = with_tree().rows()
-    assert rows[1].detail == "vein/fix" && rows[0].detail == "t1"
+    assert [r.id.clone() for r in rows] == ["folder c:\\code", "t1", "t3", "folder c:\\v\\fix", "t2"]
+    assert rows[3].title == "fix" && rows[3].branch == "vein/fix" && rows[4].path == "C:\\v\\fix\\sub" && rows[0].branch.is_empty()
 }
 
 test "removing a thread asks before its work is lost" {
@@ -682,16 +759,17 @@ test "a chat opens as a chat" {
     assert a.panes.is_empty()
 }
 
-test "a thread that is not known yet waits until its kind is" {
+test "a thread that is not known yet is shown once its kind is" {
     let a = three()
     a.update(.Open { id: "t9" }, 0)
-    a.input(0, .Paste("a"), 0)
-    assert a.panes.len() == 1 && done(mut a).is_empty()
+    assert a.panes.is_empty() && done(mut a).is_empty()
+    a.show_new("t9", 0)
+    assert a.panes.is_empty() && done(mut a).is_empty()
     a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: true, ..info("t9", .Idle) })), 0)
     assert done(mut a) == ["follow t9"]
     a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: true, ..info("t9", .Working) })), 0)
     assert done(mut a).is_empty()
-    a.update(.Open { id: "t8" }, 0)
+    a.show_new("t8", 0)
     a.receive(note("thread.changed", std.json.encode(info("t8", .Idle))), 0)
     assert done(mut a) == ["detach t9", "attach t8"]
 }
@@ -874,7 +952,7 @@ test "closing gives the focus to the pane that gets the place" {
     a.update(.Open { id: "t3" }, 0)
     // t1 over t3, beside t2.
     a.update(.ClosePane { at: 2 }, 0)
-    assert a.panes[a.focus].id == "t1" && a.areas()[0].h == 700.0
+    assert a.panes[a.focus].id == "t1" && a.areas()[0].h == 664.0
     a.update(.ClosePane { at: 1 }, 0)
     assert a.panes[a.focus].id == "t1" && a.areas()[0].w == 1000.0
 }

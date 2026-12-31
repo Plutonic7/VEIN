@@ -1,5 +1,8 @@
 # Tabs and spaces: design
 
+**Partly out of date:** where tabs are, how they come about and how the left side looks is now in
+`2026-12-30-tabs-on-top-design.md`. What this document says about spaces still counts.
+
 What marks a decision: **(Quinn)** was chosen by Quinn in the conversation on 2026-12-30. Everything else is a proposal of
 the author, and approved with this document. A mockup to click through is in `docs/design/spaces/tabs.html`; it shows
 behaviour, not colours or spacing.
@@ -133,6 +136,8 @@ it is the folder of the agent that was split, as today. If the person types a fo
 that space, and the window shows it there.
 
 ## Tabs
+
+**Out of date:** there is no setting for tabs any more. What is current is in `2026-12-30-tabs-on-top-design.md`.
 
 A tab belongs to one space and has one arrangement of panes, with everything that panes can do today. An agent is in one
 tab at most.
