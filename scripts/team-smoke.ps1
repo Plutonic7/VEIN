@@ -1,7 +1,8 @@
 # Checks a team from the outside: a leader, its proposal, members with worktrees, and what each may do.
 #
-# The agents are batch files that write down their arguments and stay open, and `PATH` has no others. Uses
-# repositories and a server of its own in a temporary folder, and leaves nothing running and nothing behind.
+# The agents are batch files that write down their arguments and stay open, and `PATH` has no others. One that is
+# told "ask" shows a question like that of Claude Code. Uses repositories and a server of its own in a temporary
+# folder, and leaves nothing running and nothing behind.
 param([string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'))
 $ErrorActionPreference = 'Stop'
 $Vein = (Resolve-Path $Vein).Path
@@ -95,7 +96,7 @@ $code = 1
 try {
     New-Item -ItemType Directory $bin, $broken, $repo, $plain | Out-Null
     foreach ($agent in 'claude', 'codex', 'agy') {
-        Set-Content -Encoding ascii (Join-Path $bin "$agent.cmd") "@echo off`r`n>`"%~dp0args-%VEIN_THREAD%.txt`" echo %~n0 %*`r`nset /p line=`r`nexit 7"
+        Set-Content -Encoding ascii (Join-Path $bin "$agent.cmd") "@echo off`r`n>`"%~dp0args-%VEIN_THREAD%.txt`" echo %~n0 %*`r`nset /p line=`r`nif not `"%line:~0,3%`"==`"ask`" exit 7`r`necho enter to confirm - esc to cancel`r`nset /p line=`r`nexit 7"
         $found = @(Get-Command $agent -All -CommandType Application)
         Check ($found.Count -eq 1 -and $found[0].Source -eq (Join-Path $bin "$agent.cmd")) "the script would find a real $agent"
     }
@@ -258,6 +259,15 @@ try {
     Check ($said -match '^(t\d+)\nvein: branch vein/parts-look has commits ') "a start left commits behind without a word: $said"
     $look = $Matches[1]
     Check ((Get-Thread $look).tree.branch -eq 'vein/parts-look-2') 'look is not in a new worktree'
+
+    # A question is for the person, and a member hears so.
+    Vein 0 '' "send $lead ask" | Out-Null
+    Check ((Vein 0 '' "wait $lead --for blocked --timeout 20") -eq 'blocked') 'the leader does not ask'
+    $said = Vein 1 $look "send $lead hello"
+    Check ($said -match 'that is for the person; send it again later$' -and $said -notmatch 'vein (keys|answer)') "a member was told to answer: $said"
+    $said = Vein 4 $look "ask $lead hello --timeout 20"
+    Check ($said -match 'is for the person' -and $said -notmatch 'nswer with') "a member that asks was told to answer: $said"
+    Check ((Vein 1 '' "send $lead hello") -match 'then answer with vein keys$') 'the person was not told how to answer'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
