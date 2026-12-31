@@ -153,7 +153,7 @@ try {
     $place = Get-Place
     [void][VeinSettings.Win]::GetClientRect($h, [ref]$r)
     $dpi = [VeinSettings.Win]::GetDpiForWindow($h) / 96.0
-    $left = [Math]::Floor(($r.Right / $dpi - 584) / 2); $top = [Math]::Floor(($r.Bottom / $dpi - 589) / 2)
+    $left = [Math]::Floor(($r.Right / $dpi - 584) / 2); $top = [Math]::Floor(($r.Bottom / $dpi - 545) / 2)
     function Press([int]$X, [int]$Y) {
         $at = [IntPtr](([int]($Y * $dpi) -shl 16) -bor [int]($X * $dpi))
         [void][VeinSettings.Win]::PostMessage($h, 0x201, [IntPtr]1, $at); Start-Sleep -Milliseconds 60

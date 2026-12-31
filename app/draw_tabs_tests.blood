@@ -1,0 +1,639 @@
+namespace app
+
+/// The space "code" with agents `t1` to `t$n`, each in a tab of its own if `open`. The last tab is shown.
+priv fn tabs_of(n: u64, w: f32, h: f32, open: bool = true) -> App {
+    let a = App.new(w, h)
+    a.link = .Live
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }]
+    a.chosen = .Some(0)
+    for i in 1..n + 1 { a.threads.push(info("t$i", .Working)); a.homes.push(Home { thread: "t$i", folder: "C:\\code" }) }
+    if open { for i in 1..n + 1 { a.update(.Open { id: "t$i" }, S) } }
+    a
+}
+
+priv fn row_scene(mut a: App) -> (ui.Scene<Msg>, ui.Window) {
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    row_again(mut a, mut w, mut sh)
+    (move w, move sh)
+}
+
+/// Draws a frame as the window does.
+priv fn row_again(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) {
+    redraw_all(mut a, mut w, mut sh)
+    a.take_row(w)
+}
+
+/// Moves the pointer to the middle of a control, or to a place in the row, and draws what comes with it.
+priv fn hover_at(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, x: f32, y: f32) {
+    w.input_with(mut a, .Move { x, y }, draw, on)
+    row_again(mut a, mut w, mut sh)
+}
+
+priv fn hover_on(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, id: ui.Id) {
+    let r = rect_of(w, id)
+    assert r.w > 0.0
+    hover_at(mut a, mut w, mut sh, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Whether a press there takes hold of the window.
+priv fn holds_at(mut a: App, mut w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    w.input_with(mut a, .Move { x, y }, draw, on)
+    a.holds_window(w, x, y)
+}
+
+priv fn row_names(a: App) -> Vec<str> { [f.name.clone() for f in a.tab_faces()] }
+priv fn shown_at(a: App) -> u64 { a.spaces[0].shown }
+priv fn end_of(r: ui.Rect) -> f32 { r.x + r.w }
+
+/// Whether tab `at` can be seen from its start to its end.
+priv fn tab_in_view(w: ui.Scene<Msg>, at: u64) -> bool {
+    let (s, r) = (rect_of(w, top_part("strip")), rect_of(w, tab_part(at)))
+    r.w >= LEAST_TAB_W && r.x >= s.x - 0.01 && end_of(r) <= end_of(s) + 0.01
+}
+
+test "a tab has the state of the agent in it that matters most" {
+    let a = tabs_of(4, 1240.0, 700.0, false)
+    a.update(.Open { id: "t1" }, S)
+    a.update(.OpenBeside { id: "t2" }, S)
+    a.update(.Open { id: "t3" }, S)
+    a.update(.NewTab, S)
+    for (one, two, want) in [(proto.Status.Working, proto.Status.Blocked, proto.Status.Blocked), (.Working, .Idle, .Working), (.Exited, .Idle, .Idle), (.Exited, .Exited, .Exited), (.Blocked, .Exited, .Blocked)] {
+        a.threads[0].status = one
+        a.threads[1].status = two
+        let f = a.tab_faces()
+        // It is not the one that is shown.
+        assert f[0] == TabFace { name: "name-t1 + name-t2", status: .Some(want), news: false, waits: want == .Blocked, shown: false }
+        assert f[1].status == .Some(.Working) && !f[1].waits && f[2] == TabFace { name: "New tab", status: .None, news: false, waits: false, shown: true }
+    }
+    a.unseen = ["t2"]
+    assert [f.news for f in a.tab_faces()] == [true, false, false]
+    // The one that is shown is as it is now, also with an empty pane and a subagent.
+    a.update(.ShowTab { at: 1 }, 5 * S)
+    a.know_sub(sub("t3/a", "t3"))
+    a.threads[2].status = .Idle
+    a.update(.Open { id: "t3/a" }, S)
+    a.update(.Split { at: 0, down: true }, S)
+    assert a.tab_faces()[1].status == .Some(.Working) && a.tab_faces()[1].shown
+    a.know_sub(sub("t3/a", "t3", true))
+    assert a.tab_faces()[1].status == .Some(.Idle)
+    a.chosen = .None
+    assert a.tab_faces().is_empty()
+}
+
+test "a screen reader hears of a tab only what holds" {
+    let f = TabFace { name: "fix login", status: .Some(.Blocked), news: true, waits: true, shown: true }
+    assert f.label() == "Tab fix login, needs you, new, shown"
+    assert (TabFace { news: false, shown: false, ..f.clone() }).label() == "Tab fix login, needs you"
+    for (s, word) in [(proto.Status.Working, "working"), (.Idle, "idle"), (.Exited, "ended")] { assert (TabFace { status: .Some(s), news: false, waits: false, shown: false, ..f.clone() }).label() == "Tab fix login, $word" }
+    assert (TabFace { name: "New tab", status: .None, news: false, waits: false, shown: true }).label() == "Tab New tab, shown"
+}
+
+/// Which of the first three tabs have their cross.
+priv fn crosses_in(w: ui.Scene<Msg>) -> Vec<bool> { [rect_of(w, tab_part(i).child("close")).w > 0.0 for i in 0..3] }
+
+test "a press on a tab shows it, and its cross is there when it is shown, under the pointer or has the keyboard" {
+    let a = tabs_of(3, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    assert crosses_in(w) == [false, false, true]
+    hover_on(mut a, mut w, mut sh, tab_part(0))
+    assert crosses_in(w) == [true, false, true]
+    // On its cross and at its edge the pointer is still on the tab.
+    let r = rect_of(w, tab_part(0))
+    hover_at(mut a, mut w, mut sh, end_of(r) - 1.0, r.y + 1.0)
+    assert crosses_in(w) == [true, false, true]
+    hover_at(mut a, mut w, mut sh, 700.0, 300.0)
+    a.keys_at = tab_part(1).child("open").child("press")
+    row_again(mut a, mut w, mut sh)
+    assert crosses_in(w) == [false, true, true]
+    a.keys_at = tab_part(1).child("close").child("press")
+    row_again(mut a, mut w, mut sh)
+    assert crosses_in(w) == [false, true, true]
+    a.keys_at = ui.NO_KEY
+    let widths = [rect_of(w, tab_part(i)).w for i in 0..3]
+    press(mut w, mut a, tab_part(1).child("open"))
+    assert shown_at(a) == 1 && open_ids(a) == ["t2"]
+    // No tab gets another width by that.
+    row_again(mut a, mut w, mut sh)
+    assert [rect_of(w, tab_part(i)).w for i in 0..3] == widths
+}
+
+test "the cross and the middle button close a tab, and its agents run on" {
+    let a = tabs_of(4, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    a.tick(3 * S)
+    let _ = done(mut a)
+    hover_on(mut a, mut w, mut sh, tab_part(0))
+    press(mut w, mut a, tab_part(0).child("close"))
+    assert row_names(a) == ["name-t2", "name-t3", "name-t4"] && open_ids(a) == ["t4"] && done(mut a).is_empty()
+    row_again(mut a, mut w, mut sh)
+    let r = rect_of(w, tab_part(1))
+    assert a.close_at(w, r.x + 10.0, r.y + 5.0, S)
+    assert row_names(a) == ["name-t2", "name-t4"] && a.threads.len() == 4
+    row_again(mut a, mut w, mut sh)
+    // Beside the tabs, below them and under a dialog it closes nothing.
+    let last = rect_of(w, tab_part(1))
+    assert !a.close_at(w, end_of(last) + 40.0, last.y + 5.0, S) && !a.close_at(w, last.x + 10.0, TOP_H + 5.0, S)
+    a.dialog = .Notice { why: "no" }
+    assert !a.close_at(w, last.x + 10.0, last.y + 5.0, S) && row_names(a).len() == 2
+}
+
+test "a tab is named in the row: a double press and F2 begin, Enter takes the name and Escape leaves it" {
+    let a = tabs_of(2, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    press(mut w, mut a, tab_part(0).child("open"))
+    // Both presses of the test come at once.
+    press(mut w, mut a, tab_part(0).child("open"))
+    assert a.renaming == .Some((0, "name-t1")) && a.key_target() == .Some(name_field(0))
+    row_again(mut a, mut w, mut sh)
+    assert w.focused() == name_field(0) && rect_of(w, name_field(0)).w > 120.0 && rect_of(w, tab_part(0).child("close")).w == 0.0
+    w.input_with(mut a, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on)
+    w.input_with(mut a, .Commit { text: "Login" }, draw, on)
+    assert a.renaming == .Some((0, "Login"))
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.renaming is .None && row_names(a) == ["Login", "name-t2"] && a.spaces[0].tabs[0].named
+    // F2, for the tab that has the keyboard.
+    row_again(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: tab_part(1).child("open").child("press") }, draw, on)
+    w.input_with(mut a, .Key { key: .F { n: 2 } }, draw, on)
+    assert a.renaming == .Some((1, "name-t2")) && shown_at(a) == 0
+    row_again(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: name_field(1) }, draw, on)
+    w.input_with(mut a, .Commit { text: "x" }, draw, on)
+    w.input_with(mut a, .Key { key: .Escape }, draw, on)
+    assert a.renaming is .None && row_names(a) == ["Login", "name-t2"] && !a.spaces[0].tabs[1].named
+}
+
+/// A press of the pointer, which goes to the app and to the controls as in the window, and the frame after it.
+priv fn press_in_row(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, x: f32, y: f32, t_ns: u64) {
+    let _ = a.pointer(ui.engine.EV_MOVE, x, y, t_ns)
+    w.input_with(mut a, .Move { x, y }, draw, on)
+    let _ = a.pointer(ui.engine.EV_DOWN, x, y, t_ns)
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    row_again(mut a, mut w, mut sh)
+    let _ = a.pointer(ui.engine.EV_UP, x, y, t_ns)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+    row_again(mut a, mut w, mut sh)
+}
+
+/// A full row, and a place 10 points before its end, on a tab that is cut there.
+priv fn cut_at_end() -> (App, ui.Scene<Msg>, ui.Window, u64, f32) {
+    let a = tabs_of(40, 860.0, 560.0)
+    a.update(.ShowTab { at: 0 }, 9 * S)
+    a.pressed_tab = .None
+    let (w, sh) = row_scene(mut a)
+    let x = end_of(rect_of(w, top_part("strip"))) - 10.0
+    let at = [i for i in 0..40 if rect_of(w, tab_part(i)).x < x && end_of(rect_of(w, tab_part(i))) > x][0]
+    assert !tab_in_view(w, at)
+    (move a, move w, move sh, at, x)
+}
+
+test "a second press on a tab that was cut names it when it is quick, and never closes it" {
+    for quick in [true, false] {
+        let (a, w, sh, at, x) = cut_at_end()
+        press_in_row(mut a, mut w, mut sh, x, 18.0, 20 * S)
+        assert shown_at(a) == at && tab_in_view(w, at) && a.renaming is .None
+        // The app takes its own time of a press, so a slow one is one that it no longer remembers.
+        if !quick { a.pressed_tab = .None }
+        press_in_row(mut a, mut w, mut sh, x + 1.0, 18.0, if quick { 20 * S + S / 5 } else { 25 * S })
+        assert row_names(a).len() == 40 && shown_at(a) == at && (a.renaming is .Some(_)) == quick
+    }
+}
+
+test "the cross of a tab that was cut is there as soon as the pointer moves" {
+    let (a, w, sh, at, x) = cut_at_end()
+    press_in_row(mut a, mut w, mut sh, x, 18.0, 20 * S)
+    a.stale = false
+    let _ = a.pointer(ui.engine.EV_MOVE, x - 6.0, 18.0, 20 * S + S / 5)
+    assert a.stale
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, tab_part(at).child("close")).w > 0.0
+    press_in_row(mut a, mut w, mut sh, x - 6.0, 18.0, 20 * S + S / 4)
+    assert row_names(a).len() == 39
+    // One that is pressed on its name keeps its cross all the time.
+    let (b, c, d) = (tabs_of(3, 1240.0, 700.0), ui.Scene.open<Msg>(16384, 1240.0, 700.0), ui.Window.headless(.Dark))
+    row_again(mut b, mut c, mut d)
+    let r = rect_of(c, tab_part(0))
+    press_in_row(mut b, mut c, mut d, r.x + 30.0, 18.0, 20 * S)
+    assert shown_at(b) == 0 && rect_of(c, tab_part(0).child("close")).w > 0.0
+}
+
+test "a double press on a cross closes one tab, and two presses close two" {
+    for middle in [false, true] {
+        for quick in [true, false] {
+            let a = tabs_of(40, 860.0, 560.0)
+            let (w, sh) = row_scene(mut a)
+            let x = end_of(rect_of(w, top_part("strip"))) - 10.0
+            for i in 0u64..2 {
+                let t = 20 * S + i * (if quick { S / 5 } else { S })
+                if middle { assert a.close_at(w, x, 18.0, t); row_again(mut a, mut w, mut sh) } else { press_in_row(mut a, mut w, mut sh, x, 18.0, t) }
+            }
+            assert row_names(a).len() == if quick { 39 } else { 38 }
+            // Another place is another press.
+            let first = rect_of(w, tab_part(shown_at(a))).x + 10.0
+            assert a.close_at(w, first, 18.0, 20 * S + S / 4) && row_names(a).len() == if quick { 38 } else { 37 }
+        }
+    }
+}
+
+test "a press elsewhere takes the name that is being typed, and one in its field does not" {
+    let a = tabs_of(2, 1240.0, 700.0)
+    a.update(.Rename { at: 0 }, S)
+    a.update(.TabName(" Login "), S)
+    let (w, _) = row_scene(mut a)
+    let r = rect_of(w, name_field(0))
+    a.press_beside_name(w, r.x + 5.0, r.y + 5.0)
+    assert a.renaming is .Some(_)
+    // Beside the field is also the next tab.
+    let next = rect_of(w, tab_part(1))
+    a.press_beside_name(w, next.x + 5.0, next.y + 5.0)
+    assert a.renaming is .None && row_names(a) == ["Login", "name-t2"]
+}
+
+/// What the tip at this place says, once the pointer has been there for a while.
+priv fn tip_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32) -> str {
+    a.point_at_signs(w, x, y, false, S)
+    match a.tip { .Some(t) => t.text.clone(), .None => "" }
+}
+
+test "the tips of the row say the whole name of a tab that is cut, and what the signs do" {
+    let long = "a name that is much too long for a tab of two hundred and thirty points"
+    let a = tabs_of(3, 1240.0, 700.0)
+    a.threads[0].name = long.clone()
+    a.tidy()
+    let (w, sh) = row_scene(mut a)
+    let (cut, whole) = (rect_of(w, tab_part(0)), rect_of(w, tab_part(1)))
+    assert cut.w == MOST_TAB_W && whole.w < 200.0
+    for x in [cut.x + 1.0, cut.x + 100.0] { assert tip_at(mut a, w, x, cut.y + 5.0) == long }
+    assert tip_at(mut a, w, whole.x + 20.0, whole.y + 5.0) == ""
+    hover_on(mut a, mut w, mut sh, tab_part(0))
+    let cross = rect_of(w, tab_part(0).child("close"))
+    assert tip_at(mut a, w, cross.x + 5.0, cross.y + 5.0) == "Close tab · agents keep running"
+    for (key, text) in [("new", "New tab · Ctrl+Shift+T"), ("more", "More")] { let r = rect_of(w, top_part(key)); assert tip_at(mut a, w, r.x + 5.0, r.y + 5.0) == text }
+    // Of a tab that goes on behind the end of the row, only what is seen has a tip.
+    a.resized(SIDE_W + LEAST_TOP_W + 60.0, 700.0, S)
+    row_again(mut a, mut w, mut sh)
+    a.scroll_tabs(-9000.0)
+    a.scroll_tabs(30.0)
+    row_again(mut a, mut w, mut sh)
+    let strip = rect_of(w, top_part("strip"))
+    let r = rect_of(w, tab_part(0))
+    assert r.x < strip.x && tip_at(mut a, w, strip.x + 2.0, r.y + 5.0) == long && tip_at(mut a, w, strip.x - 2.0, r.y + 5.0) == "Earlier tabs"
+}
+
+/// The sizes of the window in points: the smallest one, and 860 by 560 dots, at 100%, 150% and 200%.
+priv fn row_sizes() -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = [(SIDE_W + LEAST_TOP_W, 300.0), (SIDE_W + LEAST_TOP_W + 1.0, 300.0)]
+    for size in [100.0f32, 150.0, 200.0] { out.push((860.0 / (size * 0.011), 560.0 / (size * 0.011))); out.push((860.0 / size * 100.0, 560.0 / size * 100.0)) }
+    out
+}
+
+test "every part of the row has its place at every size, with no tab, some and many" {
+    assert LEAST_TOP_W == 370.0
+    let scrolled: u64 = 0
+    for (width, height) in row_sizes() {
+        for n in [0u64, 1, 3, 40] {
+            for long in [false, true] {
+                let a = tabs_of(n, width, height)
+                if long && n > 0 { a.threads[n / 2].name = "W".repeat(200); a.tidy() }
+                let (w, sh) = row_scene(mut a)
+                let edge = width - BUTTONS_W
+                let strip = rect_of(w, top_part("strip"))
+                assert strip.x >= SIDE_W && end_of(strip) <= edge + 0.01
+                for i in 0..n {
+                    let r = rect_of(w, tab_part(i))
+                    assert r.w >= LEAST_TAB_W && r.w <= MOST_TAB_W
+                    // Its name ends before the place of the cross.
+                    let name = rect_of(w, tab_part(i).child("open").child("face").child("name"))
+                    assert name.w == 0.0 || end_of(name) <= end_of(r) - 25.0
+                }
+                let (new, more) = (rect_of(w, top_part("new")), rect_of(w, top_part("more")))
+                let (back, forward) = (rect_of(w, top_part("back")), rect_of(w, top_part("forward")))
+                for r in [new, more, back, forward] { assert r.w == 0.0 || (r.x >= SIDE_W && end_of(r) <= edge + 0.01) }
+                if width < SIDE_W + LEAST_TOP_W {
+                    // Nothing has all of its room here. The title of the list still moves the window.
+                    assert holds_at(mut a, mut w, 100.0, 10.0)
+                    if width > SIDE_W + BUTTONS_W + 96.0 { assert new.w == 28.0 && (more.w == 28.0) == (n > 0) && (if n > 0 { more.x } else { edge }) - end_of(new) >= FREE_W - 0.01 }
+                    continue
+                }
+                assert new.w == 28.0 && (more.w == 28.0) == (n > 0) && new.x >= end_of(strip)
+                let to = if n > 0 { more.x } else { edge }
+                assert to - end_of(new) >= FREE_W - 0.01
+                for x in [end_of(new) + 0.5, (end_of(new) + to) / 2.0, to - 0.5] { for y in [1.0f32, 18.0, 35.0] { assert holds_at(mut a, mut w, x, y) } }
+                assert (back.w == 20.0) == (forward.w == 20.0)
+                if n > 0 { assert tab_in_view(w, shown_at(a)) }
+                if n < 2 { assert back.w == 0.0 }
+                if n == 40 {
+                    scrolled += 1
+                    assert back.w == 20.0 && end_of(back) == strip.x && forward.x == end_of(strip) && end_of(forward) == new.x
+                    // The plus is over what goes on behind it.
+                    press(mut w, mut a, top_part("new"))
+                    assert row_names(a).len() == 41
+                }
+                // The shown tab stays whole when the window gets as small as it can.
+                a.resized(SIDE_W + LEAST_TOP_W, 300.0, S)
+                row_again(mut a, mut w, mut sh)
+                if n > 0 { assert tab_in_view(w, shown_at(a)) }
+            }
+        }
+    }
+    assert scrolled >= 6
+}
+
+test "the wheel and the arrows scroll a full row, and no further than its ends" {
+    let a = tabs_of(40, 860.0, 560.0)
+    let (w, sh) = row_scene(mut a)
+    let strip = rect_of(w, top_part("strip"))
+    assert tab_in_view(w, 39) && end_of(rect_of(w, tab_part(39))) == end_of(strip)
+    let at = rect_of(w, tab_part(39)).x
+    // At its end the arrow is only shown, and a press on it does not take hold of the window.
+    let forward = rect_of(w, top_part("forward"))
+    assert rect_of(w, top_part("forward").child("press")).w == 0.0 && !holds_at(mut a, mut w, forward.x + 10.0, 18.0)
+    press(mut w, mut a, top_part("back"))
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, tab_part(39)).x == at + 240.0 && !tab_in_view(w, 39) && shown_at(a) == 39
+    a.wheel(strip.x + 20.0, 18.0, -50.0)
+    a.wheel(strip.x + 20.0, 18.0, 0.0, -10.0)
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, tab_part(39)).x == at + 300.0
+    // It stays there while something else goes on.
+    a.receive(note("thread.changed", std.json.encode(info("t7", .Blocked))), S)
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, tab_part(39)).x == at + 300.0
+    for by in [-99999.0f32, 99999.0] {
+        for _ in 0..2 { a.wheel(strip.x + 20.0, 18.0, by) }
+        row_again(mut a, mut w, mut sh)
+        assert if by < 0.0 { rect_of(w, tab_part(0)).x == strip.x && rect_of(w, top_part("back").child("press")).w == 0.0 } else { tab_in_view(w, 39) }
+        // What was beyond the end does not have to be scrolled back.
+        a.wheel(strip.x + 20.0, 18.0, if by < 0.0 { 30.0 } else { -30.0 })
+        row_again(mut a, mut w, mut sh)
+        assert rect_of(w, tab_part(if by < 0.0 { 0 } else { 39 })).x == if by < 0.0 { strip.x - 30.0 } else { at + 30.0 }
+    }
+    // Below the row and in the list the wheel is for something else.
+    a.wheel(strip.x + 20.0, TOP_H + 5.0, 100.0)
+    a.wheel(100.0, 18.0, 100.0)
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, tab_part(39)).x == at + 30.0
+}
+
+test "in the smallest window an arrow passes no tab that was not seen" {
+    let a = tabs_of(40, SIDE_W + LEAST_TOP_W, 300.0)
+    let (w, sh) = row_scene(mut a)
+    let seen: Vec<u64> = []
+    for _ in 0..60 {
+        for i in 0..40 { if !seen.contains(i) && tab_in_view(w, i) { seen.push(i) } }
+        if rect_of(w, top_part("back").child("press")).w == 0.0 { break }
+        press(mut w, mut a, top_part("back"))
+        row_again(mut a, mut w, mut sh)
+    }
+    // Some are only seen in two parts.
+    assert seen.contains(0) && seen.contains(39) && rect_of(w, tab_part(0)).x == rect_of(w, top_part("strip")).x
+}
+
+test "the shown tab comes into view after a key, a click in the list, a new tab, a name and another size" {
+    for width in [SIDE_W + LEAST_TOP_W, 860.0] {
+        for how in 0..7 {
+            let a = tabs_of(40, width, 560.0)
+            let (w, sh) = row_scene(mut a)
+            // The person has looked elsewhere.
+            a.wheel(SIDE_W + 40.0, 18.0, if how % 2 == 0 { -1700.0 } else { -99999.0 })
+            row_again(mut a, mut w, mut sh)
+            assert !tab_in_view(w, shown_at(a))
+            let want: u64 = match how {
+                0 => { a.shortcut(.NextTab, S); 0 }
+                1 => { a.update(.Open { id: "t30" }, S); 29 }
+                // One that is open here already.
+                2 => { a.update(.Open { id: "t40" }, S); 39 }
+                3 => { a.update(.NewTab, S); 40 }
+                4 => { a.resized(width + 7.0, 560.0, S); 39 }
+                5 => { a.update(.CloseTab { at: 39 }, S); 38 }
+                _ => { a.update(.Rename { at: 5 }, S); 5 }
+            }
+            row_again(mut a, mut w, mut sh)
+            assert tab_in_view(w, want) && (shown_at(a) == want || how == 6)
+            // It stays there.
+            row_again(mut a, mut w, mut sh)
+            assert tab_in_view(w, want)
+        }
+    }
+}
+
+test "nothing in the row but its free part takes hold of the window" {
+    let a = tabs_of(40, 860.0, 560.0)
+    a.update(.ShowTab { at: 20 }, 9 * S)
+    let (w, sh) = row_scene(mut a)
+    a.wheel(SIDE_W + 40.0, 18.0, 30.0)
+    row_again(mut a, mut w, mut sh)
+    for id in [tab_part(20), tab_part(20).child("close"), top_part("new"), top_part("more"), top_part("back"), top_part("forward")] {
+        let r = rect_of(w, id)
+        assert r.w > 0.0
+        // Also at its edges.
+        for x in [r.x + 0.5, r.x + r.w / 2.0, end_of(r) - 0.5] { for y in [r.y + 0.5, r.y + r.h - 0.5] { assert !holds_at(mut a, mut w, x, y) } }
+    }
+    a.update(.Rename { at: 20 }, 9 * S)
+    row_again(mut a, mut w, mut sh)
+    let field = rect_of(w, name_field(20))
+    assert field.w > 0.0 && !holds_at(mut a, mut w, field.x + 20.0, field.y + 10.0)
+    // A tab that is cut off at the end of the row is not there behind it.
+    let (new, more) = (rect_of(w, top_part("new")), rect_of(w, top_part("more")))
+    for x in [end_of(new) + 1.0, more.x - 1.0] { assert holds_at(mut a, mut w, x, 18.0) }
+}
+
+test "the menu of a single pane is at the end of the row, and has its own tab only for several panes" {
+    let a = tabs_of(2, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    press(mut w, mut a, top_part("more"))
+    assert a.dialog == .Menu { id: "t2" }
+    row_again(mut a, mut w, mut sh)
+    assert w.focused() == menu_id().child("review").child("press") && end_of(rect_of(w, menu_id())) == end_of(rect_of(w, top_part("more")))
+    assert rect_of(w, menu_id().child("own").child("face")).w > 0.0 && rect_of(w, menu_id().child("own").child("press")).w == 0.0
+    press(mut w, mut a, menu_id().child("down"))
+    // Now each pane has a header with it.
+    row_again(mut a, mut w, mut sh)
+    assert a.panes.len() == 2 && rect_of(w, top_part("more")).w == 0.0
+    a.update(.OpenBeside { id: "t1" }, S)
+    row_again(mut a, mut w, mut sh)
+    press(mut w, mut a, body_id("t1").child("head").child("more"))
+    row_again(mut a, mut w, mut sh)
+    press(mut w, mut a, menu_id().child("own"))
+    assert a.dialog == .None && row_names(a) == ["name-t2", "name-t1"] && open_ids(a) == ["t1"] && shown_at(a) == 1
+}
+
+test "the row stays with a review and the large tree, and a tab ends both" {
+    for tree in [false, true] {
+        let a = tabs_of(3, 1240.0, 700.0)
+        if tree { a.update(.Tree(.Toggle), S); a.update(.Tree(.Zoom), S) } else { a.update(.Review(.Open { id: "t3" }), S) }
+        assert a.is_covered()
+        let (w, sh) = row_scene(mut a)
+        // The pane that the menu is about is not to be seen.
+        assert rect_of(w, top_part("new")).w > 0.0 && rect_of(w, top_part("more")).w == 0.0
+        press(mut w, mut a, tab_part(0).child("open"))
+        assert !a.is_covered() && open_ids(a) == ["t1"]
+        row_again(mut a, mut w, mut sh)
+        assert rect_of(w, top_part("more")).w > 0.0
+    }
+}
+
+test "the plus is there without tabs, and nothing of the row without a server" {
+    let a = tabs_of(2, 1240.0, 700.0, false)
+    let (w, sh) = row_scene(mut a)
+    for key in ["back", "forward", "more"] { assert rect_of(w, top_part(key)).w == 0.0 }
+    press(mut w, mut a, top_part("new"))
+    assert row_names(a) == ["New tab"] && (a.panes[0].empty is .Some(_))
+    a.lost("gone")
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, top_part("new")).w == 0.0 && holds_at(mut a, mut w, SIDE_W + 20.0, 18.0)
+}
+
+/// The threads that the empty pane `at` offers.
+priv fn offers(mut a: App, at: u64) -> Vec<str> {
+    let (w, _) = row_scene(mut a)
+    let list = body_id(a.panes[at].id).child("screen").child("offer").child("threads")
+    [t.id.clone() for t in a.threads if rect_of(w, list.child(t.id)).w > 0.0]
+}
+
+test "an empty pane alone offers who is in no tab, and beside others who is not in this one" {
+    let a = tabs_of(4, 1240.0, 700.0, false)
+    a.update(.Open { id: "t1" }, S)
+    a.update(.Open { id: "t2" }, S)
+    a.update(.NewTab, S)
+    assert offers(mut a, 0) == ["t3", "t4"]
+    a.update(.ShowTab { at: 1 }, 9 * S)
+    a.update(.Split { at: 0, down: false }, S)
+    assert offers(mut a, 1) == ["t1", "t3", "t4"]
+}
+
+test "the wheel over tabs that all fit does not stop the row from following the shown one" {
+    let a = tabs_of(4, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    assert rect_of(w, top_part("back")).w == 0.0
+    for by in [40.0f32, -40.0] { a.wheel(SIDE_W + 40.0, 18.0, by) }
+    for i in 0..4 { a.threads[i].name = "a longer name than before for number $i" }
+    a.tidy()
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, top_part("back")).w > 0.0 && tab_in_view(w, 3)
+}
+
+test "a tab takes presses over the full height of the row, and looks as high as before" {
+    let a = tabs_of(3, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    for (at, y) in [(0u64, 0.0f32), (1, TOP_H - 0.5), (2, 1.0)] {
+        let r = rect_of(w, tab_part(at))
+        assert r.y == 0.0 && r.h == TOP_H && !holds_at(mut a, mut w, r.x + 20.0, y)
+        press_in_row(mut a, mut w, mut sh, r.x + 20.0, y, (20 + at) * S)
+        assert shown_at(a) == at
+    }
+    let look = rect_of(w, tab_part(1)).y + 4.0
+    let seen = rect_of(w, top_part("strip").child("line").child("tabs").child("at 1").child("look").child("back"))
+    assert seen.y == look && seen.h == 28.0 && seen.w == rect_of(w, tab_part(1)).w
+    // What is between two tabs is no free place, and beside the last one it is.
+    let end = end_of(rect_of(w, tab_part(0)))
+    for y in [0.0f32, 18.0, 35.5] { assert !holds_at(mut a, mut w, end + 1.0, y) }
+    let new = rect_of(w, top_part("new"))
+    assert holds_at(mut a, mut w, end_of(new) + 5.0, 0.0)
+    assert a.close_at(w, rect_of(w, tab_part(1)).x + 20.0, 0.0, 30 * S) && row_names(a) == ["name-t1", "name-t3"]
+}
+
+test "a tab that waits stays amber under the pointer" {
+    let f = TabFace { name: "x", status: .Some(.Blocked), news: false, waits: true, shown: false }
+    for here in [false, true] {
+        assert f.back_rgb(here) == .Some(WAIT_BG)
+        assert (TabFace { shown: true, ..f.clone() }).back_rgb(here) == .Some(ACTIVE_BG)
+        assert (TabFace { waits: false, ..f.clone() }).back_rgb(here) == if here { .Some(FOCUS_BG) } else { .None }
+    }
+}
+
+/// A key that goes to the controls, as in the window.
+priv fn key_in_row(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, key: ui.KeyIn) {
+    if a.end_rest() { row_again(mut a, mut w, mut sh) }
+    a.watch_name(w.focused())
+    w.input_with(mut a, .Key { key }, draw, on)
+    a.watch_name(w.focused())
+    keys_again(mut a, mut w, mut sh)
+}
+
+/// Draws a frame for whoever has the keyboard now.
+priv fn keys_again(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) {
+    a.keys_at = if w.focus_visible() { w.focused() } else { ui.NO_KEY }
+    a.see_tab(w)
+    row_again(mut a, mut w, mut sh)
+}
+
+test "the Tab key takes the name that is being typed, because the field loses the keyboard" {
+    let a = tabs_of(2, 1240.0, 700.0)
+    let (w, sh) = row_scene(mut a)
+    a.update(.Rename { at: 0 }, S)
+    row_again(mut a, mut w, mut sh)
+    // Before the field has the keyboard, nothing is lost.
+    a.watch_name(w.focused())
+    assert a.renaming is .Some(_)
+    w.input_with(mut a, .Focus { id: name_field(0) }, draw, on)
+    w.input_with(mut a, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on)
+    w.input_with(mut a, .Commit { text: "Login" }, draw, on)
+    key_in_row(mut a, mut w, mut sh, .Left)
+    assert a.renaming == .Some((0, "Login"))
+    key_in_row(mut a, mut w, mut sh, .Tab)
+    assert a.renaming is .None && row_names(a) == ["Login", "name-t2"] && a.typing_in() is .Some(_)
+    // A tab that gets another number while it is being named keeps that.
+    a.update(.Rename { at: 1 }, S)
+    a.watch_name(name_field(1))
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+    a.watch_name(name_field(1))
+    assert a.renaming == .Some((0, "name-t2")) && a.key_target() == .Some(name_field(0))
+}
+
+test "after a key, the wheel or another space the cross is there again, and a double press still closes nothing" {
+    for how in 0..3 {
+        for quick in [true, false] {
+            let (a, w, sh, at, x) = cut_at_end()
+            a.spaces.push(Space { folder: "C:\\other", tabs: [] })
+            press_in_row(mut a, mut w, mut sh, x, 18.0, 20 * S)
+            let cross = tab_part(at).child("close")
+            assert shown_at(a) == at && rect_of(w, cross).w == 0.0
+            a.stale = false
+            if how == 0 { assert a.end_rest() && !a.end_rest() } else if how == 1 { a.wheel(x, 18.0, 5.0) } else { a.shortcut(.NextSpace, S); a.shortcut(.PrevSpace, S) }
+            assert a.stale || how == 2
+            row_again(mut a, mut w, mut sh)
+            assert shown_at(a) == at && holds(rect_of(w, cross), x, 18.0)
+            press_in_row(mut a, mut w, mut sh, x, 18.0, if quick { 20 * S + S / 5 } else { 25 * S })
+            assert row_names(a).len() == if quick { 40 } else { 39 }
+        }
+    }
+}
+
+test "the Tab key goes from a tab to its cross, also right after a press there" {
+    let (a, w, sh, at, x) = cut_at_end()
+    press_in_row(mut a, mut w, mut sh, x, 18.0, 20 * S)
+    let cross = tab_part(at).child("close")
+    assert w.focused() == tab_part(at).child("open").child("press") && rect_of(w, cross).w == 0.0
+    key_in_row(mut a, mut w, mut sh, .Tab)
+    assert w.focused() == cross.child("press") && rect_of(w, cross).w > 0.0
+    // One with the keyboard is there although the pointer rests on it.
+    a.rest = .Some(Press { x, y: 18.0, t_ns: 20 * S })
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, cross).w > 0.0
+}
+
+test "a tab that is cut comes into view when it gets the keyboard" {
+    let (a, w, sh, at, _) = cut_at_end()
+    // With the pointer it stays where it is.
+    keys_again(mut a, mut w, mut sh)
+    assert !tab_in_view(w, at)
+    w.input_with(mut a, .Focus { id: tab_part(at).child("open").child("press") }, draw, on)
+    keys_again(mut a, mut w, mut sh)
+    assert tab_in_view(w, at) && shown_at(a) == 0
+    keys_again(mut a, mut w, mut sh)
+    assert tab_in_view(w, at)
+    // The wheel still moves the row, and the shown one comes back when it gets the keyboard.
+    a.wheel(SIDE_W + 40.0, 18.0, 300.0)
+    row_again(mut a, mut w, mut sh)
+    assert !tab_in_view(w, at)
+    a.wheel(SIDE_W + 40.0, 18.0, -99999.0)
+    row_again(mut a, mut w, mut sh)
+    a.wheel(SIDE_W + 40.0, 18.0, 30.0)
+    row_again(mut a, mut w, mut sh)
+    assert !tab_in_view(w, 0)
+    w.input_with(mut a, .Focus { id: tab_part(0).child("open").child("press") }, draw, on)
+    keys_again(mut a, mut w, mut sh)
+    assert tab_in_view(w, 0)
+}

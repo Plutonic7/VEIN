@@ -3,7 +3,7 @@ namespace app
 
 priv const START_W: f32 = 1240.0
 priv const START_H: f32 = 760.0
-priv const MIN_W: f32 = SIDE_W + MIN_PANE_W
+priv const MIN_W: f32 = SIDE_W + LEAST_TOP_W
 priv const MIN_H: f32 = 300.0
 /// What the library calls a size of one percent. The usual size is a tenth larger than the library's.
 priv const UI_SCALE: u64 = 11
@@ -352,14 +352,14 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
 /// has just come to the front or was clicked beside its controls.
 priv fn Win.keep_field(mut w: Win) {
     let want = w.app.key_target()
-    if want is .Some(id) && (w.field != want || w.scene.focused().is_none()) {
+    if want is .Some(id) && (w.field != want || w.scene.focused().is_none() || w.app.row_is_done(w.scene.focused(), w.scene.focus_visible())) {
         // It has to have been drawn before.
         if w.scene.rect_of(id) is .None { return }
         w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
         w.dirty = true
     }
     // Only what a key led to has a ring. What the pointer presses must keep the press.
-    if want is .None && w.scene.focus_visible() && w.app.leaves_tree(w.scene.focused()) {
+    if want is .None && w.scene.focus_visible() && (w.app.leaves_tree(w.scene.focused()) || w.app.leaves_row(w.scene.focused())) {
         w.scene.input_with(mut w.app, .Focus { id: ui.Id.none() }, draw, on_msg)
         w.dirty = true
     }
@@ -392,6 +392,7 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, W
 priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost, Win32 } {
     if ev.kind != ui.engine.EV_SCROLL { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
     if ev.kind == ui.engine.EV_DOWN { w.app.press_beside_name(w.scene, w.x, w.y) }
+    if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Middle) && w.app.close_at(w.scene, w.x, w.y, now_ns) { w.dirty = true; return }
     let grabs = w.grabs(ev)
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
@@ -419,7 +420,7 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
 
 /// Whether an event is a press of the left button on a free place of the top row.
 priv fn Win.grabs(mut w: Win, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
-    if ev.kind != ui.engine.EV_DOWN || (ev.mods & ui.engine.BUTTON_MASK) != 0 || w.y >= HEAD_H { return false }
+    if ev.kind != ui.engine.EV_DOWN || (ev.mods & ui.engine.BUTTON_MASK) != 0 || w.y >= TOP_H { return false }
     // The pointer may have come here without a move, as when the window has just opened below it.
     w.to_controls(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, ..ev })
     w.app.holds_window(w.scene, w.x, w.y)
@@ -437,6 +438,8 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 }
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+    // A key can only lead to a cross that has been drawn.
+    if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let goes_on = w.app.goes_on(ev, w.scene.focused())
@@ -453,20 +456,22 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
             }
         }
         if goes_on { w.to_controls(ev) }
-        if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.shortcut(s, now_ns); w.dirty = true }
+        if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.press_shortcut(ev, s, now_ns); w.dirty = true }
         return
     }
     let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
     if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes, spaces }) is .Some(s) {
         // The scene has the same key, and also puts the caret in the form.
-        if s == .NewThread { w.to_controls(ev) } else { w.app.shortcut(s, now_ns) }
+        if s == .NewThread { w.to_controls(ev) } else { w.app.press_shortcut(ev, s, now_ns) }
         w.dirty = true
     } else if goes_on { w.to_pane(ev, at, now_ns) }
 }
 
 priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
     w.app.box.at = w.scene.focused()
+    w.app.watch_name(w.scene.focused())
     if w.sh.event_input(ev, w.x, w.y) is .Some(inp) { w.scene.input_with(mut w.app, inp, draw, on_msg) }
+    w.app.watch_name(w.scene.focused())
     w.dirty = true
 }
 
@@ -477,12 +482,15 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     // After a button of a conversation, what is typed is the message again.
     let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     let names = (m is .Rename { .. }) || (m is .ShowTab { .. })
+    // Enter on the tab that is shown changes nothing else, so nothing else would bring the keyboard into its pane.
+    let steps = (m is .TabBeside { .. }) || (m is .ShowTab { .. })
     let list = a.open_list()
     a.update(move m, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
     if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
+    if steps && a.key_target() is .Some(id) { cmds.focus(id) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }
@@ -507,6 +515,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
     w.dirty = false
     w.app.stale = false
     w.app.keys_at = if w.scene.focus_visible() { w.scene.focused() } else { ui.NO_KEY }
+    w.app.see_tab(w.scene)
     for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
     w.scene.invalidate()
     let kind = w.scene.step_host_with(w.app, mut w.sh, draw)
@@ -516,6 +525,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
         w.scene.invalidate()
         kind = w.scene.step_host_with(w.app, mut w.sh, draw)
     }
+    w.app.take_row(w.scene)
     let more = w.scene.wants_frame()
     let _ = w.sh.present(mut w.scene, kind, more)
     for i in 0..w.app.panes.len() { w.app.panes[i].term.mark_presented() }

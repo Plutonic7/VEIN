@@ -140,6 +140,7 @@ fn App.refill(mut a: App, now_ns: u64) {
 /// Shows the tab of this space that is the shown one, in a window that shows no pane.
 fn App.show_stored(mut a: App, now_ns: u64) {
     let .Some(space) = a.chosen else { return }
+    a.row_follows = true
     let s = a.spaces[space].clone()
     if s.shown >= s.tabs.len() { return }
     let tab = s.tabs[s.shown].clone()
@@ -174,6 +175,20 @@ fn App.show_tab(mut a: App, at: u64, now_ns: u64) {
     a.show_panes(now_ns)
 }
 
+/// The tab of this space that is shown. It has none if there are no tabs.
+fn App.shown_tab(a: App) -> Option<u64> { if a.chosen is .Some(space) && a.spaces[space].shown < a.spaces[space].tabs.len() { .Some(a.spaces[space].shown) } else { .None } }
+
+/// Shows the tab after tab `from` of this space, or the one before it. The row has no end.
+fn App.step_tab(mut a: App, from: u64, back: bool, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let n = a.spaces[space].tabs.len()
+    if n == 0 { return }
+    // The next press on a tab is the first one again.
+    a.pressed_tab = .None
+    a.show_tab((from + if back { n - 1 } else { 1 }) % n, now_ns)
+    a.reveal = true
+}
+
 /// Whether pane `at` is an empty one.
 priv fn App.is_empty(a: App, at: u64) -> bool { at < a.panes.len() && (a.panes[at].empty is .Some(_)) }
 
@@ -199,13 +214,19 @@ fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
     if id != thread && tab is .None {
         a.open_sub(id, thread, space, now_ns)
     } else if a.is_empty(a.focus) && (beside || tab is .None) {
-        a.spaces[space].take_out(id)
+        a.pull_out(space, id)
         a.replace(a.focus, id, now_ns)
     } else if beside && a.beside(a.focus, id) is .Some(more) {
-        a.spaces[space].take_out(id)
+        a.pull_out(space, id)
         a.show_in(more, id, now_ns)
     } else if tab is .Some(at) { a.turn_to(at, id, now_ns) } else { a.open_tab(space, id, now_ns) }
     a.tidy()
+}
+
+/// Takes `id` out of its tab. The tabs can have other numbers then, so the next press is the first one again.
+priv fn App.pull_out(mut a: App, space: u64, id: str) {
+    a.spaces[space].take_out(id)
+    a.pressed_tab = .None
 }
 
 /// Shows the conversation of a subagent of `thread`, which is in no tab: beside its agent in the tab of that, which is made
@@ -234,7 +255,8 @@ fn App.close_pane(mut a: App, at: u64, now_ns: u64) {
     a.refill(now_ns)
 }
 
-/// Moves pane `at` to a tab of its own right after this one, and shows that. The others keep their places.
+/// Moves pane `at` to a tab of its own right after this one, and shows that. The others keep their places. If all of them
+/// are empty, this tab is its own already, and only they go.
 fn App.own_tab(mut a: App, at: u64, now_ns: u64) {
     let .Some(space) = a.chosen else { return }
     if at >= a.panes.len() || a.panes.len() < 2 { return }
@@ -242,12 +264,12 @@ fn App.own_tab(mut a: App, at: u64, now_ns: u64) {
     let new = if a.is_empty(at) { Tab {} } else { Tab { layout: .Some(.One { id: id.clone() }), focus: id.clone() } }
     a.end_review()
     a.stow()
-    let (from, had) = (a.spaces[space].shown, a.spaces[space].tabs.len())
-    a.spaces[space].take_out(id)
-    // With only empty panes left, this one is gone.
-    let to = if a.spaces[space].tabs.len() < had { from } else { from + 1 }
-    a.spaces[space].tabs.insert(to, new) ?? ()
-    a.spaces[space].shown = to
+    let from = a.spaces[space].shown
+    if a.spaces[space].tabs[from].threads() != [id.clone()] {
+        a.pull_out(space, id)
+        a.spaces[space].tabs.insert(from + 1, new) ?? ()
+        a.spaces[space].shown = from + 1
+    }
     a.moved = true
     a.tidy()
     a.show_stored(now_ns)
@@ -255,14 +277,28 @@ fn App.own_tab(mut a: App, at: u64, now_ns: u64) {
 }
 
 /// Whether a person can change the tabs of this space now.
-priv fn App.makes_tabs(a: App) -> bool { a.link == .Live && (a.chosen is .Some(_)) }
+fn App.makes_tabs(a: App) -> bool { a.link == .Live && (a.chosen is .Some(_)) }
 
 /// What a press on tab `at` does. The second one of a double press is for its name.
 fn App.press_tab(mut a: App, at: u64, now_ns: u64) {
     let twice = a.pressed_tab is .Some((last, then)) && last == at && now_ns - std.num.min(then, now_ns) <= a.double_ns
     a.pressed_tab = if twice { .None } else { .Some((at, now_ns)) }
+    a.rest = std.mem.take(mut a.down)
+    a.shown_by = a.rest
+    a.on_tab = false
     a.show_tab(at, now_ns)
     if twice { a.rename_tab(at) }
+}
+
+/// Whether `p` is the second one of a double press that began on a tab. It is for the name, wherever the row is now.
+fn App.is_for_name(a: App, p: Option<Press>) -> bool { p is .Some(now) && now.doubles(a.shown_by, a.double_ns) }
+
+/// What a press on the cross of tab `at` does. The second one of a double press closes nothing: the row has moved, and
+/// under the pointer is another tab.
+fn App.press_cross(mut a: App, at: u64, p: Option<Press>, now_ns: u64) {
+    if p is .Some(now) && now.doubles(a.closed, a.double_ns) { return }
+    a.closed = p
+    a.close_tab(at, now_ns)
 }
 
 /// Makes an empty tab and shows it.
@@ -297,6 +333,8 @@ fn App.rename_tab(mut a: App, at: u64) {
     if at >= a.spaces[space].tabs.len() { return }
     a.renaming = .Some((at, a.spaces[space].tabs[at].name.clone()))
     a.select_name = true
+    a.typed_in = .None
+    a.row_follows = true
 }
 
 /// Uses the name that was typed. Without one the tab is called by its agents again.
@@ -312,10 +350,19 @@ fn App.take_name(mut a: App) {
 }
 
 /// Where the name of tab `at` is typed.
-fn name_field(at: u64) -> ui.Id { ui.key("all").child("tab $at").child("field") }
+fn name_field(at: u64) -> ui.Id { tab_part(at).child("field") }
 
 /// Takes the name that is being typed if a press at this place is not in its field.
 fn App.press_beside_name(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32) {
     let .Some((at, _)) = a.renaming else { return }
     if !(w.rect_of(name_field(at)) is .Some(r) && holds(r, x, y)) { a.take_name() }
+}
+
+/// Takes the name that is being typed once its field has lost the keyboard. `focused` is what has it now.
+fn App.watch_name(mut a: App, focused: ui.Id) {
+    let .Some((at, _)) = a.renaming else { a.typed_in = .None; return }
+    if focused == name_field(at) { a.typed_in = .Some(at); return }
+    // The tab can have got another number, and its field has not had the keyboard then.
+    if a.typed_in == .Some(at) { a.take_name(); a.stale = true }
+    a.typed_in = .None
 }
