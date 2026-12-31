@@ -133,7 +133,8 @@ Limits:
   the spaces, and the last change counts.
 - An agent stays in the space where it was started, even if it goes to work in another folder. You can move it.
 - Commands such as `vein ls` do not know of spaces or tabs.
-- Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
+- Vein asks git once, when the window opens or an agent starts, which checkout the agent was started in. If git does not
+  answer, the agent stands below the main folder.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
 
