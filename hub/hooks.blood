@@ -1,4 +1,5 @@
-/// The hooks with which Claude Code tells Vein what it is to do, what came of it, and about its subagents.
+/// The settings that Claude Code starts with: the hooks with which it tells Vein what it is to do, what came of
+/// it, and about its subagents, and in a team also what it may run without asking.
 namespace hub
 
 priv const HOOKS_FILE: str = "claude-hooks.json"
@@ -13,21 +14,67 @@ fn takes_hooks(program: str, args: [str]) -> bool {
     true
 }
 
+/// The path of the running program, or empty if Windows does not tell it.
+fn own_path() -> str needs { std.sys.Process } { std.sys.Process.self_path() ?? "" }
+
+/// `exe` as an agent can write it in Bash and in PowerShell without quotes, or `vein` if it might need them.
+pub fn vein_path(exe: str) -> str {
+    let path = exe.replace("\\", "/")
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ':' || b == '.' || b == '_' || b == '-') { return "vein" }
+    }
+    if path.is_empty() { "vein" } else { path }
+}
+
+/// The start of each command that an agent with `role` may run without asking, with `vein` as its name and as
+/// its path in `exe`. Of git only what changes the worktree is there, for those that may edit: `git diff` and
+/// `git log` can write any file with `--output`.
+priv fn allowed(exe: str, role: Role, access: proto.Access) -> Vec<str> {
+    let vein: Vec<str> = match role {
+        .None => return []
+        .Leader | .Lead => ["team", "plan", "ls", "read", "diff", "send"]
+        .Helper => ["team brief", "team report", "plan done", "plan fail", "diff", "send"]
+    }
+    if access == .Edit && role != .Helper { vein.push("commit") }
+    let git: Vec<str> = if access == .Edit { ["add", "commit"] } else { [] }
+    if access == .Edit && role == .Leader { git.push("merge") }
+    let path = vein_path(exe)
+    let out: Vec<str> = []
+    for c in vein {
+        out.push("vein $c")
+        if path != "vein" { out.push("$path $c") }
+    }
+    for c in git { out.push("git $c") }
+    out
+}
+
 /// Settings for Claude Code that run `exe` when a turn begins or ends or something happens to a subagent.
-/// Claude Code does not wait for it, and shows the agent nothing of it: `vein hook` prints nothing.
-fn hooks_text(exe: str) -> str {
+/// Claude Code does not wait for it, and shows the agent nothing of it: `vein hook` prints nothing. In a team
+/// they also say what it may run without asking.
+fn hooks_text(exe: str, role: Role = .None, access: proto.Access = .Ask) -> str {
     let run = "\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(exe)},\"args\":[\"hook\"],\"async\":true}]"
-    "{\"hooks\":{\"UserPromptSubmit\":[{$run}],\"SubagentStart\":[{$run}],\"SubagentStop\":[{$run}],\"Stop\":[{$run}],\"PostToolUse\":[{\"matcher\":\"Agent|SendMessage\",$run}]}}"
+    let rules: Vec<str> = []
+    // On Windows Claude Code has a tool for each of these shells.
+    for c in allowed(exe, role, access) { for tool in ["Bash", "PowerShell"] { rules.push("$tool($c:*)") } }
+    let allow = if rules.is_empty() { "" } else { ",\"permissions\":{\"allow\":${std.json.encode(rules)}}" }
+    "{\"hooks\":{\"UserPromptSubmit\":[{$run}],\"SubagentStart\":[{$run}],\"SubagentStop\":[{$run}],\"Stop\":[{$run}],\"PostToolUse\":[{\"matcher\":\"Agent|SendMessage\",$run}]}$allow}"
+}
+
+/// The file for agents with `role` that may do `access`. Outside of teams there is one for all.
+priv fn settings_file(role: Role, access: proto.Access) -> str {
+    let who = match role { .None => return HOOKS_FILE, .Leader => "leader", .Lead => "lead", .Helper => "helper" }
+    "claude-hooks-$who${match access { .Ask => "", .Edit => "-edit", .Read => "-read" }}.json"
 }
 
 /// The arguments that `program` gets before its own, which are none if it can do without: it should
 /// start in any case.
-fn hook_args(program: str, args: [str], home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+fn hook_args(program: str, args: [str], home: str, role: Role = .None, access: proto.Access = .Ask) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     if home.is_empty() || !takes_hooks(program, args) { return [] }
-    let path = std.path.join(home, HOOKS_FILE)
+    let path = std.path.join(home, settings_file(role, access))
     // Claude Code can be a batch file.
     if unsafe_in([path.clone()]) is .Some(_) { return [] }
-    let exe = std.sys.Process.self_path() ?? ""
-    if exe.is_empty() || (try std.sys.Fs.write_atomic(path, std.bytes.of_str(hooks_text(exe)))) is .Err(_) { return [] }
+    let exe = own_path()
+    if exe.is_empty() || (try std.sys.Fs.write_atomic(path, std.bytes.of_str(hooks_text(exe, role, access)))) is .Err(_) { return [] }
     ["--settings", path]
 }

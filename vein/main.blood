@@ -1,7 +1,7 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.13.1"
+priv const VERSION: str = "0.18.0"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
 priv const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
@@ -18,7 +18,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys } {
         try { command_line()? } catch {
             proto.ClientError.NotRunning => complain("the server is not running")
-            proto.ClientError.Refused { message, .. } => complain(message)
+            proto.ClientError.Refused { code, message } => refused_by(code, message)
             proto.ClientError.Broken { detail } => complain(detail)
             proto.StartError.NoAnswer => complain("the server did not start; run `vein serve` in its own terminal instead")
             proto.StartError.Failed { detail } => complain("could not start the server: $detail; run `vein serve` in its own terminal instead")
@@ -33,6 +33,11 @@ fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("vein: $problem")
     FAILED
 }
+
+/// Tells why the server refused something, with `code`, and gives the code to end with.
+fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), why) }
+
+fn exit_code(code: i32) -> u8 { if code == proto.ERR_TEAM { PROTECTED } else { FAILED } }
 
 priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, sync.Problem, std.sys.IoError } {
     let cwd = std.sys.cwd()?
@@ -67,18 +72,24 @@ priv fn command_line() -> u8 needs { Needs } fails { proto.ClientError, proto.St
             let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
             let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
             let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
-                proto.ClientError.Refused { message, .. } => { work.undo_tree(tree); return complain(message) }
+                proto.ClientError.Refused { code, message } => { work.undo_tree(tree); return refused_by(code, message) }
                 _ => ?
             }
             say("${info.id}\n")?
             0
         }
+        .Team(form) => team(form, home, cwd)?
         other => {
             let c = proto.Client.connect(home)?
             defer proto.Client.close(move c)
             ask(mut c, other)?
         }
     }
+}
+
+priv fn misused(problem: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $problem")
+    BAD_USAGE
 }
 
 /// Commands that only make sense while a server is running.
@@ -93,6 +104,18 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             say("$text\n")?
         }
         .Send { id, text, from } => c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone() })?
+        .SendPiped { id, from } => {
+            if std.sys.Stdio.is_tty(0) || (team_of(mut c, from)? is .None) { return misused(NO_TEXT) }
+            if !hub.input_comes(TEXT_MS) { return misused("no text has come on stdin; pipe it in, or give it in quotes: vein send $id \"...\"") }
+            let text = try { plan_file("", "the text")? } catch {
+                Usage { message } => return misused(message)
+                std.sys.IoError { .. } => return complain("could not read the text")
+            }
+            // PowerShell puts a mark before it, and each shell the end of a line after it.
+            text = text.replace("\u{feff}", "").replace("\r\n", "\n").trim_end().clone()
+            if text.is_empty() { return misused("the text is empty") }
+            c.tell("thread.send", proto.SendParams { id: id.clone(), text, from: from.clone() })?
+        }
         .Ask { id, text, from, timeout_ms } => return ask_agent(mut c, id, text, from, timeout_ms)?
         .Keys { id, keys } => c.tell("thread.keys", proto.KeysParams { id: id.clone(), keys: keys.clone() })?
         .Answer { id, ask, answer } => c.tell("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?
@@ -109,8 +132,11 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             if r.timed_out { return TIMED_OUT }
         }
         .Diff { id, form, files } => return show_diff(mut c, id, form, files)?
-        .Kill { id } => c.tell("thread.kill", proto.IdParams { id: id.clone() })?
-        .Commit { id, message, snapshot } => return save_work(mut c, id, message, snapshot)?
+        .Kill { id, from } => c.tell("thread.kill", proto.KillParams { id: id.clone(), from: .Some(from.clone()) })?
+        .Commit { id, message, snapshot, from } => {
+            if !from.is_empty() && team_of(mut c, from)? is .Some(t) && no_commit(t, thread(mut c, id)?) is .Some(why) { return protect(why) }
+            return save_work(mut c, id, message, snapshot)?
+        }
         .Push { id } => say("${work.push(folder_of(thread(mut c, id)?))?}\n")?
         .Pr { id, title, body, draft } => publish(mut c, id, work.PrParams { title: title.clone(), body: body.clone(), into: "", draft })?
         .Remove { id, force, keep } => return remove(mut c, id, force, keep)?
@@ -118,7 +144,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunInTree { .. } | .Serve { .. } | .Hook | .Sync(_) | .Team(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }
@@ -130,13 +156,18 @@ priv fn ask_agent(mut c: proto.Client, id: str, text: str, from: str, timeout_ms
         let ready = wait_answer(mut c, id, until)?
         if ready.text is .None && !ready.timed_out { return complain(OLD_SERVER) }
         if ready.timed_out { return stopped(TIMED_OUT, "$id is still busy; the message was not sent") }
-        if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.")? }
+        if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.", asks_in_team(mut c, ready, from)?)? }
         c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true })?
     }
     let r = wait_answer(mut c, id, until)?
     if r.timed_out { return stopped(TIMED_OUT, "$id is still working; vein ask $id waits for its answer") }
     if r.text is .None { return complain(OLD_SERVER) }
-    tell_answer(r, "")?
+    tell_answer(r, "", asks_in_team(mut c, r, from)?)?
+}
+
+/// Whether `r` is a question, and thread `from`, which is to hear of it, is in a team.
+priv fn asks_in_team(mut c: proto.Client, r: proto.WaitResult, from: str) -> bool needs { std.sys.Net } fails { proto.ClientError } {
+    r.info.status == .Blocked && !from.is_empty() && (team_of(mut c, from)? is .Some(_))
 }
 
 priv fn wait_answer(mut c: proto.Client, id: str, until_ns: u64) -> proto.WaitResult needs { std.sys.Net } fails { proto.ClientError } {
@@ -147,14 +178,21 @@ priv fn wait_answer(mut c: proto.Client, id: str, until_ns: u64) -> proto.WaitRe
 }
 
 /// Prints what the agent said, and on stderr what is to be done if it is not ready for more.
-priv fn tell_answer(r: proto.WaitResult, also: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tell_answer(r: proto.WaitResult, also: str, in_team: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let id = r.info.id
     say("${r.text ?? ""}\n")?
     match r.info.status {
-        .Blocked => stopped(ASKS, "$id asks this. ${also}${if also.is_empty() { "" } else { " " }}Answer with ${if r.info.chat { "vein answer $id" } else if (r.text ?? "").contains("vein answer $id ") { "vein answer as it says there, or with vein keys $id" } else { "vein keys $id" }}, then vein ask $id")
+        .Blocked => stopped(ASKS, question_told(id, r.info.chat, r.text ?? "", also, in_team))
         .Exited => stopped(FAILED, "$id has ended. $also".trim())
         _ => 0
     }
+}
+
+/// What to do about the question `text` of thread `id`. In a team it is not for whoever asked it something.
+priv fn question_told(id: str, chat: bool, text: str, also: str, in_team: bool) -> str {
+    let how = if chat { "vein answer $id" } else if text.contains("vein answer $id ") { "vein answer as it says there, or with vein keys $id" } else { "vein keys $id" }
+    let next = if in_team { "That is for the person; ask again later" } else { "Answer with $how, then vein ask $id" }
+    "$id asks this. ${also}${if also.is_empty() { "" } else { " " }}$next"
 }
 
 priv fn stopped(code: u8, why: str) -> u8 needs { std.sys.Stdio } {

@@ -55,3 +55,5 @@ code 3 means that work would be lost: do not use `--force`. Never stop the serve
 - Several agents whose tasks wait for each other: read `vein guide`. If you were given a task of a plan, end with
   `vein plan done TASK "result in a line"`.
 - `vein run --chat claude` opens a conversation without a terminal.
+- In a team (`vein team`), begin with `vein team brief`: it has your task and the commands.
+- There `vein run` is refused to you.

@@ -1,0 +1,571 @@
+namespace hub
+
+/// Whoever looks for news in these tests without waiting.
+priv const READER: u64 = 9
+priv const SEC: u64 = 1_000_000_000
+
+priv fn wait_news(mut h: Hub, conn: u64, who: str, timeout_ms: u64 = 0) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let c = Conn { key: conn, authed: true }
+    shown(h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"team.wait\",\"params\":${std.json.encode(proto.TeamWait { id: who.clone(), timeout_ms })}}", 0))
+}
+
+/// The only answer that is due, which connection `conn` gets.
+priv fn news_for(mut h: Hub, conn: u64, now_ns: u64 = 0) -> proto.TeamNews fails { jsonrpc.Error } {
+    let done = h.due(now_ns)
+    assert done.len() == 1 && done[0].0 == conn
+    h.has_sent(conn)
+    result_of<proto.TeamNews>(done[0].1)?
+}
+
+/// All that waits for `who`.
+priv fn taken(mut h: Hub, who: str) -> Vec<str>
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.Error } {
+    assert wait_news(mut h, READER, who, 1) == "later"
+    news_for(mut h, READER, MS)?.lines
+}
+
+priv fn report_as(mut h: Hub, who: str, text: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, STRANGER, "team.report", proto.TeamReport { id: who.clone(), text: text.clone() })
+}
+
+priv fn stop_as(mut h: Hub, who: str, name: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, STRANGER, "team.stop", proto.TeamStop { id: who.clone(), name: name.clone() })
+}
+
+/// Ends thread `id` as far as anyone can see, with exit code 1.
+priv fn seems_over(mut h: Hub, id: str) {
+    let at = h.find(id) ?? 0
+    h.threads[at].info.status = .Exited
+    h.threads[at].info.exit_code = .Some(1)
+}
+
+/// Shows thread `id` as idle since `since_ns`.
+priv fn seems_idle(mut h: Hub, id: str, since_ns: u64) {
+    let at = h.find(id) ?? 0
+    h.threads[at].info.status = .Idle
+    h.threads[at].idle_ns = since_ns
+}
+
+priv fn seems(mut h: Hub, id: str, s: proto.Status) { h.threads[h.find(id) ?? 0].info.status = s }
+
+priv fn look(mut h: Hub, now_ns: u64) {
+    h.step_news(now_ns)
+    h.step_plans(now_ns)
+}
+
+/// Leader `t1` with lead `t2` (build), its helper `t3` (tests) and `t4` (review).
+priv fn at_work() -> Hub needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let h = led(6, CREW)
+    for (who, name) in [("t1", "build"), ("t2", "tests"), ("t1", "review")] { assert bring(mut h, who, name).contains("result") }
+    // The answers to the leader have left.
+    h.has_sent(LEADER)
+    h
+}
+
+priv fn rests(name: str, id: str) -> str { "$name ($id) rests, but its task is not over; look with vein read $id before you write to it: it may be waiting for the person" }
+
+test "a task that is over is news for whoever has the plan" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("login"), a_task("docs"), a_task("rest", ["login"])])
+        assert wait_news(mut h, LEADER, "t1") == "later" && h.due(0).is_empty()
+        let _ = change_task(mut h, "t1", "login", "\"state\":\"Working\"")
+        assert h.due(0).is_empty()
+        let _ = change_task(mut h, "t2", "login", "\"state\":\"Done\",\"result\":\"The token is\\nrefreshed now\"")
+        assert news_for(mut h, LEADER)? == proto.TeamNews { lines: ["login: done. The token is refreshed now"] }
+        // It is over already.
+        let _ = change_task(mut h, "t1", "login", "\"state\":\"Done\",\"result\":\"Really\"")
+        assert taken(mut h, "t1")?.is_empty()
+        let _ = change_task(mut h, "t1", "login", "\"state\":\"Working\"")
+        let _ = change_task(mut h, "t1", "login", "\"state\":\"Failed\",\"result\":\"No key\"")
+        let _ = change_task(mut h, "t1", "docs", "\"state\":\"Done\"")
+        assert taken(mut h, "t1")? == ["login: failed. No key", "docs: done"]
+        // A lead hears of its own plan, and only of that.
+        let _ = plan_as(mut h, "t2", [a_task("part")])
+        let _ = change_task(mut h, "t3", "part", "\"state\":\"Done\"")
+        assert taken(mut h, "t1")?.is_empty() && taken(mut h, "t2")? == ["part: done"]
+    }
+}
+
+test "a wait for the plan ends as before, in and outside of teams" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        start(mut h, CMD, [])
+        for id in ["t1", "t5"] {
+            let _ = plan_as(mut h, id, [a_task("login"), a_task("docs")])
+            assert ask_as(mut h, STRANGER, "plan.wait", "{\"id\":\"$id\",\"tasks\":[\"login\"]}") == "later"
+            let _ = change_task(mut h, id, "login", "\"state\":\"Done\",\"result\":\"Fine\"")
+            let got = h.due(0)
+            assert got.len() == 1 && got[0].0 == STRANGER && got[0].1.contains("\"result\":\"Fine\"") && got[0].1.contains("\"timed_out\":false")
+            assert ask_as(mut h, STRANGER, "plan.wait", "{\"id\":\"$id\",\"tasks\":[\"login\"]}").starts_with("now ")
+        }
+        assert taken(mut h, "t1")? == ["login: done. Fine"]
+    }
+}
+
+test "a member that ends before its task is over is news, once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("design"), a_task("build"), a_task("more")])
+        for name in ["design", "build", "review"] { let _ = bring(mut h, "t1", name) }
+        let _ = change_task(mut h, "t1", "design", "\"state\":\"Done\"")
+        assert taken(mut h, "t1")? == ["design: done"]
+        // `design` was done, and `review` has no task in the plan.
+        for id in ["t2", "t3", "t4"] { seems_over(mut h, id) }
+        for _ in 0..2 { look(mut h, 0) }
+        assert h.plans_now()[0].tasks[1].result == ENDED_EARLY
+        assert taken(mut h, "t1")? == ["build (t3) has ended before its task was done, exit code 1", "review (t4) has ended before its task was done, exit code 1"]
+        // What else it had begun is another matter.
+        let _ = change_task(mut h, "t1", "build", "\"state\":\"Working\"")
+        let _ = bring(mut h, "t1", "build")
+        let _ = change_task(mut h, "t1", "more", "\"state\":\"Working\",\"by\":\"t5\"")
+        seems_over(mut h, "t5")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["build (t5) has ended before its task was done, exit code 1", "more: failed. $ENDED_EARLY"]
+    }
+}
+
+test "the real end of a member is seen by the next steps" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-news")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let program = "${tmp.path()}\\claude.cmd"
+        std.sys.write_text(program, "@exit 3\r\n")?
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("design"), a_task("build")])
+        assert wait_news(mut h, LEADER, "t1") == "later"
+        let _ = reserve_as(mut h, LEADER, "t1", "design")
+        assert started_as(mut h, LEADER, "t1", "design", program).contains("\"id\":\"t2\"")
+        assert step_until(mut h, "plan.show", "t1", ENDED_EARLY)
+        assert news_for(mut h, LEADER, std.perf.now_ns())?.lines == ["design (t2) has ended before its task was done, exit code 3"]
+        // One that was ended from outside has no exit code.
+        let _ = bring(mut h, "t1", "build")
+        end_thread(mut h, "t3")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["build (t3) has ended before its task was done"]
+    }
+}
+
+test "the leader hears who outside of the team has stopped a member" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (from, how) in [
+            (Option.Some(""), "was stopped by the person")
+            (.Some("t5"), "was stopped by t5, which is not in the team,")
+            // Whoever leads can have done it itself, and an older `vein` does not say who it was.
+            (.Some("t1"), "has ended")
+            (.None, "has ended")
+        ] {
+            let h = at_work()
+            defer Hub.close(move h)
+            start(mut h, CMD, [])
+            assert ask(mut h, "thread.kill", std.json.encode(proto.KillParams { id: "t3", from: from.clone() }), 0).contains("null") && until_ended(mut h, "t3")
+            look(mut h, 0)
+            assert taken(mut h, "t2")? == ["tests (t3) $how before its task was done"] && taken(mut h, "t1")?.is_empty()
+            // One that has ended by itself was not stopped by whoever wants to stop it afterwards.
+            seems_over(mut h, "t4")
+            let _ = ask(mut h, "thread.kill", std.json.encode(proto.KillParams { id: "t4", from: .Some("") }), 0)
+            look(mut h, 0)
+            assert taken(mut h, "t1")? == ["review (t4) has ended before its task was done, exit code 1"]
+        }
+    }
+}
+
+test "a member whose thread is removed at once has still ended" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("design")])
+        let _ = bring(mut h, "t1", "design")
+        seems_over(mut h, "t2")
+        assert ask(mut h, "thread.remove", "{\"id\":\"t2\"}", 0).contains("null")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["design (t2) has ended before its task was done, exit code 1"]
+    }
+}
+
+test "a member that rests is news after ten seconds, and again only after it has worked" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("design"), a_task("build")])
+        for name in ["design", "build"] { let _ = bring(mut h, "t1", name) }
+        let _ = change_task(mut h, "t1", "build", "\"state\":\"Done\"")
+        assert taken(mut h, "t1")? == ["build: done"]
+        // `build` has done its task, so it may rest.
+        for id in ["t2", "t3"] { seems_idle(mut h, id, SEC) }
+        look(mut h, 11 * SEC - 1)
+        assert taken(mut h, "t1")?.is_empty()
+        look(mut h, 11 * SEC)
+        assert taken(mut h, "t1")? == [rests("design", "t2")]
+        // A question alone is no work.
+        look(mut h, 30 * SEC)
+        seems(mut h, "t2", .Blocked)
+        look(mut h, 60 * SEC)
+        seems_idle(mut h, "t2", 61 * SEC)
+        look(mut h, 90 * SEC)
+        assert taken(mut h, "t1")?.is_empty()
+        seems(mut h, "t2", .Working)
+        look(mut h, 91 * SEC)
+        seems_idle(mut h, "t2", 92 * SEC)
+        look(mut h, 101 * SEC)
+        assert taken(mut h, "t1")?.is_empty()
+        look(mut h, 102 * SEC)
+        assert taken(mut h, "t1")? == [rests("design", "t2")]
+    }
+}
+
+test "a member that is written in another way now still has the task that it began" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, "build [Design]: Switch")
+        defer Hub.close(move h)
+        let _ = plan_as(mut h, "t1", [a_task("build")])
+        let _ = bring(mut h, "t1", "build")
+        look(mut h, 0)
+        let _ = change_task(mut h, "t1", "build", "\"state\":\"Done\"")
+        let _ = propose_as(mut h, LEADER, "Build [Design]: Switch")
+        let _ = agree_to(mut h, 2)
+        assert decided(mut h)?.1.agreed
+        h.has_sent(LEADER)
+        seems_idle(mut h, "t2", 0)
+        look(mut h, 10 * SEC)
+        seems_over(mut h, "t2")
+        look(mut h, 11 * SEC)
+        assert taken(mut h, "t1")? == ["build: done"]
+    }
+}
+
+test "a member that waits for an answer does not rest" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t2", "t3"] { seems(mut h, id, .Working) }
+        seems(mut h, "t4", .Blocked)
+        look(mut h, 100 * SEC)
+        assert taken(mut h, "t1")?.is_empty() && taken(mut h, "t2")?.is_empty()
+    }
+}
+
+test "news go to the one above, and to the leader if that one has ended" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        h.subs.push(Sub { info: proto.SubInfo { id: "t3/a", thread: "t3", parent: "t3", kind: "", task: "", done: false } })
+        let _ = plan_as(mut h, "t2", [a_task("tests")])
+        assert report_as(mut h, "t3", "8 of 12\nare   done").contains("\"result\":null")
+        let _ = report_as(mut h, "t3/a", "x".repeat(400))
+        assert taken(mut h, "t1")?.is_empty() && taken(mut h, "t2")? == ["tests (t3) says: 8 of 12 are done", "tests (t3) says: ${"x".repeat(299)}…"]
+        let _ = report_as(mut h, "t2", "Half")
+        assert taken(mut h, "t1")? == ["build (t2) says: Half"]
+        // What the lead has not read goes on to the leader when it ends.
+        let _ = report_as(mut h, "t3", "Slow")
+        seems_over(mut h, "t2")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["tests (t3) says: Slow", "build (t2) has ended before its task was done, exit code 1"]
+        let _ = report_as(mut h, "t3", "Nearly")
+        let _ = change_task(mut h, "t3", "tests", "\"state\":\"Working\",\"by\":\"t3\"")
+        seems_idle(mut h, "t3", 0)
+        look(mut h, 10 * SEC)
+        seems_over(mut h, "t3")
+        look(mut h, 11 * SEC)
+        assert taken(mut h, "t1")? == ["tests (t3) says: Nearly", rests("tests", "t3"), "tests (t3) has ended before its task was done, exit code 1"]
+        assert wait_news(mut h, READER, "t2").contains("t2 has ended")
+    }
+}
+
+test "only a member reports, and only whoever leads others waits" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        start(mut h, CMD, [])
+        for (got, why) in [
+            (report_as(mut h, "t1", "Hi"), "nobody is above the leader")
+            (report_as(mut h, "t5", "Hi"), "t5 is not in a team")
+            (wait_news(mut h, STRANGER, "t5"), "t5 is not in a team")
+            (wait_news(mut h, STRANGER, "t3"), "nobody is below tests")
+            (stop_as(mut h, "t5", "tests"), "t5 is not in a team")
+        ] { assert got.contains("-32008") && got.contains(why) }
+        assert report_as(mut h, "t3", " \n").contains("the report is empty") && taken(mut h, "t2")?.is_empty()
+        // A lead still leads when the leader has ended.
+        seems_over(mut h, "t1")
+        let _ = report_as(mut h, "t3", "Hi")
+        assert taken(mut h, "t2")? == ["tests (t3) says: Hi"]
+    }
+}
+
+test "what the person decides after the wait for it is news" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = lead_with(mut h, everyday(6))
+        // Whoever waits for the decision gets it there.
+        let _ = propose_as(mut h, LEADER, CREW)
+        let _ = agree_to(mut h, 1)
+        assert decided(mut h)?.1.agreed
+        h.has_sent(LEADER)
+        assert taken(mut h, "t1")?.is_empty()
+        let _ = propose_as(mut h, LEADER, CREW, 1000)
+        assert h.due(std.perf.now_ns() + 2000 * MS).len() == 1
+        let _ = agree_to(mut h, 2)
+        assert taken(mut h, "t1")? == ["The person agreed to the team."]
+        for (n, why, line) in [(3u64, "One\nless", "The person said not yet: One less"), (4, "", "The person said not yet.")] {
+            let _ = propose_as(mut h, LEADER, CREW)
+            h.forget(LEADER)
+            assert team_call(mut h, PERSON, "team.decide", proto.TeamDecide { id: "t1", n, agreed: false, why: why.clone() }).contains("null")
+            assert taken(mut h, "t1")? == [line.clone()]
+        }
+        // Its connection closed before the answer had left.
+        let _ = propose_as(mut h, LEADER, CREW)
+        let _ = agree_to(mut h, 5)
+        assert h.due(0).len() == 1
+        h.forget(LEADER)
+        assert taken(mut h, "t1")? == ["The person agreed to the team."]
+    }
+}
+
+test "what happens between two waits is in the next one, once and in order" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for n in 1..4 { let _ = report_as(mut h, "t2", "$n") }
+        assert wait_news(mut h, LEADER, "t1") == "later"
+        let lines = ["build (t2) says: $n" for n in 1..4]
+        assert news_for(mut h, LEADER)? == proto.TeamNews { lines }
+        assert wait_news(mut h, LEADER, "t1") == "later" && h.due(0).is_empty()
+        let _ = report_as(mut h, "t4", "4")
+        assert news_for(mut h, LEADER)?.lines == ["review (t4) says: 4"]
+    }
+}
+
+test "of more than 200 lines the oldest are left out, and it says so" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for (most, first) in [(201u64, "1 earlier line left out"), (203, "3 earlier lines left out")] {
+            for n in 1..most + 1 { let _ = report_as(mut h, "t2", "$n") }
+            let got = taken(mut h, "t1")?
+            assert got.len() == 201 && got[0] == first && got[1] == "build (t2) says: ${most - 199}" && got[200] == "build (t2) says: $most"
+        }
+        for n in 1..201 { let _ = report_as(mut h, "t2", "$n") }
+        assert taken(mut h, "t1")?.len() == 200
+    }
+}
+
+test "a connection that closes takes no news with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        // Before there was any.
+        let _ = wait_news(mut h, LEADER, "t1")
+        h.forget(LEADER)
+        for n in 1..202 { let _ = report_as(mut h, "t2", "$n") }
+        assert h.due(0).is_empty()
+        // Before the answer had left. What comes meanwhile stands after it.
+        let _ = wait_news(mut h, LEADER, "t1")
+        assert h.due(0).len() == 1
+        let _ = report_as(mut h, "t2", "202")
+        h.forget(LEADER)
+        let got = taken(mut h, "t1")?
+        assert got.len() == 201 && got[0] == "2 earlier lines left out" && got[1] == "build (t2) says: 3" && got[200] == "build (t2) says: 202"
+        // Afterwards.
+        h.forget(READER)
+        assert taken(mut h, "t1")?.is_empty()
+    }
+}
+
+test "a wait for news ends with its time, and with a new one of the same agent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        assert wait_news(mut h, LEADER, "t1", 1000) == "later"
+        assert h.due(999 * MS).is_empty()
+        assert news_for(mut h, LEADER, 1000 * MS)? == proto.TeamNews { lines: [], timed_out: true }
+        let _ = wait_news(mut h, LEADER, "t1")
+        let _ = wait_news(mut h, PERSON, "t2")
+        let _ = report_as(mut h, "t2", "Hi")
+        let _ = wait_news(mut h, STRANGER, "t1")
+        let both = h.due(0)
+        assert [d.0 for d in both] == [LEADER, STRANGER]
+        assert result_of<proto.TeamNews>(both[0].1)? == proto.TeamNews { lines: [] }
+        assert result_of<proto.TeamNews>(both[1].1)?.lines == ["build (t2) says: Hi"]
+        // That of the lead goes on.
+        let _ = report_as(mut h, "t3", "Hi")
+        assert news_for(mut h, PERSON)?.lines == ["tests (t3) says: Hi"]
+    }
+}
+
+test "a wait for news ends with the team" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for removed in [true, false] {
+            let h = at_work()
+            defer Hub.close(move h)
+            for (conn, who) in [(LEADER, "t1"), (STRANGER, "t2")] { let _ = wait_news(mut h, conn, who) }
+            let why = if removed { "the leader of this team was removed" } else { "the team is over" }
+            if removed {
+                for id in ["t1", "t2", "t3", "t4"] { seems_over(mut h, id) }
+                assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", 0).contains("null")
+            } else {
+                assert ask(mut h, "team.end", "{\"id\":\"t1\"}", 0).contains("null")
+            }
+            let gone = h.due(0)
+            assert gone.len() == 2 && gone[0].1.contains(why) && gone[1].1.contains(why)
+            look(mut h, 100 * SEC)
+            for got in [wait_news(mut h, LEADER, "t1"), report_as(mut h, "t2", "Hi")] { assert got.contains("\"error\"") }
+        }
+    }
+}
+
+test "only those above a member stop it, and its place is free at once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(3, CREW)
+        defer Hub.close(move h)
+        for (who, name) in [("t1", "build"), ("t2", "tests"), ("t1", "review")] { let _ = bring(mut h, who, name) }
+        for (who, name, why) in [("t2", "review", "only the leader and those above review can stop it"), ("t2", "build", "only the leader"), ("t3", "build", "only the leader"), ("t1", "docs", "docs is not in the team"), ("t1", "t2", "t2 is not in the team"), ("t1", "design", "design does not run")] {
+            let got = stop_as(mut h, who, name)
+            assert got.contains("-32008") && got.contains(why)
+        }
+        for id in ["t1", "t2", "t3", "t4"] { assert h.has_ended(id) == .Some(false) }
+        assert reserve_as(mut h, LEADER, "t1", "design").contains("3 of 3 agents run")
+        assert stop_as(mut h, "t2", "Tests").contains("\"result\":null")
+        assert reserve_as(mut h, LEADER, "t1", "design").contains("result")
+        assert until_ended(mut h, "t3")
+        for id in ["t1", "t2", "t4"] { assert h.has_ended(id) == .Some(false) }
+        assert stop_as(mut h, "t1", "tests").contains("tests does not run")
+        // Also one that is only about to start, and the leader stops anyone.
+        assert stop_as(mut h, "t1", "design").contains("\"result\":null")
+        assert started_as(mut h, LEADER, "t1", "design").contains("no place is held for design")
+        assert bring(mut h, "t2", "tests").contains("\"id\":\"t5\"")
+        assert stop_as(mut h, "t1", "tests").contains("\"result\":null") && until_ended(mut h, "t5")
+    }
+}
+
+test "a member that is stopped can start again before its old program is gone" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        let _ = report_as(mut h, "t3", "Hi")
+        assert stop_as(mut h, "t1", "build").contains("\"result\":null")
+        assert bring(mut h, "t1", "build").contains("\"id\":\"t5\"")
+        assert until_ended(mut h, "t2")
+        look(mut h, 0)
+        // What the old one had not read is not lost.
+        assert taken(mut h, "t1")? == ["tests (t3) says: Hi"]
+        let _ = report_as(mut h, "t3", "To the new one")
+        assert taken(mut h, "t5")? == ["tests (t3) says: To the new one"]
+    }
+}
+
+test "whoever stops a member does not hear that it has ended, but another one above it does" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        // The leader has the task of the helper in its plan too, and the lead only its own.
+        let _ = plan_as(mut h, "t1", [a_task("review"), a_task("tests")])
+        for (task, by) in [("review", "t4"), ("tests", "t3")] { let _ = change_task(mut h, "t1", task, "\"state\":\"Working\",\"by\":\"$by\"") }
+        for name in ["review", "tests"] { assert stop_as(mut h, "t1", name).contains("\"result\":null") }
+        for id in ["t3", "t4"] { assert until_ended(mut h, id) }
+        look(mut h, 0)
+        assert [t.state for t in h.plans_now()[0].tasks] == [.Failed, .Failed]
+        assert taken(mut h, "t1")?.is_empty() && taken(mut h, "t2")? == ["tests (t3) has ended before its task was done"]
+        // The lead stops its helper itself, through a subagent.
+        let _ = plan_as(mut h, "t1", [])
+        assert bring(mut h, "t2", "tests").contains("\"id\":\"t5\"")
+        assert stop_as(mut h, "t2/a", "tests").contains("\"result\":null") && until_ended(mut h, "t5")
+        look(mut h, 0)
+        assert taken(mut h, "t2")?.is_empty() && taken(mut h, "t1")?.is_empty()
+        // One that has started again since then can end by itself.
+        assert bring(mut h, "t2", "tests").contains("\"id\":\"t6\"")
+        seems_over(mut h, "t6")
+        look(mut h, 0)
+        assert taken(mut h, "t2")? == ["tests (t6) has ended before its task was done, exit code 1"]
+    }
+}
+
+test "whoever stops a lead does not hear from its unread news what it has done itself" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        // The helper also works on something else in the plan of its lead.
+        let _ = plan_as(mut h, "t2", [a_task("tests"), a_task("more")])
+        for task in ["tests", "more"] { let _ = change_task(mut h, "t2", task, "\"state\":\"Working\",\"by\":\"t3\"") }
+        let _ = report_as(mut h, "t3", "Hi")
+        assert stop_as(mut h, "t1", "tests").contains("\"result\":null") && until_ended(mut h, "t3")
+        look(mut h, 0)
+        assert h.plans_now()[0].tasks.count({ t => t.state == .Failed }) == 2
+        assert stop_as(mut h, "t1", "build").contains("\"result\":null") && until_ended(mut h, "t2")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["tests (t3) says: Hi"]
+    }
+}
+
+test "the leader hears from the unread news of a lead what has ended by itself" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        seems_over(mut h, "t3")
+        look(mut h, 0)
+        assert stop_as(mut h, "t1", "build").contains("\"result\":null")
+        assert taken(mut h, "t1")? == ["tests (t3) has ended before its task was done, exit code 1"]
+    }
+}
+
+test "news stay in order when a lead is stopped" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        let _ = report_as(mut h, "t3", "1")
+        assert stop_as(mut h, "t1", "build").contains("\"result\":null")
+        let _ = report_as(mut h, "t3", "2")
+        // It is over as far as anyone is concerned, so it does not rest either.
+        seems_idle(mut h, "t2", 0)
+        look(mut h, 20 * SEC)
+        assert until_ended(mut h, "t2")
+        look(mut h, 0)
+        assert taken(mut h, "t1")? == ["tests (t3) says: 1", "tests (t3) says: 2"]
+    }
+}
+
+test "nothing is lost when a stopped member is left out of the team before its program is gone" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (stopped, text, who, line) in [
+            ("build", "tests [Easier tasks]: Tests\nreview [Reviewing] reads: Reads", "t1", "tests (t3) says: Hi")
+            ("tests", "build [Hard thinking]: Switch\nreview [Reviewing] reads: Reads", "t2", "tests (t3) has ended before its task was done")
+        ] {
+            let h = at_work()
+            defer Hub.close(move h)
+            if stopped == "build" { let _ = report_as(mut h, "t3", "Hi") }
+            assert stop_as(mut h, "t1", stopped).contains("\"result\":null")
+            let _ = propose_as(mut h, LEADER, text)
+            let _ = agree_to(mut h, 2)
+            assert decided(mut h)?.1.agreed
+            h.has_sent(LEADER)
+            assert until_ended(mut h, if stopped == "build" { "t2" } else { "t3" })
+            look(mut h, 0)
+            assert taken(mut h, who)? == [line.clone()]
+        }
+    }
+}
+
+test "the wait of a lead ends with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for how in ["ends", "removed", "again", "stopped"] {
+            let h = at_work()
+            defer Hub.close(move h)
+            assert wait_news(mut h, STRANGER, "t2") == "later"
+            if how == "stopped" { let _ = stop_as(mut h, "t1", "build") } else { seems_over(mut h, "t2") }
+            if how == "ends" { look(mut h, 0) }
+            if how == "removed" { assert ask(mut h, "thread.remove", "{\"id\":\"t2\"}", 0).contains("null") }
+            if how == "again" { assert bring(mut h, "t1", "build").contains("\"id\":\"t5\"") }
+            let gone = h.due(0)
+            assert gone.len() == 1 && gone[0].0 == STRANGER && gone[0].1.contains("-32008") && gone[0].1.contains("build has ended")
+            assert wait_news(mut h, STRANGER, "t2").contains("\"error\"")
+            assert ask(mut h, "team.end", "{\"id\":\"t1\"}", 0).contains("null") && h.due(0).is_empty() && h.teams.news_waits.is_empty()
+        }
+    }
+}
