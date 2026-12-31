@@ -269,6 +269,14 @@ try {
     Check ($said -match 'is for the person' -and $said -notmatch 'nswer with') "a member that asks was told to answer: $said"
     Check ((Vein 1 '' "send $lead hello") -match 'then answer with vein keys$') 'the person was not told how to answer'
 
+    # Plans of another team are not for its agents, but the person and those outside of teams change them as before.
+    Vein 0 $lead 'plan set' "look: Colours`n" | Out-Null
+    foreach ($line in "plan done look --lead $lead", "plan start look --lead $lead", "plan drop --lead $lead") { Check ((Vein 3 $quick $line) -match "$lead is not in your team") "a leader ran in another team: $line" }
+    Check ((Vein 3 $quick "plan set --lead $lead" "x: Y`n") -match "$lead is not in your team") 'a leader replaced the plan of another team'
+    Vein 0 $other "plan done look --lead $lead" | Out-Null
+    Vein 0 '' "plan start look --lead $lead" | Out-Null
+    Vein 0 $look 'plan done look' | Out-Null
+
     # While members run, their leader's thread stays, because the limits go with it.
     Vein 0 '' "keys $lead enter" | Out-Null
     Vein 0 '' "wait $lead --for exited --timeout 20" | Out-Null
@@ -289,5 +297,5 @@ try {
     foreach ($i in 1..20) { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue; if (-not (Test-Path $root)) { break }; Start-Sleep -Milliseconds 100 }
     if (Test-Path $root) { Write-Output "FAILED: $root is still there"; $code = 1 }
 }
-if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop, show, end and rm' }
+if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop, show, end, rm and plan' }
 exit $code

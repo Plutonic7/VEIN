@@ -346,8 +346,8 @@ Limits, which Vein holds:
 - No more members run at the same time than the preset says, not counting the leader. One that is idle counts, so a
   larger team takes turns. A team has at most 64 members, and no more levels than the preset says.
 - Only members that you agreed to can be started. One that has ended can be started again without asking.
-- An agent of a team cannot use `vein run`, and can send messages only within its team. It cannot start a team or
-  agree to one. What is refused because of a team ends with code 3.
+- An agent of a team cannot use `vein run`, and can send messages and change plans only within its team. It can still
+  look at other plans. It cannot start a team or agree to one. What is refused because of a team ends with code 3.
 
 What Vein cannot hold back:
 

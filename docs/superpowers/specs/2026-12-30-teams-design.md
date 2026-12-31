@@ -238,7 +238,7 @@ message and the briefs name the whole path, as long as no shell needs quotes for
 helpers `vein team brief`, `vein team report`, `vein plan done`, `vein plan fail`, `vein diff` and `vein send`. A leader or lead that may edit is also allowed `vein commit`.
 The server knows who is what and refuses the rest. Not among them are `vein run`, `vein keys`,
 `vein push`, `vein pr` and `vein rm`. An agent of a team can send messages only within its team, because a shell would run the text as a command,
-and each message says who sent it. If whoever it writes to has a question open, it hears that this is for the person and to try again
+and each message says who sent it. It can also change plans only within its team, and look at any. If whoever it writes to has a question open, it hears that this is for the person and to try again
 later, and not how to answer.
 
 **Editing and committing.** With the switch "Edit and commit in the team's own worktrees" on, members start so that they can change files

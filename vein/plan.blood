@@ -12,11 +12,11 @@ const NO_METHOD: i32 = -32601
 pub enum PlanForm {
     Show { id: str, json: bool },
     /// Without a file the plan comes from stdin.
-    Set { id: str, file: str },
+    Set { id: str, file: str, me: str },
     Start { id: str, task: str, by: str, me: str },
-    Over { id: str, task: str, result: str, failed: bool },
+    Over { id: str, task: str, result: str, failed: bool, me: str },
     Wait { id: str, tasks: Vec<str>, any: bool, timeout_ms: u64 },
-    Drop { id: str },
+    Drop { id: str, me: str },
 }
 
 /// How an agent works with others in Vein. It costs an agent that reads it tokens, so it is short.
@@ -65,7 +65,7 @@ fn plan_form(args: [str], self_id: str) -> PlanForm fails { Usage } {
         "set" => {
             let o = options(rest, [])?
             if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
-            .Set { id, file: if o.words.is_empty() { "" } else { o.words[0].clone() } }
+            .Set { id, file: if o.words.is_empty() { "" } else { o.words[0].clone() }, me: self_id.clone() }
         }
         "start" => {
             let o = options(rest, ["--by"])?
@@ -76,14 +76,14 @@ fn plan_form(args: [str], self_id: str) -> PlanForm fails { Usage } {
         "done" | "fail" => {
             if rest.len == 0 { fail Usage { message: "$what needs a task" } }
             if rest.len > 2 { fail Usage { message: "$what takes one text after the task; put it in quotes" } }
-            .Over { id, task: rest[0].clone(), result: if rest.len == 2 { rest[1].clone() } else { "" }, failed: what == "fail" }
+            .Over { id, task: rest[0].clone(), result: if rest.len == 2 { rest[1].clone() } else { "" }, failed: what == "fail", me: self_id.clone() }
         }
         "wait" => {
             let o = options(rest, ["--timeout"], ["--any"])?
             let seconds = match o.last("--timeout") { .Some(v) => number("--timeout", v, 1, MAX_TIMEOUT_S)?, .None => 0 }
             .Wait { id, tasks: o.words.clone(), any: o.has("--any"), timeout_ms: seconds * 1000 }
         }
-        "drop" => { no_words(options(rest, [])?)?; .Drop { id } }
+        "drop" => { no_words(options(rest, [])?)?; .Drop { id, me: self_id.clone() } }
         other => fail Usage { message: "plan has no command $other; use set, show, start, done, fail, wait or drop" }
     }
 }
@@ -171,20 +171,20 @@ priv fn do_plan(mut c: proto.Client, form: PlanForm) -> u8 needs { Needs } fails
             let p = plan_shown(mut c, id)?
             say(if json { "${std.json.encode(p)}\n" } else { plan_text(p) })?
         }
-        .Set { id, file } => {
+        .Set { id, file, me } => {
             let tasks = try { tasks_in(plan_file(file)?)? } catch {
                 Usage { message } => { std.sys.Stdio.eprintln("vein: $message"); return BAD_USAGE }
                 std.sys.IoError { .. } => return complain(if file.is_empty() { "could not read the plan" } else { "could not read $file" })
             }
-            say(ready_lines(c.call<proto.Plan, proto.Plan>("plan.set", proto.Plan { id: id.clone(), tasks })?))?
+            say(ready_lines(c.call<proto.PlanSet, proto.Plan>("plan.set", proto.PlanSet { id: id.clone(), tasks, from: me.clone() })?))?
         }
         .Start { id, task, by, me } => {
             // Who leads says so when someone else is to do it.
             let who = if !by.is_empty() { by.clone() } else if me.is_empty() || plan_shown(mut c, id)?.id == me { "" } else { me.clone() }
-            let _ = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), by: if who.is_empty() { .None } else { .Some(who) }, state: .Some(.Working) })?
+            let _ = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), by: if who.is_empty() { .None } else { .Some(who) }, state: .Some(.Working), from: me.clone() })?
         }
-        .Over { id, task, result, failed } => {
-            let p = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), state: .Some(if failed { .Failed } else { .Done }), result: .Some(result.clone()) })?
+        .Over { id, task, result, failed, me } => {
+            let p = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: task.clone(), state: .Some(if failed { .Failed } else { .Done }), result: .Some(result.clone()), from: me.clone() })?
             if !failed { say(ready_lines(p))? }
         }
         .Wait { id, tasks, any, timeout_ms } => {
@@ -193,11 +193,11 @@ priv fn do_plan(mut c: proto.Client, form: PlanForm) -> u8 needs { Needs } fails
             say(text)?
             return if r.timed_out { TIMED_OUT } else { code }
         }
-        .Drop { id } => {
+        .Drop { id, me } => {
             // The plan of someone above is not this agent's to drop.
             let p = plan_shown(mut c, id)?
             if p.id != id { return complain("$id has no plan of its own, and that of ${p.id} is only dropped with --lead ${p.id}") }
-            let _ = c.call<proto.Plan, proto.Plan>("plan.set", proto.Plan { id: id.clone(), tasks: [] })?
+            let _ = c.call<proto.PlanSet, proto.Plan>("plan.set", proto.PlanSet { id: id.clone(), tasks: [], from: me.clone() })?
         }
     }
     0
