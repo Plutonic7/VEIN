@@ -118,8 +118,8 @@ priv fn tab_story(a: App) -> Vec<(str, str, Vec<str>)> {
 }
 
 /// What bringing back has done that it must not, or nothing. `was` and `panes` are from before it, and
-/// `came` came back.
-priv fn wrong_after_back(mut a: App, was: Vec<(str, str, Vec<str>)>, panes: Vec<str>, came: Vec<str>) -> str {
+/// `came` came back. What `stood` in the same room before can have small panes.
+priv fn wrong_after_back(mut a: App, was: Vec<(str, str, Vec<str>)>, panes: Vec<str>, came: Vec<str>, stood: bool) -> str {
     let brought = !came.is_empty()
     let now = tab_story(a)
     for (folder, name, ids) in was {
@@ -135,9 +135,50 @@ priv fn wrong_after_back(mut a: App, was: Vec<(str, str, Vec<str>)>, panes: Vec<
     if !brought { return if now == was { "" } else { "tabs have changed, but nothing came back" } }
     if a.panes.is_empty() { return "nothing is shown" }
     let .Some(l) = a.layout else { return "no layout" }
-    for e in l.areas(a.whole_room()) { if a.panes.len() > 1 && (e.1.w < MIN_PANE_W - 1.0 || e.1.h < MIN_PANE_H - 1.0) { return "${e.0} is too small" } }
+    for e in l.areas(a.whole_room()) { if !stood && a.panes.len() > 1 && (e.1.w < MIN_PANE_W - 1.0 || e.1.h < MIN_PANE_H - 1.0) { return "${e.0} is too small" } }
     let .Some(s) = a.to_save() else { return "" }
     if s.text().contains("mark") || s.text().contains("away ") { "what was closed is in the file" } else { "" }
+}
+
+/// All that a person sees of this space: the tabs, their names, which one is shown, and there who is where, how large, what
+/// the empty panes are for, who has the focus and who is shown alone. Empty panes are not told apart by their ids.
+priv fn seen_now(a: App) -> str {
+    let out = "${tab_story(a)} ${[f.name.clone() for f in a.tab_faces()]} ${a.shown_tab()}"
+    let .Some(l) = a.layout else { return out }
+    for e in l.areas(a.main_area()) {
+        let p = a.panes[a.pane_of(e.0) ?? 0]
+        let id = if e.0.starts_with("empty") { "empty" } else { e.0.clone() }
+        out.push("; $id ${e.1.x.round()} ${e.1.y.round()} ${e.1.w.round()} ${e.1.h.round()} ${p.empty} ${p.away} ${a.panes[a.focus].id == e.0} ${(a.alone ?? "") == e.0}")
+    }
+    out
+}
+
+/// Closes something and brings it back at once, in a copy of the window. Returns what is different then, or nothing. `kind`
+/// is a pane, a tab, a tab of its own, or a pane and then its tab.
+priv fn wrong_at_once(a: App, kind: u64, at: u64, now_ns: u64) -> str {
+    let b = a.clone()
+    b.update(.Review(.Close), now_ns)
+    b.update(.TakeName, now_ns)
+    let tabs = b.spaces[b.chosen ?? 0].tabs.len()
+    if tabs == 0 { return "" }
+    // What comes back is shown and has the focus, so it has that before too.
+    if kind == 1 { b.update(.ShowTab { at: at % tabs }, now_ns) } else if b.alone is .None { b.update(.Focus { at: at % b.panes.len() }, now_ns) }
+    if kind == 2 && b.panes.len() < 2 { return "" }
+    let was = seen_now(b)
+    let what = b.panes[b.focus].id.clone()
+    match kind {
+        0 => b.update(.ClosePane { at: b.focus }, now_ns)
+        1 => b.update(.CloseTab { at: at % tabs }, now_ns)
+        2 => b.update(.OwnTab { at: b.focus }, now_ns)
+        _ => {
+            let more = b.panes.len() > 1
+            b.update(.ClosePane { at: b.focus }, now_ns)
+            if more { b.update(.CloseTab { at: b.shown_tab() ?? 0 }, now_ns); b.shortcut(.BringBack, now_ns) }
+        }
+    }
+    b.shortcut(.BringBack, now_ns)
+    let now = seen_now(b)
+    if now == was { "" } else { "at once WRONG $kind of $what: $was is now $now" }
 }
 
 /// Does one thing that a person, an agent or the server can do, and says which.
@@ -146,12 +187,12 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
     let two = dice(mut seed, 2)
-    match dice(mut seed, 27) {
+    match dice(mut seed, 38) {
         0 | 1 => { a.update(.Open { id: id.clone() }, now_ns); "open $id" }
-        2 | 3 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
+        2 | 3 | 33 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
         4 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
         5 => { a.update(.NewTab, now_ns); "new tab" }
-        6 => { a.update(.ClosePane { at: pane }, now_ns); "close pane $pane" }
+        6 | 32 => { a.update(.ClosePane { at: pane }, now_ns); "close pane $pane" }
         7 => { a.update(.CloseTab { at: tab }, now_ns); "close tab $tab" }
         8 => { a.update(.OwnTab { at: pane }, now_ns); "own tab $pane" }
         9 => { a.update(.Move { id: id.clone(), to: .Some(two) }, now_ns); "move $id to $two" }
@@ -181,15 +222,36 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
         }
         20 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
         21 => { a.update(.Review(.Close), now_ns); "end the review" }
-        22 | 23 | 24 => {
+        22 | 23 | 24 | 30 | 31 => {
             let (was, panes) = (tab_story(a), open_ids(a))
             let left = a.bygone.count { c => a.chosen is .Some(s) && c.folder == a.spaces[s].folder }
-            let next = a.next_back()
+            let next = a.next_back(0)
+            let stood = next.coming is .Some(c) && c.same && a.whole_room().w >= a.bygone[c.n].w && a.whole_room().h >= a.bygone[c.n].h
             a.shortcut(.BringBack, now_ns)
             let came: Vec<str> = match next.coming { .Some(c) => [x.id.clone() for x in c.comers], .None => [] }
-            let wrong = wrong_after_back(mut a, was, panes, came)
+            let wrong = wrong_after_back(mut a, was, panes, came, stood)
             if !wrong.is_empty() { return "back WRONG $wrong" }
             if next.coming is .Some(c) { "back ${[x.id.clone() for x in c.comers]}" } else if left == 0 { "back none" } else { "back of $left" }
+        }
+        26 | 27 => {
+            // Beside an empty pane, and also beside the place that the agent has left.
+            let held = [p.away.clone() for p in a.panes if !p.away.is_empty()]
+            if a.panes.any({ p => p.empty is .None }) { a.update(.Focus { at: a.panes.find_index({ p => p.empty is .None }) ?? 0 }, now_ns) }
+            if held.len() > 0 { a.update(.OpenBeside { id: held[0].clone() }, now_ns); return "beside its place ${held[0]}" }
+            ""
+        }
+        28 | 29 => {
+            // Opened again by hand before its tab comes back.
+            let ids = [p.id.clone() for p in a.panes if p.empty is .None]
+            if ids.is_empty() { return "" }
+            // Rather one whose old place is there too.
+            let twice = ids.find_index { i => a.pane_of("away $i") is .Some(_) }
+            let who = ids[twice ?? pane % ids.len()].clone()
+            let both = twice is .Some(_)
+            a.update(.CloseTab { at: a.shown_tab() ?? 0 }, now_ns)
+            a.update(.Open { id: who.clone() }, now_ns)
+            a.shortcut(.BringBack, now_ns)
+            if both { "back beside its place $who" } else { "back without $who" }
         }
         25 => {
             // One that a person named, which must not go by itself.
@@ -211,7 +273,9 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (seen, folders): (u64, u64) = (0, 0)
     // What came back, and how often an agent was elsewhere by then.
     let (backs, places): (u64, u64) = (0, 0)
-    for first in 0..400 {
+    // Closed tabs with an agent and the place that it had left.
+    let doubles: u64 = 0
+    for first in 0..500 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
         let story = "$first:"
@@ -219,6 +283,7 @@ test "anything in any order leaves every agent in one space, below one folder an
             let did = anything(mut a, mut seed, (step + 2) * S)
             story.push(" $did,")
             if did.starts_with("back [") { backs += 1; if did.contains("away ") { places += 1 } }
+            if did.starts_with("back beside its place") { doubles += 1 }
             let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
             assert (if wrong.is_empty() { "" } else { "$story $wrong" }) == ""
 
@@ -230,5 +295,30 @@ test "anything in any order leaves every agent in one space, below one folder an
         }
     }
     assert none > 100 && many > 1000 && subs > 1000 && seen > 1000 && folders > 10000
-    assert backs > 500 && places > 20
+    assert backs > 500 && places > 20 && doubles > 10
+}
+
+test "what is closed and brought back at once is as it was, in any order of things" {
+    // Windows with a pane that is shown alone, with an empty one, and with a "Go there" place.
+    let (alone, empties, held): (u64, u64, u64) = (0, 0, 0)
+    for first in 0..200 {
+        let seed: u64 = first * 7919 + 500009
+        let other: u64 = first * 104729 + 7
+        let a = busy_projects()
+        let story = "$first:"
+        for step in 0..60 {
+            let now_ns = (step + 2) * S
+            story.push(" ${anything(mut a, mut seed, now_ns)},")
+            // More empty panes than the dice would give.
+            if step % 3 == 0 { a.update(.Split { at: a.focus, down: step % 2 == 0 }, now_ns); story.push(" split,") }
+            a.effects.clear()
+            let wrong = wrong_at_once(a, dice(mut other, 4), dice(mut other, 7), now_ns)
+            assert (if wrong.is_empty() { "" } else { "$story $wrong" }) == ""
+
+            if a.alone is .Some(_) { alone += 1 }
+            if a.panes.len() > 1 && a.panes.any({ p => (p.empty is .Some(_)) && p.away.is_empty() }) { empties += 1 }
+            if a.panes.len() > 1 && a.panes.any({ p => !p.away.is_empty() }) { held += 1 }
+        }
+    }
+    assert alone > 200 && empties > 500 && held > 300
 }

@@ -82,8 +82,9 @@ behind it does not change its size.
 - Closing a pane or a tab remembers it: name, panes, sizes, focus, and its place in the row. The last 20 for each space, in memory
   only. "Move to a tab of its own", arranging, and removing an empty pane are remembered in the same way.
 - Ctrl+Shift+U undoes the last one of this space, several times in a row. "Bring back the closed tab" is in the menu of the plus and of the row.
-- An agent that is in another tab by now stays there. Its place gets an empty pane that says so, with a button that goes to it. One that
-  has been removed leaves its place out. If the window is too small for all panes, those that fit come back, and the others are named in a line.
+- An agent that is in another tab by now stays there. Its place gets an empty pane that says so, with a button that goes to it. If nothing
+  but such places would come back, that is passed over and the one before it comes back. One that has been removed leaves its place out.
+  If the window is too small for all panes, those that fit come back, and the others are named in a line.
 - If the arrangement has changed since then, a closed pane comes back beside its old neighbour, or else in a tab of its own. What is there now is never
   replaced.
 

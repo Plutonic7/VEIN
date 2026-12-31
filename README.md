@@ -95,8 +95,8 @@ one. Drag the gaps between panes to change the sizes.
 Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
 It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of each
 space until you close the window. "Bring back" is also in the menu that a press with the right button on the row of tabs
-opens. An agent that is in another tab or space by then stays there, and its old place says so, with "Go there". What has no
-room in a small window comes back once the window is larger.
+opens. An agent that is in another tab or space by then stays there, and its old place beside the others says so, with
+"Go there". What has no room in a small window comes back once the window is larger.
 
 The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
 restarted; the size of the window itself does not.
