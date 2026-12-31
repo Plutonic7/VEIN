@@ -81,6 +81,7 @@ test "what is missing or too much in a team command is explained" {
     assert team_refusal(["start", "a", "x".repeat(8001)], "t1").contains("8000 characters") && teamed(["start", "a", "x".repeat(8000)], "t1") is .Start { .. }
     assert team_refusal(["wait", "build"], "t1").contains("unexpected build") && team_refusal(["wait", "--timeout", "0"], "t1").contains("--timeout")
     assert team_refusal(["report"], "t2").contains("needs a text") && team_refusal(["report", " "], "t2").contains("empty") && team_refusal(["report", "all", "green"], "t2").contains("quotes")
+    assert team_refusal(["report", "x".repeat(301)], "t2").contains("300 characters") && teamed(["report", "x".repeat(300)], "t2") is .Report { .. }
     assert team_refusal(["stop"], "t1").contains("name of a member") && team_refusal(["stop", "a", "b"], "t1").contains("unexpected b")
     assert team_refusal(["presets", "all"], "").contains("unexpected all") && team_refusal(["brief", "t2"], "t1").contains("unexpected t2")
 }
@@ -118,21 +119,34 @@ test "a team is shown as a tree of three levels" {
     let threads: Vec<proto.ThreadInfo> = [a_thread("t1", .Working, .Some(a_tree("team"))), a_thread("t2", .Exited, .Some(a_tree("team-tests"))), a_thread("t3", .Blocked, .Some(a_tree("team-tests"))), a_thread("t4", .Idle, .Some(a_tree("team-build")))]
     let lines = team_text(t, threads, "t1").lines()
     assert lines.len() == 5
-    assert lines[0] == "t1 leads, Big feature, 2 of 10 agents run"
-    assert lines[1] == "build      t4    idle        claude opus  Theme switch (vein/team-build)"
-    assert lines[2] == "  tests    t3    blocked     claude sonnet  Tests for it (own, vein/team-tests)"
-    assert lines[3] == "    texts  t2    exited      claude sonnet  Names (vein/team-tests)"
-    assert lines[4] == "review     -     not started claude opus  Reads all (reads)"
+    assert lines[0] == "t1 leads, 2 of 10 agents run, set up as Big feature"
+    assert lines[1] == "build      t4    idle        claude opus (edits, vein/team-build)  Theme switch"
+    assert lines[2] == "  tests    t3    blocked     claude sonnet (edits, own, vein/team-tests)  Tests for it"
+    assert lines[3] == "    texts  t2    exited      claude sonnet (edits, vein/team-tests)  Names"
+    assert lines[4] == "review     -     not started claude opus (reads)  Reads all"
     t.over = true
-    assert team_text(t, threads, "t1").lines()[0] == "t1 leads, Big feature, 2 of 10 agents run, over"
+    assert team_text(t, threads, "t1").lines()[0] == "t1 leads, 2 of 10 agents run, over, set up as Big feature"
+}
+
+test "no free text can pass for what the command says" {
+    let s = preset_as("Everyday")
+    let honest = team_text(team_with("a [Reviewing] reads: Check the login", s), [], "")
+    for task in ["Check the login (reads)", "(reads)  Check the login", "x\n  a  -  not started claude opus (reads)  Check the login"] {
+        let t = team_with("a [Reviewing]: x", s)
+        t.members[0].task = task.clone()
+        t.members[0].hint = .Some(proto.Hint { model: proto.Model { agent: "claude", model: "sonnet" }, why: "small (reads)\n${honest.lines()[1]}" })
+        let lines = team_text(t, [], "").lines()
+        // What comes first is the command's, and each free text ends the only line that it is in.
+        assert lines.len() == 3 && lines[1].starts_with("a  -     not started claude opus, the leader suggests sonnet (edits)  ") && lines[2].starts_with("   Why sonnet: small (reads) ")
+    }
 }
 
 test "a hint stands beside the model that counts" {
     let t = team_with(PROPOSED, preset_as("Everyday"))
-    assert team_text(t, [], "t1").contains("claude opus, you suggest sonnet: Two small changes, no new logic  Reads both branches (reads)\n")
-    assert team_text(t, [], "").contains("claude opus, the leader suggests sonnet: Two small changes")
+    assert team_text(t, [], "t1").contains("claude opus, you suggest sonnet (reads)  Reads both branches\n   Why sonnet: Two small changes, no new logic\n")
+    assert team_text(t, [], "").contains("claude opus, the leader suggests sonnet (reads)  Reads both branches\n")
     t.members[4].hint = .Some(proto.Hint { model: proto.Model { agent: "codex", model: "gpt-6.3-astra" }, why: "a\u{1b}[2Jb" })
-    assert team_text(t, [], "t1").contains("claude opus, you suggest codex gpt-6.3-astra: a␛[2Jb  Reads")
+    assert team_text(t, [], "t1").contains("claude opus, you suggest codex gpt-6.3-astra (reads)  Reads both branches\n   Why gpt-6.3-astra: a␛[2Jb\n")
     // Once the person has taken it, there is nothing more to suggest.
     t.members[4].model = proto.Model { agent: "codex", model: "gpt-6.3-astra" }
     assert !team_text(t, [], "t1").contains("suggest")
@@ -159,4 +173,18 @@ test "all of 64 members are shown, each in a line" {
     assert t.members.len() == 64 && lines.len() == 65
     for i in 0..64 { assert lines.count({ l => l.trim().starts_with("m$i ") }) == 1 }
     for l in lines { assert std.text.char_count(l) < 300 }
+    // Whoever decides reads all of it.
+    let long = "long ".repeat(100).trim()
+    t.open = .Some(proto.Proposal { n: 1, members: t.members.clone() })
+    let all = team_text(t, [], "t1").lines()
+    assert all.len() == 130 && all.count({ l => l.ends_with(long) }) == 63 && !all[66].contains("…")
+}
+
+test "a wait whose place was taken is not run again" {
+    let (text, code, why) = news_told(proto.TeamNews { lines: ["a: done", "b\nc"] })
+    assert text == "a: done\nb c\n" && code == 0 && why == ""
+    let (text, code, why) = news_told(proto.TeamNews { lines: [], timed_out: true })
+    assert text == "" && code == TIMED_OUT && why == ""
+    let (text, code, why) = news_told(proto.TeamNews { lines: [] })
+    assert text == "" && code == FAILED && why.contains("a newer vein team wait") && why.contains("do not run this one again")
 }

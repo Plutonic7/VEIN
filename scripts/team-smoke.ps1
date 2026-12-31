@@ -67,6 +67,20 @@ function News($P, [string]$As) {
         $P = Begin $As 'team wait'
     }
 }
+# Two waits of thread $As at once. The one that ends has to be told not to run again. Gives back the other.
+function Get-Newer([string]$As) {
+    $kept = Begin $As 'team wait'
+    foreach ($i in 1..10) {
+        $two = $kept, (Begin $As 'team wait')
+        foreach ($j in 1..600) { if ($two[0].HasExited -or $two[1].HasExited) { break }; Start-Sleep -Milliseconds 50 }
+        $old, $kept = if ($two[0].HasExited) { $two } else { $two[1], $two[0] }
+        $r = Complete $old 'team wait'
+        if ($r.Code -eq 1 -and $r.Text -match '^vein: a newer vein team wait of this agent .* do not run this one again$') { return $kept }
+        # News of a member that rests can come in between.
+        if ($r.Code -ne 0 -or $r.Text -notmatch ' rests, but its task is not over') { throw "a wait whose place was taken ended with $($r.Code): $($r.Text)" }
+    }
+    throw 'no wait took the place of another'
+}
 function Get-Thread([string]$Id) { (Vein 0 '' 'ls --json' | ConvertFrom-Json) | Where-Object { $_.id -eq $Id } }
 # The arguments that thread $Id got, without quotes, once its program has written them.
 function Get-Arguments([string]$Id) {
@@ -110,7 +124,7 @@ try {
     $text = "design [Design]: Look and colours`nicons under design [Small, fast tasks]: Redraw 12 icons`nbuild [Hard thinking]: Theme switch`nreview [Reviewing] reads: Reads both`nsuggest review claude sonnet: Two small changes`n"
     Check ((Vein 3 $lead 'team propose' "a [Nope]: x`n") -match 'line 1: there is no kind of work called Nope') 'a wrong proposal was not explained'
     $first = Propose $lead $text
-    Check ((Vein 0 '' "team show $lead") -match '(?m)^Proposal 1 .*\n(.*\n)+review .*claude opus, the leader suggests sonnet: Two small changes  Reads both \(reads\)') 'the proposal is not shown'
+    Check ((Vein 0 '' "team show $lead") -match '(?m)^Proposal 1 .*\n(.*\n)+review .*claude opus, the leader suggests sonnet \(reads\)  Reads both\n   Why sonnet: Two small changes$') 'the proposal is not shown'
     Check ((Vein 3 $lead "team decide $lead 1 yes") -match 'only a person agrees to a team') 'a leader agreed to its own team'
     Vein 0 '' "team decide $lead 1 no `"Too many`"" | Out-Null
     Check ((Finish $first 3 'team propose') -eq 'Too many') 'the leader did not get the reason'
@@ -121,7 +135,7 @@ try {
     Check ((Vein 1 '' "team decide $lead 2 yes") -match 'new proposal') 'an old proposal was agreed to'
     Vein 0 '' "team decide $lead 3 yes --model review=claude/sonnet" | Out-Null
     $seen = Finish $last 0 'team propose'
-    Check ($seen -match '(?m)^  icons +- +not started +agy gemini-helium +Redraw 12 icons$' -and $seen -match '(?m)^review .* claude sonnet  Reads both') "the team that was agreed to is not right: $seen"
+    Check ($seen -match '(?m)^  icons +- +not started +agy gemini-helium \(edits\)  Redraw 12 icons$' -and $seen -match '(?m)^review .* claude sonnet \(reads\)  Reads both') "the team that was agreed to is not right: $seen"
 
     # Members, each where it belongs and with its own arguments.
     Vein 0 $lead 'plan set' "design: Look`nbuild: Switch`nreview after design build: Read" | Out-Null
@@ -160,8 +174,8 @@ try {
     Vein 0 $lead "commit $design -m Look" | Out-Null
     Check ((Git $repo 'log -1 --format=%s vein/dark-mode-design') -eq 'Look') 'the leader could not commit for a member'
 
-    # Each piece of news ends one wait.
-    $wait = Begin $lead 'team wait'
+    # Each piece of news ends one wait, and an agent has only one.
+    $wait = Get-Newer $lead
     Vein 0 $build 'team report "Half of it works"' | Out-Null
     Check ((News $wait $lead) -eq "build ($build) says: Half of it works") 'the report did not end the wait'
     $wait = Begin $lead 'team wait'
@@ -185,7 +199,7 @@ try {
     Vein 0 $lead 'team stop icons' | Out-Null
     Vein 0 '' "wait $icons --for exited --timeout 15" | Out-Null
     $seen = Vein 0 $lead 'team show'
-    Check ($seen -match "^$lead leads, Everyday, 3 of 6 agents run" -and $seen -match "(?m)^  icons +$icons +exited" -and $seen -match '(?m)^build .*\(vein/dark-mode-build\)$') "the team is not right: $seen"
+    Check ($seen -match "^$lead leads, 3 of 6 agents run, set up as Everyday" -and $seen -match "(?m)^  icons +$icons +exited" -and $seen -match '(?m)^build .*\(edits, vein/dark-mode-build\)  Theme switch$') "the team is not right: $seen"
     Check (((Vein 0 $lead 'team show --json') | ConvertFrom-Json).members.Count -eq 4) 'the JSON is not the team'
 
     # Without git, and with one place left for two that start at the same moment.

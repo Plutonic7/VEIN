@@ -47,7 +47,7 @@ fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
             // The text can start with a dash.
             let name = member_in(options(rest[0..std.num.min(rest.len, 1)], [])?)?
             let text = if rest.len == 2 { rest[1].clone() } else { "" }
-            if std.text.char_count(text) > proto.MOST_MEMBER_TASK { fail Usage { message: "the text has more than ${proto.MOST_MEMBER_TASK} characters; put it in a file, and name that" } }
+            no_longer(text, proto.MOST_MEMBER_TASK, "put it in a file, and name that")?
             .Start { id: me, name, text }
         }
         "wait" => {
@@ -61,6 +61,8 @@ fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
             if rest.len == 0 { fail Usage { message: "report needs a text" } }
             if rest.len > 1 { fail Usage { message: "report takes one text; put it in quotes" } }
             if rest[0].trim().is_empty() { fail Usage { message: "the text is empty" } }
+            // The server would cut it without a word.
+            no_longer(rest[0], hub.MOST_NEWS_TEXT, "say it in fewer, and the rest in your last answer")?
             .Report { id: me, text: rest[0].clone() }
         }
         "stop" => { in_thread(me)?; .Stop { id: me, name: member_in(options(rest, [])?)? } }
@@ -74,6 +76,8 @@ fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
         other => fail Usage { message: "team has no command $other; use $all" }
     }
 }
+
+priv fn no_longer(text: str, most: u64, instead: str) fails { Usage } { if std.text.char_count(text) > most { fail Usage { message: "the text has more than $most characters; $instead" } } }
 
 priv fn decide_form(args: [str], me: str) -> TeamForm fails { Usage } {
     if args.len < 3 || (args[2] != "yes" && args[2] != "no") { fail Usage { message: "decide needs the id of the leader, the number of its proposal, and yes or no" } }
@@ -130,42 +134,43 @@ fn preset_lines() -> str {
 /// The team as a tree with what each one does now, and the open proposal. `me` is the thread that looks, or empty.
 fn team_text(t: proto.Team, threads: Vec<proto.ThreadInfo>, me: str) -> str {
     let run = t.members.count({ m => threads.any({ i => i.id == m.thread && i.status != .Exited }) })
-    let out = "${t.id} leads, ${shown(t.setup.name)}, $run of ${t.setup.agents} agents run${if t.over { ", over" } else { "" }}\n"
+    // What others have written ends its line, so that none of it can pass for what this says.
+    let out = "${t.id} leads, $run of ${t.setup.agents} agents run${if t.over { ", over" } else { "" }}, set up as ${shown(t.setup.name)}\n"
     let suggests = if me == t.id { "you suggest" } else { "the leader suggests" }
     if t.members.is_empty() && (t.open is .None) { out.push("Nobody was agreed to yet.\n") }
-    push_members(mut out, t.members, "", 0, name_width(t.members), threads, suggests)
+    push_members(mut out, t.members, "", false, threads, suggests)
     if t.open is .Some(p) {
         out.push("Proposal ${p.n} waits for the person:\n")
-        push_members(mut out, p.members, "", 0, name_width(p.members), threads, suggests)
+        push_members(mut out, p.members, "", true, threads, suggests)
     }
     out
 }
 
 priv fn name_width(members: Vec<proto.Member>) -> u64 { members.fold(0u64, { w, m => std.num.max(w, m.name.len() + 2 * (proto.level_of(members, m.name) - 1)) }) }
 
-/// A line for each of `members` that is under `under`, and below it those under that one.
-priv fn push_members(mut out: str, members: Vec<proto.Member>, under: str, depth: u64, width: u64, threads: Vec<proto.ThreadInfo>, suggests: str) {
+/// A line for each of `members` that is under `under`, and below it those under that one. The tasks are cut unless
+/// they are to be `whole`, as whoever decides has to read all of them.
+priv fn push_members(mut out: str, members: Vec<proto.Member>, under: str, whole: bool, threads: Vec<proto.ThreadInfo>, suggests: str) {
+    let depth = proto.level_of(members, under)
+    let width = name_width(members)
     for m in members {
         if m.under != under { continue }
         let info = threads.find_index({ i => i.id == m.thread })
         let state = if info is .Some(i) { status_name(threads[i].status) } else { "not started" }
-        let marks: Vec<str> = []
-        if m.reads { marks.push("reads") }
+        let marks: Vec<str> = [if m.reads { "reads" } else { "edits" }]
         if m.own { marks.push("own") }
         // One that only reads is in the worktree of another.
         if !m.reads && info is .Some(i) && threads[i].tree is .Some(tree) { marks.push(shown(tree.branch)) }
-        out.push("${padded("${"  ".repeat(depth)}${m.name}", width)}  ${padded(if m.thread.is_empty() { "-" } else { m.thread.clone() }, 4)}  ${padded(state, 11)} ${model_text(m, suggests)}  ${shown(proto.in_a_line(m.task, MOST_LINE))}")
-        out.push(if marks.is_empty() { "\n" } else { " (${std.text.join(marks, ", ")})\n" })
-        push_members(mut out, members, m.name, depth + 1, width, threads, suggests)
+        let model = "${m.model.agent} ${m.model.model}"
+        let why = ""
+        if m.hint is .Some(h) && h.model != m.model {
+            model.push(", $suggests ${if h.model.agent == m.model.agent { "" } else { "${h.model.agent} " }}${h.model.model}")
+            why = "${"  ".repeat(depth)}   Why ${h.model.model}: ${shown(h.why)}\n"
+        }
+        let task = if whole { m.task.clone() } else { proto.in_a_line(m.task, MOST_LINE) }
+        out.push("${padded("${"  ".repeat(depth)}${m.name}", width)}  ${padded(if m.thread.is_empty() { "-" } else { m.thread.clone() }, 4)}  ${padded(state, 11)} $model (${std.text.join(marks, ", ")})  ${shown(task)}\n$why")
+        push_members(mut out, members, m.name, whole, threads, suggests)
     }
-}
-
-/// The model of `m`, and the one that the leader suggests instead.
-priv fn model_text(m: proto.Member, suggests: str) -> str {
-    let now = "${m.model.agent} ${m.model.model}"
-    let .Some(h) = m.hint else { return now }
-    if h.model == m.model { return now }
-    "$now, $suggests ${if h.model.agent == m.model.agent { "" } else { "${h.model.agent} " }}${h.model.model}: ${shown(h.why)}"
 }
 
 fn team(form: TeamForm, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
@@ -264,8 +269,10 @@ priv fn in_team(mut c: proto.Client, form: TeamForm, home: str, cwd: str) -> u8 
         }
         .Wait { id, timeout_ms } => {
             let news = c.call<proto.TeamWait, proto.TeamNews>("team.wait", proto.TeamWait { id: id.clone(), timeout_ms })?
-            for l in news.lines { say("${shown(l)}\n")? }
-            if news.timed_out { return TIMED_OUT }
+            let (text, code, why) = news_told(news)
+            say(text)?
+            if !why.is_empty() { std.sys.Stdio.eprintln("vein: $why") }
+            return code
         }
         .Report { id, text } => c.tell("team.report", proto.TeamReport { id: id.clone(), text: text.clone() })?
         .Stop { id, name } => c.tell("team.stop", proto.TeamStop { id: id.clone(), name: name.clone() })?
@@ -280,6 +287,16 @@ priv fn in_team(mut c: proto.Client, form: TeamForm, home: str, cwd: str) -> u8 
         .Presets | .New { .. } => {}
     }
     0
+}
+
+/// What a wait prints, the code that it ends with, and what is to be said on stderr.
+priv fn news_told(news: proto.TeamNews) -> (str, u8, str) {
+    let text = ""
+    for l in news.lines { text.push("${shown(l)}\n") }
+    if news.timed_out { return (text, TIMED_OUT, "") }
+    // An agent that ran it again would end the newer one, and so on for ever.
+    if news.lines.is_empty() { return (text, FAILED, "a newer vein team wait of this agent has taken the place of this one; do not run this one again") }
+    (text, 0, "")
 }
 
 priv fn threads_now(mut c: proto.Client) -> Vec<proto.ThreadInfo> needs { std.sys.Net } fails { proto.ClientError } { c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})? }
