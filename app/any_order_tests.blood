@@ -71,7 +71,10 @@ priv fn has_message(a: App, id: str) -> bool {
 priv fn wrong_in(mut a: App) -> str {
     for e in done(mut a) { if e.starts_with("kill") || e.starts_with("remove") { return "an agent was ended: $e" } }
     for t in a.threads {
-        if a.space_of(t.id) is .None { return "${t.id} is in no space" }
+        if a.space_of(t.id) is .None {
+            if a.asked.any({ q => q.0 == folder_key(t.cwd) }) { continue }
+            return "${t.id} is in no space"
+        }
         if a.homes.count({ h => h.thread == t.id }) != 1 { return "${t.id} is in several spaces" }
     }
     let used: Vec<str> = []
@@ -106,13 +109,44 @@ priv fn wrong_in(mut a: App) -> str {
     wrong_in_list(mut a)
 }
 
+/// What is wrong with where the spaces stand after a moment has passed, or nothing. `was` is how they stood before that.
+priv fn wrong_order(was: App, a: App) -> str {
+    let there = [s.folder.clone() for s in was.spaces]
+    let now = [s.folder.clone() for s in a.spaces]
+    // Someone who was opened is shown once it is known where they belong.
+    if was.to_open is .None && (was.chosen is .Some(at)) && (a.chosen is .Some(to)) && now[to] != there[at] { return "${there[at]} was shown, and ${now[to]} is" }
+    for i in 0..there.len() {
+        // Only new ones move, and none does under the pointer.
+        if now[i] != there[i] && (!was.is_fresh(i) || !a.is_fresh(i) || a.over_spaces) { return "$there became $now" }
+    }
+    if a.over_spaces { return "" }
+    let last: u64 = 0
+    for at in 0..a.spaces.len() {
+        for f in a.fresh { if folder_key(f.folder) == folder_key(a.spaces[at].folder) {
+            let n = a.thread(f.first) ?? 0
+            if n < last { return "$now is not the order of the agents" }
+            last = n
+        } }
+    }
+    ""
+}
+
+/// One of a few projects that git has to be asked about, or a folder in it.
+priv fn for_git(n: u64, below: u64) -> str { "C:\\more\\p${n % 6}${if below == 0 { "\\sub" } else { "" }}" }
+
+/// Git tells about such a folder: it is in its project, or in no repository.
+priv fn git_tells(mut a: App, at: str, found: bool, now_ns: u64) {
+    let top = if at.ends_with("\\sub") { at[0..at.len() - 4].clone() } else { at.clone() }
+    a.finished(.Where { cwd: at.clone() }, if found { done_with(0, "$top/.git\n$top\n", "") } else { done_with(128, "", "no") }, now_ns)
+}
+
 /// Does one thing that a person, an agent or the server can do, and says which.
 priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
     let two = dice(mut seed, 2)
-    match dice(mut seed, 23) {
+    match dice(mut seed, 27) {
         0 | 1 => { a.update(.Open { id: id.clone() }, now_ns); "open $id" }
         2 | 3 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
         4 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
@@ -148,6 +182,22 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
         }
         20 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
         21 => { a.update(.Review(.Close), now_ns); "end the review" }
+        // Two agents in folders that git has to be asked about, of which it often tells about the second one first, and
+        // about the other one later or never.
+        22 => {
+            let n = now_ns / S
+            let at: Vec<str> = [for_git(tab, two), for_git(tab + 1 + pane, dice(mut seed, 2))]
+            for i in 0..2 { a.receive(note("thread.changed", std.json.encode(works_in("n${n + i * 100}", at[i]))), now_ns) }
+            if pane > 0 { git_tells(mut a, at[1], tab > 0, now_ns) }
+            "start n$n and n${n + 100} in $at"
+        }
+        23 | 24 => {
+            if a.asked.is_empty() { return "" }
+            let at = a.asked[dice(mut seed, a.asked.len())].0.clone()
+            git_tells(mut a, at, pane > 0, now_ns)
+            "git tells of $at"
+        }
+        25 => { a.over_spaces = two == 0; "the pointer is ${if two == 0 { "over" } else { "not over" }} the spaces" }
         _ => {
             if two == 0 { a.resized([700.0f32, 1240.0, 1900.0][tab % 3], [300.0f32, 700.0, 1100.0][pane % 3], now_ns); return "resize $tab $pane" }
             a.update(.Alone { at: pane }, now_ns)
@@ -161,14 +211,20 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (none, many, subs): (u64, u64, u64) = (0, 0, 0)
     // Agents that wait in a closed folder, those that ask or have failed there, and rows of folders.
     let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
-    for first in 0..300 {
+    // How often a new space took a place before another one.
+    let swaps: u64 = 0
+    for first in 0..500 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
         let story = "$first:"
         for step in 0..60 {
             story.push(" ${anything(mut a, mut seed, (step + 2) * S)},")
+            let before = a.clone()
+            a.tick((step + 2) * S)
+            if folders_of(a)[0..before.spaces.len()] != folders_of(before) { swaps += 1 }
             let wrong = wrong_in(mut a)
-            assert (if wrong.is_empty() { "" } else { "$story $wrong" }) == ""
+            if wrong.is_empty() { wrong = wrong_order(before, a) }
+            assert (if wrong.is_empty() { "" } else { "$wrong: $story" }) == ""
 
             for t in a.threads {
                 if !state_of(t).stands_out() || a.space_of(t.id) != a.chosen || !a.shut.contains(folder_key(a.checkout_of(t.id))) { continue }
@@ -180,5 +236,44 @@ test "anything in any order leaves every agent in one space, below one folder an
             if a.panes.any({ p => a.sub(p.id) is .Some(_) }) { subs += 1 }
         }
     }
-    assert none > 100 && many > 1000 && subs > 1000 && seen > 1000 && told > 500 && folders > 10000
+    assert none > 100 && many > 1000 && subs > 1000 && seen > 1000 && told > 500 && folders > 10000 && swaps > 50
+}
+
+test "the spaces stand in the order of the agents, whenever git answers" {
+    let moved: u64 = 0
+    for first in 0..2000 {
+        let seed: u64 = first * 7919 + 1
+        let a = App.new(1240.0, 700.0)
+        a.home = "C:\\home"
+        // Some of the five projects had a space before.
+        let right: Vec<str> = []
+        for n in 0..5 { if dice(mut seed, 4) == 0 { right.push("C:\\p$n") } }
+        a.spaces = [space(f) for f in right]
+        let cwds: Vec<str> = []
+        for n in 0..dice(mut seed, 7) + 1 {
+            let project = "C:\\p${dice(mut seed, 5)}"
+            cwds.push(if dice(mut seed, 3) == 0 { "$project\\sub" } else { project.clone() })
+            if !right.contains(project) { right.push(project) }
+        }
+        a.set_threads([works_in("t$n", cwds[n]) for n in 0..cwds.len()], 0)
+        let answers: Vec<str> = []
+        let now: u64 = 0
+        while !a.asked.is_empty() {
+            let cwd = a.asked[dice(mut seed, a.asked.len())].0.clone()
+            now += dice(mut seed, 300) * 1_000_000
+            // The top of a project is its space also when git never says so.
+            let silent = dice(mut seed, 8) == 0 && a.asked.all({ q => !q.0.ends_with("sub") })
+            if silent { now += 2 * S; a.tick(now); break }
+            answers.push(cwd.clone())
+            a.over_spaces = dice(mut seed, 4) == 0
+            git_tells(mut a, cwd, true, now)
+            let was = [folder_key(f) for f in folders_of(a)]
+            a.tick(now)
+            if was != [folder_key(f) for f in folders_of(a)] { moved += 1 }
+        }
+        a.over_spaces = false
+        a.tick(now)
+        assert ("$first $answers", [folder_key(f) for f in folders_of(a)]) == ("$first $answers", [folder_key(f) for f in right])
+    }
+    assert moved > 500
 }
