@@ -303,7 +303,7 @@ that has ended can be started again without asking.
 
 **Where members work.** Each branch of work has one worktree, which its helpers share, unless a line of the proposal says
 `own`. A member with `reads` gets none: it works in that of the one above it, so a reviewer below the leader works in the leader's. It reads what is not merged yet with
-`vein diff NAME`, which every member may use. It is started without the right to change files as far as its agent can do that (Claude
+`vein diff ID`, which every member may use. It is started without the right to change files as far as its agent can do that (Claude
 Code without its tools for editing, Codex with `--sandbox read-only`, Antigravity with `--mode plan`), and its brief says so. The brief tells leads to give helpers in one worktree different files.
 
 **Waiting.** `vein team wait [--timeout S]` ends as soon as something needs the caller and prints it: a task that is over, a

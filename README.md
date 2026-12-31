@@ -323,9 +323,9 @@ review  -     not started claude opus, the leader suggests sonnet (reads)  Read 
 
 In a git repository with a commit, the leader works in a worktree of its own. So does each member directly below it
 that changes files, and a helper shares the one of the member above it unless the proposal says `own`. One that only
-reads works in the folder of the one above it, and no member that changes files can be below it. The leader merges finished branches into its own, and merging that into
-yours is up to you. What you have not committed is not there. Without git, or before the first commit, all work in the
-folder itself.
+reads works in the folder of the one above it, and no member that changes files can be below it. The leader merges
+finished branches into its own, and merging that into yours is up to you. What you have not committed is not there.
+Without git, or before the first commit, all work in the folder itself.
 
 What runs without a question:
 
@@ -338,8 +338,8 @@ What runs without a question:
 - A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
   in plan mode (Antigravity).
 
-Everything else goes by your own settings. Requests for permission and questions of members are for you: only you see
-them, because Vein does not tell the leader, and the leader is told to answer none.
+Everything else goes by your own settings. Requests for permission and questions of members are for you: Vein does not
+pass them to the leader, and the leader is told to answer none. It can still read a member's screen.
 
 Limits, which Vein holds:
 
