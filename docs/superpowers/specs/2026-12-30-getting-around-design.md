@@ -104,8 +104,8 @@ window for 6 seconds: "Stopping fix login. It still works until then." with "Und
   takes the pointer, the time counts again.
 - When the window has not looked at the clock for more than 2 seconds, because the computer slept or the window hung, all of them get
   6 new seconds.
-- When the window closes in these seconds, the agent is stopped at once and the window waits for that, at most 2 seconds. If the window
-  crashes, the agent runs on: the safe side.
+- When the window closes in these seconds, the agent is stopped at once and the window waits for that, at most 2 seconds, except while
+  a press on "Undo" or "Undo stopping" is down: then it runs on. If the window crashes, the agent runs on: the safe side.
 - When the connection is lost, the time goes on, but nobody is stopped: "fix login runs on. It is stopped if the server answers while
   Vein is open." If the same server answers, those whose time is over are stopped then, and the others when it is. If the window closes
   before that, they run on. The line never covers "Start again".
