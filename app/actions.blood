@@ -64,6 +64,8 @@ fn App.actions(a: App) -> Vec<Action> {
     if a.focus < a.panes.len() && a.thread(a.panes[a.focus].id) is .Some(t) {
         for i in 0..out.len() { if ["stop", "undo stop", "remove"].any({ key => key == out[i].key }) { out[i].own = out[i].label.clone(); out[i].label = "${out[i].own} · ${a.threads[t].name}" } }
     }
+    // They stand here one by one.
+    out.retain { x => x.key != "folder" }
     if a.review is .Some(_) { out[0] = usual("close review", "", Msg.Review(.Close)) }
     for way in [Way.Left, .Right, .Up, .Down] { out.push(a.way_action(way, cover)) }
     let terminal = a.focus < a.panes.len() && a.takes_keys(a.focus)
@@ -71,7 +73,7 @@ fn App.actions(a: App) -> Vec<Action> {
     let hidden = either(unless(a.panes.is_empty(), NOTHING_OPEN), cover)
     out.push(copy_action("Copy the selected text", either(hidden, unless(!a.has_selection(), "No text is selected")), Msg.Press(.Copy)))
     out.push(paste_action(either(hidden, either(unless(chat, "Press Ctrl+V in the message"), unless(!terminal, "Nothing to paste into"))), Msg.Press(.Paste)))
-    a.add_copy_actions(mut out)
+    a.add_folder_actions(mut out)
     a.add_tab_actions(mut out)
     a.add_space_actions(mut out)
     a.add_window_actions(mut out)
@@ -94,7 +96,7 @@ fn App.pane_actions(a: App, at: u64) -> Vec<Action> {
     out.push(usual(if one { "back" } else { "alone" }, single, Msg.Alone { at }))
     out.push(Action { key: "own", label: "Move to a tab of its own", sign: SIGN_NEW_THREAD, why: single, m: Msg.OwnTab { at } })
     out.push(usual("close", closed, Msg.ClosePane { at }))
-    if thread is .Some(_) { out.push(move_action(id)); out.push(a.end_action(id)) }
+    if thread is .Some(_) { out.push(folder_action(id)); out.push(move_action(id)); out.push(a.end_action(id)) }
     out
 }
 
@@ -112,26 +114,40 @@ fn App.end_action(a: App, id: str) -> Action {
     Action { key: "stop", label: "Stop thread…", sign: SIGN_ENDED, why: unless(a.is_stopping(id), "It is being stopped"), m: Msg.AskStop { id: id.clone() } }
 }
 
-/// A folder, the branch in it and the id of an agent, or nothing for what there is not.
-struct ToCopy { path: str = "", branch: str = "", id: str = "" }
-
-/// Copying what there is of it, or if it cannot be done, why not.
-fn copy_actions(c: ToCopy, why: str) -> Vec<Action> {
-    let out: Vec<Action> = []
-    for (key, text, sign) in [("path", c.path.clone(), SIGN_COPY), ("branch", c.branch.clone(), SIGN_BRANCH), ("id", c.id.clone(), SIGN_COPY)] {
-        if !text.is_empty() || !why.is_empty() && key != "branch" { out.push(Action { key: "copy $key", label: "Copy $key", sign: sign.clone(), why: why.clone(), m: Msg.CopyText(text.clone()) }) }
+/// What can be done with the folder `path`, or why not. It is the same wherever a folder is meant. The branch is only there in a
+/// git repository, and stands last.
+fn App.folder_actions(a: App, path: str, why: str) -> Vec<Action> {
+    let away = a.server_why()
+    let own = "Open in the editor"
+    let edits = match a.editor() {
+        .Ok(e) => Action { key: "editor", label: "Open in ${e.name}", own, sign: SIGN_FILE_EDIT, why: either(why, unless(!e.folders, "${e.name} cannot open a folder")), m: Msg.InFolder { path: path.clone(), act: .Editor } }
+        .Err(problem) => Action { key: "editor", label: own, sign: SIGN_FILE_EDIT, why: either(why, if a.settings.editor == OTHER_EDITOR { "The program in the settings cannot be used" } else { problem }), m: Msg.InFolder { path: path.clone(), act: .Editor } }
     }
+    let out: Vec<Action> = [
+        Action { key: "explorer", label: "Show in Explorer", sign: SIGN_FOLDER, why: why.clone(), m: Msg.InFolder { path: path.clone(), act: .Explorer } }
+        edits
+        Action { key: "shell", label: "Open PowerShell here", sign: SIGN_TERMINAL, why: either(why, away), m: Msg.InFolder { path: path.clone(), act: .Shell } }
+        Action { key: "copy path", label: "Copy path", sign: SIGN_COPY, why: why.clone(), m: Msg.CopyText(path.clone()) }
+    ]
+    // Which branch that is, git says once it is chosen. It is asked beside what the server is asked.
+    if a.is_git(path) { out.push(Action { key: "copy branch", label: "Copy branch", sign: SIGN_BRANCH, why: away, m: Msg.InFolder { path: path.clone(), act: .Branch } }) }
     out
 }
 
-/// Those for the agent in the pane with the focus.
-priv fn App.add_copy_actions(a: App, mut out: Vec<Action>) {
+fn id_action(id: str, why: str) -> Action { Action { key: "copy id", label: "Copy id", sign: SIGN_COPY, why: why.clone(), m: Msg.CopyText(id.clone()) } }
+
+/// Opening the entries for the folder of thread `id` in the place of a menu that has no room for them.
+fn folder_action(id: str) -> Action { Action { key: "folder", label: "Folder…", sign: SIGN_FOLDER, m: Msg.FolderMenu { id: id.clone() } } }
+
+/// Those for the agent in the pane with the focus, and for its folder.
+priv fn App.add_folder_actions(a: App, mut out: Vec<Action>) {
     let id = if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }
     let why = either(unless(id.is_empty(), NOTHING_OPEN), unless(a.is_empty(a.focus), "No agent is in this pane"))
     let known = a.thread(id)
     let path = match known { .Some(t) => a.threads[t].cwd.clone(), .None => "" }
-    let branch = if known is .Some(t) && a.threads[t].tree is .Some(tree) { tree.branch.clone() } else { "" }
-    for x in copy_actions(ToCopy { path, branch, id }, why) { out.push(x.clone()) }
+    // A subagent has no folder of its own.
+    if !path.is_empty() || !why.is_empty() { for x in a.folder_actions(path, why) { out.push(x.clone()) } }
+    out.push(id_action(id, why))
 }
 
 /// Why pane `at` cannot be split now: how much wider or higher the window would have to be. Empty if it can be.

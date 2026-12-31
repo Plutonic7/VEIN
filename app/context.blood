@@ -48,10 +48,16 @@ fn App.show_spaces(mut a: App, id: str, spot: Option<Anchor>) {
     a.dialog = .MoveMenu(Menu { about: .Thread { id: id.clone() }, spot, had: a.move_entries(id) })
 }
 
-/// The menu that is open.
-fn App.menu_shown(a: App) -> Option<Menu> { match a.dialog { .Menu(m) | .MoveMenu(m) => .Some(m.clone()), _ => .None } }
+/// Shows what can be done with the folder of thread `id`, where its menu was.
+fn App.show_folder(mut a: App, id: str, spot: Option<Anchor>) {
+    if a.dialog != .None || a.thread(id) is .None || (spot is .None && a.pane_of(id) is .None) { return }
+    a.dialog = .FolderMenu(Menu { about: .Thread { id: id.clone() }, spot, had: a.folder_entries(id) })
+}
 
-fn App.has_menu(a: App) -> bool { (a.dialog is .Menu(_)) || (a.dialog is .MoveMenu(_)) }
+/// The menu that is open.
+fn App.menu_shown(a: App) -> Option<Menu> { match a.dialog { .Menu(m) | .MoveMenu(m) | .FolderMenu(m) => .Some(m.clone()), _ => .None } }
+
+fn App.has_menu(a: App) -> bool { (a.dialog is .Menu(_)) || (a.dialog is .MoveMenu(_)) || (a.dialog is .FolderMenu(_)) }
 
 /// Closes it, and the keyboard goes back to where it was, unless something else wants it then.
 fn App.close_menu(mut a: App) {
@@ -109,13 +115,12 @@ fn App.menu_for(a: App, what: About) -> Vec<Entry> {
         .Tab { .. } => match a.tab_for(what) { .Some(at) => a.tab_menu(at), .None => [] }
         .Folder { path } => {
             let out: Vec<Entry> = [Entry { key: "new in", label: "New thread here", sign: SIGN_NEW_THREAD, why: a.server_why(), m: Msg.NewIn { folder: path.clone() } }]
-            let branch = match a.folder_at(path) { .Some(r) => r.branch.clone(), .None => "" }
-            in_groups([out, entries_of(copy_actions(ToCopy { path: path.clone(), branch }, ""))])
+            in_groups([out, entries_of(a.folder_actions(path, ""))])
         }
         .Space { folder } => {
             let .Some(at) = a.space_at(folder) else { return [] }
             let drops = a.drop_action(at)
-            in_groups([entries_of(copy_actions(ToCopy { path: folder.clone() }, "")), [Entry { label: drops.own.clone(), short: "", ..entry_of(drops) }]])
+            in_groups([entries_of(a.folder_actions(folder, "")), [Entry { label: drops.own.clone(), short: "", ..entry_of(drops) }]])
         }
         .Pane { id } => if a.has_keys(id) { a.menu(id) } else { [e.without_keys() for e in a.menu(id)] }
         .Text { id, link } => a.text_menu(id, link)
@@ -144,12 +149,11 @@ priv fn App.agent_menu(a: App, id: str) -> Vec<Entry> {
         Entry { key: "open tab", label: "Open in a new tab", sign: SIGN_NEW_THREAD, why: unless(a.is_by_itself(id), "It has a tab of its own already"), m: Msg.OpenInTab { id: id.clone() } }
         Entry { key: "beside", label: "Open beside the others", sign: SIGN_OPEN_BESIDE, why: beside, m: Msg.OpenBeside { id: id.clone() } }
     ]
-    let .Some(t) = known else { return in_groups([opens, entries_of(copy_actions(ToCopy { id: id.clone() }, ""))]) }
-    let rest: Vec<Action> = [usual("review", "", Msg.Review(.Open { id: id.clone() }))]
-    for x in copy_actions(ToCopy { path: a.threads[t].cwd.clone(), id: id.clone() }, "") { rest.push(x.clone()) }
-    rest.push(move_action(id))
-    let more = entries_of(rest)
-    in_groups([opens, if a.has_keys(id) { more } else { [e.without_keys() for e in more] }, entries_of([a.end_action(id)])])
+    let .Some(t) = known else { return in_groups([opens, entries_of([id_action(id, "")])]) }
+    let review = entry_of(usual("review", "", Msg.Review(.Open { id: id.clone() })))
+    // The branch has no room here. The menu of the folder has it.
+    let folder = [e.clone() for e in entries_of(a.folder_actions(a.threads[t].cwd, "")) if e.key != "copy branch"]
+    in_groups([opens, [if a.has_keys(id) { review } else { review.without_keys() }], folder, entries_of([id_action(id, ""), move_action(id)]), entries_of([a.end_action(id)])])
 }
 
 /// Whether `id` is alone in its tab.
@@ -171,7 +175,7 @@ priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
         for x in a.pane_actions(0) {
             match x.key {
                 "review" => if x.why.is_empty() { names.push(entry_of(x)) }
-                "copy" => names.push(entry_of(x))
+                "copy" | "folder" => names.push(entry_of(x))
                 "right" | "down" | "move" => splits.push(entry_of(x))
                 "stop" | "undo stop" | "remove" => ends.push(entry_of(x))
                 _ => {}
@@ -179,6 +183,7 @@ priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
         }
     } else if !shown && ids.len() == 1 && a.thread(ids[0]) is .Some(_) {
         names.push(entry_of(usual("review", "", Msg.Review(.Open { id: ids[0].clone() }))).without_keys())
+        names.push(entry_of(folder_action(ids[0])))
         for down in [false, true] { splits.push(entry_of(split_action(0, down, "Show the tab first")).without_keys()) }
         splits.push(entry_of(move_action(ids[0])))
         ends.push(entry_of(a.end_action(ids[0])))
@@ -200,6 +205,9 @@ priv fn App.text_menu(a: App, id: str, link: str) -> Vec<Entry> {
     in_groups([text, [Entry { key: "open link", label: "Open link", sign: SIGN_WEB, m: Msg.OpenLink { url: link.clone() } }, Entry { key: "copy link", label: "Copy link", sign: SIGN_COPY, m: Msg.CopyText(link.clone()) }]])
 }
 
+/// What can be done with the folder of thread `id`.
+fn App.folder_entries(a: App, id: str) -> Vec<Entry> { if a.thread(id) is .Some(t) { entries_of(a.folder_actions(a.threads[t].cwd, "")) } else { [] } }
+
 /// The spaces that thread `id` can move to.
 priv fn App.move_entries(a: App, id: str) -> Vec<Entry> {
     let out: Vec<Entry> = []
@@ -215,7 +223,7 @@ fn App.open_menu(a: App) -> Vec<Entry> {
     let out: Vec<Entry> = []
     let .Some(m) = a.menu_shown() else { return out }
     let id = m.about.id() ?? ""
-    let now = if a.dialog is .MoveMenu(_) { a.move_entries(id) } else { a.menu_for(m.about) }
+    let now = match a.dialog { .MoveMenu(_) => a.move_entries(id), .FolderMenu(_) => a.folder_entries(id), _ => a.menu_for(m.about) }
     for e in m.had {
         out.push(if now.find_index({ n => n.key == e.key }) is .Some(at) { Entry { apart: e.apart, ..now[at].clone() } } else { Entry { why: a.why_gone(e.key, id), ..e.clone() } })
     }

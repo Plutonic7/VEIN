@@ -101,6 +101,12 @@ pastes, and opens or copies the link under the pointer. "Close the other tabs" e
 back one by one. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from one entry to the next,
 Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10 itself.
 
+The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
+PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
+branch" the branch that git names at that moment. In the menus of a pane and a tab they are behind "Folder…". Vein opens a
+folder only if it is there and on this computer, and otherwise says why not. Explorer reads some names as something else, for
+example those with a comma, so Vein does not give it those.
+
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
@@ -108,10 +114,10 @@ one. Drag the gaps between panes to change the sizes.
 
 Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
 It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of each
-space until you close the window, and "Close the other tabs" counts as one of them. "Bring back" is also in the menu that a press with the right button on the row of tabs
-opens. An agent that is in another tab or space by then stays there, and its old place beside the others says so, with
-"Go there". Agents that have no room in a small window come back once the window is larger. Empty panes are not remembered,
-and one that is there stays.
+space until you close the window, and "Close the other tabs" counts as one of them. "Bring back" is also in the menu that a
+press with the right button on the row of tabs opens. An agent that is in another tab or space by then stays there, and its
+old place beside the others says so, with "Go there". Agents that have no room in a small window come back once the window is
+larger. Empty panes are not remembered, and one that is there stays.
 
 The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
 restarted; the size of the window itself does not.
@@ -153,9 +159,14 @@ or that are idle. What cannot be done now is at the end and says why. Before you
 you chose there last.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
+of the text in terminals, brighter grey text, what new threads start with, and the editor. Click a size to type a
 number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
 the window only: the agents keep their own.
+
+For the editor Vein offers those that it finds: Visual Studio Code, Cursor, Zed, Sublime Text, Notepad++ and Notepad. Until
+you choose one it takes the first of them. Notepad++ and Notepad cannot open a folder. "Other" takes any program: type its
+whole path, which ends in `.exe`, and its arguments. `{file}`, `{line}` and `{column}` stand for the place to show, such as
+`C:\Tools\gvim.exe +{line} {file}`. For a folder, `{file}` is the folder. A `.cmd` or `.bat` file is not started.
 
 The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
 Code, Codex or any chat has been done for two seconds. The thread stays marked in the list, and

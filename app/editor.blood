@@ -1,0 +1,346 @@
+/// Opening a folder in another program: which folders may be opened, which editors there are, what they get, and how a program
+/// is started. A folder's name can come from an agent. It is only ever one argument of a program that is known by its whole path.
+namespace app
+
+/// Why something at a path is not opened.
+@derive(Copy, Eq, Show) enum Unfit { Elsewhere, Odd, Gone, Shut, File, Long }
+
+/// What the line at the bottom says about that.
+fn Unfit.said(why: Unfit, path: str) -> str {
+    let name = brief_path(path)
+    match why {
+        .Elsewhere => "$name is not on this computer, so Vein does not open it."
+        .Odd => "Vein does not open $name, because Windows would read this name as something else."
+        .Gone => "$name is not there any more."
+        .Shut => "Windows does not let Vein look at $name."
+        .File => "$name is not a folder."
+        .Long => "The path of $name is too long for that."
+    }
+}
+
+/// The path, without its middle if it is long.
+priv fn brief_path(path: str) -> str {
+    if path.len() <= MOST_SAID { return path.clone() }
+    "${path[0..path.floor_char_boundary(MOST_SAID / 3)]}…${path[path.floor_char_boundary(path.len() - MOST_SAID * 2 / 3)..path.len()]}"
+}
+
+priv const MOST_SAID: u64 = 90
+
+/// Names that stand for a device in every folder.
+priv const DEVICES: [str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+/// What stands behind the names of ports.
+priv const PORTS: [str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+
+/// Whether Windows would take a file with this name for a device. What comes after the first dot does not count for it.
+priv fn is_device(name: str) -> bool {
+    let first = name.split(".")[0].trim().upper()
+    DEVICES.any({ d => d == first }) || PORTS.any({ n => first == "COM$n" || first == "LPT$n" })
+}
+
+/// Whether a folder or a file can have this name, and every program reads it as that. A colon would lead to a stream of a file,
+/// and Windows leaves out a dot or a space at the end.
+priv fn is_plain(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return false }
+    }
+    !name.is_empty() && !name.ends_with(".") && !name.ends_with(" ") && !is_device(name)
+}
+
+/// The path as Windows understands it, if it is a whole one on a drive. Nothing is looked at for that: even a look at a path of
+/// another computer would reach that computer.
+fn local_path(path: str) -> std.Result<str, Unfit> {
+    let p = path.replace("/", "\\")
+    if p.starts_with("\\\\") { return .Err(.Elsewhere) }
+    if p.len() < 3 || p.byte(1) != ':' || p.byte(2) != '\\' { return .Err(.Odd) }
+    let letter = p.byte(0) | 0x20
+    if letter < 'a' || letter > 'z' { return .Err(.Odd) }
+    let out: Vec<str> = []
+    let names = parts_of(p)
+    let _ = names.try_remove(0)
+    for name in names {
+        if name == "." { continue }
+        if name == ".." { let _ = out.pop() ?? ""; continue }
+        if !is_plain(name) { return .Err(.Odd) }
+        out.push(name.clone())
+    }
+    .Ok("${p[0..3]}${std.text.join(out, "\\")}")
+}
+
+/// Where a link in the folder `at` leads that has `to` in it.
+priv fn link_target(at: str, to: str) -> std.Result<str, Unfit> {
+    let p = to.replace("/", "\\")
+    if p.starts_with("\\\\?\\") && p.len() > 6 && p.byte(5) == ':' { p = p[4..p.len()].clone() }
+    if p.starts_with("\\\\") || p.len() > 1 && p.byte(1) == ':' { return local_path(p) }
+    if p.starts_with("\\") { return local_path("${at[0..2]}$p") }
+    local_path("$at\\$p")
+}
+
+/// How many links may lead to each other.
+priv const MOST_LINKS: u64 = 16
+
+/// What is at `path`, which `local_path` gave. It is looked at folder by folder, so that no link on the way leads to another
+/// computer before that is known.
+fn kind_at(path: str, links: u64 = 0) -> std.Result<std.sys.FileKind, Unfit> needs { std.sys.Fs, Win32 } {
+    if !is_own_drive(path[0..3]) { return .Err(.Elsewhere) }
+    let at = path[0..2].clone()
+    let kind: std.sys.FileKind = .Dir
+    let names = parts_of(path)
+    let _ = names.try_remove(0)
+    for name in names {
+        if kind != .Dir { return .Err(.Gone) }
+        let folder = at.clone()
+        at = "$at\\$name"
+        kind = try { std.sys.Fs.lstat(at)?.kind } catch { std.sys.IoError { kind: why, .. } => return .Err(if why is .NotFound || (why is .NotDir) { .Gone } else { .Shut }) }
+        if kind != .Symlink { continue }
+        if links >= MOST_LINKS { return .Err(.Odd) }
+        let to = try { std.sys.Fs.read_link(at)? } catch { std.sys.IoError { .. } => return .Err(.Shut) }
+        match link_target(folder, to) {
+            .Ok(target) => match kind_at(target, links + 1) { .Ok(k) => kind = k, .Err(why) => return .Err(why) }
+            .Err(why) => return .Err(why)
+        }
+    }
+    .Ok(kind)
+}
+
+/// Why the folder `path` cannot be opened now, or nothing if it is there and on this computer.
+fn unfit_folder(path: str) -> Option<Unfit> needs { std.sys.Fs, Win32 } {
+    match local_path(path) {
+        .Err(why) => .Some(why)
+        .Ok(p) => match kind_at(p) { .Ok(kind) => if kind == .Dir { .None } else { .Some(.File) }, .Err(why) => .Some(why) }
+    }
+}
+
+/// Whether there is a file at `path` on this computer.
+fn is_file_here(path: str) -> bool needs { std.sys.Fs, Win32 } { local_path(path) is .Ok(p) && kind_at(p) == .Ok(.File) }
+
+/// The longest path that Windows takes for the folder of a program, and Explorer for any.
+priv const MOST_PATH: u64 = 258
+
+/// How long Windows takes a text to be.
+priv fn units_in(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+fn is_long(path: str) -> bool { units_in(path) > MOST_PATH }
+
+/// Whether Explorer could read `path` as something other than this folder. It splits what it gets at commas and equals signs,
+/// "%TEMP%" can stand for another folder, and a name that ends in the number of a class stands for what that is.
+fn puzzles_explorer(path: str) -> bool { path.contains(",") || path.contains("=") || path.split("%").len() > 2 || path.contains(".{") }
+
+/// What can be done with a folder.
+@derive(Copy, Eq, Show) enum FolderAct { Explorer, Editor, Shell, Branch }
+
+/// Does `act` with the folder `path`. Whether that is there, the window looks before it starts anything.
+fn App.in_folder(mut a: App, path: str, act: FolderAct, now_ns: u64) {
+    let folder = match local_path(path) { .Ok(p) => p.clone(), .Err(why) => { a.say(why.said(path), now_ns); return } }
+    match act {
+        .Explorer => {
+            if puzzles_explorer(folder) { a.say("Explorer would read the name ${brief_path(folder)} as something else.", now_ns); return }
+            if is_long(folder) { a.say(Unfit.Long.said(folder), now_ns); return }
+            a.effects.push(.Start { program: "${a.windows}\\explorer.exe", args: [folder.clone()], folder })
+        }
+        .Editor => match a.editor() {
+            .Ok(e) => if e.folders { a.effects.push(.Start { program: e.program.clone(), args: e.for_folder(folder), folder }) } else { a.say("${e.name} cannot open a folder.", now_ns) }
+            .Err(why) => a.say(why, now_ns)
+        }
+        .Shell => {
+            if a.link != .Live { return }
+            if is_long(folder) { a.say(Unfit.Long.said(folder), now_ns); return }
+            let r = a.next_screen()
+            let grid = a.metrics.grid_for(r.w, r.h)
+            // The folder is not a part of the command.
+            a.effects.push(.Shell(proto.RunParams { program: "${a.windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", args: [], cwd: folder, rows: grid.rows.to_u16(), cols: grid.cols.to_u16() }))
+        }
+        .Branch => a.effects.push(.Branch { cwd: folder })
+    }
+}
+
+/// What git is asked, to learn which branch is checked out in `cwd`. Without one it says nothing.
+fn branch_args(cwd: str) -> Vec<str> { ["-C", cwd.clone(), "branch", "--show-current"] }
+
+/// Copies the branch that git named. If there is none, the clipboard stays as it is.
+fn App.found_branch(mut a: App, cwd: str, done: Done, now_ns: u64) {
+    let name = done.out.trim().clone()
+    if done.code != 0 { a.say("Git did not say which branch is checked out in ${brief_path(cwd)}.", now_ns) }
+    else if name.is_empty() { a.say("No branch is checked out in ${brief_path(cwd)}.", now_ns) }
+    else { a.effects.push(.Copy { text: name }) }
+}
+
+/// Whether the folder `path` is known to be in a git repository.
+fn App.is_git(a: App, path: str) -> bool {
+    let key = folder_key(path)
+    if a.roots.any({ r => r.1 is .Some(root) && (r.0 == key || is_same(root.top, path, key) || is_same(root.repo, path, key)) }) { return true }
+    a.threads.any { t => t.tree is .Some(tree) && (is_same(t.cwd, path, key) || is_same(tree.path, path, key) || is_same(tree.repo, path, key)) }
+}
+
+/// Whether `other` is the folder `path`, whose key is `key`. The field asks this for every agent with every letter, so most are
+/// told apart by their last letters.
+priv fn is_same(other: str, path: str, key: str) -> bool {
+    if other == path { return true }
+    for i in 1..5 {
+        if i > other.len() || i > path.len() { break }
+        let (x, y) = (other.byte(other.len() - i), path.byte(path.len() - i))
+        // Another way to write it can end in a slash, and a letter that is not of these can be longer when it is small.
+        if x == '\\' || y == '\\' || x == '/' || y == '/' || x >= 128 || y >= 128 { break }
+        if x | 0x20 != y | 0x20 { return false }
+    }
+    folder_key(other) == key
+}
+
+/// The editor that is set, or why there is none. Until the person has chosen one it is the first that is there.
+fn App.editor(a: App) -> std.Result<Editor, str> {
+    let name = a.settings.editor
+    if name == OTHER_EDITOR { return if a.other_gone { .Err(NOT_THERE) } else { typed_editor(a.settings.other) } }
+    for e in a.editors { if name.is_empty() || e.name == name { return .Ok(e.clone()) } }
+    .Err(if name.is_empty() { "No editor was found" } else { "$name was not found" })
+}
+
+/// A program that shows files. In its arguments {file}, {line} and {column} stand for the place. `folders` says that it can show
+/// a folder too, and `own` that a person has written the arguments.
+@derive(Eq, Show) struct Editor { name: str, program: str, args: Vec<str>, folders: bool = true, own: bool = false }
+
+/// The arguments with which it shows `file`. Without a line, what stands behind {file} for it is left out, and elsewhere it is
+/// the first.
+fn Editor.command(e: Editor, file: str, line: Option<u64>, column: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in e.args {
+        let text = a.clone()
+        let found: Option<u64> = try a.find("{file}")
+        if line is .None && found is .Some(at) {
+            let end = at + 6
+            if a[end..a.len()].contains("{line}") || a[end..a.len()].contains("{column}") { text = a[0..end].clone() }
+        }
+        // The file comes last, because its name can have the others in it.
+        out.push(text.replace("{line}", "${line ?? 1}").replace("{column}", "${column ?? 1}").replace("{file}", file))
+    }
+    if !e.args.any({ a => a.contains("{file}") }) { out.push(file.clone()) }
+    out
+}
+
+/// The arguments with which it shows a folder. What a person has written counts there too.
+fn Editor.for_folder(e: Editor, folder: str) -> Vec<str> { if e.own { e.command(folder, .None, .None) } else { [folder.clone()] } }
+
+/// The name in the settings for a program that a person gives.
+const OTHER_EDITOR: str = "Other"
+
+/// The program that a person has typed, with or without quotes around its path, and its arguments. Or what is wrong with that.
+fn typed_editor(text: str) -> std.Result<Editor, str> {
+    let line = text.trim().clone()
+    if line.is_empty() { return .Err("Type the whole path of a program.") }
+    let low = std.text.ascii_lower_str(line)
+    let (program, rest) = (line.clone(), "")
+    if line.starts_with("\"") {
+        let end: Option<u64> = try line.find_from("\"", 1)
+        let close = end ?? line.len()
+        program = line[1..close].clone()
+        if close < line.len() { rest = line[close + 1..line.len()].clone() }
+    } else {
+        // Spaces can be in the path, so it goes on to the first word that ends as a program does.
+        for i in 0..line.len() {
+            if i > 0 && line.byte(i) == ' ' && ENDINGS.any({ e => low[0..i].ends_with(e) }) { program = line[0..i].clone(); rest = line[i..line.len()].clone(); break }
+        }
+    }
+    let ends = std.text.ascii_lower_str(program)
+    if ends.ends_with(".cmd") || ends.ends_with(".bat") { return .Err("Vein does not start .cmd and .bat files. Give the .exe.") }
+    let path = match local_path(program) {
+        .Ok(p) => p.clone()
+        .Err(why) => return .Err(if why == .Elsewhere { "Give a program on this computer." } else { "Give the whole path, such as C:\\Tools\\gvim.exe." })
+    }
+    if !ends.ends_with(".exe") { return .Err("Give a program that ends in .exe.") }
+    let name = last_part(path)
+    .Ok(Editor { name: name[0..name.len() - 4].clone(), program: path, args: split_command(rest), own: true })
+}
+
+priv const ENDINGS: [str; 3] = [".exe", ".cmd", ".bat"]
+
+const NOT_THERE: str = "There is no such program."
+
+/// The folders in which programs are installed: that of the person, the two for everybody, and that of Windows.
+struct Installed { own: str, all: str, old: str, windows: str }
+
+/// An editor that Vein knows: the files that can be it, the best one first, and the name under which Windows can know another
+/// place for it.
+priv struct Known { name: str, places: Vec<str>, key: str, args: Vec<str>, folders: bool = true }
+
+/// The editors that Vein knows, the first one first. Visual Studio Code and Cursor put a script on the PATH, so that is not
+/// looked at.
+priv fn known_editors(d: Installed) -> Vec<Known> {
+    let goes: Vec<str> = ["--goto", "{file}:{line}:{column}"]
+    let place: Vec<str> = ["{file}:{line}:{column}"]
+    [
+        Known { name: "Visual Studio Code", places: ["${d.own}\\Programs\\Microsoft VS Code\\Code.exe", "${d.all}\\Microsoft VS Code\\Code.exe", "${d.old}\\Microsoft VS Code\\Code.exe"], key: "Code.exe", args: goes.clone() }
+        Known { name: "Cursor", places: ["${d.own}\\Programs\\cursor\\Cursor.exe", "${d.all}\\cursor\\Cursor.exe"], key: "Cursor.exe", args: goes }
+        // The one in "bin" hands the file to a window that is open.
+        Known { name: "Zed", places: ["${d.own}\\Programs\\Zed\\bin\\zed.exe", "${d.all}\\Zed\\bin\\zed.exe", "${d.own}\\Programs\\Zed\\Zed.exe", "${d.all}\\Zed\\Zed.exe"], key: "Zed.exe", args: place.clone() }
+        Known { name: "Sublime Text", places: ["${d.all}\\Sublime Text\\subl.exe", "${d.all}\\Sublime Text\\sublime_text.exe", "${d.all}\\Sublime Text 3\\subl.exe", "${d.all}\\Sublime Text 3\\sublime_text.exe"], key: "sublime_text.exe", args: place }
+        // It would open every file in a folder.
+        Known { name: "Notepad++", places: ["${d.all}\\Notepad++\\notepad++.exe", "${d.old}\\Notepad++\\notepad++.exe"], key: "notepad++.exe", args: ["-n{line}", "-c{column}", "{file}"], folders: false }
+        Known { name: "Notepad", places: ["${d.windows}\\System32\\notepad.exe"], key: "notepad.exe", args: ["{file}"], folders: false }
+    ]
+}
+
+/// Whether an editor with this name can be set.
+fn is_editor(name: str) -> bool { name == OTHER_EDITOR || known_editors(Installed { own: "", all: "", old: "", windows: "" }).any({ k => k.name == name }) }
+
+/// Those of them that are there. `listed` are the places that Windows knows, by the name of the program.
+fn editors_there(d: Installed, listed: [(str, str)]) -> Vec<Editor> needs { std.sys.Fs, Win32 } {
+    let out: Vec<Editor> = []
+    for k in known_editors(d) {
+        let places = k.places.clone()
+        for l in listed { if l.0 == k.key && last_part(l.1).lower() == k.key.lower() { places.push(l.1.clone()) } }
+        for p in places {
+            if !is_file_here(p) { continue }
+            out.push(Editor { name: k.name.clone(), program: p.clone(), args: k.args.clone(), folders: k.folders })
+            break
+        }
+    }
+    out
+}
+
+/// Looks for the editors where their installers put them, and then in the list that Windows keeps.
+fn find_editors() -> Vec<Editor> needs { std.sys.Fs, std.sys.Env, Win32 } {
+    let d = Installed { own: std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "", all: std.sys.Env.var_non_empty("ProgramFiles") ?? "", old: std.sys.Env.var_non_empty("ProgramFiles(x86)") ?? "", windows: windows_folder() }
+    let listed: Vec<(str, str)> = []
+    for k in known_editors(d) { for path in listed_places(k.key) { listed.push((k.key.clone(), path.clone())) } }
+    editors_there(d, listed.view_of())
+}
+
+fn windows_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows" }
+
+/// Which variables a program that Vein starts does not get: the thread that the window may have been started from, and those that
+/// make an editor run a script instead of showing its window.
+priv fn is_for_others(name: str) -> bool {
+    let n = name.upper()
+    n == "NODE_OPTIONS" || n.starts_with("ELECTRON_") || n.starts_with("VSCODE_")
+}
+
+fn started_env(vars: [(str, str)]) -> Vec<str> { own_env([v.clone() for v in vars if !is_for_others(v.0)].view_of()) }
+
+/// Starts `program`, an .exe by its whole path, with `args`. It goes on when Vein closes. Its folder is its own one, so that
+/// nothing in the folder that it opens is taken for a part of it.
+fn start_program(program: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if !(local_path(program) is .Ok(_)) || !std.text.ascii_lower_str(program).ends_with(".exe") { fail std.sys.io(.Invalid, program) }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = std.path.parent_in(.Windows, program) ?? ""
+    cmd.env = .Some(started_env(std.sys.Env.vars().view_of()))
+    let how = std.sys.SpawnOptions.piped()
+    how.stdin = .Null
+    how.stdout = .Null
+    how.stderr = .Null
+    how.detached = true
+    let child = std.sys.spawn_io(cmd, how)?
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; let _ = std.sys.IoChild.close_exit(move left) ?? .Unknown }
+    }
+}
+
+/// Starts it for `folder`, if that can be opened now. Returns what went wrong, or nothing.
+fn start_for(program: str, args: Vec<str>, folder: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Win32 } {
+    if unfit_folder(folder) is .Some(why) { return why.said(folder) }
+    try { start_program(program, args)?; "" } catch { std.sys.IoError { .. } => "${last_part(program)} could not be started." }
+}

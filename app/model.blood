@@ -50,6 +50,10 @@ enum Msg {
     DropSpace { at: u64 },
     /// Shows the spaces that a thread can move to, in place of its menu.
     MoveMenu { id: str },
+    /// Shows what can be done with the folder of a thread, in place of its menu.
+    FolderMenu { id: str },
+    /// Does something with a folder, see editor.blood.
+    InFolder { path: str, act: FolderAct },
     /// Puts a thread into another space, or asks for a folder first.
     Move { id: str, to: Option<u64> },
     /// Opens or closes a dropdown of the list.
@@ -126,11 +130,17 @@ enum Effect {
     /// Give the terminal of this thread what is on the clipboard.
     Paste { id: str },
     OpenUrl { url: str },
+    /// Start a program for this folder, if that is there and on this computer. `program` is an .exe by its whole path.
+    Start { program: str, args: Vec<str>, folder: str },
     Run(proto.RunParams),
+    /// Run PowerShell in a folder, if that is there and on this computer, and give `App.shell_ran` the answer.
+    Shell(proto.RunParams),
     PickFolder,
     StartServer,
     /// Ask git which repository a folder is in, and give `App.finished` the answer.
     Where { cwd: str },
+    /// Ask git which branch is checked out in a folder, in the same way.
+    Branch { cwd: str },
     /// Run `vein` with these arguments in the background, and give `App.finished` the result.
     Cli { job: Job, args: Vec<str> },
     /// Give `vein sync` what a person said yes to.
@@ -138,9 +148,10 @@ enum Effect {
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
-/// `Menu` shows what can be done with an agent, a tab or something else, and `MoveMenu` the spaces that an agent can move to, see
-/// context.blood. `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
+/// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
+/// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
+/// when `why` it was kept is lost work.
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -290,6 +301,11 @@ struct App {
     server: str = "",
     /// Where new threads start when none is open.
     home: str = "",
+    /// The folder of Windows itself.
+    windows: str = "C:\\Windows",
+    /// The editors that are there, and whether the program that the person has given for another one is not.
+    editors: Vec<Editor>,
+    other_gone: bool = false,
     /// Whether the window has the keyboard.
     active: bool = true,
     /// The buttons of the window.
@@ -342,7 +358,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], bygone: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], logos: [], spaces: [], bygone: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -383,6 +399,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .AddSpace => if a.link == .Live && a.dialog == .None { a.pick_for(.Space) }
         .DropSpace { at } => a.drop_space(at, now_ns)
         .MoveMenu { id } => a.show_spaces(id, spot)
+        .FolderMenu { id } => a.show_folder(id, spot)
+        .InFolder { path, act } => a.in_folder(path, act, now_ns)
         .Move { id, to } => match to { .Some(at) => if at < a.spaces.len() { a.move_to(id, a.spaces[at].folder.clone(), now_ns) }, .None => a.pick_for(.Move { id: id.clone() }) }
         .Split { at, down } => a.split(at, down, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
@@ -517,6 +535,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             } else { a.notice(done) }
         }
         .Where { cwd } => a.found_repo(cwd, done, now_ns)
+        .Branch { cwd } => a.found_branch(cwd, done, now_ns)
         // Nobody waits for this any more.
         .Look { .. } => {}
         .Commit { .. } | .Push { .. } | .Pr { .. } => a.notice(done)
@@ -539,6 +558,14 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
             }
         }
         .Err(problem) => if a.dialog is .New(old) && old.waits_for_server() { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
+    }
+}
+
+/// The server's answer to `Effect.Shell`. The thread is shown like one from the form.
+fn App.shell_ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
+    match r {
+        .Ok(info) => { a.know(info, now_ns); a.show_new(info.id, now_ns) }
+        .Err(problem) => a.say("PowerShell did not start. ${sentence(problem)}", now_ns)
     }
 }
 
