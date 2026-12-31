@@ -27,9 +27,11 @@
 ///   turn was told of since, that can show what was said to them, and the wait ends without an answer. Who has sent none
 ///   gets what was said last in words, to whomever, or else what the screen shows. Then messages without a turn and answers
 ///   without a message go.
-/// - The agent was seen to rest, for half a second at least, a prompt of another turn was told since, and the last idle moment
-///   before that began 2 seconds ago: who joined a turn before has its answer now, also if the agent works. Without such a
-///   prompt it can be their own turn that it works at.
+/// - A prompt of another turn was told 2 seconds ago, and the agent had rested before it: who joined a turn before has its
+///   answer now, also if the agent works. Without such a prompt it can be their own turn that it works at. And who is in a
+///   turn that has ended without a word can have no answer any more.
+/// - It is clear that nothing can be told apart for a message: who has sent it is told so at once, unless it is the last one.
+///   Then the screen shows what was said to it as soon as the agent is idle.
 /// - Its program ends: the same, at once.
 /// - A connection closes: nobody can ask for its message any more, which goes if nobody waits for it.
 ///
@@ -53,16 +55,16 @@ priv const UNCLEAR: str = "?"
 
 /// `asked` are the turns of which a prompt was told. `joined` is the last one that a message has joined, while it is not
 /// clear yet which one answers that, and `is_tangled` whether there is more than one. `has_rested` is whether the agent was
-/// seen to rest since the last prompt. If it has rested since a message has joined a turn, `rests_ns` is when the last idle
-/// moment before the next prompt began.
-struct Awaited { sent: Vec<Sent> = [], answers: Vec<Answer> = [], asked: Vec<str> = [], last_n: u64 = 0, joined: str = "", is_tangled: bool = false, has_rested: bool = false, rests_ns: Option<u64> = .None }
+/// seen to rest since the last prompt.
+struct Awaited { sent: Vec<Sent> = [], answers: Vec<Answer> = [], asked: Vec<str> = [], last_n: u64 = 0, joined: str = "", is_tangled: bool = false, has_rested: bool = false }
 
 /// Message number `n`. `text` is packed, and empty once no prompt is expected for it any more. `conn` is the connection
 /// that has sent it, unless that has closed or sent another one since. `next` is the first turn that was told of since,
 /// which can be its own, and `passed` whether there was another one or another message. `nobody` has sent it if it
 /// stands for a turn of a person or the agent. Any end of that is its answer. It has `joined` its turn if that had a
-/// prompt already, for as long as another turn can still turn out to answer it.
-struct Sent { n: u64, conn: Option<u64>, text: str, turn: str, next: str = "", passed: bool = false, nobody: bool = false, joined: bool = false }
+/// prompt already, for as long as another turn can still turn out to answer it. `later_ns` is when the first prompt of
+/// another turn was told since it has one, and `is_mute` whether its turn has ended without a word.
+struct Sent { n: u64, conn: Option<u64>, text: str, turn: str, next: str = "", passed: bool = false, nobody: bool = false, joined: bool = false, later_ns: Option<u64> = .None, is_mute: bool = false }
 
 /// What was said at the end of a turn, and the number of the last message then. `is_awaited` is whether a message had joined
 /// a turn, so that this can be the one which answers it. `said` is empty only if no prompt was told of the turn.
@@ -83,11 +85,14 @@ fn Awaited.hears_of(mut a: Awaited, turn: str) {
 }
 
 /// To be called when the agent tells that `prompt` begins turn `turn`, or that it came during that.
-fn Awaited.begins(mut a: Awaited, turn: str, prompt: str) {
+fn Awaited.begins(mut a: Awaited, turn: str, prompt: str, now_ns: u64 = 0) {
     if turn.is_empty() { return }
     let parts = a.parts_of(prompt)
     let had_one = a.asked.contains(turn)
-    if !had_one { a.asked.push(turn.clone()) }
+    if !had_one {
+        a.asked.push(turn.clone())
+        for i in 0..a.sent.len() { if !a.sent[i].turn.is_empty() && a.sent[i].turn != turn && a.sent[i].later_ns is .None { a.sent[i].later_ns = .Some(now_ns) } }
+    }
     if a.asked.len() > MAX_ASKED { let _ = a.asked.try_remove(0) }
     let is_newest = a.asked[a.asked.len() - 1] == turn
     let joins = is_newest && (had_one || a.can_be_during())
@@ -95,7 +100,7 @@ fn Awaited.begins(mut a: Awaited, turn: str, prompt: str) {
         a.is_tangled = true
         for i in 0..a.sent.len() { if a.sent[i].joined { a.sent[i] = Sent { turn: UNCLEAR, joined: false, ..a.sent[i].clone() } } }
     }
-    if joins { a.joined = turn.clone(); a.rests_ns = .None }
+    if joins { a.joined = turn.clone() }
     if parts.is_empty() && is_newest && (had_one || !a.sent.any({ s => s.turn == turn })) {
         a.last_n += 1
         a.sent.push(Sent { n: a.last_n, conn: .None, text: "", turn: turn.clone(), nobody: true, joined: joins })
@@ -113,8 +118,19 @@ fn Awaited.begins(mut a: Awaited, turn: str, prompt: str) {
 /// the last one, and the agent was not seen to rest since.
 fn Awaited.can_be_during(a: Awaited) -> bool { !a.joined.is_empty() && !a.has_rested }
 
-/// Whether a prompt of a newer turn was told since a message has joined one.
-fn Awaited.has_next(a: Awaited) -> bool { !a.joined.is_empty() && !a.asked.is_empty() && a.asked[a.asked.len() - 1] != a.joined }
+/// Lets go of what cannot come any more, although the agent goes on with other turns: an end is told within 2 seconds, so
+/// also within 2 seconds after the prompt of the next turn.
+fn Awaited.goes_on(mut a: Awaited, now_ns: u64) {
+    let has_next = !a.joined.is_empty() && !a.asked.is_empty() && a.asked[a.asked.len() - 1] != a.joined
+    if has_next && a.sent.all({ s => !s.joined || s.is_past(now_ns) }) { a.settle(true) }
+    for i in 0..a.sent.len() {
+        let s = a.sent[i].clone()
+        if s.joined || !s.is_past(now_ns) || (a.answer(s.n) is .Some(_)) { continue }
+        if s.is_mute || a.answers.any({ x => x.turn == s.turn && x.said.is_empty() && x.last_n >= s.n }) { a.sent[i].turn = UNCLEAR }
+    }
+}
+
+priv fn Sent.is_past(s: Sent, now_ns: u64) -> bool { s.later_ns is .Some(at) && ms_between(at, now_ns) >= TELL_MS }
 
 /// Finds the turn that answers the messages which have joined one. `is_over` is whether no hook is expected any more.
 fn Awaited.settle(mut a: Awaited, is_over: bool) {
@@ -138,7 +154,9 @@ fn Awaited.settle(mut a: Awaited, is_over: bool) {
 
 /// To be called when the agent tells what it `said` at the end of turn `turn`.
 fn Awaited.ends(mut a: Awaited, turn: str, said: str) {
-    if turn.is_empty() || (said.is_empty() && (a.asked.contains(turn) || a.answers.any({ x => x.turn == turn }))) { return }
+    if turn.is_empty() { return }
+    if said.is_empty() { for i in 0..a.sent.len() { if a.sent[i].turn == turn { a.sent[i].is_mute = true } } }
+    if said.is_empty() && (a.asked.contains(turn) || a.answers.any({ x => x.turn == turn })) { return }
     a.answers.retain { x => x.turn != turn }
     a.answers.push(Answer { turn: turn.clone(), said: said.clone(), last_n: a.last_n, is_awaited: !a.joined.is_empty() })
     let early = [x.turn.clone() for x in a.answers if !a.sent.any({ s => s.turn == x.turn })]
@@ -183,6 +201,12 @@ fn Awaited.turn_of(a: Awaited, n: u64) -> str {
     for s in a.sent { if s.n == n { return s.turn.clone() } }
     ""
 }
+
+/// Whether nobody can know any more which turn answers message `n`, or that one has said nothing.
+fn Awaited.is_unclear(a: Awaited, n: u64) -> bool { a.turn_of(n) == UNCLEAR }
+
+/// Whether the screen does not show either what was said to such a message.
+fn Awaited.is_lost(a: Awaited, n: u64) -> bool { a.is_unclear(n) && !a.is_newest(n) }
 
 /// Whether nothing is known to have been sent or to have begun after message `n` but its own turn, so that the screen
 /// shows nothing else after it.

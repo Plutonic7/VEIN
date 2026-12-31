@@ -163,7 +163,8 @@ test "what the screen shows of another turn is no answer" {
         assert played(events)? == want
         // It ends without a word.
         events.insert(4, Happens { ms: 4900, what: "Resting", turn: "aaaa" }) ?? ()
-        assert played(events)? == want
+        // Another end of that cannot come any more 2 seconds after the next prompt.
+        assert played(events)? == "7000: 1 ?\n8000: 2 Answer to the second\n8050: Idle Plain"
         // Someone types `!ping` after the first turn was stopped, and no other message was sent.
         let pings = [
             Happens { ms: 0, what: "Send", key: 1, text: "First" }, Happens { ms: 60, what: "Looks", text: "$BUSY> First\r\n" }
@@ -377,6 +378,68 @@ test "the end of the turn that answers a message can be told after the next prom
             ]
             assert (notice_ms, who_got(played(events)?)) == (notice_ms, ["1 Snow falls.", "2 fig"])
         }
+    }
+}
+
+test "a prompt that is told before the end of the turn which answers a message does not give it another answer" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // The agent rests before that turn, and goes from it to the notice at once.
+        for end_ms in [7560u64, 7600, 7700, 9400] {
+            let events: Vec<Happens> = [
+                Happens { ms: 0, what: "Send", key: 1, text: "Write about snow" }, Happens { ms: 60, what: "Looks", text: BUSY }
+                Happens { ms: 240, what: "Asked", turn: "aaaa", text: "Write about snow" }
+                Happens { ms: 2030, what: "Send", key: 2, text: "Say fig" }, Happens { ms: 2250, what: "Asked", turn: "aaaa", text: "Say fig" }
+                Happens { ms: 4100, what: "Resting", turn: "aaaa", text: "Snow falls." }, Happens { ms: 4110, what: "Looks", text: CALM }
+                Happens { ms: 4710, what: "Looks", text: BUSY }, Happens { ms: 7520, what: "Asked", turn: "cccc" }
+                Happens { ms: end_ms, what: "Resting", turn: "bbbb", text: "fig" }
+                Happens { ms: 9500, what: "Resting", turn: "cccc", text: "Notice." }, Happens { ms: 9510, what: "Looks", text: CALM }
+            ]
+            assert (end_ms, who_got(played(events)?)) == (end_ms, ["1 Snow falls.", "2 fig"])
+        }
+    }
+}
+
+/// When connection `key` was answered in `played`, and with what.
+priv fn answer_at(played: str, key: u64) -> str { for l in played.split("\n") { if l.contains(": $key ") { return l.clone() } }; "never" }
+
+/// A notice every 3 seconds, `count` times from `from_ms` on, with a rest of 1.5 seconds after each. The first one is told
+/// `times` times.
+priv fn notices(from_ms: u64, count: u64, times: u64) -> Vec<Happens> {
+    let out: Vec<Happens> = []
+    for n in 0..count {
+        let ms = from_ms + n * 3000
+        out.push(Happens { ms, what: "Looks", text: BUSY })
+        for i in 0..if n == 0 { times } else { 1 } { out.push(Happens { ms: ms + 10 + i * 20, what: "Asked", turn: "n$n" }) }
+        out.push(Happens { ms: ms + 1490, what: "Resting", turn: "n$n", text: "Notice $n." })
+        out.push(Happens { ms: ms + 1500, what: "Looks", text: CALM })
+    }
+    out
+}
+
+test "who can have no answer any more does not wait for as long as notices keep coming" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let both: Vec<Happens> = [
+            Happens { ms: 0, what: "Send", key: 1, text: "Write about snow" }, Happens { ms: 60, what: "Looks", text: BUSY }
+            Happens { ms: 240, what: "Asked", turn: "aaaa", text: "Write about snow" }
+            Happens { ms: 1500, what: "Send", key: 2, text: "Say fig" }, Happens { ms: 1700, what: "Asked", turn: "aaaa", text: "Say fig" }
+            Happens { ms: 3000, what: "Resting", turn: "aaaa", text: "Snow falls." }
+        ]
+        // Its turn ends without a word.
+        let mute = both.clone()
+        mute.push(Happens { ms: 4490, what: "Resting", turn: "bbbb" })
+        mute.push(Happens { ms: 4500, what: "Looks", text: CALM })
+        for e in notices(6000, 6, 1) { mute.push(e.clone()) }
+        assert answer_at(played(mute)?, 2) == "8050: 2 ?"
+        // The first notice after the joined turn is told twice, so it can have been taken into the turn that answers it.
+        let twice = both.clone()
+        twice.push(Happens { ms: 3010, what: "Looks", text: CALM })
+        for e in notices(4500, 6, 2) { twice.push(e.clone()) }
+        assert answer_at(played(twice)?, 2) == "4530: 2 ?"
+        // Someone who waits without a message gets what was said last, once a notice after that has ended.
+        let other = twice.clone()
+        other.push(Happens { ms: 1800, what: "Wait", key: 5 })
+        other.sort_by({ a, b => a.ms.cmp(b.ms) })
+        assert answer_at(played(other)?, 5) == "9000: 5 Notice 1."
     }
 }
 
