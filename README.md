@@ -371,10 +371,25 @@ The leader is not yet told what a member asks in its text, or that it ran into a
 which tasks of its plan are done or failed, and which member has ended or rests.
 
 `vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
-with `vein team stop NAME`, which waits up to 5 seconds for its program. There is no button or command yet that ends a whole
-team: stop its agents with "Stop thread" or `vein kill`. If the leader's program ends, the members go on and nobody
-can start more. Removing the leader's thread makes Vein forget the team; the other threads and their worktrees stay.
-A team is only in memory and is gone when the server stops.
+with `vein team stop NAME`, which waits up to 5 seconds for its program.
+
+`vein team end ID`, with the id of the leader, ends the whole team at once. It is for you: an agent cannot run it,
+and there is no button for it yet. It does not ask first. It ends the programs of the leader and of all members,
+names them, and names the branches of the members' worktrees, without looking whether they are merged. Threads and
+worktrees stay.
+
+```text
+> vein team end t1
+ended t1  leader
+ended t2  page
+ended t3  report
+Their threads and worktrees stay.
+Branch vein/team-page: page
+Branch vein/team-report: report
+```
+
+If the leader's program ends, the members go on and nobody can start more. Removing the leader's thread
+makes Vein forget the team; the other threads and their worktrees stay. A team is only in memory and is gone when the server stops.
 
 ## Chats
 
@@ -553,6 +568,7 @@ vein team start NAME [TEXT]
 vein team wait [--timeout SECONDS]
 vein team report TEXT
 vein team stop NAME
+vein team end <id>
 vein team show [<id>] [--json]
 vein team brief
 vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]

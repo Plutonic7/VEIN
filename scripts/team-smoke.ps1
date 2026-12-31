@@ -203,6 +203,20 @@ try {
     Check ($seen -match "^$lead leads, 3 of 6 agents run, set up as Everyday" -and $seen -match "(?m)^  icons +$icons +exited" -and $seen -match '(?m)^build .*\(edits, vein/dark-mode-build\)  Theme switch$') "the team is not right: $seen"
     Check (((Vein 0 $lead 'team show --json') | ConvertFrom-Json).members.Count -eq 4) 'the JSON is not the team'
 
+    # The person ends the whole team with one command.
+    Check ((Vein 3 $lead "team end $lead") -match 'only a person ends a team') 'a leader ended its own team'
+    Check ((Vein 2 '' 'team end') -match 'vein team end ID') 'end without an id'
+    Check ((Vein 3 '' "team end $design") -match "vein team end $lead ends all of it") 'a member ended the team'
+    Check ((Vein 1 '' 'team end t999') -eq (Vein 1 '' 'team show t999')) 'an unknown id'
+    Check ((Vein 3 '' "team end $other") -eq (Vein 3 '' "team show $other")) 'a thread without a team'
+    Check ((Get-Thread $design).status -ne 'exited') 'a refused end ended something'
+    $seen = Vein 0 '' "team end $lead"
+    Check ($seen -eq "ended $lead  leader`nended $design  design`nended $again  build`nended $review  review`nTheir threads and worktrees stay.`nBranch vein/dark-mode-design: design, icons`nBranch vein/dark-mode-build: build") "the end says: $seen"
+    foreach ($id in $lead, $design, $icons, $again, $review) { Check ((Get-Thread $id).status -eq 'exited') "$id runs or is gone" }
+    Check ((Get-Thread $other).status -ne 'exited') 'the end of a team ended another thread'
+    Check ((Vein 0 '' "team show $lead") -match ', over, ') 'the team is not over'
+    Check ((Vein 0 '' "team end $lead") -match "^The team of $lead is over already\.") 'a second end'
+
     # Without git, and with one place left for two that start at the same moment.
     $said = Vein 0 '' "team new --preset quick-fix --cwd `"$plain`""
     Check ($said -match '^(t\d+)\nvein: .* is in no git repository, so all of the team work in the folder itself') "new did not say that there is no git: $said"
@@ -229,5 +243,5 @@ try {
     foreach ($i in 1..20) { Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue; if (-not (Test-Path $root)) { break }; Start-Sleep -Milliseconds 100 }
     if (Test-Path $root) { Write-Output "FAILED: $root is still there"; $code = 1 }
 }
-if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop and show' }
+if ($code -eq 0) { Write-Output 'ok: team new, propose, decide, start, wait, report, stop, show and end' }
 exit $code

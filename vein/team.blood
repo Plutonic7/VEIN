@@ -1,7 +1,7 @@
 /// `vein team`: a leader, the team that it proposes, and what goes on in it.
 namespace vein
 
-/// How long a stopped member gets until its program has ended.
+/// How long a stopped program gets until it has ended, and those of a whole team together.
 priv const STOP_MS: u64 = 5000
 
 /// `me` is the thread that the command runs in, or empty. In what only an agent does it is `id`.
@@ -18,13 +18,15 @@ pub enum TeamForm {
     Wait { id: str, timeout_ms: u64 },
     Report { id: str, text: str },
     Stop { id: str, name: str },
+    /// The person's end of the whole team that `id` leads.
+    End { id: str, me: str },
     Show { id: str, json: bool, me: str },
     Brief { id: str },
 }
 
 /// The command line after `team`. `self_id` is the thread that it runs in, or empty.
 fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
-    let all = "presets, new, decide, propose, start, wait, report, stop, show or brief"
+    let all = "presets, new, decide, propose, start, wait, report, stop, end, show or brief"
     if args.len == 0 { fail Usage { message: "team needs one of $all" } }
     let rest = args[1..args.len]
     let me = self_id.clone()
@@ -69,6 +71,12 @@ fn team_form(args: [str], cwd: str, self_id: str) -> TeamForm fails { Usage } {
             .Report { id: me, text: rest[0].clone() }
         }
         "stop" => { in_thread(me)?; .Stop { id: me, name: member_in(options(rest, [])?)? } }
+        "end" => {
+            let o = options(rest, [])?
+            if o.words.is_empty() { fail Usage { message: "end needs the id of the leader: vein team end ID" } }
+            if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
+            .End { id: o.words[0].clone(), me }
+        }
         "show" => {
             let o = options(rest, [], ["--json"])?
             if o.words.len() > 1 { fail Usage { message: "unexpected ${o.words[1]}" } }
@@ -117,6 +125,7 @@ fn for_persons(form: TeamForm) -> Option<str> {
     match form {
         .New { me, .. } if !me.is_empty() => .Some("only a person starts a team")
         .Decide { me, .. } if !me.is_empty() => .Some("only a person agrees to a team")
+        .End { me, .. } if !me.is_empty() => .Some("only a person ends a team")
         _ => .None
     }
 }
@@ -126,6 +135,40 @@ fn no_commit(t: proto.Team, other: proto.ThreadInfo) -> Option<str> {
     if other.id != t.id && !t.members.any({ m => m.thread == other.id }) { return .Some("${other.id} is not in your team") }
     if other.tree is .None { return .Some("${other.id} has no worktree of the team, and only there an agent commits for another") }
     .None
+}
+
+/// Why `id`, which is in `t`, does not name the team to end, if it does not. Nobody ends one by naming a member.
+fn not_leader(t: proto.Team, id: str) -> Option<str> {
+    if id == t.id { .None } else { .Some("$id is not the leader of its team, which is ${t.id}; vein team end ${t.id} ends all of it") }
+}
+
+/// The agents of `t` whose programs had not ended when `before` was looked up, each as its thread and its name.
+/// One that `before` does not know has started since, and the end of the team ends it too.
+fn ran_in(t: proto.Team, before: Vec<proto.ThreadInfo>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [(t.id.clone(), "leader")]
+    for m in t.members { if !m.thread.is_empty() { all.push((m.thread.clone(), m.name.clone())) } }
+    [a.clone() for a in all if !before.any({ i => i.id == a.0 && i.status == .Exited })]
+}
+
+/// What the end of team `t` prints. `over` is whether it was over before, and `ended` are the agents that it has
+/// ended. The branches are those of the members' worktrees, because what is on them may not be merged.
+fn end_text(t: proto.Team, over: bool, ended: Vec<(str, str)>, threads: Vec<proto.ThreadInfo>) -> str {
+    let out = if over { "The team of ${t.id} is over already.\n" } else if ended.is_empty() { "No agent of it was running.\n" } else { "" }
+    for (id, name) in ended { out.push("ended $id  $name\n") }
+    out.push("Their threads and worktrees stay.\n")
+    let leads = if t.tree is .Some(tree) { tree.branch.clone() } else { "" }
+    let branches: Map<str, Vec<str>> = Map.new()
+    for m in t.members {
+        let .Some(i) = threads.find_index({ i => i.id == m.thread }) else { continue }
+        let .Some(tree) = threads[i].tree else { continue }
+        // One that only reads, and a team without worktrees of the members, are in that of the leader.
+        if tree.branch == leads { continue }
+        let names = branches.lookup(tree.branch) ?? []
+        names.push(m.name.clone())
+        branches.insert(tree.branch.clone(), move names)
+    }
+    for branch in branches.keys_view() { out.push("Branch ${shown(branch)}: ${std.text.join(branches.lookup(branch) ?? [], ", ")}\n") }
+    out
 }
 
 fn preset_lines() -> str {
@@ -283,11 +326,10 @@ priv fn in_team(mut c: proto.Client, form: TeamForm, home: str, cwd: str) -> u8 
             // Its program takes a moment to end. Whoever looked before that would count it as one that runs.
             let t = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
             if t.members.find_index({ m => m.name.lower() == name.lower() }) is .Some(i) && !t.members[i].thread.is_empty() {
-                // It is stopped even if the server has forgotten the thread by now.
-                let p = proto.WaitParams { id: t.members[i].thread.clone(), until: [.Exited], timeout_ms: STOP_MS }
-                let _ = try { Option.Some(c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?) } catch { proto.ClientError.Refused { .. } => .None, _ => ? }
+                let _ = has_exited(mut c, t.members[i].thread, STOP_MS)?
             }
         }
+        .End { id, .. } => return end_team(mut c, id)?
         .Show { id, json, me } => {
             let t = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
             say(if json { "${std.json.encode(t)}\n" } else { team_text(t, threads_now(mut c)?, me) })?
@@ -298,6 +340,33 @@ priv fn in_team(mut c: proto.Client, form: TeamForm, home: str, cwd: str) -> u8 
         }
         .Presets | .New { .. } => {}
     }
+    0
+}
+
+/// Whether the program of thread `id` ends within `ms`. A thread that the server has forgotten has ended.
+priv fn has_exited(mut c: proto.Client, id: str, ms: u64) -> bool needs { std.sys.Net } fails { proto.ClientError } {
+    let p = proto.WaitParams { id: id.clone(), until: [.Exited], timeout_ms: ms }
+    try { !c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?.timed_out } catch { proto.ClientError.Refused { .. } => true, _ => ? }
+}
+
+priv fn end_team(mut c: proto.Client, id: str) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let t = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
+    if not_leader(t, id) is .Some(why) { return protect(why) }
+    let before = threads_now(mut c)?
+    c.tell("team.end", proto.IdParams { id: id.clone() })?
+    // Nobody starts in a team that is over, so these are all that it will ever have.
+    let new = c.call<proto.IdParams, proto.Team>("team.show", proto.IdParams { id: id.clone() })?
+    let until = std.perf.now_ns() + STOP_MS * 1_000_000
+    let ended: Vec<(str, str)> = []
+    let left: Vec<str> = []
+    for (thread, name) in ran_in(new, before) {
+        // A time of 0 would wait for ever.
+        let now = std.perf.now_ns()
+        let ms = if now < until { std.num.max((until - now) / 1_000_000, 1) } else { 1 }
+        if has_exited(mut c, thread, ms)? { ended.push((thread.clone(), name.clone())) } else { left.push("$thread ($name)") }
+    }
+    say(end_text(new, t.over, ended, threads_now(mut c)?))?
+    if !left.is_empty() { return complain("still running: ${std.text.join(left, ", ")}") }
     0
 }
 

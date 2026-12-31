@@ -439,7 +439,7 @@ Each is a pull request, and after each Vein is whole:
 1. **The team in the server and the commands,** with `PATH`, the brief, limits and `wait`. In the window only what it cannot do without: a box
    to start a leader with one of the three presets, and a plain box to agree to the team. As built:
 
-   - The commands are `vein team presets`, `new`, `decide`, `brief`, `propose`, `start`, `wait`, `report`, `stop` and `show`. The others come
+   - The commands are `vein team presets`, `new`, `decide`, `brief`, `propose`, `start`, `wait`, `report`, `stop`, `end` and `show`. The others come
      with their steps.
    - "Orchestration" opens a box with the three presets and what each is for, the folder of the space and "Start the leader". What `vein team
      new` says on stderr stays in it.
@@ -447,8 +447,8 @@ Each is a pull request, and after each Vein is whole:
      the list of questions, opens the box with the team.
    - Nothing changes the leader, the kinds or the four switches of a preset yet, so the switch for editing and committing is always on, and those
      for answering and allowing do nothing.
-   - The server can end a team (`team.end`), but no command or button calls it yet. A person stops the agents one by one, and removing the
-     leader's thread makes Vein forget the team. There is no "Start the leader again" either.
+   - A person ends a team with `vein team end ID`; the button "End the team" in the window comes later. Removing the leader's thread makes
+     Vein forget the team. There is no "Start the leader again" yet.
    - `vein answer` and `vein keys` are not refused yet to agents of a team.
    - That `wait` tells of a member that ended its turn with a question, or that failed, and that one which is busy in the background does not
      "rest": these three come with the agent states, later.
