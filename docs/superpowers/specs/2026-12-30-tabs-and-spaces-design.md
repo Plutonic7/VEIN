@@ -134,6 +134,8 @@ that space, and the window shows it there.
 
 ## Tabs
 
+**Out of date:** there is no setting for tabs any more. What is current is in `2026-12-30-tabs-on-top-design.md`.
+
 A tab belongs to one space and has one arrangement of panes, with everything that panes can do today. An agent is in one
 tab at most.
 

@@ -88,7 +88,7 @@ From the left: the tabs, the plus, a free part, the "…" of a tab with one pane
 **A tab** shows a sign for its state, its name, the red star if there is news in it, and a cross.
 
 - *State:* that of the agent in it that matters most: needs you, then working, then idle, then ended. If one needs a person
-  the tab is amber too, also while another tab is shown.
+  the sign is an amber drop. A tab that is not shown is then amber as a whole; the shown one stays wine red.
 - *Name:* that of its agent; with two "fix login + fix the cart"; with more "fix login + 2 more"; "New tab" without one. A
   person can give it another with a double click or F2, and an empty name gives the usual one back.
 - *Width:* as its name needs, from 96 to 230 points. A longer name is cut and is whole in the tip.
