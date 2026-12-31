@@ -109,8 +109,9 @@ test "the answer of a turn that fails at once is its error" {
 
 test "an error of the turn before is never the answer to a message" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
-        // The message comes when the agent was already seen to rest, or before that.
-        for was_calm in [true, false] {
+        // The message comes when the agent was already seen to rest, or before that, and its turn can be told of before
+        // the error.
+        for (was_calm, asked_ms) in [(true, 300u64), (false, 300), (true, 50), (false, 50)] {
             let tmp = std.test.TempDir.with_prefix("vein-answer")?
             defer std.test.TempDir.close_quiet(move tmp)
             let h = Hub.new("s", "0.14.0")
@@ -120,13 +121,53 @@ test "an error of the turn before is never the answer to a message" {
             if was_calm { let _ = says(mut h, CALM, at - 100) }
             send_at(mut h, "next", at)
             assert ask(mut h, "thread.wait", WAIT_IDLE, at * MS) == "later"
+            if asked_ms < 100 { let _ = hooked(mut h, "Asked", "", at + asked_ms) }
             let _ = hooked(mut h, "Answered", "\"text\":\"OLD ERROR\",\"failed\":true", at + 100)
-            let _ = hooked(mut h, "Asked", "", at + 300)
+            if asked_ms > 100 { let _ = hooked(mut h, "Asked", "", at + asked_ms) }
             for ms in [350u64, 700, 12000] { assert says(mut h, BUSY, at + ms) == "Working Plain" }
             assert says(mut h, CALM, at + 24000) == "Idle Plain" && h.due((at + 24000) * MS).is_empty()
             assert hooked(mut h, "Answered", "\"text\":\"New.\"", at + 24200) == "Idle Plain"
             let done = h.due((at + 24200) * MS)
             assert done.len() == 1 && done[0].1.contains("\"text\":\"New.\"")
+        }
+    }
+}
+
+test "a message that comes in the middle of a turn does not get the answer of that turn" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // The end of the first turn is told before the beginning of the next one, or right after it.
+        for end_ms in [1900u64, 2050] {
+            let tmp = std.test.TempDir.with_prefix("vein-answer")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            let at = start_agent(mut h, tmp)?
+            let _ = says(mut h, CALM, at - 9000)
+            send_at(mut h, "first", at - 8000)
+            assert ask(mut h, "thread.wait", WAIT_IDLE, (at - 8000) * MS) == "later"
+            let _ = hooked(mut h, "Asked", "", at - 7900)
+            assert says(mut h, BUSY, at - 7000) == "Working Plain"
+            for ms in [0u64, 100] {
+                send_at(mut h, "more", at + ms)
+                assert ask(mut h, "thread.wait", WAIT_IDLE, (at + ms) * MS) == "later"
+            }
+            if end_ms < 2000 { let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + end_ms); assert h.due((at + end_ms) * MS).is_empty() }
+            let _ = hooked(mut h, "Asked", "", at + 2000)
+            if end_ms > 2000 { assert h.due((at + 2000) * MS).is_empty(); let _ = hooked(mut h, "Answered", "\"text\":\"One.\"", at + end_ms) }
+            // Only who has waited since before the others were sent gets it, although the agent is at work again.
+            let first = h.due((at + 2100) * MS)
+            assert first.len() == 1 && first[0].1.contains("\"text\":\"One.\"") && first[0].1.contains("\"timed_out\":false") && first[0].1.contains("Working")
+            assert says(mut h, BUSY, at + 3000) == "Working Plain"
+            let _ = hooked(mut h, "Answered", "\"text\":\"Two.\"", at + 9000)
+            let _ = hooked(mut h, "Asked", "", at + 9100)
+            let second = h.due((at + 9100) * MS)
+            assert second.len() == 1 && second[0].1.contains("\"text\":\"Two.\"")
+            // The screen goes calm before the end of the last turn is told.
+            assert says(mut h, BUSY, at + 10000) == "Working Plain" && says(mut h, CALM, at + 20000) == "Idle Plain"
+            assert h.due((at + 20000) * MS).is_empty()
+            let _ = hooked(mut h, "Answered", "\"text\":\"Three.\"", at + 20500)
+            let third = h.due((at + 20500) * MS)
+            assert third.len() == 1 && third[0].1.contains("\"text\":\"Three.\"")
         }
     }
 }

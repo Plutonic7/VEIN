@@ -18,20 +18,48 @@ priv const SHORT: u64 = 8
 /// A row that holds at least this much of the start of a message is taken for it.
 priv const PART: u64 = 20
 
-/// Takes what an agent said at the end of its turn. An error can come at once, as in `Turn.ends`.
+/// Takes what an agent said at the end of its turn. An error can come at once, as in `Turn.ends`. What is told right after
+/// the beginning of a turn, although the one before had not ended, is the answer of that one.
 fn Hub.replied(mut h: Hub, p: proto.Report, now_ns: u64) {
     let .Some(at) = h.find(p.thread) else { return }
-    let hasty = ms_between(h.threads[at].sent_ns, now_ns) < LEAST_TURN_MS
-    if p.text.trim().is_empty() || (hasty && !p.failed) { return }
+    if p.text.trim().is_empty() { return }
+    let said = chat.visible(start_of(p.text.trim(), MAX_REPLY))
+    let late = h.threads[at].overtook && ms_between(h.threads[at].turn.began_ns, now_ns) < LEAST_TURN_MS
+    if late { h.hand_over(at, said) }
+    let hasty = late || ms_between(h.threads[at].sent_ns, now_ns) < LEAST_TURN_MS
+    if hasty && !p.failed { return }
     h.threads[at].hasty = hasty
-    h.threads[at].reply = .Some(chat.visible(start_of(p.text.trim(), MAX_REPLY)))
+    h.threads[at].reply = .Some(said)
     h.threads[at].replying = false
+}
+
+/// To be called when the agent tells that a turn begins, before `Hub.turn_begins`. What it has said until now is no
+/// answer to the message that this turn is about, but one for those who have waited since before that was sent.
+fn Hub.leaves_answer(mut h: Hub, id: str, now_ns: u64) {
+    let .Some(at) = h.find(id) else { return }
+    h.threads[at].turn_from_ns = h.threads[at].unbegun.try_remove(0) ?? now_ns
+    h.threads[at].overtook = h.threads[at].turn.told && !h.threads[at].turn.over
+    let said = std.mem.replace(mut h.threads[at].reply, .None)
+    h.threads[at].hasty = false
+    h.threads[at].replying = h.threads[at].info.subagents
+    if said is .Some(text) { h.hand_over(at, text) }
+}
+
+/// Gives `said` to those who wait for the answer of an earlier turn of thread `at`.
+priv fn Hub.hand_over(mut h: Hub, at: u64, said: str) {
+    let (id, from) = (h.threads[at].info.id.clone(), h.threads[at].turn_from_ns)
+    for i in 0..h.waits.len() {
+        let w = h.waits[i]
+        if w.answer && w.thread == id && w.since_ns < from && (w.said is .None) && w.until.contains(.Idle) { h.waits[i].said = .Some(said.clone()) }
+    }
 }
 
 /// To be called when the agent is seen to work. An error that was told right after a message is that of the turn before
 /// if the agent begins to work after it, or still works when no turn is that short.
 fn Thread.forgets_reply(mut t: Thread, now_ns: u64) {
-    if t.looked == .Working && !(t.hasty && ms_between(t.sent_ns, now_ns) >= LEAST_TURN_MS) { return }
+    if t.looked == .Working && !(t.hasty && ms_between(std.num.max(t.sent_ns, t.turn.began_ns), now_ns) >= LEAST_TURN_MS) { return }
+    // What it says of the state goes with it.
+    if t.hasty { t.turn.problem = .None }
     t.reply = .None
     t.hasty = false
     t.replying = t.info.subagents
