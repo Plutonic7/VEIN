@@ -274,9 +274,53 @@ priv fn back_with_care(mut a: App, now_ns: u64) -> str {
     let mark = match next.coming { .Some(c) => a.bygone[c.n].tab.mark.clone(), .None => "" }
     let bare = !mark.is_empty() && a.with_shown(a.chosen ?? 0).tabs.any({ t => t.mark == mark && t.threads().is_empty() })
     a.shortcut(.BringBack, now_ns)
+    if !next.tabs.is_empty() {
+        // The other tabs come back beside what is there, which stays as it is.
+        let now = tab_story(a)
+        for t in next.tabs { let ids = t.1.threads(); if !now.any({ x => x.2 == ids }) { return "the tab with $ids is not there" } }
+        for t in was { if !t.2.is_empty() && !now.any({ x => x.0 == t.0 && x.2 == t.2 }) { return "${t.2} are not as they were" } }
+        return if panes.is_empty() == a.panes.is_empty() && !panes.is_empty() && open_ids(a) != panes || a.panes.is_empty() { "$panes are now ${open_ids(a)}" } else { "" }
+    }
     let came: Vec<str> = match next.coming { .Some(c) => [x.id.clone() for x in c.comers], .None => [] }
     if bare && !came.is_empty() && a.spaces[a.chosen ?? 0].tabs[a.shown_tab() ?? 0].mark != mark { return "$came did not come back into their tab, where nobody was" }
     wrong_after_back(mut a, was, panes, came, stood)
+}
+
+/// Closes the other tabs, and brings them back with one press after agents have come, gone and left for the other space in
+/// between. Returns what is wrong then: each tab that has somebody left stands where it stood, and what was in sight still is, with
+/// the focus where it was.
+priv fn others_and_back(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let .Some(space) = a.chosen else { return "" }
+    let tabs = a.with_shown(space).tabs
+    let entries = a.entries
+    if tabs.len() < 2 { return "" }
+    let at = dice(mut seed, tabs.len())
+    a.update(.CloseOthers { at }, now_ns)
+    let story = "$at"
+    for _ in 0..dice(mut seed, 4) {
+        let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+        let to = dice(mut seed, a.spaces.len() * 3)
+        if to < a.spaces.len() && to != space && a.spaces[space].tab_of(id) is .None { a.update(.Move { id: id.clone(), to: .Some(to) }, now_ns); story.push(" $id to space $to,") } else { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},") }
+    }
+    if a.chosen != .Some(space) { return "" }
+    let kept = a.with_shown(space).tabs
+    let want: Vec<str> = []
+    let others: u64 = 0
+    for i in 0..tabs.len() {
+        // The one that stayed is as it is now, if it is still there.
+        if i == at { if !kept.is_empty() { want.push("${kept[0].threads()} ${kept[0].named}") }; continue }
+        let ids = [id.clone() for id in tabs[i].threads() if a.space_of(id.split("/")[0]) == .Some(space) && (!id.contains("/") || a.sub(id) is .Some(_))]
+        if !ids.is_empty() { want.push("$ids ${tabs[i].named}"); others += 1 }
+    }
+    if a.entries == entries || others == 0 { return "" }
+    let (panes, focus) = (open_ids(a), if a.panes.is_empty() { "" } else { a.panes[a.focus].id.clone() })
+    a.shortcut(.BringBack, now_ns)
+    let now = ["${t.threads()} ${t.named}" for t in a.with_shown(space).tabs]
+    if now != want { return "others WRONG $story: $now should be $want" }
+    if a.panes.is_empty() { return "others WRONG $story: nothing is shown" }
+    if !focus.is_empty() && (open_ids(a) != panes || a.panes[a.focus].id != focus) { return "others WRONG $story: $panes with $focus are now ${open_ids(a)}" }
+    if a.bygone.any({ c => c.step > entries }) { return "others WRONG $story: something is left" }
+    "others $others"
 }
 
 /// Does one thing that a person, an agent or the server can do, and says which.
@@ -325,7 +369,7 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
             let next = a.next_back(0)
             let wrong = back_with_care(mut a, now_ns)
             if !wrong.is_empty() { return "back WRONG $wrong" }
-            if next.coming is .Some(c) { "back ${[x.id.clone() for x in c.comers]}" } else if left == 0 { "back none" } else { "back of $left" }
+            if !next.tabs.is_empty() { "back with ${next.tabs.len()} tabs" } else if next.coming is .Some(c) { "back ${[x.id.clone() for x in c.comers]}" } else if left == 0 { "back none" } else { "back of $left" }
         }
         34 | 35 => {
             // Only an empty pane stays in the tab.
@@ -562,6 +606,7 @@ test "anything in any order leaves every agent in one space, below one folder an
             if did.starts_with("back [") { backs += 1 }
             if did.starts_with("back") && a.panes.any({ p => !p.away.is_empty() }) { places += 1 }
             if did.starts_with("back beside its place") { doubles += 1 }
+
             let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
             assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
 
@@ -581,6 +626,34 @@ test "anything in any order leaves every agent in one space, below one folder an
     assert none > 25 && many > 250 && subs > 250 && seen > 150 && folders > 2500
     assert backs > 50 && places > 25 && doubles > 3 && promises > 25
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
+}
+
+test "the other tabs come back together in any order of things" {
+    // How often they did, how often some of them were left out, and how often others came back some time later.
+    let (all, fewer, later): (u64, u64, u64) = (0, 0, 0)
+    for first in 0..60 {
+        let seed: u64 = first * 7919 + 77
+        let other: u64 = first * 104729 + 13
+        let a = busy_projects()
+        let story = "$first:"
+        for step in 0..60 {
+            let now_ns = (step + 2) * S
+            let did = ""
+            match dice(mut other, 8) {
+                0 => {
+                    let n = a.with_shown(a.chosen ?? 0).tabs.count { t => !t.threads().is_empty() }
+                    did = others_and_back(mut a, mut other, now_ns)
+                    if did == "others ${n - std.num.min(n, 1)}" { all += 1 } else if did.starts_with("others ") { fewer += 1 }
+                }
+                1 => { let at = dice(mut other, 4); a.update(.CloseOthers { at }, now_ns); did = "close all but $at" }
+                _ => { did = anything(mut a, mut seed, now_ns); if did.starts_with("back with ") { later += 1 } }
+            }
+            story.push(" $did,")
+            let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+        }
+    }
+    assert (if all > 50 && fewer > 15 && later > 25 { "" } else { "$all $fewer $later" }) == ""
 }
 
 test "what is closed and brought back at once is as it was, in any order of things" {
@@ -658,7 +731,7 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
         .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
         .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
         // What starts a program is only ever for the folder that the menu named.
-        .InFolder { path, act } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
+        .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
             .Thread { .. } => a.thread(id) is .Some(t) && a.threads[t].cwd == path
             .Folder { path: own } => path == own
             .Space { folder } => path == folder
@@ -676,6 +749,36 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
         .NewTab => of_menu.about == .Row
         _ => false
     }
+}
+
+/// What the window is told to start, or to copy.
+priv fn begun(mut a: App) -> Vec<str> { [d.clone() for d in done(mut a) if ["start ", "shell ", "branch ", "copy "].any({ w => d.starts_with(w) })] }
+
+/// The disk answers what was just asked about `folder`: well, badly, late, for something else, or after agents have come and gone.
+/// Returns what is wrong then, or nothing.
+priv fn disk_answers(mut a: App, mut seed: u64, folder: str, now_ns: u64) -> str {
+    let asked: Vec<u64> = []
+    for e in a.effects { if e is .Look { n, folder: of, .. } { if of == folder { asked.push(n) } else { return "$of was asked for instead of $folder" } } }
+    if asked.len() != 1 || !begun(mut a).is_empty() { return "$folder was asked for ${asked.len()} times, or something began before the answer" }
+    let kind = dice(mut seed, 6)
+    let then = now_ns + if kind == 1 { 5 * S } else { 0 }
+    if kind == 2 { a.looked(asked[0], "it has gone", then); return if begun(mut a).is_empty() && told_now(a) == "it has gone" { "" } else { "a bad answer began something" } }
+    if kind == 3 { a.looked(asked[0] + 1, "", then); if !begun(mut a).is_empty() { return "an answer for something else began something" } }
+    let between = ""
+    if kind > 3 { for _ in 0..3 { between.push(" ${by_itself_now(mut a, mut seed, now_ns)},") }; a.tick(now_ns); let _ = begun(mut a) }
+    a.looked(asked[0], "", then)
+    let all = begun(mut a)
+    if kind == 1 { return if all.is_empty() { "" } else { "a late answer began $all" } }
+    if all.len() != 1 || !all[0].ends_with(folder) { return "$all began instead of something for $folder after$between" }
+    a.looked(asked[0], "", then)
+    let job = Job.Branch { n: asked[0], cwd: folder.clone() }
+    let is_branch = all[0].starts_with("branch ")
+    if !is_branch { return if begun(mut a).is_empty() { "" } else { "an answer counted twice" } }
+    let _ = begun(mut a)
+    a.finished(job, done_with(0, "main\n", ""), then + if kind == 0 { 5 * S } else { 0 })
+    a.finished(job, done_with(0, "main\n", ""), then)
+    let copied = begun(mut a)
+    if copied == if kind == 0 { [] } else { ["copy main"] } { "" } else { "the branch: $copied" }
 }
 
 test "a menu that stays open while anything happens is for what it was opened for, or it closes" {
@@ -726,9 +829,9 @@ test "a menu that stays open while anything happens is for what it was opened fo
                 if !e.on() { assert a.menu_shown() == .Some(m) && before == "${a.focus} ${a.chosen} ${a.shown_tab()} ${a.panes.len()} ${a.threads.len()}" && a.effects.is_empty(); break }
                 chosen += 1
                 let folder = match e.m { .InFolder { path, .. } => path.clone(), _ => "" }
-                let started: Vec<str> = [d.clone() for d in done(mut a) if ["start ", "shell ", "branch "].any({ w => d.starts_with(w) })]
-                if folder.is_empty() { assert started.is_empty() } else {
-                    assert started.len() == 1 && started[0].ends_with(folder)
+                if folder.is_empty() { assert ![d.clone() for d in done(mut a)].any({ d => ["start ", "shell ", "branch ", "look at "].any({ w => d.starts_with(w) }) }) } else {
+                    let odd = disk_answers(mut a, mut seed, folder, now_ns)
+                    assert (if odd.is_empty() { "" } else { "$odd $story" }) == ""
                     starts += 1
                     second += turn
                 }

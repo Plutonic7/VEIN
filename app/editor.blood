@@ -55,64 +55,117 @@ fn local_path(path: str) -> std.Result<str, Unfit> {
     if p.len() < 3 || p.byte(1) != ':' || p.byte(2) != '\\' { return .Err(.Odd) }
     let letter = p.byte(0) | 0x20
     if letter < 'a' || letter > 'z' { return .Err(.Odd) }
+    under_root(p[0..3], p[3..p.len()])
+}
+
+/// The path of `rest` below `root`, without what leads up and down again.
+priv fn under_root(root: str, rest: str) -> std.Result<str, Unfit> {
     let out: Vec<str> = []
-    let names = parts_of(p)
-    let _ = names.try_remove(0)
-    for name in names {
-        if name == "." { continue }
+    for name in rest.split("\\") {
+        if name.is_empty() || name == "." { continue }
         if name == ".." { let _ = out.pop() ?? ""; continue }
         if !is_plain(name) { return .Err(.Odd) }
         out.push(name.clone())
     }
-    .Ok("${p[0..3]}${std.text.join(out, "\\")}")
+    .Ok("$root${std.text.join(out, "\\")}")
+}
+
+/// How the name of a disk without a letter begins, which Windows gives where that is mounted in a folder.
+priv const DISK: str = "\\\\?\\volume{"
+
+/// How much of `path` is the root of its disk, such as "C:\\", with the backslash at its end. Nothing if it is no whole path.
+priv fn root_len(path: str) -> u64 {
+    if !std.text.ascii_lower_str(path).starts_with(DISK) { return if path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '\\' { 3 } else { 0 } }
+    let end = path.find("}\\") ?? return 0
+    end + 2
 }
 
 /// Where a link in the folder `at` leads that has `to` in it.
 priv fn link_target(at: str, to: str) -> std.Result<str, Unfit> {
     let p = to.replace("/", "\\")
+    if std.text.ascii_lower_str(p).starts_with(DISK) {
+        let n = root_len(p)
+        return if n == 0 { .Err(.Odd) } else { under_root(p[0..n], p[n..p.len()]) }
+    }
     if p.starts_with("\\\\?\\") && p.len() > 6 && p.byte(5) == ':' { p = p[4..p.len()].clone() }
     if p.starts_with("\\\\") || p.len() > 1 && p.byte(1) == ':' { return local_path(p) }
-    if p.starts_with("\\") { return local_path("${at[0..2]}$p") }
-    local_path("$at\\$p")
+    let here = "$at\\"
+    let n = root_len(here)
+    if p.starts_with("\\") { under_root(here[0..n], p) } else { under_root(here[0..n], "${here[n..here.len()]}$p") }
 }
 
-/// How many links may lead to each other.
-priv const MOST_LINKS: u64 = 16
+/// How many links there may be on a way. Windows itself stops there.
+priv const MOST_LINKS: u64 = 63
 
-/// What is at `path`, which `local_path` gave. It is looked at folder by folder, so that no link on the way leads to another
-/// computer before that is known.
-fn kind_at(path: str, links: u64 = 0) -> std.Result<std.sys.FileKind, Unfit> needs { std.sys.Fs, Win32 } {
-    if !is_own_drive(path[0..3]) { return .Err(.Elsewhere) }
-    let at = path[0..2].clone()
-    let kind: std.sys.FileKind = .Dir
-    let names = parts_of(path)
-    let _ = names.try_remove(0)
-    for name in names {
-        if kind != .Dir { return .Err(.Gone) }
-        let folder = at.clone()
-        at = "$at\\$name"
-        kind = try { std.sys.Fs.lstat(at)?.kind } catch { std.sys.IoError { kind: why, .. } => return .Err(if why is .NotFound || (why is .NotDir) { .Gone } else { .Shut }) }
-        if kind != .Symlink { continue }
-        if links >= MOST_LINKS { return .Err(.Odd) }
-        let to = try { std.sys.Fs.read_link(at)? } catch { std.sys.IoError { .. } => return .Err(.Shut) }
-        match link_target(folder, to) {
-            .Ok(target) => match kind_at(target, links + 1) { .Ok(k) => kind = k, .Err(why) => return .Err(why) }
-            .Err(why) => return .Err(why)
+/// What `path` leads to, which `local_path` gave. `see` says what is at a path, or whether a root is of this computer. It is asked
+/// folder by folder, so that no link on the way leads to another computer before that is known.
+priv fn walked(path: str, see: |str| -> std.Result<AtPath, Unfit>) -> std.Result<Real, Unfit> {
+    let all = path.clone()
+    let links: u64 = 0
+    loop {
+        let n = root_len(all)
+        let root = all[0..n].clone()
+        if see(root) is .Err(why) { return .Err(why) }
+        let at = root[0..n - 1].clone()
+        let kind: AtPath = .Folder
+        let next = ""
+        let rest = all[n..all.len()].clone()
+        let names = parts_of(rest)
+        for i in 0..names.len() {
+            if kind != .Folder { return .Err(.Gone) }
+            let folder = at.clone()
+            at = "$at\\${names[i]}"
+            match see(at) { .Ok(k) => kind = k.clone(), .Err(why) => return .Err(why) }
+            let .Link { to } = kind else { continue }
+            links += 1
+            if links > MOST_LINKS { return .Err(.Odd) }
+            // The way goes on from there, so that a link further on is worked out from where it really is.
+            match link_target(folder, to) { .Ok(target) => next = std.text.join([target.clone(), std.text.join(names.slice(i + 1, names.len()), "\\")], "\\"), .Err(why) => return .Err(why) }
+            break
         }
+        if next.is_empty() { return .Ok(Real { path: at, kind }) }
+        all = next
     }
-    .Ok(kind)
+}
+
+/// What there can be at a path.
+@derive(Eq, Show) enum AtPath { Folder, File, Other, Link { to: str } }
+
+/// What a path leads to in the end.
+@derive(Eq, Show) struct Real { path: str, kind: AtPath }
+
+/// Looks at the disk for `walked`.
+priv fn look_at(path: str) -> std.Result<AtPath, Unfit> needs { std.sys.Fs, Win32 } {
+    if path.ends_with("\\") { return if is_own_drive(path) { .Ok(.Folder) } else { .Err(.Elsewhere) } }
+    let kind = try { std.sys.Fs.lstat(path)?.kind } catch { std.sys.IoError { kind: why, .. } => return .Err(if why is .NotFound || (why is .NotDir) { .Gone } else { .Shut }) }
+    match kind {
+        .Dir => .Ok(.Folder)
+        .File => .Ok(.File)
+        .Symlink => try { .Ok(.Link { to: std.sys.Fs.read_link(path)? }) } catch { std.sys.IoError { .. } => .Err(.Shut) }
+        _ => .Ok(.Other)
+    }
+}
+
+fn real_at(path: str) -> std.Result<Real, Unfit> needs { std.sys.Fs, Win32 } { walked(path, { p => look_at(p) }) }
+
+/// Why the program at `path` is not started, or nothing. It is known by the name that it has in the end.
+fn unfit_program(path: str) -> str needs { std.sys.Fs, Win32 } {
+    let real: Option<str> = match local_path(path) { .Ok(p) => match real_at(p) { .Ok(r) => if r.kind == .File { .Some(r.path.clone()) } else { .None }, .Err(_) => .None }, .Err(_) => .None }
+    let .Some(at) = real else { return NOT_THERE }
+    let name = last_part(long_path(at))
+    if takes_commands(name) { as_command(name) } else { "" }
 }
 
 /// Why the folder `path` cannot be opened now, or nothing if it is there and on this computer.
 fn unfit_folder(path: str) -> Option<Unfit> needs { std.sys.Fs, Win32 } {
     match local_path(path) {
         .Err(why) => .Some(why)
-        .Ok(p) => match kind_at(p) { .Ok(kind) => if kind == .Dir { .None } else { .Some(.File) }, .Err(why) => .Some(why) }
+        .Ok(p) => match real_at(p) { .Ok(r) => if r.kind == .Folder { .None } else { .Some(.File) }, .Err(why) => .Some(why) }
     }
 }
 
 /// Whether there is a file at `path` on this computer.
-fn is_file_here(path: str) -> bool needs { std.sys.Fs, Win32 } { local_path(path) is .Ok(p) && kind_at(p) == .Ok(.File) }
+fn is_file_here(path: str) -> bool needs { std.sys.Fs, Win32 } { local_path(path) is .Ok(p) && real_at(p) is .Ok(r) && r.kind == .File }
 
 /// The longest path that Windows takes for the folder of a program, and Explorer for any.
 priv const MOST_PATH: u64 = 258
@@ -133,17 +186,18 @@ fn puzzles_explorer(path: str) -> bool { path.contains(",") || path.contains("="
 /// What can be done with a folder.
 @derive(Copy, Eq, Show) enum FolderAct { Explorer, Editor, Shell, Branch }
 
-/// Does `act` with the folder `path`. Whether that is there, the window looks before it starts anything.
-fn App.in_folder(mut a: App, path: str, act: FolderAct, now_ns: u64) {
+/// Does `act` with the folder `path`, once the disk has said that it can be opened. While the same is still asked, another press
+/// changes nothing.
+fn App.in_folder(mut a: App, path: str, by: str, act: FolderAct, now_ns: u64) {
     let folder = match local_path(path) { .Ok(p) => p.clone(), .Err(why) => { a.say(why.said(path), now_ns); return } }
     match act {
         .Explorer => {
             if puzzles_explorer(folder) { a.say("Explorer would read the name ${brief_path(folder)} as something else.", now_ns); return }
             if is_long(folder) { a.say(Unfit.Long.said(folder), now_ns); return }
-            a.effects.push(.Start { program: "${a.windows}\\explorer.exe", args: [folder.clone()], folder })
+            a.ask_about(folder, act, "", .Start { program: "${a.windows}\\explorer.exe", args: [folder.clone()], folder: folder.clone() }, now_ns)
         }
         .Editor => match a.editor() {
-            .Ok(e) => if e.folders { a.effects.push(.Start { program: e.program.clone(), args: e.for_folder(folder), folder }) } else { a.say("${e.name} cannot open a folder.", now_ns) }
+            .Ok(e) => if e.folders { a.ask_about(folder, act, e.program, .Start { program: e.program.clone(), args: e.for_folder(folder), folder: folder.clone() }, now_ns) } else { a.say("${e.name} cannot open a folder.", now_ns) }
             .Err(why) => a.say(why, now_ns)
         }
         .Shell => {
@@ -152,17 +206,50 @@ fn App.in_folder(mut a: App, path: str, act: FolderAct, now_ns: u64) {
             let r = a.next_screen()
             let grid = a.metrics.grid_for(r.w, r.h)
             // The folder is not a part of the command.
-            a.effects.push(.Shell(proto.RunParams { program: "${a.windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", args: [], cwd: folder, rows: grid.rows.to_u16(), cols: grid.cols.to_u16() }))
+            let p = proto.RunParams { program: "${a.windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", args: [], cwd: folder.clone(), rows: grid.rows.to_u16(), cols: grid.cols.to_u16() }
+            a.ask_about(folder, act, "", .Shell { p, by: by.clone() }, now_ns)
         }
-        .Branch => a.effects.push(.Branch { cwd: folder })
+        .Branch => a.ask_about(folder, act, "", .Branch { n: a.asked_disk + 1, cwd: folder.clone() }, now_ns)
     }
+}
+
+/// Something for a folder that waits for the disk or for git. `then` is what the window does if nothing is wrong.
+struct Looking { n: u64, folder: str, act: FolderAct, then: Effect, until_ns: u64 }
+
+/// How long a person waits for that at most.
+priv const LOOK_NS: u64 = 5_000_000_000
+
+/// The disk has answered question `n`: with what is `wrong`, or nothing.
+fn App.looked(mut a: App, n: u64, wrong: str, now_ns: u64) {
+    a.end_looks(now_ns)
+    let .Some(at) = a.looks.find_index { l => l.n == n } else { return }
+    let l = a.looks[at].clone()
+    // Git is still to be asked for the branch, in what is left of the time.
+    if !wrong.is_empty() || l.act != .Branch { let _ = a.looks.try_remove(at) }
+    if wrong.is_empty() { a.effects.push(l.then.clone()) } else { a.say(wrong, now_ns) }
+}
+
+priv fn App.ask_about(mut a: App, folder: str, act: FolderAct, program: str, then: Effect, now_ns: u64) {
+    if a.looks.any({ l => l.act == act && l.folder == folder }) { return }
+    a.asked_disk += 1
+    a.looks.push(Looking { n: a.asked_disk, folder: folder.clone(), act, then: then.clone(), until_ns: now_ns + LOOK_NS })
+    a.effects.push(.Look { n: a.asked_disk, folder: folder.clone(), program: program.clone() })
+}
+
+/// Waits no longer for what has had its time, and says so.
+fn App.end_looks(mut a: App, now_ns: u64) {
+    for l in a.looks { if now_ns >= l.until_ns { a.say(if l.act == .Branch { "Git did not answer in time about ${brief_path(l.folder)}, so nothing was copied." } else { "Windows did not answer in time about ${brief_path(l.folder)}, so nothing was opened." }, now_ns) } }
+    a.looks.retain { l => now_ns < l.until_ns }
 }
 
 /// What git is asked, to learn which branch is checked out in `cwd`. Without one it says nothing.
 fn branch_args(cwd: str) -> Vec<str> { ["-C", cwd.clone(), "branch", "--show-current"] }
 
-/// Copies the branch that git named. If there is none, the clipboard stays as it is.
-fn App.found_branch(mut a: App, cwd: str, done: Done, now_ns: u64) {
+/// Copies the branch that git named for question `n`, if that is still waited for. Without a branch the clipboard stays as it is.
+fn App.found_branch(mut a: App, n: u64, cwd: str, done: Done, now_ns: u64) {
+    a.end_looks(now_ns)
+    let .Some(at) = a.looks.find_index { l => l.n == n } else { return }
+    let _ = a.looks.try_remove(at)
     let name = done.out.trim().clone()
     if done.code != 0 { a.say("Git did not say which branch is checked out in ${brief_path(cwd)}.", now_ns) }
     else if name.is_empty() { a.say("No branch is checked out in ${brief_path(cwd)}.", now_ns) }
@@ -193,9 +280,9 @@ priv fn is_same(other: str, path: str, key: str) -> bool {
 /// The editor that is set, or why there is none. Until the person has chosen one it is the first that is there.
 fn App.editor(a: App) -> std.Result<Editor, str> {
     let name = a.settings.editor
-    if name == OTHER_EDITOR { return if a.other_gone { .Err(NOT_THERE) } else { typed_editor(a.settings.other) } }
+    if name == OTHER_EDITOR { return if !a.other_problem.is_empty() { .Err(a.other_problem.clone()) } else { typed_editor(a.settings.other) } }
     for e in a.editors { if name.is_empty() || e.name == name { return .Ok(e.clone()) } }
-    .Err(if name.is_empty() { "No editor was found" } else { "$name was not found" })
+    .Err(if a.seeks_editors { "Vein is still looking for editors" } else if name.is_empty() { "No editor was found" } else { "$name was not found" })
 }
 
 /// A program that shows files. In its arguments {file}, {line} and {column} stand for the place. `folders` says that it can show
@@ -244,15 +331,34 @@ fn typed_editor(text: str) -> std.Result<Editor, str> {
         }
     }
     let ends = std.text.ascii_lower_str(program)
-    if ends.ends_with(".cmd") || ends.ends_with(".bat") { return .Err("Vein does not start .cmd and .bat files. Give the .exe.") }
+    if ends.ends_with(".cmd") || ends.ends_with(".bat") { return .Err("Vein does not start .cmd and .bat files. Give the .exe of the editor itself.") }
     let path = match local_path(program) {
         .Ok(p) => p.clone()
         .Err(why) => return .Err(if why == .Elsewhere { "Give a program on this computer." } else { "Give the whole path, such as C:\\Tools\\gvim.exe." })
     }
     if !ends.ends_with(".exe") { return .Err("Give a program that ends in .exe.") }
     let name = last_part(path)
+    if takes_commands(name) { return .Err(as_command(name)) }
     .Ok(Editor { name: name[0..name.len() - 4].clone(), program: path, args: split_command(rest), own: true })
 }
+
+/// Programs that read their arguments as commands, or as something else to run. A folder called "a&calc" would start another
+/// program there.
+priv const COMMANDERS: [str; 17] = [
+    "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec", "conhost", "openconsole", "wsl", "bash", "sh", "wt", "windowsterminal", "explorer"
+]
+
+/// Whether the program with this file name is one of them.
+priv fn takes_commands(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    let n = low.len() - if low.ends_with(".exe") { 4 } else { 0 }
+    // Windows leaves out dots and spaces at the end of a name.
+    while n > 0 && (low.byte(n - 1) == '.' || low.byte(n - 1) == ' ') { n -= 1 }
+    let own = low[0..n].clone()
+    COMMANDERS.any { c => c == own }
+}
+
+priv fn as_command(name: str) -> str { "$name could read a folder's name as a command, so Vein does not start it." }
 
 priv const ENDINGS: [str; 3] = [".exe", ".cmd", ".bat"]
 
@@ -301,11 +407,14 @@ fn editors_there(d: Installed, listed: [(str, str)]) -> Vec<Editor> needs { std.
 }
 
 /// Looks for the editors where their installers put them, and then in the list that Windows keeps.
-fn find_editors() -> Vec<Editor> needs { std.sys.Fs, std.sys.Env, Win32 } {
-    let d = Installed { own: std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "", all: std.sys.Env.var_non_empty("ProgramFiles") ?? "", old: std.sys.Env.var_non_empty("ProgramFiles(x86)") ?? "", windows: windows_folder() }
+priv fn find_editors(d: Installed) -> Vec<Editor> needs { std.sys.Fs, Win32 } {
     let listed: Vec<(str, str)> = []
     for k in known_editors(d) { for path in listed_places(k.key) { listed.push((k.key.clone(), path.clone())) } }
     editors_there(d, listed.view_of())
+}
+
+fn installed_here() -> Installed needs { std.sys.Env } {
+    Installed { own: std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "", all: std.sys.Env.var_non_empty("ProgramFiles") ?? "", old: std.sys.Env.var_non_empty("ProgramFiles(x86)") ?? "", windows: windows_folder() }
 }
 
 fn windows_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows" }
@@ -339,8 +448,26 @@ fn start_program(program: str, args: Vec<str>) needs { std.sys.Process, std.sys.
     }
 }
 
-/// Starts it for `folder`, if that can be opened now. Returns what went wrong, or nothing.
-fn start_for(program: str, args: Vec<str>, folder: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, Win32 } {
-    if unfit_folder(folder) is .Some(why) { return why.said(folder) }
+/// What is wrong with the disk now, so that `folder` cannot be opened, or not with `program` if there is one. Else nothing.
+fn wrong_on_disk(folder: str, program: str) -> str needs { std.sys.Fs, Win32 } {
+    if unfit_folder(folder) is .Some(why) { why.said(folder) } else if program.is_empty() { "" } else { unfit_program(program) }
+}
+
+/// Starts it, and returns what went wrong, or nothing.
+fn start_or_say(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } {
     try { start_program(program, args)?; "" } catch { std.sys.IoError { .. } => "${last_part(program)} could not be started." }
+}
+
+/// What is asked of the disk, beside the window: a disk that sleeps or has gone can take long to answer.
+enum ToDisk { Folder { n: u64, folder: str, program: str }, Editors(Installed), Program(str) }
+
+/// What the disk said. An empty problem means that there is none.
+enum FromDisk { Folder { n: u64, problem: str }, Editors(Vec<Editor>), Program { program: str, problem: str } }
+
+fn ToDisk.answer(q: ToDisk) -> FromDisk needs { std.sys.Fs, Win32 } {
+    match q {
+        .Folder { n, folder, program } => .Folder { n, problem: wrong_on_disk(folder, program) }
+        .Editors(d) => .Editors(find_editors(d))
+        .Program(program) => .Program { program: program.clone(), problem: unfit_program(program) }
+    }
 }

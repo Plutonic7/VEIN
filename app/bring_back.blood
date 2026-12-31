@@ -4,13 +4,13 @@
 namespace app
 
 /// How much is remembered for each space. All that is closed in one step, as the other tabs are, counts as one, and as none while
-/// it is the last.
+/// that goes on.
 priv const MOST_CLOSED: u64 = 20
 
 /// Something that was closed in the space with this folder. `tab` is all of its tab as it was before, and `at` is where that
-/// stood in the row. Without `was` the whole tab was closed. It is known by its `entry`, and those that were closed in one step have
-/// the entry of the first of them as their `step`. `w` and `h` are the room that the panes had.
-struct Closed { folder: str, tab: Tab, at: u64, was: Option<Out> = .None, entry: u64 = 0, step: u64 = 0, w: f32 = 0.0, h: f32 = 0.0 }
+/// stood in the row. Without `was` the whole tab was closed. It is known by its `step`, which all have in common that were closed
+/// at once. `others` says that those were the other tabs, which come back together. `w` and `h` are the room that the panes had.
+struct Closed { folder: str, tab: Tab, at: u64, was: Option<Out> = .None, step: u64 = 0, others: bool = false, w: f32 = 0.0, h: f32 = 0.0 }
 
 /// Which panes went out of a tab, and what was left there. `own` is the mark of the tab that one was moved to.
 struct Out { gone: Vec<str>, left: Option<Tiles>, own: str = "" }
@@ -23,9 +23,10 @@ priv struct Comer { id: str, was: str }
 /// tab since. The first of them takes the place of the empty pane `over`, if there is one with that id.
 struct Coming { n: u64, into: Option<u64>, layout: Tiles, comers: Vec<Comer>, short: Vec<str>, rest: Vec<str>, same: bool, over: str = "" }
 
-/// What there is to bring back in this space. `short` are those from before it that have no room, and `dead` the places in
-/// `bygone` of which nothing is left.
-struct Found { coming: Option<Coming> = .None, short: Vec<str>, dead: Vec<u64> }
+/// What there is to bring back in this space, by its `step`: one tab or some panes that are `coming`, or the other `tabs` with their
+/// places in the row, from the left. `short` are those from before it that have no room, and `dead` the places in `bygone` of
+/// which nothing is left.
+struct Found { step: u64 = 0, coming: Option<Coming> = .None, tabs: Vec<(u64, Tab)>, short: Vec<str>, dead: Vec<u64> }
 
 /// Who is in an arrangement, from the left and the top.
 priv fn Tiles.ids(p: Tiles) -> Vec<str> { [e.0.clone() for e in p.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })] }
@@ -100,7 +101,7 @@ priv fn App.remember(mut a: App, at: u64, was: Option<Out>) {
     if tab.layout is .None { return }
     a.entries += 1
     let (folder, all) = (a.spaces[space].folder.clone(), a.whole_room())
-    a.bygone.push(Closed { folder: folder.clone(), tab, at, was: was.clone(), entry: a.entries, step: if a.one_step > 0 { a.one_step } else { a.entries }, w: all.w, h: all.h })
+    a.bygone.push(Closed { folder: folder.clone(), tab, at, was: was.clone(), step: if a.one_step > 0 { a.one_step } else { a.entries }, others: a.one_step > 0, w: all.w, h: all.h })
     a.forget_oldest(folder)
 }
 
@@ -223,28 +224,45 @@ priv fn App.look_at_closed(a: App, s: Space, space: u64, n: u64) -> Option<Comin
 }
 
 /// What comes back next in this space: the last thing that was closed of which something is left and has room, or only what
-/// has the number `entry` if that is not 0.
-fn App.next_back(a: App, entry: u64) -> Found {
-    let out = Found { short: [], dead: [] }
+/// has the number `step` if that is not 0.
+fn App.next_back(a: App, step: u64) -> Found {
+    let out = Found { tabs: [], short: [], dead: [] }
     let .Some(space) = a.chosen else { return out }
-    if entry != 0 && !a.bygone.any({ c => c.entry == entry }) { return out }
+    if step != 0 && !a.bygone.any({ c => c.step == step }) { return out }
     let s = a.with_shown(space)
     let n = a.bygone.len()
     while n > 0 {
         n -= 1
-        if a.bygone[n].folder != s.folder || (entry != 0 && a.bygone[n].entry != entry) { continue }
-        let .Some(c) = a.look_at_closed(s, space, n) else { out.dead.push(n); continue }
-        if !c.comers.is_empty() { out.coming = .Some(c.clone()); return out }
-        for id in c.short { a.add_name(id, mut out.short) }
+        let c = a.bygone[n]
+        // The other tabs stand one after the other, and the one on the left was closed last.
+        if !out.tabs.is_empty() && c.step != out.step { return out }
+        if c.folder != s.folder || (step != 0 && c.step != step) { continue }
+        if c.others {
+            let .Some(t) = a.tab_again(s, space, c) else { out.dead.push(n); continue }
+            out.step = c.step
+            out.tabs.push((c.at, t.clone()))
+            continue
+        }
+        let .Some(x) = a.look_at_closed(s, space, n) else { out.dead.push(n); continue }
+        if !x.comers.is_empty() { out.coming = .Some(x.clone()); out.step = c.step; return out }
+        for id in x.short { a.add_name(id, mut out.short) }
     }
     out
+}
+
+/// The tab that was closed as `c`, with those that are still in space `s`, which is number `space`, and in no tab there.
+priv fn App.tab_again(a: App, s: Space, space: u64, c: Closed) -> Option<Tab> {
+    let ids = [id.clone() for id in ids_in(c.tab.layout) if a.is_known(id) && a.space_of(id.split("/")[0]) == .Some(space) && s.tab_of(id) is .None]
+    let .Some(old) = c.tab.layout else { return .None }
+    if ids.is_empty() { return .None }
+    .Some(Tab { layout: old.only(ids.view_of()), ..c.tab.clone() })
 }
 
 /// Adds what a person calls the agent `id`, which can have been closed more than once.
 priv fn App.add_name(a: App, id: str, mut names: Vec<str>) { let name = a.name_of(id); if !names.contains(name) { names.push(name) } }
 
 /// A menu or the field opens. As long as it is open, it is about what would come back now.
-fn App.hold_back(mut a: App) { a.held_back = match a.next_back(0).coming { .Some(c) => a.bygone[c.n].entry, .None => 0 } }
+fn App.hold_back(mut a: App) { a.held_back = a.next_back(0).step }
 
 /// If nothing had room when it opened, it is about the first thing that has.
 fn App.keep_held(mut a: App) { if a.held_back == 0 && (a.has_menu() || (a.dialog is .Find(_))) { a.hold_back() } }
@@ -266,7 +284,14 @@ fn App.back_action(a: App, away: str) -> Action {
     if !away.is_empty() { return out }
     let entry = if a.has_menu() || (a.dialog is .Find(_)) { a.held_back } else { 0 }
     let found = a.next_back(entry)
-    if found.coming is .Some(c) { return Action { m: Msg.BringBack { entry: a.bygone[c.n].entry }, label: "Bring back · ${a.coming_name(c)}", own: if a.bygone[c.n].was is .None { out.label.clone() } else { "Bring back the closed pane" }, ..out } }
+    if found.tabs.len() > 1 { return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back ${found.tabs.len()} tabs", own: "Bring back the closed tabs", ..out } }
+    if found.tabs.len() == 1 {
+        let t = found.tabs[0].1
+        let ids = t.threads()
+        let named = [(id.clone(), a.name_of(id)) for id in ids]
+        return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back · ${if t.named { t.name.clone() } else { usual_name(ids.view_of(), named.view_of()) }}", own: out.label.clone(), ..out }
+    }
+    if found.coming is .Some(c) { return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back · ${a.coming_name(c)}", own: if a.bygone[c.n].was is .None { out.label.clone() } else { "Bring back the closed pane" }, ..out } }
     Action { why: if found.short.is_empty() && entry != 0 { "It is no longer there" } else if found.short.is_empty() { "Nothing was closed here" } else { "The window is too small for ${named_all(found.short.view_of())}" }, ..out }
 }
 
@@ -282,21 +307,46 @@ priv fn named_all(names: [str]) -> str {
 }
 
 /// Brings back what was closed last in this space, and gives it the keyboard. What has no room stays remembered, and a line
-/// names it. With an `entry` it is only about that, and if nothing of it is left nothing happens.
+/// names it. The other tabs come back all at once, and the keyboard stays where it is. With an `entry` it is only about that, and
+/// if nothing of it is left nothing happens.
 fn App.bring_back(mut a: App, entry: u64, now_ns: u64) {
     if !a.makes_tabs() { return }
     let found = a.next_back(entry)
-    if entry != 0 && (found.coming is .None) && found.short.is_empty() { return }
+    if entry != 0 && found.step == 0 && found.short.is_empty() { return }
     a.remark = .None
     a.stale = true
-    // From the last one on, so that the others keep their places.
-    for n in found.dead { let _ = a.bygone.try_remove(n) }
+    // From the last one on, so that the others keep their places. Those of the same step still tell where that is.
+    for n in found.dead { if a.bygone[n].step != found.step { let _ = a.bygone.try_remove(n) } }
     let short = found.short.clone()
-    if found.coming is .Some(c) {
+    if !found.tabs.is_empty() { a.put_back_others(found, now_ns) } else if found.coming is .Some(c) {
         for id in c.short { a.add_name(id, mut short) }
         a.put_back_in(c, now_ns)
     } else if short.is_empty() { a.say("There is nothing to bring back here.", now_ns); return }
     if !short.is_empty() { a.say("No room for ${named_all(short.view_of())}. ${shortcut_keys(.BringBack)} brings ${if short.len() == 1 { "it" } else { "them" }} back once the window is larger.", now_ns) }
+}
+
+/// Puts the other tabs back into the row. Those that do not come back leave no gap, and what is shown stays that. Nobody asks the
+/// server for the others before they are shown.
+priv fn App.put_back_others(mut a: App, found: Found, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let folder = a.spaces[space].folder.clone()
+    let missing: Vec<u64> = [c.at for c in a.bygone if c.folder == folder && c.step == found.step && !found.tabs.any({ t => t.0 == c.at })]
+    a.bygone.retain { c => c.folder != folder || c.step != found.step }
+    a.pressed_tab = .None
+    for (was, tab) in found.tabs {
+        let n = a.spaces[space].tabs.len()
+        let at = std.num.min(was - missing.count({ m => m < was }), n)
+        let still = a.spaces[space].tabs.any({ t => t.mark == tab.mark })
+        a.spaces[space].tabs.insert(at, Tab { mark: if still { "" } else { tab.mark.clone() }, ..tab.clone() }) ?? ()
+        if n > 0 && at <= a.spaces[space].shown { a.spaces[space].shown += 1 }
+        let now: Vec<Option<u64>> = []
+        for i in 0..n { now.push(.Some(if i >= at { i + 1 } else { i })) }
+        a.follow_tabs(now.view_of())
+    }
+    a.moved = true
+    a.row_follows = true
+    a.tidy()
+    if a.panes.is_empty() { a.show_tab(0, now_ns) }
 }
 
 /// Does what `c` says.

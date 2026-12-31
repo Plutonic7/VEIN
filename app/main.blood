@@ -54,21 +54,23 @@ struct Win {
     /// Whether the editors were looked for since the settings opened, and what was typed for another one then.
     looked: bool = false,
     other: Option<str> = .None,
+    /// What the disk is being asked.
+    asked: Vec<std.sys.Thread<FromDisk>>,
     /// How many pixels wide the logos are that the window has.
     logo_px: u32 = 0,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
+    provide { std.sys.Host, std.sys.Threads.Live, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
     dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
     let w = Win {
-        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(),
+        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(), asked: Vec.new_linear<std.sys.Thread<FromDisk>>(),
     }
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
@@ -76,7 +78,6 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     w.app.windows = windows_folder()
-    w.app.editors = find_editors()
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -98,12 +99,15 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
     }
     w.scene.close()
     w.sh.close()
+    // One that waits for a disk that does not answer ends with the process.
+    if w.asked.any({ t => !t.is_finished() }) { std.sys.Process.exit(0) }
+    Vec.drain_with(move w.asked) { move t => let _ = std.sys.Thread.join(move t) }
     0
 }
 
 /// Runs the window with a connection, until the window closes. Fails when the connection does.
 fn Win.live(mut w: Win) -> str
-needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
+needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let c = proto.ensure_server(home, server_exe())?
     w.app.server = c.version.clone()
@@ -116,8 +120,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let list = s.post("thread.watch", proto.NoParams {})?
     let agents = s.post("agents.watch", proto.NoParams {})?
     let started: i64 = 0
-    // Those for a PowerShell in a folder.
-    let shells: Vec<i64> = []
+    // Those for a PowerShell in a folder, and the agents for which that is.
+    let shells: Vec<(i64, str)> = []
     // Requests for a size that the server has not answered, and their threads.
     let sizes: Vec<(i64, str)> = []
     // Messages and answers of which the server has not said yet whether it took them.
@@ -145,9 +149,9 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                         if result.error() is .Some(e) { w.app.not_stopped(kills[at].1, e.message, std.perf.now_ns()) }
                         let _ = kills.try_remove(at)
                     }
-                    if shells.contains(id) {
-                        shells.retain { n => n != id }
-                        w.app.shell_ran(match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }, std.perf.now_ns())
+                    if shells.find_index({ r => r.0 == id }) is .Some(at) {
+                        w.app.shell_ran(match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }, shells[at].1, std.perf.now_ns())
+                        let _ = shells.try_remove(at)
                     }
                     if id == started {
                         let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
@@ -169,8 +173,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
         for e in w.take_effects() {
             if e is .Run(p) {
                 started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
-            } else if e is .Shell(p) {
-                if unfit_folder(p.cwd) is .Some(why) { w.app.say(why.said(p.cwd), std.perf.now_ns()) } else { shells.push(s.post("thread.run", p.clone())?) }
+            } else if e is .Shell { p, by } {
+                shells.push((s.post("thread.run", p.clone())?, by.clone()))
             } else if e is .Resize { id, rows, cols } {
                 sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
             } else if e is .Say { id, text } {
@@ -188,9 +192,8 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else if e is .Where { cwd } {
                 try { jobs.start(.Where { cwd: cwd.clone() }, "git", repo_args(cwd))? } catch { e => w.app.finished(.Where { cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
-            } else if e is .Branch { cwd } {
-                if unfit_folder(cwd) is .Some(why) { w.app.say(why.said(cwd), std.perf.now_ns()); continue }
-                try { jobs.start(.Branch { cwd: cwd.clone() }, "git", branch_args(cwd))? } catch { e => w.app.finished(.Branch { cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
+            } else if e is .Branch { n, cwd } {
+                try { jobs.start(.Branch { n, cwd: cwd.clone() }, "git", branch_args(cwd))? } catch { e => w.app.finished(.Branch { n, cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
             } else if e is .Sync { answers } {
                 let exe = server_exe()
                 try { jobs.write_sync(exe, answers)? } catch { e => w.app.finished(.SyncWrite, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
@@ -264,17 +267,41 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
     }
 }
 
-/// Knows which editors are there, also one that was installed since the settings were open last, and whether the program is
+/// Asks which editors are there, also one that was installed since the settings were open last, and whether the program is
 /// there that the person has typed.
-priv fn Win.ready_editors(mut w: Win) needs { std.sys.Fs, std.sys.Env, Win32 } {
+priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, Win32 } {
     let open = w.app.dialog is .Settings(_)
-    if open && !w.looked { w.app.editors = find_editors(); w.other = .None; w.dirty = true }
+    if open && !w.looked || (w.other is .None) { w.app.seeks_editors = w.app.editors.is_empty(); w.other = .None; w.ask(.Editors(installed_here())) }
     w.looked = open
     let text = w.app.settings.other.clone()
     if w.other is .Some(was) && was == text { return }
-    w.app.other_gone = typed_editor(text) is .Ok(e) && !is_file_here(e.program)
+    w.app.other_problem = ""
+    if typed_editor(text) is .Ok(e) { w.ask(.Program(e.program.clone())) }
     w.other = .Some(text)
     w.dirty = true
+}
+
+/// Has the disk asked beside the window, and `hear` takes the answer.
+priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+    match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
+        .Ok(t) => w.asked.push(move t)
+        .Err(e) => { let _ = move e; w.app.seeks_editors = false; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+    }
+}
+
+/// Takes the answers of the disk that are there.
+priv fn Win.hear(mut w: Win) {
+    let i: u64 = 0
+    while i < w.asked.len() {
+        if !w.asked[i].is_finished() { i += 1; continue }
+        let .Some(t) = w.asked.try_remove(i) else { return }
+        match std.sys.Thread.join(move t) {
+            .Folder { n, problem } => w.app.looked(n, problem, std.perf.now_ns())
+            .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
+            .Program { program, problem } => if typed_editor(w.app.settings.other) is .Ok(e) && e.program == program { w.app.other_problem = problem.clone() }
+        }
+        w.dirty = true
+    }
 }
 
 /// Selects the number of a size, or the name of a tab, that has just got the keyboard, so that typing replaces it. A press with the mouse has
@@ -338,7 +365,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Shell(_) | .Start { .. } | .Branch { .. } | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -360,7 +387,7 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
 }
 
 /// Does what the window can do alone, and returns the effects that need the server.
-fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let out: Vec<Effect> = []
     while !w.app.effects.is_empty() {
         let now = std.mem.replace(mut w.app.effects, [])
@@ -369,8 +396,9 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Fs, std.sys.Env, 
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
                 .Paste { id } => if w.app.pane_of(id) is .Some(at) && w.sh.clipboard_read() is .Some(text) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
-                .Start { program, args, folder } => {
-                    let problem = start_for(program, args, folder)
+                .Look { n, folder, program } => w.ask(.Folder { n, folder, program })
+                .Start { program, args, .. } => {
+                    let problem = start_or_say(program, args)
                     if !problem.is_empty() { w.app.say(problem, std.perf.now_ns()) }
                 }
                 .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle()), std.perf.now_ns()); w.dirty = true }
@@ -382,7 +410,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Fs, std.sys.Env, 
 }
 
 /// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
-fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let wait = if w.wants_frame() { 0 } else { ms }
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let n: u64 = {
@@ -408,6 +436,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     w.apply()
     w.ready_fonts()
     w.ready_editors()
+    w.hear()
     if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark(); w.tell_stopping() }
     w.select_number()
     w.focus_sync()
