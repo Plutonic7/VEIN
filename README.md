@@ -271,15 +271,19 @@ You talk to one leader, and it runs the rest. It asks what you want, proposes a 
 you have agreed. A member is a thread like any other: you can watch it and type to it.
 
 Start a leader with "Orchestration", which stands in an empty pane, and below "New thread" when a space shows
-nothing. The box has three presets and the folder of the space. In a terminal of your own, `vein team new` does the
-same, and `--preset`, `--cwd`, `--name` (of its worktree), `--chat` and `--notes FILE` (what the leader should know)
-say more.
+nothing, unless "Open next" stands there because an agent waits for you. The box has three presets and the folder of
+the space. In a terminal of your own, `vein team new` does the same, and `--preset`, `--cwd`,
+`--name` (of its worktree), `--chat` and `--notes FILE` (what the leader should know) say more.
 
 | Preset | Agents at the same time | Levels below the leader | Checking | Effort |
 |---|---|---|---|---|
 | Quick fix | 2 | 1 | by the leader | medium |
 | Everyday | 6 | 2 | one review for each branch of work | as you have set it |
 | Big feature | 10 | 3 | every result by another agent | high |
+
+A helper is a member below another member, and levels count how far below the leader a member can be. A branch of
+work is a member directly below the leader with all below it. A member rests when it is idle although its task is not
+over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
 
 You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
 another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
@@ -303,10 +307,10 @@ review  -     not started claude opus, the leader suggests sonnet (reads)  Read 
 > vein team decide t1 1 yes         # or: no "why not"
 ```
 
-`--model review=claude/sonnet` after `yes` takes that model. It can name any member, and any model of Claude Code,
-Codex or Antigravity. The leader then starts the members with `vein team start NAME` and waits with
-`vein team wait`. A member tells the one above it something with `vein team report`. Later the same team looks like
-this:
+`--model review=claude/sonnet` after `yes` takes that model, for any member, of Claude Code, Codex or Antigravity. To
+a model of Antigravity, Vein adds `-medium` or `-high` unless its name ends in `-low`, `-medium`, `-high` or `-xhigh`.
+The leader then starts the members with `vein team start NAME` and waits with `vein team wait`. A member tells the one
+above it something with `vein team report`. Later the same team looks like this:
 
 ```text
 > vein team show t1
@@ -334,8 +338,8 @@ What runs without a question:
 - A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
   in plan mode (Antigravity).
 
-Everything else goes by your own settings. What a member asks is for you: the leader is told to answer no question
-and to allow nothing.
+Everything else goes by your own settings. Requests for permission and questions of members are for you: only you see
+them, because Vein does not tell the leader, and the leader is told to answer none.
 
 Limits, which Vein holds:
 
@@ -353,30 +357,30 @@ What Vein cannot hold back:
 - A member of Claude Code that only reads gets no permission mode from Vein, so your own setting decides, also when
   that is `auto`. It can then change files through commands, if your setting lets it.
 
-A team was tried with real agents: Claude Code as the leader in a terminal and as a reviewer, Codex and Antigravity
-as members.
+A team was tried with real agents in two runs, both with "Quick fix" (2 agents, 1 level): Claude Code as the leader in
+a terminal and as a reviewer, Codex and Antigravity as members. "Everyday" and "Big feature" were not tried, nor a
+chat as leader.
 
-- Each asked first whether to trust its folder. Answer that in its pane.
-- Claude Code did what Vein allows without a question when it ran each command of Vein on its own in Bash. In
-  PowerShell it asked for some of them.
+- The leader, Codex and Antigravity asked first whether to trust their folder. Answer that in the pane.
+- Claude Code did what Vein allows without a question when it ran each command of Vein on its own in Bash. In the
+  first run the leader used PowerShell and asked for each of its 19 commands there.
 - Codex could not commit its own work, because its sandbox lets it change files and not `.git`. The leader commits it
   with `vein commit`.
 - Antigravity asked before each command, also before those of Vein.
 - Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
   about a command.
 
-Not tried with real agents are a chat as leader and helpers below a member.
-
 The leader is not yet told what a member asks in its text, or that it ran into an error: it hears what members report,
 which tasks of its plan are done or failed, and which member has ended or rests.
 
 `vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
-with `vein team stop NAME`, which waits up to 5 seconds for its program.
+with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread" in the
+"…" menu of its pane, or with `vein kill ID`.
 
 `vein team end ID`, with the id of the leader, ends the whole team at once. It is for you: an agent cannot run it,
-and there is no button for it yet. It does not ask first. It ends the programs of the leader and of all members,
-names them, and names the branches of the members' worktrees, without looking whether they are merged. Threads and
-worktrees stay.
+and there is no button for it yet. It does not ask first. It ends the programs of the leader and of all members, and
+names them and the branches of the team, without looking whether they are merged. Threads and worktrees stay, but the
+team cannot go on.
 
 ```text
 > vein team end t1
@@ -384,12 +388,17 @@ ended t1  leader
 ended t2  page
 ended t3  report
 Their threads and worktrees stay.
+Branch vein/team: the leader, where merged work is
 Branch vein/team-page: page
 Branch vein/team-report: report
 ```
 
-If the leader's program ends, the members go on and nobody can start more. Removing the leader's thread
-makes Vein forget the team; the other threads and their worktrees stay. A team is only in memory and is gone when the server stops.
+A branch does not have what was never committed, such as the work of Codex until somebody commits it: that is only in
+the worktree. The list has only members whose threads are still there.
+
+If the leader's program ends, the members go on and nobody can start more. End the team before you remove the leader's
+thread: `vein team end` needs it, and without it Vein forgets the team and holds no limit for members that still run.
+A team is only in memory and is gone when the server stops.
 
 ## Chats
 
@@ -622,8 +631,9 @@ ones you started, and who started the others.
 A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
 from, that this is not the user, and how to reply. Programs that are no agents get only the text, and so do texts
 that start with `/`, unless an agent of a team sends them. Such an agent can also leave out the text of `vein send`
-and give it on stdin, where no shell changes it. The line helps honest agents. It is no protection, because a
-program can type anything.
+and give it on stdin, which is safe from quoting. Windows PowerShell needs `$OutputEncoding=[Text.Encoding]::UTF8`
+first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
+type anything.
 
 `skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.

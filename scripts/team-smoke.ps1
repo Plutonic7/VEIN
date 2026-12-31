@@ -211,7 +211,7 @@ try {
     Check ((Vein 3 '' "team end $other") -eq (Vein 3 '' "team show $other")) 'a thread without a team'
     Check ((Get-Thread $design).status -ne 'exited') 'a refused end ended something'
     $seen = Vein 0 '' "team end $lead"
-    Check ($seen -eq "ended $lead  leader`nended $design  design`nended $again  build`nended $review  review`nTheir threads and worktrees stay.`nBranch vein/dark-mode-design: design, icons`nBranch vein/dark-mode-build: build") "the end says: $seen"
+    Check ($seen -eq "ended $lead  leader`nended $design  design`nended $again  build`nended $review  review`nTheir threads and worktrees stay.`nBranch vein/dark-mode: the leader, where merged work is`nBranch vein/dark-mode-design: design, icons`nBranch vein/dark-mode-build: build") "the end says: $seen"
     foreach ($id in $lead, $design, $icons, $again, $review) { Check ((Get-Thread $id).status -eq 'exited') "$id runs or is gone" }
     Check ((Get-Thread $other).status -ne 'exited') 'the end of a team ended another thread'
     Check ((Vein 0 '' "team show $lead") -match ', over, ') 'the team is not over'
