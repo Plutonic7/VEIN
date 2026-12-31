@@ -1,7 +1,8 @@
 # Checks the real window: typing, resizing, its own top row, closing and coming back, also with two panes.
 #
 # Keys are posted to Vein's own window only, so it does not need the keyboard. Uses a temporary
-# VEIN_HOME, and stops only the window and the server that it started.
+# VEIN_HOME, and stops only the window and the server that it started. The window comes to the front for a moment;
+# on-own-desktop.ps1 is there to keep it away from whoever is at the computer, but says what is in the way of that.
 param(
     [string]$Vein = (Join-Path $PSScriptRoot '..\vein.exe'),
     [string]$App = (Join-Path $PSScriptRoot '..\vein-app.exe'),
