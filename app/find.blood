@@ -1,0 +1,448 @@
+/// The field that finds an action, a setting or an agent by a few letters: what it finds, in which order, and what
+/// becomes of the line that is chosen.
+namespace app
+
+/// Which agents the field shows. `All` also shows actions, unless it is only for agents.
+@derive(Copy, Eq, Show) enum Narrow { All, NeedsYou, Working, Idle }
+
+fn Narrow.word(n: Narrow) -> str { match n { .All => "All", .NeedsYou => "Needs you", .Working => "Working", .Idle => "Idle" } }
+
+priv fn Narrow.next(n: Narrow, back: bool) -> Narrow {
+    match n {
+        .All => if back { .Idle } else { .NeedsYou }
+        .NeedsYou => if back { .All } else { .Working }
+        .Working => if back { .NeedsYou } else { .Idle }
+        .Idle => if back { .Working } else { .All }
+    }
+}
+
+priv fn Narrow.has(n: Narrow, s: proto.Status) -> bool { match n { .All => true, .NeedsYou => s == .Blocked, .Working => s == .Working, .Idle => s == .Idle } }
+
+/// The field while it is open. `at` is the key of the chosen line.
+@derive(Eq, Show)
+struct Find {
+    /// Whether it is only for agents.
+    agents: bool = false,
+    typed: str = "",
+    at: str = "",
+    narrow: Narrow = .All,
+    /// The pane that had the focus when it was last searched, and its space.
+    from: str = "",
+    /// The keys of the lines as they stand. They keep their places until something else is typed, and what comes
+    /// meanwhile stands below them.
+    lines: Vec<str> = [],
+    /// Where the chosen line stood last, and since when lines have not gone by themselves.
+    place: u64 = 0,
+    since_ns: u64 = 0,
+    /// The first line that is in sight, and how far the wheel has gone towards the next one.
+    top: u64 = 0,
+    rest: f32 = 0.0,
+}
+
+@derive(Eq, Show)
+enum FindMsg {
+    Type(str),
+    Move { down: bool },
+    /// Shows other agents.
+    Narrow { back: bool },
+    /// Does what the chosen line says.
+    Take,
+    /// The same for the line `key`, which the pointer has pressed.
+    Pick { key: str },
+}
+
+/// A line below the field. `second` is the weaker text after its name: where an agent works, or why something cannot be done
+/// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab. Only an agent has a `status`.
+struct Finding {
+    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None,
+    /// How well it fits, or without letters how much it matters. Then how long ago it was used, and its place before all that.
+    score: u64 = 0, used: u64 = std.u64.MAX, place: u64 = 0,
+    /// Where it stands already.
+    stands: u64 = std.u64.MAX,
+}
+
+/// What had the keyboard when the field opened: the control `at`, and what `App.key_target` was.
+@derive(Copy) struct Before { at: ui.Id, target: Option<ui.Id> }
+
+/// How many actions are shown before anything is typed, and how many of what was used are remembered.
+priv const LAST_ACTIONS: u64 = 5
+priv const MOST_USED: u64 = 60
+
+/// Whether a sign belongs to a word: letters and digits do. (The library knows this only of ASCII.)
+priv fn is_in_word(c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) }
+    // Signs of Latin-1, punctuation, arrows and shapes, East Asian punctuation, Vein's own signs, and pictures.
+    !(c < 0xC0 || c == 0xD7 || c == 0xF7 || (c >= 0x2000 && c < 0x2C00) || (c >= 0x3000 && c <= 0x3020) || (c >= 0xE000 && c < 0xF900) || c >= 0x1F000)
+}
+
+/// What each word counts, and what it counts that all of them are in the name.
+priv const AT_START: u64 = 3
+priv const INSIDE: u64 = 2
+priv const FIRST_LETTERS: u64 = 1
+priv const IN_NAME: u64 = 1000
+
+/// How well `text` fits the words that were typed, or `.None` if one of them is not in it: more for the start of a word than for
+/// the inside, and least for the first letters of words after each other. Those do not go over the end of a line.
+fn match_words(typed: str, text: str) -> Option<u64> {
+    let words = words_typed(typed)
+    fit_words(words.view_of(), text)
+}
+
+priv fn words_typed(typed: str) -> Vec<str> { [w.trim().clone() for w in typed.lower().split(" ") if !w.trim().is_empty()] }
+
+/// The same for words that are taken apart already, in small letters.
+priv fn fit_words(words: [str], text: str) -> Option<u64> {
+    if words.len == 0 { return .Some(0) }
+    let low = text.lower()
+    let first = ""
+    let out: u64 = 0
+    for w in words {
+        if low.contains(w) { out += if is_at_start(low, w) { AT_START } else { INSIDE }; continue }
+        if first.is_empty() { first = first_letters(low) }
+        if !first.contains(w) { return .None }
+        out += FIRST_LETTERS
+    }
+    .Some(out)
+}
+
+/// Whether a word of `low` begins with `w`.
+priv fn is_at_start(low: str, w: str) -> bool {
+    if !is_in_word(std.text.decode_char(w, 0).c) { return false }
+    let from: u64 = 0
+    while from < low.len() {
+        let at = low.find_from(w, from) ?? low.len()
+        if at == low.len() { return false }
+        if at == 0 || !is_in_word(std.text.decode_char(low, std.text.char_start_before(low, at)).c) { return true }
+        from = at + std.text.decode_char(low, at).len
+    }
+    false
+}
+
+/// The first letters of the words of `low`, line by line.
+priv fn first_letters(low: str) -> str {
+    let out = ""
+    let before = false
+    let at: u64 = 0
+    while at < low.len() {
+        // Nearly all of them are ASCII, for which the long way takes most of the time of a search.
+        let b = low.byte(at)
+        let (now, size) = if b < 128 { ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'), 1u64) } else { let d = std.text.decode_char(low, at); (is_in_word(d.c), d.len) }
+        if (now && !before) || b == '\n' { out.push(low[at..at + size]) }
+        before = now
+        at += size
+    }
+    out
+}
+
+/// How much an agent matters to a person before anything is typed.
+priv fn weight(s: proto.Status) -> u64 { match s { .Blocked => 4, .Working => 3, .Idle => 2, .Exited => 1 } }
+
+/// 0 for an agent that needs the person, and 1 for all other lines.
+priv fn Finding.calls(x: Finding) -> u64 { if x.status == .Some(proto.Status.Blocked) { 0 } else { 1 } }
+
+/// Which of two lines stands first: what can be done, then the best match, then what was used last, then who needs the
+/// person.
+priv fn Finding.beside(x: Finding, y: Finding) -> Ordering {
+    if x.stands != y.stands { return x.stands.cmp(y.stands) }
+    if x.why.is_empty() != y.why.is_empty() { return if x.why.is_empty() { .Less } else { .Greater } }
+    if x.score != y.score { return y.score.cmp(x.score) }
+    if x.used != y.used { return x.used.cmp(y.used) }
+    if x.calls() != y.calls() { return x.calls().cmp(y.calls()) }
+    x.place.cmp(y.place)
+}
+
+/// How a text fits that has a name in it: what is in the name counts more than all the rest.
+priv fn fits(words: [str], name: str, rest: str) -> Option<u64> {
+    if fit_words(words, name) is .Some(n) { return .Some(IN_NAME + n) }
+    fit_words(words, "$name\n$rest")
+}
+
+/// What the field shows.
+fn App.found(a: App) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let .Find(f) = a.dialog else { return out }
+    if !f.agents && f.narrow == .All { a.find_deeds(f.typed, mut out) }
+    a.find_agents(f, mut out)
+    let stand: Map<str, u64> = Map.new()
+    for i in 0..f.lines.len() { stand.insert(f.lines[i].clone(), i) }
+    for i in 0..out.len() {
+        out[i].place = i
+        out[i].used = a.used.find_index({ u => u == out[i].key }) ?? std.u64.MAX
+        out[i].stands = stand.get_cloned(out[i].key) ?? std.u64.MAX
+    }
+    if !f.typed.trim().is_empty() || f.agents || f.narrow != .All { out.sort_by { x, y => x.beside(y) }; return out }
+    // Before anything is typed, only the actions that were used last.
+    let last: Vec<u64> = [x.used for x in out if x.status is .None && x.used != std.u64.MAX]
+    last.sort()
+    if last.len() > LAST_ACTIONS { let most = last[LAST_ACTIONS]; out.retain { x => (x.status is .Some(_)) || x.used < most } }
+    out.sort_by { x, y => x.beside(y) }
+    out
+}
+
+/// The actions and settings that fit, or without letters those that were used.
+priv fn App.find_deeds(a: App, typed: str, mut out: Vec<Finding>) {
+    let words = words_typed(typed)
+    let none = words.is_empty()
+    for x in a.deeds() {
+        // It is open.
+        if x.key == "find" { continue }
+        let key = "do ${x.key}"
+        if none && !a.used.contains(key) { continue }
+        let .Some(n) = match_words(typed, x.label) else { continue }
+        out.push(Finding { key, label: x.label.clone(), sign: x.sign.clone(), second: x.why.clone(), right: x.keys.clone(), why: x.why.clone(), score: if none { 0 } else { IN_NAME + n } })
+    }
+    for (part, name) in SETTING_NAMES {
+        let key = "set $part"
+        if none && !a.used.contains(key) { continue }
+        let .Some(score) = fits(words.view_of(), name, "Settings") else { continue }
+        out.push(Finding { key, label: name.clone(), sign: SIGN_SETTINGS, second: "Settings", score: if none { 0 } else { score } })
+    }
+}
+
+/// What can be done from the field. If the focus has gone to another pane by itself, that is only what does not depend on it:
+/// nobody has seen for which agent the rest would be now.
+priv fn App.deeds(a: App) -> Vec<Action> { if a.dialog is .Find(f) && f.from != a.focus_place() { a.window_actions() } else { a.actions() } }
+
+priv fn App.focus_place(a: App) -> str {
+    let space = match a.chosen { .Some(at) => a.spaces[at].folder.clone(), .None => "" }
+    if a.focus < a.panes.len() { "$space|${a.panes[a.focus].id}" } else { space }
+}
+
+/// The agents that fit, of every space. All that is asked for more than once is looked up before.
+priv fn App.find_agents(a: App, f: Find, mut out: Vec<Finding>) {
+    let words = words_typed(f.typed)
+    let none = words.is_empty()
+    let few = none && !f.agents && f.narrow == .All
+    let names = space_names(a.spaces.view_of(), a.home)
+    let spaces: Map<str, u64> = Map.new()
+    let open: Set<str> = Set.new()
+    for i in 0..a.spaces.len() {
+        spaces.insert(a.spaces[i].folder.clone(), i)
+        for t in a.with_shown(i).tabs { for id in t.threads() { let _ = open.insert(id.clone()) } }
+    }
+    let homes: Map<str, u64> = Map.new()
+    for h in a.homes {
+        // Mostly they are written the same way.
+        let at: Option<u64> = if spaces.get_cloned(h.folder) is .Some(i) { .Some(i) } else { a.space_at(h.folder) }
+        if at is .Some(i) { homes.insert(h.thread.clone(), i) }
+    }
+    let tasks: Map<str, str> = Map.new()
+    if !none { for k in a.abouts { tasks.insert(k.about.id.clone(), k.about.task[0..k.about.task.find("\n") ?? k.about.task.len()].clone()) } }
+    if !none { for p in a.plans { for t in p.tasks { if !t.by.is_empty() { tasks.insert(t.by.clone(), "${t.title}\n${tasks.get_cloned(t.by) ?? ""}") } } } }
+    for t in a.threads {
+        if !f.narrow.has(t.status) || (few && t.status != .Blocked) { continue }
+        let at = homes.get_cloned(t.id)
+        let home = match at { .Some(i) => a.spaces[i].folder.clone(), .None => "" }
+        // Most agents work in the folder of their space, for which nothing has to be looked up.
+        let folder = if t.cwd == home && (t.tree is .None) && (t.parent is .None) { home.clone() } else { a.checkout_in(home, t) }
+        let place = match at { .Some(i) => if folder == home { names[i].clone() } else { "${names[i]} · ${last_part(folder)}" }, .None => last_part(t.cwd) }
+        let score = weight(t.status)
+        if !none {
+            let kind = match CHOICES.find_index({ c => c.1 == t.agent }) { .Some(i) => CHOICES[i].0.clone(), .None => "" }
+            let branch = match t.tree { .Some(tree) => tree.branch.clone(), .None => "" }
+            let .Some(n) = fits(words.view_of(), t.name, "${t.id}\n$place\n${last_part(t.cwd)}\n$branch\n${t.agent}\n$kind\n${tasks.get_cloned(t.id) ?? ""}") else { continue }
+            score = n
+        }
+        out.push(Finding { key: "agent ${t.id}", label: t.name.clone(), second: place, right: if open.contains(t.id) { "Open" } else { "" }, status: .Some(t.status), score })
+    }
+}
+
+/// Remembers that the line `key` was used last.
+fn App.note_used(mut a: App, key: str) {
+    a.used.retain { u => u != key }
+    a.used.insert(0, key.clone()) ?? ()
+    if a.used.len() > MOST_USED { let _ = a.used.pop() ?? "" }
+}
+
+/// Opens the field, only for `agents` or for everything. If it is open like that already, it closes, and what was typed
+/// stays if it only changes.
+fn App.toggle_find(mut a: App, agents: bool) {
+    if a.dialog is .Find(f) {
+        if f.agents == agents { a.close_find(); return }
+        // Back among the actions, the agents are not only some of them.
+        a.look_for(Find { agents, narrow: if agents { f.narrow } else { .All }, ..f.clone() })
+        return
+    }
+    if a.dialog != .None { return }
+    a.take_name()
+    a.goes_back = false
+    a.look_for(Find { agents })
+}
+
+/// Closes the field. The keyboard goes back to where it was, unless the pointer has closed it: then it is for the pane.
+fn App.close_find(mut a: App) {
+    a.dialog = .None
+    a.tip = .None
+    a.goes_back = a.down is .None
+}
+
+/// Finds anew for `f`, and chooses the first line.
+priv fn App.look_for(mut a: App, f: Find) {
+    a.tip = .None
+    let from = a.focus_place()
+    a.dialog = .Find(Find { from: from.clone(), lines: [], at: "", place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
+    let lines = [x.key.clone() for x in a.found()]
+    let at = if lines.is_empty() { "" } else { lines[0].clone() }
+    a.dialog = .Find(Find { from, lines, at, place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
+}
+
+fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
+    let .Find(old) = a.dialog else { return }
+    let f = old.clone()
+    match m {
+        .Type(text) => if text != f.typed { a.look_for(Find { typed: text.clone(), ..f }) }
+        .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: f.narrow.next(back), ..f }) }
+        .Move { down } => {
+            let all = [x.key.clone() for x in a.found()]
+            if all.is_empty() { return }
+            // From a line that has gone, the next one is the one in its place.
+            let to = match all.find_index({ k => k == f.at }) { .Some(at) => if down { at + 1 } else { std.num.max(at, 1) - 1 }, .None => if down { f.place } else { std.num.max(f.place, 1) - 1 } }
+            f.place = std.num.min(to, all.len() - 1)
+            f.at = all[f.place].clone()
+            f.lines = all
+            a.dialog = .Find(f)
+            a.keep_in_sight()
+        }
+        .Take | .Pick { .. } => if a.meant(.Find(m.clone()), now_ns) is .Some(does) { a.update(does, now_ns) }
+    }
+}
+
+/// Whether agents are among `all` that it shows, or can be, so that there can be fewer.
+fn Find.narrows(f: Find, all: [Finding]) -> bool { f.agents || f.narrow != .All || (all.any { x => x.status is .Some(_) }) }
+
+/// What `m` stands for: a line that is taken in the field stands for what it does, for which the field closes first.
+/// Nothing if it cannot be done.
+fn App.meant(mut a: App, move m: Msg, now_ns: u64) -> Option<Msg> {
+    let .Find(sub) = m else { return .Some(m) }
+    let .Find(f) = a.dialog else { return .None }
+    let key = match sub {
+        .Take => f.at.clone()
+        // Lines have just moved up, so the pointer can have meant another one.
+        .Pick { key } => if f.since_ns > 0 && now_ns < f.since_ns + TOO_SOON_NS { return .None } else { key.clone() }
+        _ => return .Some(m)
+    }
+    // The line can have gone, although what it was for is still there.
+    if !f.lines.contains(key) { return .None }
+    let .Some(does) = a.deed_for(key) else { return .None }
+    a.close_find()
+    // What it does is not a press of the pointer on a tab or its cross.
+    a.down = .None
+    a.note_used(key)
+    .Some(does)
+}
+
+/// What the line `key` does now, if that can be done.
+priv fn App.deed_for(a: App, key: str) -> Option<Msg> {
+    if key.starts_with("agent ") { let id = key[6..key.len()]; return if a.thread(id) is .Some(_) { .Some(.Open { id: id.clone() }) } else { .None } }
+    if key.starts_with("set ") { return .Some(.Settings(.Show { part: key[4..key.len()].clone() })) }
+    for x in a.deeds() { if key == "do ${x.key}" && x.why.is_empty() { return .Some(x.m.clone()) } }
+    .None
+}
+
+/// Notices before a frame which lines have come and gone by themselves. When the chosen one goes, nothing is chosen until
+/// what stands there now has done so for long enough to be meant.
+fn App.step_find(mut a: App, now_ns: u64) {
+    let .Find(old) = a.dialog else { return }
+    let f = old.clone()
+    let all = [x.key.clone() for x in a.found()]
+    let gone = f.lines.any({ k => !all.contains(k) })
+    if all != f.lines {
+        if gone || !all.contains(f.at) { f.since_ns = now_ns }
+        f.lines = all.clone()
+        a.tip = .None
+    }
+    if all.find_index({ k => k == f.at }) is .Some(at) { f.place = at } else if !all.is_empty() && now_ns >= f.since_ns + TOO_SOON_NS {
+        f.place = std.num.min(f.place, all.len() - 1)
+        f.at = all[f.place].clone()
+    }
+    if f != old { a.dialog = .Find(f) }
+    a.keep_in_sight()
+}
+
+/// Whether a line can be chosen now in the place of the one that has gone.
+fn App.find_waits(a: App, now_ns: u64) -> bool { a.dialog is .Find(f) && !f.lines.is_empty() && now_ns >= f.since_ns + TOO_SOON_NS && !f.lines.contains(f.at) }
+
+/// Scrolls so that the chosen line is in sight, and no further than there are lines.
+priv fn App.keep_in_sight(mut a: App) {
+    let .Find(f) = a.dialog else { return }
+    let n = find_place(a.w, a.h).rows
+    let most = f.lines.len() - std.num.min(n, f.lines.len())
+    let place = std.num.min(f.place, std.num.max(f.lines.len(), 1) - 1)
+    let top = std.num.min(f.top, most)
+    if place < top { top = place }
+    if place >= top + n { top = place + 1 - n }
+    if top != f.top { a.dialog = .Find(Find { top, ..f.clone() }) }
+}
+
+/// The wheel has turned by `dy` points. The choice goes along with what is in sight, so that Enter is never for a line that
+/// nobody sees.
+fn App.scroll_find(mut a: App, dy: f32) {
+    let .Find(old) = a.dialog else { return }
+    let f = old.clone()
+    let n = find_place(a.w, a.h).rows
+    let most = f.lines.len() - std.num.min(n, f.lines.len())
+    let to = std.num.clamp<f32>(f.top.to_f32() * FIND_LINE_H + f.rest + dy, 0.0, most.to_f32() * FIND_LINE_H)
+    f.top = (to / FIND_LINE_H + 0.001).to_u64()
+    f.rest = to - f.top.to_f32() * FIND_LINE_H
+    if f.lines.find_index({ k => k == f.at }) is .Some(at) {
+        f.place = std.num.clamp(at, f.top, f.top + n - 1)
+        f.at = f.lines[f.place].clone()
+    }
+    a.tip = .None
+    a.dialog = .Find(f)
+    a.stale = true
+}
+
+/// What is typed before the field has the keyboard is for it all the same. Returns whether `ev` was that.
+fn App.types_ahead(mut a: App, ev: ui.engine.HostEvent, focused: ui.Id) -> bool {
+    let .Find(f) = a.dialog else { return false }
+    if focused == find_field() || ev.kind != ui.engine.EV_TEXT || ev.b < 32 { return false }
+    let text = f.typed.clone()
+    text.push(std.text.from_scalar(ev.b.to_u32()))
+    a.find_msg(.Type(text), ev.t_ns)
+    true
+}
+
+/// Remembers what has the keyboard, before the field takes it.
+fn App.leave_from(mut a: App, focused: ui.Id) { if !(a.dialog is .Find(_)) { a.before = Before { at: focused, target: a.key_target() } } }
+
+/// The control that gets the keyboard back because the field has just closed, if nothing else wants it since.
+fn App.back_to(mut a: App) -> Option<ui.Id> {
+    if !std.mem.replace(mut a.goes_back, false) { return .None }
+    if a.dialog != .None || (a.typing_in() is .Some(_)) || a.before.at.is_none() || a.key_target() != a.before.target { .None } else { .Some(a.before.at) }
+}
+
+/// What a line is called.
+fn Finding.spoken(x: Finding) -> str {
+    let parts: Vec<str> = [x.label.clone()]
+    if x.status is .Some(s) { parts.push(match s { .Working => "Working", .Blocked => "Needs you", .Idle => "Idle", .Exited => "Ended" }) }
+    if !x.second.is_empty() { parts.push(x.second.clone()) }
+    if !x.right.is_empty() { parts.push(x.right.clone()) }
+    std.text.join(parts, ", ")
+}
+
+/// What a screen reader says while the field is open: how many were found, and the chosen line.
+@derive(Eq, Show) struct FindSays { count: str = "", line: str = "" }
+
+fn App.find_says(a: App) -> FindSays {
+    let .Find(f) = a.dialog else { return FindSays {} }
+    let all = a.found()
+    let line = match all.find_index({ x => x.key == f.at }) { .Some(at) => "${all[at].spoken()}${if all[at].why.is_empty() { "" } else { ", cannot be done now" }}", .None => "" }
+    FindSays { count: a.find_told(all.len()), line }
+}
+
+/// What the field says of its lines, of which there are `n`.
+fn App.find_told(a: App, n: u64) -> str {
+    let .Find(f) = a.dialog else { return "" }
+    let typed = !f.typed.trim().is_empty()
+    if n > 0 {
+        return match f.narrow {
+            .All => if f.agents { counted(n, "agent") } else if typed { "$n found" } else { "Needs you, and used last" }
+            .NeedsYou => "${counted(n, "agent")} that ${if n == 1 { "needs" } else { "need" }} you"
+            .Working => counted(n, "working agent")
+            .Idle => counted(n, "idle agent")
+        }
+    }
+    if typed { return "Nothing found" }
+    match f.narrow { .NeedsYou => "Nobody needs you", .Working => "Nobody is working", .Idle => "Nobody is idle", .All => if f.agents { "No agents yet" } else { "Type a few letters of an action or an agent" } }
+}

@@ -78,6 +78,7 @@ enum Msg {
     Pr(PrMsg),
     Settings(SettingsMsg),
     Sync(SyncMsg),
+    Find(FindMsg),
     /// Does what the keys of this shortcut do.
     Press(Shortcut),
     /// Something in the conversation of thread `id`.
@@ -116,7 +117,7 @@ enum Effect {
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what else can be done with a pane, below its header, or below the top row if it is the only one.
 /// `Discard` asks what to do with a removed thread's worktree when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync }
+@derive(Eq, Show) enum Dialog { None, Menu { id: str }, MoveMenu { id: str }, New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -280,6 +281,11 @@ struct App {
     /// What git has said about folders, by `folder_key`, and what it is being asked since when.
     roots: Vec<(str, Option<Root>)>,
     asked: Vec<(str, u64)>,
+    /// What was used last, newest first, by the keys that lines of the field have.
+    used: Vec<str>,
+    /// What had the keyboard before the field, and whether it gets it back now.
+    before: Before = Before { at: ui.NO_KEY, target: .None },
+    goes_back: bool = false,
     /// The threads whose checkout has been looked for.
     sought: Vec<str>,
     /// The dropdowns of the list that are open, by the id of the thread they belong to.
@@ -288,7 +294,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], sought: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], logos: [], spaces: [], homes: [], roots: [], asked: [], sought: [], used: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -304,8 +310,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
     match m {
-        .Open { id } => { a.open(id, false, now_ns); a.show_opened(id, now_ns) }
-        .OpenBeside { id } => { a.open(id, true, now_ns); a.show_opened(id, now_ns) }
+        .Open { id } => { a.note_used("agent $id"); a.open(id, false, now_ns); a.show_opened(id, now_ns) }
+        .OpenBeside { id } => { a.note_used("agent $id"); a.open(id, true, now_ns); a.show_opened(id, now_ns) }
         .ClosePane { at } => a.close_pane(at, now_ns)
         .ShowTab { at } => a.press_tab(at, now_ns)
         .TabBeside { at, back } => { a.step_tab(at, back, now_ns); a.on_tab = true }
@@ -340,7 +346,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
             a.dialog = .None
         }
-        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else { a.dialog = .None }
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else { a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
@@ -361,6 +367,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
         .Sync(sub) => a.sync_msg(sub, now_ns)
+        .Find(sub) => a.find_msg(sub, now_ns)
         .Press(s) => a.shortcut(s, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
@@ -657,6 +664,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.fade(now_ns)
     a.follow_focus(now_ns)
     a.step_asking(now_ns)
+    if a.find_waits(now_ns) { a.stale = true }
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
         let id = a.panes[i].id.clone()
@@ -769,6 +777,8 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .Standard => { a.resize_contents(100); return }
         .Settings => { a.update(.Settings(.Toggle), now_ns); return }
         .Sync => { a.update(.Sync(.Toggle), now_ns); return }
+        .Find => { a.toggle_find(false); return }
+        .FindAgent => { a.toggle_find(true); return }
         _ => {}
     }
     if a.dialog != .None { return }
@@ -811,7 +821,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
             a.panes[a.focus].term.dirty = true
         }
         .Paste => a.effects.push(.Paste)
-        .Larger | .Smaller | .Standard | .Settings | .Sync => {}
+        .Larger | .Smaller | .Standard | .Settings | .Sync | .Find | .FindAgent => {}
     }
 }
 

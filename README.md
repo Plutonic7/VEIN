@@ -95,6 +95,8 @@ tabs, panes and closed folders unless the server was restarted; the size of the 
 
 | Keys | What they do |
 | --- | --- |
+| Ctrl+Shift+P | Find an action, a setting or an agent |
+| Ctrl+Shift+A | Find an agent |
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
@@ -117,6 +119,13 @@ Everything else goes to the program in the focused pane. A terminal keeps left, 
 in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it. In a chat, the Tab key leads from the
 message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
 Page Down scroll.
+
+Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings, and
+the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
+Ctrl+Shift+A finds agents only. You can also type their space, folder, branch or kind, or what they work on. Up and down
+choose, Enter does it, and Escape takes you back to where you were. With Tab you see only the agents that need you, that work
+or that are idle. What cannot be done now is at the end and says why. Before you type, the field shows who needs you and what
+you chose there last.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
 of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a

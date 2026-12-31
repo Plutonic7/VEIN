@@ -40,6 +40,8 @@ struct Win {
     sample: str = "",
     /// The settings that the window shows now.
     shown: Settings = Settings { size: 0, font: "" },
+    /// What a screen reader was told last about the field that finds things.
+    said: FindSays = FindSays {},
     /// How many pixels wide the logos are that the window has.
     logo_px: u32 = 0,
 }
@@ -341,7 +343,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     // Before anything is drawn, because the box is drawn for the size that is set.
     w.apply()
     w.ready_fonts()
-    if w.wants_frame() && !w.quit { w.draw_frame() }
+    if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found() }
     w.select_number()
     w.focus_sync()
     if !w.app.stale && !w.dirty && w.app.brings_row(mut w.scene) { w.dirty = true }
@@ -352,6 +354,13 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
 /// has just come to the front or was clicked beside its controls.
 priv fn Win.keep_field(mut w: Win) {
     let want = w.app.key_target()
+    // It has been there behind the field all the time, unless it has gone since.
+    if w.app.back_to() is .Some(id) && (w.scene.rect_of(id) is .Some(_)) {
+        w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+        w.dirty = true
+        w.field = want
+        return
+    }
     if w.app.next_focus(w.field, w.scene.focused(), w.scene.focus_visible()) is .Some(id) {
         // It has to have been drawn before.
         if !id.is_none() && (w.scene.rect_of(id) is .None) { return }
@@ -359,6 +368,25 @@ priv fn Win.keep_field(mut w: Win) {
         w.dirty = true
     }
     w.field = want
+}
+
+/// Gives the field that finds things the keyboard before the next key, even if there has been no frame since it opened. No
+/// key that is pressed after the one that opens it is for anything else.
+priv fn Win.ready_find(mut w: Win) needs { ui.WindowHost } {
+    if !(w.app.dialog is .Find(_)) || w.scene.focused() == find_field() { return }
+    if w.scene.rect_of(find_field()) is .None { w.draw_frame() }
+    w.scene.input_with(mut w.app, .Focus { id: find_field() }, draw, on_msg)
+    w.dirty = true
+}
+
+/// Tells a screen reader how many were found and which line is chosen, when that has changed. (The library's live regions
+/// are silent on Windows, and a field cannot point to the line that is chosen in a list.)
+priv fn Win.tell_found(mut w: Win) needs { ui.WindowHost } {
+    let now = w.app.find_says()
+    if now == w.said { return }
+    let was = std.mem.replace(mut w.said, now.clone())
+    let text = if now.count == was.count { now.line.clone() } else if now.line.is_empty() { now.count.clone() } else { "${now.count}. ${now.line}" }
+    if !text.is_empty() { let _ = w.sh.a11y_announce(text, false) }
 }
 
 priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.app.stale || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
@@ -435,6 +463,8 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     // A key can only lead to a cross that has been drawn.
     if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
+    w.ready_find()
+    w.app.leave_from(w.scene.focused())
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let goes_on = w.app.goes_on(ev, w.scene.focused())
@@ -450,7 +480,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
                 return
             }
         }
-        if goes_on { w.to_controls(ev) }
+        if goes_on && !w.app.types_ahead(ev, w.scene.focused()) { w.to_controls(ev) }
         if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.press_shortcut(ev, s, now_ns); w.dirty = true }
         return
     }
@@ -471,19 +501,23 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 }
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let opens_form = (m is .NewThread) || (m is .NewIn { .. })
-    let goes: Option<SyncMove> = if m is .Sync(.Move(to)) { .Some(to) } else { .None }
-    let opens_menu = (m is .Menu { .. }) || (m is .MoveMenu { .. })
+    // A line of the field stands for what it does.
+    let .Some(does) = a.meant(move m, std.perf.now_ns()) else { return move cmds }
+    let part = if does is .Settings(.Show { part }) { part.clone() } else { "" }
+    let opens_form = (does is .NewThread) || (does is .NewIn { .. })
+    let goes: Option<SyncMove> = if does is .Sync(.Move(to)) { .Some(to) } else { .None }
+    let opens_menu = (does is .Menu { .. }) || (does is .MoveMenu { .. })
     // After a button of a conversation, what is typed is the message again.
-    let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
-    let names = (m is .Rename { .. }) || (m is .ShowTab { .. })
+    let types = match does { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let names = (does is .Rename { .. }) || (does is .ShowTab { .. })
     // Enter on the tab or the agent that is shown changes nothing else, so nothing else would bring the keyboard into its
     // pane.
-    let steps = (m is .TabBeside { .. }) || (m is .ShowTab { .. }) || (m is .Open { .. })
+    let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. })
     let list = a.open_list()
-    a.update(move m, std.perf.now_ns())
+    a.update(move does, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
     if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
+    if !part.is_empty() && (a.dialog is .Settings(_)) { cmds.focus(settings_part(part)) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
@@ -511,6 +545,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
     w.dirty = false
     w.app.stale = false
     w.app.look_at_keys(w.scene)
+    w.app.step_find(std.perf.now_ns())
     for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
     w.scene.invalidate()
     let kind = w.scene.step_host_with(w.app, mut w.sh, draw)

@@ -1,0 +1,186 @@
+namespace app
+
+/// A scene of `a` with the field open, after its first frame.
+priv fn find_scene(mut a: App, agents: bool) -> (ui.Scene<Msg>, ui.Window) {
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    a.leave_from(w.focused())
+    a.shortcut(if agents { .FindAgent } else { .Find }, S)
+    redraw_all(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: find_field() }, draw, on)
+    redraw_all(mut a, mut w, mut sh)
+    (move w, move sh)
+}
+
+/// Types `text` as a person does, and draws.
+priv fn type_in(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, text: str) {
+    w.input_with(mut a, .Commit { text: text.clone() }, draw, on)
+    redraw_all(mut a, mut w, mut sh)
+}
+
+priv fn hit(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, k: ui.KeyIn, shift: bool = false) {
+    w.input_with(mut a, .Key { key: k, mods: ui.Mods { shift } }, draw, on)
+    redraw_all(mut a, mut w, mut sh)
+}
+
+/// The keys of the lines that are drawn.
+priv fn drawn_lines(a: App, w: ui.Scene<Msg>) -> Vec<str> { [x.key.clone() for x in a.found() if w.rect_of(find_line(x.key)) is .Some(_)] }
+
+/// The rectangle `inner` is within `outer`.
+priv fn is_in(inner: ui.Rect, outer: ui.Rect) -> bool { inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && inner.x + inner.w <= outer.x + outer.w + 0.5 && inner.y + inner.h <= outer.y + outer.h + 0.5 }
+
+test "letters, arrows, Tab, Enter and Escape are for the field" {
+    let a = pair()
+    let (w, sh) = find_scene(mut a, false)
+    assert w.focused() == find_field()
+    type_in(mut a, mut w, mut sh, "name-")
+    assert a.dialog is .Find(f) && f.typed == "name-" && f.at == "agent t2"
+    hit(mut a, mut w, mut sh, .Down)
+    assert a.dialog is .Find(down) && down.at == "agent t1"
+    hit(mut a, mut w, mut sh, .Up)
+    // Tab does not lead out of it.
+    hit(mut a, mut w, mut sh, .Tab)
+    hit(mut a, mut w, mut sh, .Tab)
+    assert a.dialog is .Find(tab) && tab.narrow == .Working && w.focused() == find_field()
+    hit(mut a, mut w, mut sh, .Tab, true)
+    hit(mut a, mut w, mut sh, .Tab, true)
+    assert a.dialog is .Find(back) && back.narrow == .All && back.typed == "name-" && w.focused() == find_field()
+    hit(mut a, mut w, mut sh, .Escape)
+    assert a.dialog == .None && (w.rect_of(find_field()) is .None)
+    a.shortcut(.Find, S)
+    redraw_all(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: find_field() }, draw, on)
+    type_in(mut a, mut w, mut sh, "name-t1")
+    hit(mut a, mut w, mut sh, .Enter)
+    assert a.dialog == .None && focused(a) == "t1"
+}
+
+test "the pointer takes a line, and a press beside the panel closes it" {
+    let a = pair()
+    let (w, sh) = find_scene(mut a, true)
+    assert drawn_lines(a, w) == ["agent t2", "agent t1", "agent t3"]
+    press(mut w, mut a, find_line("agent t3"))
+    assert a.dialog == .None && focused(a) == "t3"
+    // One that cannot be done stays, and the letters are still for the field.
+    a.shortcut(.Find, 9 * S)
+    redraw_all(mut a, mut w, mut sh)
+    w.input_with(mut a, .Focus { id: find_field() }, draw, on)
+    type_in(mut a, mut w, mut sh, "only this pane")
+    press(mut w, mut a, find_line("do alone"))
+    redraw_all(mut a, mut w, mut sh)
+    assert (a.dialog is .Find(_)) && a.next_focus(.Some(find_field()), w.focused(), false) == (if w.focused() == find_field() { .None } else { .Some(find_field()) })
+    w.input_with(mut a, .Down { x: 4.0, y: 400.0 }, draw, on)
+    w.input_with(mut a, .Up { x: 4.0, y: 400.0 }, draw, on)
+    assert a.dialog == .None
+}
+
+test "the field is in the middle of the upper half, stays there, and has ten lines at most" {
+    let a = many(60)
+    let (w, sh) = find_scene(mut a, true)
+    let field = rect_of(w, find_field())
+    assert (field.y + field.h / 2.0 - a.h / 4.0).abs() <= 2.0 && (field.x + field.w / 2.0 - a.w / 2.0).abs() <= 1.0
+    assert drawn_lines(a, w).len() == 10 && is_in(rect_of(w, find_panel()), ui.Rect { x: 0.0, y: 0.0, w: a.w, h: a.h })
+    // The chosen line is always in sight, on the way down and on the way up.
+    for down in [true, false] {
+        for _ in 0..59 {
+            hit(mut a, mut w, mut sh, if down { .Down } else { .Up })
+            assert a.dialog is .Find(f) && is_in(rect_of(w, find_line(f.at)), rect_of(w, find_panel().child("all").child("body"))) && drawn_lines(a, w).len() == 10
+        }
+    }
+    type_in(mut a, mut w, mut sh, "number 59")
+    assert drawn_lines(a, w).len() == 1 && rect_of(w, find_field()) == field
+    type_in(mut a, mut w, mut sh, "xyz")
+    assert drawn_lines(a, w).is_empty() && rect_of(w, find_field()) == field && w.a11y.speak(find_panel().child("all").child("none").child("text")).starts_with("Nothing found")
+}
+
+test "the wheel scrolls the lines, and the choice stays in sight" {
+    let a = many(60)
+    let (w, sh) = find_scene(mut a, true)
+    let first = drawn_lines(a, w)[0].clone()
+    a.wheel(620.0, 300.0, 3.0 * FIND_LINE_H + 10.0)
+    redraw_all(mut a, mut w, mut sh)
+    assert drawn_lines(a, w).len() == 10 && !drawn_lines(a, w).contains(first)
+    assert a.dialog is .Find(f) && f.top == 3 && drawn_lines(a, w)[0] == f.at
+    // Small turns add up.
+    for _ in 0..3 { a.wheel(620.0, 300.0, 8.0) }
+    assert a.dialog is .Find(more) && more.top == 4
+    a.wheel(620.0, 300.0, 9999.0)
+    redraw_all(mut a, mut w, mut sh)
+    assert a.dialog is .Find(end) && end.top == 50 && drawn_lines(a, w).len() == 10
+    a.wheel(620.0, 300.0, 0.0 - 9999.0)
+    assert a.dialog is .Find(start) && start.top == 0
+}
+
+test "in the smallest window at 140% there are the field and three lines, clear of the window's buttons" {
+    let a = many(60)
+    // At that size the window's own unit is larger, so it has fewer of them.
+    a.resized((SIDE_W + LEAST_TOP_W) / 1.4, 300.0 / 1.4, S)
+    let (w, sh) = find_scene(mut a, true)
+    let all = ui.Rect { x: 0.0, y: BUTTONS_H, w: a.w, h: a.h - BUTTONS_H }
+    assert is_in(rect_of(w, find_field()), all) && is_in(rect_of(w, find_panel()), all)
+    assert drawn_lines(a, w).len() == 3
+    for l in drawn_lines(a, w) { assert is_in(rect_of(w, find_line(l)), rect_of(w, find_panel())) }
+    for _ in 0..5 { hit(mut a, mut w, mut sh, .Down) }
+    assert a.dialog is .Find(f) && drawn_lines(a, w).contains(f.at) && drawn_lines(a, w).len() == 3
+    for h in 214..1200 { let p = find_place(500.0, h.to_f32()); assert p.rows >= 3 && p.rows <= 10 && p.y >= BUTTONS_H }
+}
+
+test "the name of a line gives way to what stands beside it, and is never squeezed" {
+    // Something squeezed goes on in a second line, which nobody sees.
+    for w in [388.0f32, 628.0] {
+        for name in [20.0f32, 200.0, 320.0, 480.0, 900.0] {
+            for second in [0.0f32, 30.0, 150.0, 700.0] {
+                for right in [0.0f32, 28.0, 90.0] {
+                    let (one, two) = found_widths(w, name, second, right)
+                    // The paddings, the sign, and ten points between two things, also before the free part.
+                    let used = 22.0 + 16.0 + 10.0 + one + (if second > 0.0 { 10.0 + two } else { 0.0 }) + 10.0 + (if right > 0.0 { 10.0 + right } else { 0.0 })
+                    assert used <= w + 0.01 && one <= name && two <= second && one > 0.0
+                    if name + second + right + 78.0 <= w { assert one == name && two == second }
+                    if name > one { assert one >= (w - used + one + two) * 0.6 }
+                }
+            }
+        }
+    }
+}
+
+test "a name that is cut has the whole of it in its tip" {
+    let a = shops()
+    a.threads[0].name = "Cart tests that go on ${std.text.join(["and on" for _ in 0..30], " ")}"
+    let (w, sh) = find_scene(mut a, true)
+    let cut = find_line("agent t1").child("face").child("cut")
+    let r = rect_of(w, cut)
+    assert r.w > 0.0 && is_in(r, rect_of(w, find_line("agent t1"))) && (w.rect_of(find_line("agent t2").child("face").child("cut")) is .None)
+    // What stands beside it is still there.
+    let (line, beside) = (rect_of(w, find_line("agent t1")), rect_of(w, find_line("agent t1").child("face").child("second")))
+    assert beside.w > 0.0 && beside.x >= r.x + r.w + 9.9 && beside.x + beside.w <= line.x + line.w - 20.9
+    a.point_at_signs(w, r.x + 5.0, r.y + 5.0, false, S)
+    a.tick(3 * S)
+    assert a.tip is .Some(t) && t.shown && t.text == "${a.threads[0].name} · shop"
+    redraw_all(mut a, mut w, mut sh)
+    assert w.rect_of(ui.key("all").child("tip").child("chip")) is .Some(_)
+    // It goes with the letters.
+    type_in(mut a, mut w, mut sh, "c")
+    assert a.tip is .None
+}
+
+test "a screen reader reads the field and its lines" {
+    let a = shops()
+    let (w, sh) = find_scene(mut a, false)
+    assert w.a11y.speak(find_field()).contains("Find an action or an agent")
+    type_in(mut a, mut w, mut sh, "only this pane")
+    let line = w.a11y.speak(find_line("do alone").child("press"))
+    assert line.contains("Show only this pane, Only one pane here") && line.contains("dimmed")
+    a.shortcut(.FindAgent, S)
+    redraw_all(mut a, mut w, mut sh)
+    hit(mut a, mut w, mut sh, .Tab)
+    assert w.a11y.speak(find_field()).contains("Find an agent, Needs you")
+}
+
+test "a press on the top row beside the field still takes hold of the window, and one on it does not" {
+    let a = three()
+    a.resized(700.0, 214.0, S)
+    let (w, _) = find_scene(mut a, true)
+    let r = rect_of(w, find_panel())
+    assert a.holds_window(w, r.x - 4.0, 34.0) && !a.holds_window(w, r.x + 40.0, r.y + 1.0)
+}
