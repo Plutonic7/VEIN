@@ -1,0 +1,280 @@
+/// The top row of the window, right of the list: the tabs of the space that is shown, a plus for a new one, a free part
+/// that moves the window, and the menu of a single pane.
+namespace app
+
+/// How narrow and how wide a tab can be.
+const LEAST_TAB_W: f32 = 96.0
+const MOST_TAB_W: f32 = 230.0
+/// How high everything in the row is, and what is between two tabs.
+priv const IN_TOP_H: f32 = 28.0
+priv const TAB_GAP: f32 = 2.0
+/// An arrow at an end of a row that is too long, and how far a press on it goes.
+priv const ARROW_W: f32 = 20.0
+priv const ARROW_STEP: f32 = 240.0
+/// The plus, and the "…".
+priv const TOP_TOOL_W: f32 = 28.0
+/// The least of a tab that is worth two arrows beside it: its sign.
+priv const LEAST_SEEN_W: f32 = 32.0
+/// What always stays free, to move the window by.
+const FREE_W: f32 = 40.0
+/// The narrowest row that has room for all of these.
+const LEAST_TOP_W: f32 = 2.0 * ARROW_W + LEAST_TAB_W + 2.0 * TOP_TOOL_W + FREE_W + BUTTONS_W
+/// In a tab: before its sign, between its parts, and the place of the cross, which is kept free so that nothing moves.
+priv const TAB_LEFT: f32 = 9.0
+priv const IN_TAB_GAP: f32 = 7.0
+priv const CROSS_W: f32 = 25.0
+/// The least room for typing a name.
+priv const NAMING_W: f32 = 170.0
+
+/// What a tab says. `status` is that of the agent in it that matters most, and `waits` whether one needs a person.
+@derive(Eq, Show) struct TabFace { name: str, status: Option<proto.Status>, news: bool, waits: bool, shown: bool }
+
+/// How much a status matters to a person.
+priv fn weight_of(s: proto.Status) -> u64 { match s { .Blocked => 3, .Working => 2, .Idle => 1, .Exited => 0 } }
+
+/// The tabs of the space that is shown, from the left.
+fn App.tab_faces(a: App) -> Vec<TabFace> {
+    let out: Vec<TabFace> = []
+    let .Some(at) = a.chosen else { return out }
+    let space = a.with_shown(at)
+    for i in 0..space.tabs.len() {
+        let f = TabFace { name: space.tabs[i].name.clone(), status: .None, news: false, waits: false, shown: i == space.shown }
+        for id in space.tabs[i].threads() {
+            let one: proto.Status = if a.thread(id) is .Some(t) { a.threads[t].status } else if a.sub(id) is .Some(s) && !a.subs[s].done { .Working } else { .Exited }
+            if !(f.status is .Some(most) && weight_of(most) >= weight_of(one)) { f.status = .Some(one) }
+            if a.unseen.contains(id) { f.news = true }
+        }
+        f.waits = f.status == .Some(.Blocked)
+        out.push(f)
+    }
+    out
+}
+
+/// What a screen reader says of it.
+fn TabFace.label(f: TabFace) -> str {
+    let how = match f.status { .Some(.Blocked) => ", needs you", .Some(.Working) => ", working", .Some(.Idle) => ", idle", .Some(.Exited) => ", ended", .None => "" }
+    "Tab ${f.name}$how${if f.news { ", new" } else { "" }}${if f.shown { ", shown" } else { "" }}"
+}
+
+/// A part of the row: "new", "more", "back" or "forward", and "strip", which has the tabs.
+fn top_part(key: str) -> ui.Id { ui.key("all").child("top").child(key) }
+
+/// Tab `at`. Its parts are "open" and "close", which have a "press", or "field" while it is being named.
+fn tab_part(at: u64) -> ui.Id { top_part("strip").child("line").child("tabs").child("tab $at") }
+
+/// How wide each tab is, and which part of them is seen: `room` points from `from` on. `arrows` are at its ends if it scrolls.
+struct Strip { widths: Vec<f32>, all: f32, room: f32, from: f32 = 0.0, arrows: bool = false }
+
+/// What the row has for the tabs and their arrows.
+priv fn App.tabs_room(a: App) -> f32 { std.num.max<f32>((a.w - SIDE_W - BUTTONS_W - FREE_W - 2.0 * TOP_TOOL_W).floor(), 0.0) }
+
+/// What a tab has beside its name.
+priv fn TabFace.beside_name(f: TabFace) -> f32 { TAB_LEFT + if f.status is .Some(_) { 16.0 + IN_TAB_GAP } else { 0.0 } + if f.news { IN_TAB_GAP + 10.0 } else { 0.0 } + 4.0 + CROSS_W }
+
+/// The font that the widths are for. That of a tab that is not shown is a little narrower, and no tab changes its width.
+priv fn tab_font() -> ui.Font { ui.Font.sized(13.0, SANS_MEDIUM) }
+
+/// The widths `need`, within what a tab can have and no more than `most`, and how long they are together.
+priv fn strip_of(need: [f32], most: f32) -> Strip {
+    let limit = std.num.clamp<f32>(most, LEAST_TAB_W, MOST_TAB_W)
+    let widths = [std.num.clamp<f32>(n, LEAST_TAB_W, limit) for n in need]
+    let all = TAB_GAP * (std.num.max(widths.len(), 1) - 1).to_f32()
+    for w in widths { all += w }
+    Strip { widths, all, room: all }
+}
+
+/// Where the tabs are. The one that is being named, or else the one that is shown, is in sight, unless the person has
+/// scrolled away from it.
+priv fn App.strip(a: App, faces: [TabFace], mut v: ui.View<Msg>) -> Strip {
+    let need: Vec<f32> = []
+    for f in faces { need.push(f.beside_name() + v.measure_text(f.name, tab_font()).ceil()) }
+    let to_see: Option<u64> = if a.renaming is .Some((at, _)) { .Some(at) } else { faces.find_index { f => f.shown } }
+    if a.renaming is .Some((at, _)) && at < need.len() { need[at] = std.num.max<f32>(need[at], NAMING_W) }
+    let room = a.tabs_room()
+    let whole = strip_of(need.view_of(), room - TAB_GAP)
+    if whole.all + TAB_GAP <= room { return whole }
+    // One tab has nowhere to scroll to. On a very small screen the wheel still scrolls without them.
+    let arrows = need.len() > 1 && room >= 2.0 * ARROW_W + LEAST_SEEN_W
+    room = std.num.max<f32>(room - if arrows { 2.0 * ARROW_W } else { TAB_GAP }, 0.0)
+    let s = Strip { room, arrows, ..strip_of(need.view_of(), room) }
+    s.from = a.row_x
+    if a.row_follows && to_see is .Some(at) && at < s.widths.len() {
+        let start: f32 = 0.0
+        for i in 0..at { start += s.widths[i] + TAB_GAP }
+        // If it has no room as a whole, its start is seen.
+        s.from = std.num.min<f32>(std.num.max<f32>(s.from, start + s.widths[at] - room), start)
+    }
+    s.from = std.num.clamp<f32>(s.from.round(), 0.0, std.num.max<f32>(s.all - room, 0.0))
+    s
+}
+
+fn draw_top(a: App, mut v: ui.View<Msg>) {
+    if !a.makes_tabs() { return }
+    let faces = a.tab_faces()
+    let s = a.strip(faces.view_of(), mut v)
+    let clip = v.style(ui.Style { clip_children: true })
+    let left = if s.arrows { 0.0 } else { TAB_GAP }
+    // Nothing of it comes below the buttons of the window.
+    let end = std.num.max<f32>(a.w - BUTTONS_W, 0.0)
+    v.row("top", ui.Box { style: clip, w: .Fixed { pt: end }, h: .Fixed { pt: TOP_H }, align: .Center, pad: ui.Insets { left: SIDE_W + left } }) { mut v =>
+        if s.arrows { draw_arrow(a, mut v, "back", s.from > 0.0) }
+        v.stack("strip", ui.Box { style: clip, w: .Fixed { pt: s.room }, h: .Fill }) { mut v =>
+            v.col("line", ui.Box { justify: .Center, ..ending_at(s.all - s.from, TOP_H) }) { mut v =>
+                v.row("tabs", ui.Box { w: .Fixed { pt: s.all }, h: .Fixed { pt: IN_TOP_H }, gap: TAB_GAP }) { mut v =>
+                    let x = 0.0 - s.from
+                    for i in 0..faces.len() {
+                        draw_tab(a, i, faces[i], ui.Rect { x, y: s.room, w: s.widths[i], h: IN_TOP_H }, mut v)
+                        x += s.widths[i] + TAB_GAP
+                    }
+                }
+            }
+        }
+        if s.arrows { draw_arrow(a, mut v, "forward", s.from + s.room < s.all) }
+        let rest = end - SIDE_W - left - s.room - if s.arrows { 2.0 * ARROW_W } else { 0.0 }
+        top_tool(mut v, "new", Sign { label: "New tab", sign: SIGN_NEW_THREAD, w: rest }, Msg.NewTab)
+        v.spacer("free", .Fill, .Fixed { pt: 1.0 })
+        // Behind a review or a large tree nobody sees the pane that it is about.
+        if a.panes.len() == 1 && !a.is_covered() { top_tool(mut v, "more", Sign { label: "More", sign: SIGN_MORE, w: rest - TOP_TOOL_W }, Msg.Menu { id: a.panes[0].id.clone() }) }
+    }
+}
+
+/// The plus or the "…", in what is left of the row, which can be less than it needs only on a very small screen.
+priv fn top_tool(mut v: ui.View<Msg>, key: str, s: Sign, move m: Msg) {
+    if s.w < 16.0 { return }
+    tool(mut v, key, Sign { ink: GREY, w: std.num.min<f32>(s.w, TOP_TOOL_W), h: IN_TOP_H, ..s.clone() }, move m)
+}
+
+/// An arrow at an end of the tabs. At the last one it is only shown.
+priv fn draw_arrow(a: App, mut v: ui.View<Msg>, key: str, on: bool) {
+    let back = key == "back"
+    v.stack(key, ui.Box { w: .Fixed { pt: ARROW_W }, h: .Fixed { pt: IN_TOP_H } }) { mut v =>
+        let rgb = if !on { FAINT } else if v.hover_within(v.scope_id()) { TEXT } else { a.grey() }
+        if on {
+            let id = v.scope_id().child("press")
+            v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LINE)), radius: 3.0, focus_for: id }), Msg.ScrollTabs { back })
+            v.describe_label(if back { "Earlier tabs" } else { "Later tabs" })
+        }
+        v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.canvas_static("sign", ui.Size { w: 16.0, h: 16.0 }) { mut c => draw_dart(mut c, back, color(rgb)) }
+        }
+    }
+}
+
+/// The sign `SIGN_CLOSED`, or its mirror image: the font has none that points to the left, and no letter can be turned.
+priv fn draw_dart(mut c: ui.canvas.Ctx, back: bool, ink: ui.Color) {
+    let look = ui.canvas.StrokeStyle { width: 0.8, ink }
+    let (tip, notch) = (dart_at(back, 12.0, 8.0), dart_at(back, 5.8, 8.0))
+    for side in [-1.0f32, 1.0] {
+        let end = dart_at(back, 5.0, 8.0 + 5.2 * side)
+        let mid = dart_at(back, 8.0, 8.0 + 2.1 * side)
+        c.tri_solid(end, mid, notch, ink, 0)
+        c.tri_solid(mid, tip, notch, ink, 0)
+        c.quad_bezier(end, dart_at(back, 7.5, 8.0 + 1.6 * side), tip, look)
+        c.line(end, notch, look)
+    }
+}
+
+/// A point of an arrow in a box of 16, which points to the right unless it is the one that goes back.
+priv fn dart_at(back: bool, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: if back { 16.0 - x } else { x }, y } }
+
+/// Tab `at`, or the field for its name. `r.x` is where it begins in what is seen of the tabs, and `r.y` where that ends.
+priv fn draw_tab(a: App, at: u64, f: TabFace, r: ui.Rect, mut v: ui.View<Msg>) {
+    let size = ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }
+    // One that nobody sees only has its place.
+    if r.x + r.w <= 0.0 || r.x >= r.y { v.spacer("tab $at", size.w, size.h); return }
+    let id = v.scope_id().child("tab $at")
+    let (open, close) = (id.child("open").child("press"), id.child("close").child("press"))
+    let here = v.hover_within(id)
+    let bg = if f.shown { color(ACTIVE_BG) } else if here { color(FOCUS_BG) } else if f.waits { color(WAIT_BG) } else { ui.Color.clear() }
+    v.row("tab $at", ui.Box { style: v.style(ui.Style { bg: .Some(bg), radius: 4.0, focus_for: open }), ..size }) { mut v =>
+        if a.renaming is .Some((named, text)) && named == at { draw_naming(text, mut v); return }
+        v.stack("open", ui.Box.fill()) { mut v =>
+            v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 4.0, focus_for: open }), Msg.ShowTab { at })
+            v.describe_label(f.label())
+            v.on_key(.F { n: 2 }, ui.Mods {}, Msg.Rename { at })
+            let name = shortened(mut v, f.name, tab_font(), r.w - f.beside_name(), false)
+            if name != f.name {
+                // Its tip has all of the name, below the part that is seen.
+                let hidden = std.num.max<f32>(0.0 - r.x, 0.0)
+                v.row("cut", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: hidden } }) { mut v => v.spacer("seen", .Fixed { pt: std.num.min<f32>(r.w, r.y - r.x) - hidden }, .Fill) }
+            }
+            v.row("face", ui.Box { w: .Fill, h: .Fill, gap: IN_TAB_GAP, align: .Center, pad: ui.Insets { left: TAB_LEFT } }) { mut v =>
+                v.decorative()
+                if f.status is .Some(s) { draw_mark(mut v, s) }
+                v.text("name", name, written(mut v, 13.0, if f.shown { SANS_MEDIUM } else { SANS }, if f.shown || f.waits || here { TEXT } else { a.grey() }))
+                if f.news { draw_news(mut v) }
+            }
+        }
+        // Half a cross would be pressed by mistake.
+        let whole = r.x + r.w <= r.y + 0.5
+        if whole && (f.shown || here || a.keys_at == open || a.keys_at == close) { draw_cross(at, f.name, mut v) }
+    }
+}
+
+/// It takes presses in all of its place, and is smaller to look at.
+priv fn draw_cross(at: u64, name: str, mut v: ui.View<Msg>) {
+    v.stack("close", ui.Box { w: .Fixed { pt: CROSS_W }, h: .Fill }) { mut v =>
+        let on = v.hover_within(v.scope_id())
+        let id = v.scope_id().child("press")
+        v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 3.0 }), Msg.CloseTab { at })
+        v.describe_label("Close tab $name")
+        v.col("face", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.decorative()
+            let look = v.style(ui.Style { bg: .Some(if on { color(LINE) } else { ui.Color.clear() }), radius: 3.0, focus_for: id })
+            v.col("round", ui.Box { style: look, w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v => draw_letter(mut v, "sign", SIGN_CLOSE, 12.0, if on { TEXT } else { GREY }) }
+        }
+    }
+}
+
+priv fn draw_naming(text: str, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), color: .Some(color(TEXT)), border_w: 1.0, border: .Some(color(FAINT)), radius: 4.0, pad: ui.Insets.xy(TAB_LEFT - 1.0, 4.0) })
+    v.field("field", "", text, ui.FieldSpec { h: .Fixed { pt: IN_TOP_H }, font: .Some(ui.Font.sized(13.0, SANS)), style: look }) { move t => Msg.TabName(t) }
+    v.on_key(.Enter, ui.Mods {}, Msg.TakeName)
+    v.on_key(.Escape, ui.Mods {}, Msg.LeaveName)
+    v.describe_label("Name of the tab")
+}
+
+/// What the parts of the row do that are only a sign, and the names that are cut.
+fn App.top_tips(a: App) -> Vec<(ui.Id, str)> {
+    let out: Vec<(ui.Id, str)> = [(top_part("new"), "New tab · Ctrl+Shift+T"), (top_part("more"), "More"), (top_part("back"), "Earlier tabs"), (top_part("forward"), "Later tabs")]
+    let .Some(space) = a.chosen else { return out }
+    let tabs = a.spaces[space].tabs
+    for i in 0..tabs.len() {
+        out.push((tab_part(i).child("open").child("cut").child("seen"), tabs[i].name.clone()))
+        out.push((tab_part(i).child("close"), "Close tab · agents keep running"))
+    }
+    out
+}
+
+/// Whether an arrow is at this place, also one that is only shown. Who presses it once too often means no free place.
+fn at_arrow(w: ui.Scene<Msg>, x: f32, y: f32) -> bool { ["back", "forward"].any { key => w.rect_of(top_part(key)) is .Some(r) && holds(r, x, y) } }
+
+/// Whether the pointer is on the row, right of the title.
+fn App.on_top(a: App, x: f32, y: f32) -> bool { a.dialog == .None && x >= SIDE_W && x < a.w && y >= 0.0 && y < TOP_H }
+
+/// Closes the tab at this place, for a press with the middle button. Returns whether there is one.
+fn App.close_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, now_ns: u64) -> bool {
+    let .Some(space) = a.chosen else { return false }
+    if !a.on_top(x, y) || !(w.rect_of(top_part("strip")) is .Some(s) && holds(s, x, y)) { return false }
+    for at in 0..a.spaces[space].tabs.len() {
+        if w.rect_of(tab_part(at)) is .Some(r) && holds(r, x, y) { a.update(.CloseTab { at }, now_ns); return true }
+    }
+    false
+}
+
+/// Moves the tabs by that many points. They stay there until a tab is shown.
+fn App.scroll_tabs(mut a: App, by: f32) {
+    a.row_x = std.num.max<f32>(a.row_x + by, 0.0)
+    a.row_follows = false
+    a.stale = true
+}
+
+/// Moves them as far as an arrow does, but past nothing that was not seen.
+fn App.step_tabs(mut a: App, back: bool) {
+    let by = std.num.min<f32>(ARROW_STEP, std.num.max<f32>(a.tabs_room() - 2.0 * ARROW_W, 0.0))
+    a.scroll_tabs(if back { 0.0 - by } else { by })
+}
+
+/// Goes on from where the tabs were in the last frame, because only that knew how wide they are.
+fn App.take_row(mut a: App, w: ui.Scene<Msg>) { a.row_x = if w.rect_of(top_part("strip")) is .Some(s) && w.rect_of(tab_part(0)) is .Some(t) { s.x - t.x } else { 0.0 } }
