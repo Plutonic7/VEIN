@@ -2,15 +2,18 @@
 /// Both come from programs of their own, so in any order and some never.
 ///
 /// For each terminal the messages that it was sent are kept, each with its turn once that is known, and beside them the
-/// answers of the turns. Whoever waits for a message has its answer as soon as both are there. So what happens only
-/// adds to that, and nothing depends on the order:
+/// answers of the turns. Whoever waits for a message has its answer as soon as both are there, so it does not matter
+/// whether the prompt or the end of a turn is told first. A turn can end more than once, when a hook of the person's own
+/// lets it go on. Then the end that is told last counts, but none that was told before the message was sent.
 ///
 /// - A message is sent: it is kept with its connection, and has no turn yet.
 /// - A prompt is told: the messages that it consists of have its turn. If there are none, a person or the agent itself
 ///   has begun it, and it is kept as a message of nobody, for those who begin to wait during that turn.
 /// - An end is told: its answer is kept for the turn.
-/// - The agent is seen idle: after 2 seconds no hook is expected any more. Who still waits gets what was said last,
-///   but only if no turn is known for their message. Then messages without a turn and answers without a message go.
+/// - The agent is seen idle: after 2 seconds no hook is expected any more. Who still waits gets what was said last if no
+///   turn is known for their message, or else what the screen shows. If another message was sent or another turn was told
+///   of since, that can show what was said to them, and the wait ends without an answer. Then messages without a turn and
+///   answers without a message go.
 /// - Its program ends: the same, at once.
 /// - A connection closes: nobody can ask for its message any more, which goes if nobody waits for it.
 ///
@@ -30,18 +33,26 @@ priv const MAX_EARLY: u64 = 8
 struct Awaited { sent: Vec<Sent> = [], answers: Vec<Answer> = [], last_n: u64 = 0 }
 
 /// Message number `n`. `text` is packed, and empty once no prompt is expected for it any more. `conn` is the connection
-/// that has sent it, unless that has closed or sent another one since.
-struct Sent { n: u64, conn: Option<u64>, text: str, turn: str }
+/// that has sent it, unless that has closed or sent another one since. `next` is the first turn that was told of since,
+/// which can be its own, and `passed` whether there was another one or another message. `nobody` has sent it if it
+/// stands for a turn of a person or the agent. Any end of that is its answer, and where that is on the screen is unknown.
+struct Sent { n: u64, conn: Option<u64>, text: str, turn: str, next: str = "", passed: bool = false, nobody: bool = false }
 
-/// What was said at the end of a turn.
-struct Answer { turn: str, said: str }
+/// What was said at the end of a turn, and the number of the last message then.
+struct Answer { turn: str, said: str, last_n: u64 }
 
 /// To be called when the agent is sent `text` over connection `conn`.
 fn Awaited.was_sent(mut a: Awaited, conn: u64, text: str) {
     a.forgets(conn)
+    for i in 0..a.sent.len() { a.sent[i].passed = true }
     let unbegun = a.sent.count { s => !s.text.is_empty() }
     a.last_n += 1
     a.sent.push(Sent { n: a.last_n, conn: .Some(conn), text: if unbegun < MAX_UNBEGUN { packed(text) } else { "" }, turn: "" })
+}
+
+/// To be called when something is told of turn `turn` for the first time.
+fn Awaited.hears_of(mut a: Awaited, turn: str) {
+    for i in 0..a.sent.len() { if a.sent[i].next.is_empty() { a.sent[i].next = turn.clone() } else { a.sent[i].passed = true } }
 }
 
 /// To be called when the agent tells that `prompt` begins turn `turn`, or was taken into it.
@@ -50,14 +61,14 @@ fn Awaited.begins(mut a: Awaited, turn: str, prompt: str) {
     for i in a.parts_of(prompt) { a.sent[i] = Sent { text: "", turn: turn.clone(), ..a.sent[i].clone() } }
     if a.sent.any({ s => s.turn == turn }) { return }
     a.last_n += 1
-    a.sent.push(Sent { n: a.last_n, conn: .None, text: "", turn: turn.clone() })
+    a.sent.push(Sent { n: a.last_n, conn: .None, text: "", turn: turn.clone(), nobody: true })
 }
 
 /// To be called when the agent tells what it `said` at the end of turn `turn`.
 fn Awaited.ends(mut a: Awaited, turn: str, said: str) {
     if turn.is_empty() { return }
     a.answers.retain { x => x.turn != turn }
-    a.answers.push(Answer { turn: turn.clone(), said: said.clone() })
+    a.answers.push(Answer { turn: turn.clone(), said: said.clone(), last_n: a.last_n })
     let early = [x.turn.clone() for x in a.answers if !a.sent.any({ s => s.turn == x.turn })]
     if early.len() > MAX_EARLY { a.answers.retain { x => x.turn != early[0] } }
 }
@@ -84,16 +95,28 @@ fn Awaited.wanted_by(a: Awaited, conn: u64, goes_on: bool) -> u64 {
     if !goes_on || a.answer(a.last_n) is .Some(_) { 0 } else { a.last_n }
 }
 
+/// The number of the last message that `prompt` consists of, or 0 if it is of someone else.
+fn Awaited.last_in(a: Awaited, prompt: str) -> u64 {
+    let parts = a.parts_of(prompt)
+    if parts.is_empty() { 0 } else { a.sent[parts[parts.len() - 1]].n }
+}
+
 /// The turn of message `n`, or empty if none is known.
 fn Awaited.turn_of(a: Awaited, n: u64) -> str {
     for s in a.sent { if s.n == n { return s.turn.clone() } }
     ""
 }
 
-/// What was said in the turn of message `n`, if both are known.
+/// Whether nothing is known to have been sent or to have begun after message `n` but its own turn, so that the screen
+/// shows nothing else after it.
+fn Awaited.is_newest(a: Awaited, n: u64) -> bool {
+    for s in a.sent { if s.n == n { return !s.nobody && !s.passed && (s.next.is_empty() || s.next == s.turn) } }
+    true
+}
+
+/// What was said in the turn of message `n` after that was sent, if both are known.
 fn Awaited.answer(a: Awaited, n: u64) -> Option<str> {
-    let turn = a.turn_of(n)
-    for x in a.answers { if x.turn == turn { return .Some(x.said.clone()) } }
+    for s in a.sent { if s.n == n { for x in a.answers { if x.turn == s.turn && (s.nobody || x.last_n >= n) { return .Some(x.said.clone()) } } } }
     .None
 }
 

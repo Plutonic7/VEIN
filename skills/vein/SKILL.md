@@ -41,6 +41,8 @@ user have open. `vein help COMMAND` says more.
 Give your own tool as much time as `--timeout`. Exit codes:
 
 - 0: the answer. It is a claim, so check work before you rely on it.
+- 1: it failed. If the message says that the answer cannot be told from what it has said to others, look at
+  `vein read t2`, or ask again.
 - 124: it still works. `vein ask t2` without a text waits on.
 - 4: it asks for permission, trust or a decision. Do not answer that. Tell your user which agent asks, and the
   whole question.

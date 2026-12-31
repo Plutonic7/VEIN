@@ -465,7 +465,9 @@ vein ask $id "Fix the failing test" --timeout 600
 `vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
 an agent that asks another one two commands and most of the text it would have to read. Claude Code tells
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
-after the message, which can include parts of their screen such as the line where you type.
+after the message, which can include parts of their screen such as the line where you type. If the screen can
+also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
+prints no answer, says so and ends with code 1.
 
 If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
 as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
