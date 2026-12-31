@@ -12,14 +12,21 @@ fn folder_key(path: str) -> str { std.text.join(parts_of(path), "\\").lower() }
 /// What git is asked, to learn which repository `cwd` is in.
 fn repo_args(cwd: str) -> Vec<str> { ["-C", cwd.clone(), "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"] }
 
-/// The folder of the repository, from what git printed: where it keeps its data, and the top of the checkout.
-fn repo_of(out: str) -> Option<str> {
+/// The folder of a repository, and the top of the checkout of it that was asked about.
+@derive(Eq, Show) struct Root { repo: str, top: str }
+
+/// What git printed: where the repository keeps its data, and the top of the checkout.
+fn root_of(out: str) -> Option<Root> {
     let lines = [l.trim().replace("/", "\\") for l in out.lines() if !l.trim().is_empty()]
     if lines.len() != 2 { return .None }
+    let top = lines[1].clone()
+    let repo = lines[0].clone()
     // A submodule keeps its data with the repository that it is in.
-    if lines[0].contains("\\.git\\") { return .Some(lines[1].clone()) }
-    if last_part(lines[0]).starts_with(".") { return try std.path.parent_in(.Windows, lines[0]) }
-    .Some(lines[0].clone())
+    if repo.contains("\\.git\\") { repo = top.clone() } else if last_part(repo).starts_with(".") {
+        let .Ok(up) = try std.path.parent_in(.Windows, lines[0]) else { return .None }
+        repo = up.clone()
+    }
+    .Some(Root { repo, top })
 }
 
 /// The space whose folder is the closest one around `cwd`, or `cwd` itself. The home folder has too much in it
@@ -38,12 +45,18 @@ fn around(spaces: [Space], cwd: str, home: str) -> Option<u64> {
 
 /// What the spaces are called: the last part of the folder, with the one before it where two would be the same.
 fn space_names(spaces: [Space], home: str) -> Vec<str> {
-    let short = [last_part(s.folder) for s in spaces]
+    let folders = [s.folder.clone() for s in spaces]
+    short_names(folders.view_of(), home)
+}
+
+/// The same for any folders, among themselves.
+fn short_names(folders: [str], home: str) -> Vec<str> {
+    let short = [last_part(f) for f in folders]
     let out: Vec<str> = []
-    for i in 0..spaces.len {
-        let parts = parts_of(spaces[i].folder)
+    for i in 0..folders.len {
+        let parts = parts_of(folders[i])
         let same = short.count({ n => n.lower() == short[i].lower() }) > 1
-        out.push(if folder_key(spaces[i].folder) == folder_key(home) { "~" } else if same && parts.len() > 1 { "${parts[parts.len() - 2]}\\${short[i]}" } else { short[i].clone() })
+        out.push(if folder_key(folders[i]) == folder_key(home) { "~" } else if same && parts.len() > 1 { "${parts[parts.len() - 2]}\\${short[i]}" } else { short[i].clone() })
     }
     out
 }
@@ -84,6 +97,7 @@ fn App.house(mut a: App, now_ns: u64) {
         a.place_all(now_ns)
         if a.homes.len() != had { a.tidy() }
     }
+    a.find_checkouts(now_ns)
     if a.chosen is .None { a.choose_first(now_ns) }
     a.use_found(now_ns)
     if a.to_open is .Some(id) && a.space_of(id.split("/")[0]) is .Some(_) {
@@ -124,12 +138,12 @@ priv fn App.folder_for(mut a: App, t: proto.ThreadInfo, wait: bool, now_ns: u64)
         if wait { return .None }
     }
     if t.tree is .Some(tree) { return .Some(tree.repo.clone()) }
-    let .Some(repo) = a.repo_at(t.cwd, now_ns) else { return .None }
-    .Some(a.place_for(t.cwd, repo))
+    let .Some(root) = a.repo_at(t.cwd, now_ns) else { return .None }
+    .Some(a.place_for(t.cwd, repo_in(root)))
 }
 
 /// The repository `repo` of `cwd`, if it counts. Whoever keeps the home folder in git still has other projects in it.
-priv fn App.project_of(a: App, cwd: str, repo: Option<str>) -> Option<str> {
+fn App.project_of(a: App, cwd: str, repo: Option<str>) -> Option<str> {
     let home = folder_key(a.home)
     if repo is .Some(folder) && (folder_key(folder) != home || folder_key(cwd) == home) { .Some(folder.clone()) } else { .None }
 }
@@ -140,8 +154,10 @@ priv fn App.place_for(a: App, cwd: str, repo: Option<str>) -> str {
     match around(a.spaces.view_of(), cwd, a.home) { .Some(at) => a.spaces[at].folder.clone(), .None => cwd.clone() }
 }
 
+priv fn repo_in(root: Option<Root>) -> Option<str> { match root { .Some(r) => .Some(r.repo.clone()), .None => .None } }
+
 /// The repository that `cwd` is in, or `.None` as long as that is not known. Asks git the first time.
-priv fn App.repo_at(mut a: App, cwd: str, now_ns: u64) -> Option<Option<str>> {
+fn App.repo_at(mut a: App, cwd: str, now_ns: u64) -> Option<Option<Root>> {
     let key = folder_key(cwd)
     for r in a.roots { if r.0 == key { return .Some(r.1.clone()) } }
     for q in a.asked { if q.0 == key { return if now_ns >= q.1 + ASK_NS { .Some(.None) } else { .None } } }
@@ -155,10 +171,13 @@ fn App.found_repo(mut a: App, cwd: str, done: Done, now_ns: u64) {
     let key = folder_key(cwd)
     a.asked.retain { q => q.0 != key }
     a.roots.retain { r => r.0 != key }
-    a.roots.push((key, if done.code == 0 { repo_of(done.out) } else { .None }))
+    a.roots.push((key, if done.code == 0 { root_of(done.out) } else { .None }))
+    // An agent can stand below another folder now.
+    a.stale = true
     a.house(now_ns)
     // One can be made there before the next agent starts.
     a.roots.retain { r => r.1 is .Some(_) }
+    a.forget_folders()
 }
 
 /// The threads are gone, and with them what the spaces had of them.
@@ -166,7 +185,9 @@ fn App.empty_spaces(mut a: App) {
     for i in 0..a.spaces.len() { a.spaces[i] = Space { folder: a.spaces[i].folder.clone(), tabs: [] } }
     a.homes.clear()
     a.asked.clear()
+    a.sought.clear()
     a.unfolded.clear()
+    a.shut.clear()
     a.chosen = .None
     a.to_open = .None
     a.found = .None
@@ -195,13 +216,11 @@ priv fn App.neediest(a: App, ids: [str]) -> Option<str> {
     pick
 }
 
-/// The threads of a space, each below the one of that space that started it.
+/// The threads of a space by their folders, each below the one of that folder that started it.
 fn App.agents_in(a: App, space: u64) -> Vec<str> {
-    let own = [t.clone() for t in a.threads if a.space_of(t.id) == .Some(space)]
     let out: Vec<str> = []
-    for t in own { if !own.any({ o => t.parent == .Some(o.id.clone()) }) { add_agents(own.view_of(), t.id, mut out) } }
-    // Threads that name each other as parent have no top.
-    for t in own { add_agents(own.view_of(), t.id, mut out) }
+    // Threads that name each other as parent have no top, so each of them is tried.
+    for c in a.checkouts(space) { for t in c.threads { add_agents(c.threads.view_of(), t.id, mut out) } }
     out
 }
 
@@ -281,9 +300,9 @@ fn App.pick_for(mut a: App, what: Picking) {
 priv fn App.use_found(mut a: App, now_ns: u64) {
     let .Some(old) = a.found else { return }
     let (path, what) = old.clone()
-    let .Some(repo) = a.repo_at(path, now_ns) else { return }
+    let .Some(root) = a.repo_at(path, now_ns) else { return }
     a.found = .None
-    let folder = a.project_of(path, repo) ?? path.clone()
+    let folder = a.project_of(path, repo_in(root)) ?? path.clone()
     match what {
         .Move { id } => a.move_to(id, folder, now_ns)
         .Space => { let at = a.space_for(folder); a.show_space(at, now_ns) }
@@ -293,7 +312,7 @@ priv fn App.use_found(mut a: App, now_ns: u64) {
 
 /// Takes space `at` off the list, if no thread is in it. If it was shown, the one before it is, else the next.
 fn App.drop_space(mut a: App, at: u64, now_ns: u64) {
-    if a.link != .Live || at >= a.spaces.len() || !a.agents_in(at).is_empty() { return }
+    if a.link != .Live || at >= a.spaces.len() || a.has_agents(at) { return }
     if a.chosen == .Some(at) {
         a.end_review()
         if a.spaces.len() > 1 { a.go_to(if at > 0 { at - 1 } else { 1 }, now_ns) } else { a.stow(); a.chosen = .None }

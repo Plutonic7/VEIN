@@ -1,5 +1,5 @@
-# Checks the spaces and tabs in the real window: which agents share a space, dropdowns, the tabs in the top row, going
-# from one space to another and coming back.
+# Checks the spaces, folders and tabs in the real window: which agents share a space, the folder of one in a git worktree,
+# dropdowns, the tabs in the top row, going from one space to another and coming back.
 #
 # Uses a temporary VEIN_HOME with folders of its own, keeps the window below every screen, and stops only
 # the window and the server that it started. Ctrl, Alt and Shift are held down in that window's own keyboard state only.
@@ -196,7 +196,16 @@ try {
     # The first space, and the first arrow in it.
     Press 60 80
     $kept = Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq 'shop' } 'the other space'
-    Press 20 230
+    # The main folder has one agent, with the other one in its dropdown, and below it is the worktree with its own.
+    $folders = (Join-Path $root 'shop').ToLower(), (Join-Path $root 'trees\search').ToLower()
+    Press 100 215
+    Wait-Kept { param($k) (@($k.shut) -join ',') -eq $folders[0] } 'the closed main folder' | Out-Null
+    Press 100 247
+    Wait-Kept { param($k) (@($k.shut) -join ',') -eq ($folders -join ',') } 'the closed worktree' | Out-Null
+    Press 100 247
+    Press 100 215
+    Wait-Kept { param($k) @($k.shut).Count -eq 0 } 'both folders open again' | Out-Null
+    Press 35 247
     $kept = Wait-Kept { param($k) @($k.unfolded) -contains $login } 'the open dropdown'
     Start-Sleep -Milliseconds 700
     Save-Picture
@@ -226,9 +235,9 @@ try {
     }
 
     # A press in the list opens each in a tab of its own, with the whole width.
-    Press 60 230
+    Press 100 247
     Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $login (1) $login" } 'a tab for the first agent' | Out-Null
-    Press 60 276
+    Press 100 279
     Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $login | $tests (2) $tests" } 'a tab for the second agent' | Out-Null
     Start-Sleep -Milliseconds 500
     $wide = Get-ThreadWidth $tests
@@ -238,7 +247,7 @@ try {
     if ((Get-ThreadWidth $login) -ne $wide) { throw "one agent alone has $wide columns, and another had $(Get-ThreadWidth $login)" }
     [VeinSpaces.Win]::Shortcut($h, 0x44, $false)
     Start-Sleep -Milliseconds 500
-    Press 60 230
+    Press 100 247
     $both = (@($login, $tests) | Sort-Object) -join '+'
     Wait-Kept { param($k) (Get-Tabs $k) -eq "$search | $both (1) $login" } 'the tab that they share' | Out-Null
     Start-Sleep -Milliseconds 500
@@ -250,7 +259,8 @@ try {
     Wait-Kept { param($k) (Get-Tabs $k) -eq $mine } 'the focus in the pane at the left' | Out-Null
     [VeinSpaces.Win]::Shortcut($h, 0x22, $true)
     Wait-Kept { param($k) (Split-Path $k.chosen -Leaf) -eq 'blog' } 'the space with two more agents' | Out-Null
-    Press 60 276
+    # All of its agents are in the main folder, so no folder is above them.
+    Press 100 247
     Wait-Kept { param($k) (Get-Tabs $k 'blog') -eq "$theme | $post (1) $post" } 'its second tab' | Out-Null
     [VeinSpaces.Win]::Control($h, 0x09)
     $other = "$theme | $post (0) $theme"
@@ -266,23 +276,30 @@ try {
     Send-Line "'back ' + 'again'"
     Wait-Until { Read-Lines $tests '^back again$' } 'the line in the pane that had the focus' | Out-Null
     if ((Get-ThreadWidth $tests) -ne $half -or @(Read-Lines $login '^back again$').Count) { throw 'the panes are not as they were' }
+    # The worktree, below the open dropdown with its subagents.
+    Press 100 401
+    Wait-Kept { param($k) (@($k.shut) -join ',') -eq $folders[1] } 'the closed worktree below the dropdown' | Out-Null
     Save-Picture
     Close-Window
 
     Open-Window
-    Start-Sleep -Milliseconds 700
-    $again = Get-Content (Join-Path $home_ 'window.json') -Raw | ConvertFrom-Json
-    if ($again.chosen -ne $kept.chosen -or @($again.unfolded).Count -ne 1) { throw "the window came back with $($again.chosen)" }
-    if ((Get-Tabs $again) -ne $mine -or (Get-Tabs $again 'blog') -ne $other -or (Get-ThreadWidth $tests) -ne $half) { throw "the tabs came back as $(Get-Tabs $again) and $(Get-Tabs $again 'blog')" }
-    # A double press on the first tab, and a name for it.
+    # What is typed goes to who had the focus, and both panes have their widths.
+    Send-Until $tests 'echo opened' '^opened$'
+    if (@(Read-Lines $login '^opened$').Count) { throw 'the line went to both panes' }
+    if ((Get-ThreadWidth $tests) -ne $half) { throw "the pane came back with $(Get-ThreadWidth $tests) columns and not $half" }
+    # A double press on the first tab, and a name for it. Only now has the window written the file again.
     Press 300 18
     Press 300 18
     Start-Sleep -Milliseconds 300
     Send-Line 'Search'
-    Wait-Kept { param($k) @($k.spaces | ForEach-Object { $_.tabs } | Where-Object { $_.name -eq 'Search' -and $_.named }).Count -eq 1 } 'the name of the tab' | Out-Null
+    $again = Wait-Kept { param($k) @($k.spaces | ForEach-Object { $_.tabs } | Where-Object { $_.name -eq 'Search' -and $_.named }).Count -eq 1 } 'the name of the tab'
+    if ((Get-Tabs $again) -ne "$search | $both (0) $search" -or (Get-Tabs $again 'blog') -ne $other) { throw "the tabs came back as $(Get-Tabs $again) and $(Get-Tabs $again 'blog')" }
+    $named = @(@($again.spaces | Where-Object { (Split-Path $_.folder -Leaf) -eq 'shop' })[0].tabs)[0]
+    if ($named.name -ne 'Search' -or -not $named.named) { throw "the tab of $search is called $($named.name)" }
+    if ($again.chosen -ne $kept.chosen -or @($again.unfolded).Count -ne 1 -or (@($again.shut) -join ',') -ne $folders[1]) { throw "the window came back with $($again.chosen), $($again.unfolded) and $($again.shut)" }
     Close-Window
     if (@(& $Vein ls --json | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.status -ne 'Exited' }).Count -ne 6) { throw 'a thread ended with the window' }
-    Write-Output "ok: agents share the space of their repository, get what is typed there, have tabs or share one, and all came back"
+    Write-Output "ok: agents share the space of their repository, stand below their folder, get what is typed there, have tabs or share one, and all came back"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

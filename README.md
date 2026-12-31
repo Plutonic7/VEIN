@@ -36,10 +36,10 @@ For worktrees you also need [git](https://git-scm.com), and for pull requests th
 Start `vein-app.exe`. On the left you choose a space, and below it are the agents of that space, whether they were
 started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
 drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
-happened in it since you last looked. Below the name are its folder and, for a chat, a small bubble, and at
-the right the logo of its agent. Click a thread to show it in its tab, or the button that appears in place of the
-logo to put it next to what is shown. Closing the window leaves the threads running; "Stop thread" in
-the "…" menu of a pane ends one.
+happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
+tab. Rest the pointer on it to read its whole name if that is cut, its folder, whether it is a terminal or a chat, and how
+it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
+is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
 agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
@@ -47,6 +47,12 @@ space of that agent. The space comes by itself with its first agent, or with the
 says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
 come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
 of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
+
+The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
+repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all of
+them are in the main folder, no folder is shown. Click a folder to close it. It then has the number of its agents that are
+not shown, and one that needs you, has news or has the focus still is. The plus that appears at a folder starts a new agent
+there.
 
 The top row has the tabs of the space that is shown. A tab has one agent, or several next to each other. It shows the
 name, the sign of the agent in it that matters most, and a red star if there is news. While another tab is shown, one in
@@ -66,9 +72,10 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
-An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads,
-subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news or has the
-focus is shown in any case.
+An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads in
+the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news
+or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
+who started it.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
 can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
@@ -83,7 +90,7 @@ buttons to review the thread, to show only that pane and to close it.
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
 one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their
-tabs and panes unless the server was restarted; the size of the window itself does not.
+tabs, panes and closed folders unless the server was restarted; the size of the window itself does not.
 
 | Keys | What they do |
 | --- | --- |
@@ -126,6 +133,7 @@ Limits:
   the spaces, and the last change counts.
 - An agent stays in the space where it was started, even if it goes to work in another folder. You can move it.
 - Commands such as `vein ls` do not know of spaces or tabs.
+- Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
 

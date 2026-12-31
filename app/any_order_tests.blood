@@ -3,13 +3,18 @@ namespace app
 /// The next of a row of numbers that look random and are the same every time.
 priv fn dice(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
 
-/// Six agents in two projects. `t1` and `t4` are chats. Something is being written to both, and as the message of a commit.
+/// Six agents in two projects, of which `t3` and `t6` work in worktrees and `t2` was started by `t1`. `t1` and `t4` are
+/// chats. Something is being written to both, and as the message of a commit.
 priv fn busy_projects() -> App {
     let a = App.new(1240.0, 700.0)
     a.home = "C:\\home"
-    a.roots = [(folder_key(APP), .Some(APP.clone())), (folder_key(WEB), .Some(WEB.clone()))]
+    a.roots = [(folder_key(f), .Some(Root { repo: f.clone(), top: f.clone() })) for f in [APP, WEB]]
+    a.roots.push((folder_key(TREE), .Some(Root { repo: APP, top: TREE })))
     let all = [works_in("t$n", if n < 4 { APP } else { WEB }) for n in 1..7]
     all[0].chat = true
+    all[1].parent = .Some("t1")
+    all[2].cwd = TREE
+    all[5] = in_tree("t6", OWN)
     all[3].chat = true
     a.set_threads(all, S)
     for id in ["t4", "t1"] {
@@ -20,6 +25,33 @@ priv fn busy_projects() -> App {
         a.update(.Review(.Close), S)
     }
     a
+}
+
+/// A worktree made with git, and one that Vein made.
+priv const TREE: str = "C:\\trees\\made"
+priv const OWN: str = "C:\\trees\\own"
+
+/// What is wrong with the list of the space that is shown, or nothing.
+priv fn wrong_in_list(mut a: App) -> str {
+    let own = [t.clone() for t in a.threads if a.space_of(t.id) == a.chosen]
+    let all = a.rows()
+    for t in own {
+        let n = all.count { r => r.id == t.id }
+        if n > 1 || (n == 0 && (t.status == .Blocked || a.unseen.contains(t.id) || a.pane_of(t.id) == .Some(a.focus))) { return "${t.id} is in $n rows" }
+    }
+    // With everything open each of them is there once, below its own folder, and in the order of the keys.
+    let shut = std.mem.replace(mut a.shut, [])
+    let unfolded = std.mem.replace(mut a.unfolded, [t.id.clone() for t in own])
+    let open = a.rows()
+    a.shut = shut
+    a.unfolded = unfolded
+    let ids = [r.id.clone() for r in open if r.kind == .Agent]
+    if ids != a.order() || ids.len() != own.len() { return "$ids are listed, and ${a.order()} are there" }
+    let folder = folder_key(a.spaces[a.chosen ?? 0].folder)
+    for r in open {
+        if r.kind is .Folder { .. } { folder = folder_key(r.path) } else if r.kind == .Agent && folder_key(a.checkout_of(r.id)) != folder { return "${r.id} is below $folder" }
+    }
+    ""
 }
 
 /// Whether what was being written to `id` is still there, in its pane or put away.
@@ -71,7 +103,7 @@ priv fn wrong_in(mut a: App) -> str {
         if !has_draft(a, id) { return "the message to $id is lost" }
         if !has_message(a, id) { return "the commit message of $id is lost" }
     }
-    ""
+    wrong_in_list(mut a)
 }
 
 /// Does one thing that a person, an agent or the server can do, and says which.
@@ -80,7 +112,7 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
     let two = dice(mut seed, 2)
-    match dice(mut seed, 19) {
+    match dice(mut seed, 23) {
         0 | 1 => { a.update(.Open { id: id.clone() }, now_ns); "open $id" }
         2 | 3 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
         4 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
@@ -95,13 +127,26 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
             a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
             "remove $id"
         }
-        11 => { a.receive(note("thread.changed", std.json.encode(works_in("n${now_ns / S}", if two == 0 { APP } else { WEB }))), now_ns); "start n${now_ns / S}" }
+        11 => {
+            // Some are started by another one, also in its folder.
+            let at = [APP, WEB, TREE, OWN][pane].clone()
+            let by: Option<str> = if two == 0 { .Some(id.clone()) } else { .None }
+            a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { parent: by, ..if at == OWN { in_tree("n${now_ns / S}", at) } else { works_in("n${now_ns / S}", at) } })), now_ns)
+            "start n${now_ns / S} in $at"
+        }
         12 => { a.update(.ShowTab { at: tab }, now_ns); "show tab $tab" }
         13 => { a.update(.Space { at: two }, now_ns); "space $two" }
         14 => { a.know_sub(sub("$id/s$two", id)); a.update(.Open { id: "$id/s$two" }, now_ns); "open $id/s$two" }
         15 => { a.set_agents(proto.Agents { subs: [s.clone() for s in a.subs if s.thread != id], messages: [] }, now_ns); "forget the subagents of $id" }
-        16 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
-        17 => { a.update(.Review(.Close), now_ns); "end the review" }
+        16 => { let at = [APP, WEB, TREE, OWN][pane].clone(); a.update(.FoldFolder { folder: at.clone() }, now_ns); "fold $at" }
+        17 => { a.update(.Fold { id: id.clone() }, now_ns); "fold $id" }
+        18 | 19 => {
+            let at = a.thread(id) ?? 0
+            a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][pane], ..a.threads[at].clone() })), now_ns)
+            "$id is ${a.threads[at].status}"
+        }
+        20 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
+        21 => { a.update(.Review(.Close), now_ns); "end the review" }
         _ => {
             if two == 0 { a.resized([700.0f32, 1240.0, 1900.0][tab % 3], [300.0f32, 700.0, 1100.0][pane % 3], now_ns); return "resize $tab $pane" }
             a.update(.Alone { at: pane }, now_ns)
@@ -110,9 +155,11 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     }
 }
 
-test "anything in any order leaves every agent in one space and at most one tab" {
+test "anything in any order leaves every agent in one space, below one folder and in at most one tab" {
     // How often the things that matter most were there, so that this does not become a test of nothing.
     let (none, many, subs): (u64, u64, u64) = (0, 0, 0)
+    // Agents that wait in a closed folder, and rows of folders.
+    let (seen, folders): (u64, u64) = (0, 0)
     for first in 0..300 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
@@ -122,10 +169,12 @@ test "anything in any order leaves every agent in one space and at most one tab"
             let wrong = wrong_in(mut a)
             assert (if wrong.is_empty() { "" } else { "$story $wrong" }) == ""
 
+            for t in a.threads { if t.status == .Blocked && a.space_of(t.id) == a.chosen && a.shut.contains(folder_key(a.checkout_of(t.id))) { seen += 1 } }
+            folders += a.rows().count { r => r.kind is .Folder { .. } }
             if a.panes.is_empty() { none += 1 }
             if a.spaces[a.chosen ?? 0].tabs.len() > 2 { many += 1 }
             if a.panes.any({ p => a.sub(p.id) is .Some(_) }) { subs += 1 }
         }
     }
-    assert none > 100 && many > 1000 && subs > 1000
+    assert none > 100 && many > 1000 && subs > 1000 && seen > 1000 && folders > 10000
 }
