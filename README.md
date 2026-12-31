@@ -473,7 +473,8 @@ Vein its answer through a hook, and a chat has it anyway. From other programs yo
 after the message, which can include parts of their screen such as the line where you type. If the screen can
 also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
 prints no answer, says so and ends with code 1. `vein ask t1` without a text prints what the agent said last. When
-an error stops the turn, that is the answer, with code 0, and `vein ls` says that the agent has failed.
+an error stops the turn, that is the answer, with code 0, and `vein ls` says that the agent has failed. Questions
+that several callers ask one agent are taken one after the other.
 
 What you have typed in a terminal and not sent yet stays in front of a message that comes from `vein ask` or `vein send`,
 and goes to the agent with it.
