@@ -209,18 +209,115 @@ test "a program that reports is not judged by how long it is quiet" {
         defer Thread.close(move t)
         assert status_after(mut t, "building", 5000) == .Working
         assert status_after(mut t, osc("state=done"), 5000) == .Idle
-        assert status_after(mut t, osc("state=working"), 5000, 60000) == .Working
+        assert status_after(mut t, osc("state=working"), 5000, 59999) == .Working
         // A shell shows a prompt again, and what ran in it is over.
         assert status_after(mut t, "\x1b]133;A\x07C:\\>", 5000, 60000) == .Idle && t.reports.root() is .None
     }
 }
 
-test "a report ends the wait for the first drawing, and without one it goes on" {
+test "an agent that says it works or waits has started, and one that says it is idle has yet to draw" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        for s in ["idle", "done", "error"] {
+            let t = silent("claude")?
+            defer Thread.close(move t)
+            assert status_after(mut t, osc("state=$s"), 5000) == .Working && !t.drawn
+            assert status_after(mut t, "ready", 5000) == .Idle
+        }
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        assert status_after(mut t, osc("state=blocked"), 5000) == .Blocked && !t.drawn
+        assert status_after(mut t, osc("state=working"), 5000) == .Working
+    }
+}
+
+test "in a shell, work of which nothing is seen for a minute is over" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("cmd")?
+        defer Thread.close(move t)
+        assert status_after(mut t, "$BUSY${osc("state=working")}", 5000, 59999) == .Working && t.reports.state() is .Some(_)
+        // The screen decides again, and there the title says that it works.
+        assert status_after(mut t, "$BUSY${osc("state=working")}", 5000, 60000) == .Working && t.reports.state() is .None
+        assert status_after(mut t, "\x1b]2;x\x07${osc("state=working")}", 5000, 60000) == .Idle
+        // Who waits for a person can wait for long.
+        assert status_after(mut t, osc("state=blocked"), 5000, 600000) == .Blocked
+        // An agent of its own does not go without its terminal.
+        let c = silent("claude")?
+        defer Thread.close(move c)
+        assert status_after(mut c, osc("state=working"), 5000, 600000) == .Working
+    }
+}
+
+test "in a shell, an agent that does not react to a key is gone" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        for s in ["working", "blocked"] {
+            for agent in ["cmd", "claude"] {
+                let t = silent(agent)?
+                defer Thread.close(move t)
+                t.print(std.bytes.of_str("ready${osc("state=$s")}"), 5000 * MS)
+                // Where the pointer is says nothing, and the first key counts.
+                t.pass(bytes_of("\x1b[<35;1;1M"), 5000 * MS)?
+                t.pass(bytes_of("a"), 6000 * MS)?
+                t.pass(bytes_of("b"), 9000 * MS)?
+                refresh(mut t, 10999 * MS)
+                assert t.reports.state() is .Some(_)
+                refresh(mut t, 11000 * MS)
+                assert (t.reports.state() is .None) == (agent == "cmd")
+            }
+            // One that reports after the key is there, whatever the report is about.
+            let t = silent("cmd")?
+            defer Thread.close(move t)
+            t.print(std.bytes.of_str(osc("state=$s")), 5000 * MS)
+            t.pass(bytes_of("a"), 6000 * MS)?
+            t.print(std.bytes.of_str(osc("id=a:state=done")), 10000 * MS)
+            refresh(mut t, 40000 * MS)
+            assert t.reports.state() is .Some(_)
+            t.type_in(Input { bytes: bytes_of("hi"), message: true }, 41000 * MS)?
+            refresh(mut t, 46000 * MS)
+            assert t.reports.state() is .None
+        }
+    }
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+test "of one read, only so many questions to the terminal are answered" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let t = silent("claude")?
         defer Thread.close(move t)
-        assert status_after(mut t, "\x1b]2;claude\x07", 5000) == .Working
-        assert status_after(mut t, osc("state=idle"), 5000) == .Idle
+        // More than fit in one piece.
+        t.print(std.bytes.of_str("\x1b[5n".repeat(MOST_REPLIES + 100)), 0)
+        assert t.answered == MOST_REPLIES
+        t.print(std.bytes.of_str("\x1b[5n\x1b[5n"), 0)
+        assert t.answered == 2
+    }
+}
+
+test "a message is not answered with what the program said before it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for s in ["idle", "done"] {
+            let dir = std.test.TempDir.with_prefix("vein-old")?
+            defer std.test.TempDir.close_quiet(move dir)
+            std.sys.write_text(dir.join("said.txt")?, "${osc("state=$s")}ready\r\n")?
+            let h = Hub.new("s", "0.1.0")
+            defer Hub.close(move h)
+            start_claude(mut h, dir, "@type \"%~dp0said.txt\"\r\n@ping -n 60 127.0.0.1 >nul\r\n")?
+            assert step_until(mut h, "thread.read", "t1", "ready") && h.threads[0].reports.state() is .Some(_)
+            let now = std.perf.now_ns() + 5000 * MS
+            let _ = h.step(now)
+            assert h.threads[0].info.status == .Idle
+            assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"hi\"}", now).contains("null")
+            assert ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\"]}", now) == "later"
+            for ms in [100u64, 700, 1400] {
+                // The echo of the message is no answer either.
+                h.threads[0].print(std.bytes.of_str("hi"), now + ms * MS)
+                let _ = h.step(now + ms * MS)
+                assert h.due(now + ms * MS).is_empty() && h.threads[0].info.status == .Working
+            }
+        }
     }
 }
 
@@ -228,7 +325,7 @@ test "just after a message the old report does not make it idle" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let t = silent("claude")?
         defer Thread.close(move t)
-        assert status_after(mut t, osc("state=idle"), 5000) == .Idle
+        assert status_after(mut t, "ready${osc("state=idle")}", 5000) == .Idle
         t.info.status = .Working
         t.sent_ns = 6000 * MS
         assert status_after(mut t, "hi", 6200) == .Working
@@ -277,6 +374,13 @@ test "a full reset removes all records, and only that does" {
         assert records(t.reports) == "Working a=Done"
         t.print(std.bytes.of_str("c"), 0)
         assert records(t.reports).is_empty()
+        // The start of the sequence can also end a string for the terminal, in the read before.
+        for open in ["\x1bP1;1|x", "\x1bP", "\x1b_x", "\x1b^x", "\x1bXx"] {
+            t.print(std.bytes.of_str("\x1b\\${osc("state=clear")}$two$open\x1b"), 0)
+            assert records(t.reports) == "Working a=Done"
+            t.print(std.bytes.of_str("c${osc("id=b:state=done")}"), 0)
+            assert records(t.reports) == "b=Done"
+        }
         // What comes after it stays, also with something else inside the sequence.
         t.print(std.bytes.of_str("$two\x1b\r\nc${osc("id=b:state=done")}"), 0)
         assert records(t.reports) == "b=Done"
