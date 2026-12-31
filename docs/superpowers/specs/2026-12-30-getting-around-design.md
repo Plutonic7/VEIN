@@ -65,6 +65,9 @@ behind it does not change its size.
 - **Letters.** The words that were typed must all be found, in any order: at the start of a word, inside one, or as the first letters of
   words that stand next to each other, in order ("cts" finds "Close tab · shop", "cs" does not). Upper and lower case are the same. For an agent they look at name, id, space, folder, branch,
   kind, and the first line of its task. The best match is first; between equals, what was used last, then agents that need the person.
+  In the line of an action, the name of what it is for counts like the rest of an agent's line, not like its name. A line that stops or
+  removes an agent stands below the agents whose names fit. It is chosen by itself only if a word of the action was typed and the
+  letters fit no agent's name; else Enter does nothing with it until an arrow or the pointer has chosen it.
 - **Without letters** the field shows the agents that need the person and then the last five actions. Agents only: all of them, in the order of urgency
   need, failed or asks, working, idle, ended.
 - **Narrowing.** Tab goes through All, Needs you, Working and Idle, when agents are shown. The word stands in the field.

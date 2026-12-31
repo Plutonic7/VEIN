@@ -382,6 +382,121 @@ test "the line that stops an agent does not become the one that removes it" {
     assert field_of(b).at == "do remove" && b.found()[0].label == "Remove from the list · name-t2"
 }
 
+test "the name of an agent finds the agent, and not what stops or removes it" {
+    for (status, end) in [(proto.Status.Exited, "do remove"), (.Idle, "do stop")] {
+        let a = shops()
+        a.threads[1].status = status
+        finding(mut a, false, "cart")
+        // The actions for it are found by its name too, as by the rest of an agent's line.
+        assert keys_found(a) == ["agent t1", "agent t2", end.clone(), "do rename tab", "do close tab"] && field_of(a).at == "agent t1"
+        a.effects.clear()
+        a.update(.Find(.Take), S)
+        assert !is_open(a) && focused(a) == "t1" && !(a.dialog is .Stop { .. })
+        // With a word of the action it is that action, and with an arrow or the pointer as well.
+        for (typed, key) in [(if end == "do stop" { "stop" } else { "rem" }, end.clone()), (if end == "do stop" { "cart thread" } else { "list cart" }, end.clone()), ("close cart", "do close tab"), ("cart rename", "do rename tab")] {
+            let b = shops()
+            b.threads[1].status = status
+            finding(mut b, false, typed)
+            assert field_of(b).at == key
+        }
+    }
+    // A space is no action either.
+    let c = shops()
+    c.spaces.push(Space { folder: "C:\\code\\layout", tabs: [] })
+    c.chosen = .Some(2)
+    c.panes = []
+    c.layout = .None
+    c.focus = 0
+    finding(mut c, false, "layout")
+    assert keys_found(c) == ["agent t3", "do drop space"] && field_of(c).at == "agent t3"
+    c.update(.Find(.Type("take layout")), S)
+    assert field_of(c).at == "do drop space"
+}
+
+test "letters that fit an agent's name never lead to stopping or removing by Enter alone" {
+    for (name, typed) in [("remove", "remove"), ("remove", "rem"), ("Stop the server", "stop"), ("Stop the server", "stop the server"), ("Playlist", "list"), ("thread pool", "thread")] {
+        for status in [proto.Status.Exited, .Idle] {
+            // The one in the pane with the focus, and another one.
+            for at in [1u64, 2] {
+                let a = shops()
+                a.threads[1].status = status
+                a.threads[at].name = name.clone()
+                for used in [false, true] {
+                    if used { a.note_used("do stop"); a.note_used("do remove") }
+                    finding(mut a, false, typed)
+                    // "New thread" fits as well, and only an agent that needs the person is before it.
+                    assert field_of(a).at == (if typed == "thread" && at == 1 { "do new thread" } else { "agent ${a.threads[at].id}" })
+                    let all = keys_found(a)
+                    let (agent, end) = (all.find_index({ k => k == "agent ${a.threads[at].id}" }) ?? 99, all.find_index({ k => k == "do stop" || k == "do remove" }) ?? 99)
+                    assert agent < end
+                    // Tab shows only agents, and goes round to all lines again.
+                    for _ in 0..4 {
+                        a.update(.Find(.Narrow { back: false }), S)
+                        assert !["do stop", "do remove"].any({ k => k == field_of(a).at })
+                    }
+                    a.update(.CloseDialog, S)
+                }
+            }
+        }
+    }
+}
+
+test "a line that stops or removes is not chosen by itself, but by an arrow or the pointer" {
+    // Nothing else has this: the agent has gone from the list of agents, or its name comes from a pane.
+    let a = shops()
+    a.threads[1].status = .Exited
+    a.note_used("do remove")
+    a.threads[2].status = .Idle
+    finding(mut a, false, "")
+    assert keys_found(a) == ["do remove"] && field_of(a).at.is_empty() && a.find_says() == FindSays { count: "Needs you, and used last", line: "" }
+    a.effects.clear()
+    a.step_find(S)
+    a.step_find(9 * S)
+    // Nor is there a reason to draw all the time.
+    assert !a.find_waits(9 * S)
+    a.update(.Find(.Take), 9 * S)
+    assert is_open(a) && a.effects.is_empty() && field_of(a).at.is_empty()
+    a.update(.Find(.Move { down: true }), 9 * S)
+    a.step_find(10 * S)
+    assert field_of(a).at == "do remove"
+    a.update(.Find(.Take), 10 * S)
+    assert !is_open(a) && done(mut a).contains("remove t2")
+    let b = shops()
+    b.threads[1].status = .Exited
+    finding(mut b, false, "cart")
+    b.step_find(S)
+    b.effects.clear()
+    b.update(.Find(.Pick { key: "do remove" }), 2 * S)
+    assert !is_open(b) && done(mut b).contains("remove t2")
+    // When the chosen line goes, the one in its place is only taken if it is another one.
+    let c = shops()
+    c.threads[1].status = .Exited
+    c.note_used("agent t2")
+    finding(mut c, false, "cart")
+    c.step_find(S)
+    c.update(.Find(.Move { down: true }), S)
+    gone(mut c, "t1")
+    c.step_find(2 * S)
+    assert field_of(c).at == "agent t1" && keys_found(c)[1] == "do remove"
+    c.step_find(3 * S)
+    assert field_of(c).at == "do rename tab"
+}
+
+test "the wheel does not choose a line that stops an agent" {
+    let a = many(60)
+    a.spaces[0].tabs[0].name = "number"
+    finding(mut a, false, "number")
+    let all = keys_found(a)
+    let at = all.find_index({ k => k == "do stop" }) ?? 0
+    assert at == 60 && all.len() == 63
+    for _ in 0..70 { a.update(.Find(.Move { down: true }), S) }
+    for lines in 0..12 {
+        a.scroll_find(0.0 - FIND_LINE_H)
+        assert field_of(a).at != "do stop" && field_of(a).place >= field_of(a).top && field_of(a).place < field_of(a).top + 10 && lines < 12
+    }
+    for _ in 0..12 { a.scroll_find(FIND_LINE_H); assert field_of(a).at != "do stop" }
+}
+
 test "an arrow before the next frame does not let the pointer take a line that has moved up" {
     let a = shops()
     finding(mut a, true, "")
@@ -433,11 +548,21 @@ priv fn lines_now(a: App) -> Vec<(str, str)> {
     [(x.key.clone(), match deeds.find_index({ d => d.0 == x.key }) { .Some(i) => deeds[i].1.clone(), .None => if x.status is .Some(_) { "open ${x.key[6..x.key.len()]}" } else { "" } }) for x in a.found()]
 }
 
+/// Whether the line at `f.at` may be chosen without an arrow or the pointer. One that stops or removes an agent may only if
+/// a word of it was typed, and not if the letters fit the name of an agent.
+priv fn may_choose(a: App, f: Find) -> bool {
+    let own = match f.at { "do stop" => ["stop", "thread"].to_vec(), "do remove" => ["remove", "from", "the", "list"].to_vec(), _ => return true }
+    let typed = [w.clone() for w in f.typed.split(" ") if !w.is_empty()]
+    typed.any({ w => own.any({ o => o.starts_with(w) }) }) && !a.threads.any({ t => match_words(f.typed, t.name) is .Some(_) })
+}
+
 test "whatever happens before Enter, nothing is done to a thread that the chosen line did not name" {
     // "st" is in the words for stopping an agent and in those for removing it.
-    let words = ["", "st", "st", "st", "st", "stop thread", "remove from", "remove", "list t", "thread", "t1", "t2", "name", "pane", "close", "tab", "split", "only", "re", "review", "go", "tree", "m", "own"]
+    let words = ["", "st", "st", "st", "st", "stop thread", "remove from", "remove", "list t", "thread", "t1", "t2", "name", "pane", "close", "tab", "split", "only", "re", "review", "go", "tree", "m", "own", "cart", "server", "stop the server", "list"]
     // How often something was done to an agent, was not done, and was done by the pointer.
     let (did, not, pointed): (u64, u64, u64) = (0, 0, 0)
+    // How often a line that stops or removes was chosen without an arrow.
+    let alone: u64 = 0
     let kinds: Set<str> = Set.new()
     for first in 0..600 {
         let seed: u64 = first * 7919 + 1
@@ -447,25 +572,29 @@ test "whatever happens before Enter, nothing is done to a thread that the chosen
         for id in ["t2", "t3"] { a.update(.OpenBeside { id: id.clone() }, S) }
         for i in 0..5 { if dice(mut seed, 2) == 0 { a.threads[i].status = .Exited } }
         if dice(mut seed, 4) == 0 { a.update(.Tree(.Toggle), S) }
+        for i in 0..5 { if dice(mut seed, 4) == 0 { a.threads[i].name = ["Cart", "stop the server", "remove", "List", "threadbare"][dice(mut seed, 5)].clone() } }
+        if dice(mut seed, 3) == 0 { a.used = ["do remove", "do stop"] }
         let own = focused(a)
         finding(mut a, false, words[dice(mut seed, words.len())])
         // What the chosen line did when it was chosen, and what all of them did when they were last drawn.
         let drawn = lines_now(a)
-        let chosen = if drawn.is_empty() { "" } else { drawn[0].1.clone() }
         let was = field_of(a).at
+        let chosen = match drawn.find_index({ l => l.0 == was }) { .Some(i) => drawn[i].1.clone(), .None => "" }
+        assert may_choose(a, field_of(a))
+        if was == "do stop" || was == "do remove" { alone += 1 }
         let story = "$first:"
         for step in 0..30 {
             let now = 2 * S + step * S / 4
-            let anew = false
+            let (anew, by_hand) = (false, false)
             let taken: Option<Msg> = .None
             let want = ""
             // Half of what happens to an agent happens to the one that the field was opened on.
             let who = dice(mut seed, std.num.max(a.threads.len(), 1))
             if dice(mut seed, 2) == 0 && a.thread(own) is .Some(i) { who = i }
             match dice(mut seed, 16) {
-                0 | 1 => { let w = words[dice(mut seed, words.len())]; story.push(" type $w,"); a.update(.Find(.Type(w.clone())), now); anew = true }
-                2 | 3 => { story.push(" arrow,"); a.update(.Find(.Move { down: dice(mut seed, 3) > 0 }), now); anew = true }
-                4 => { story.push(" narrow,"); a.update(.Find(.Narrow { back: false }), now); anew = true }
+                0 | 1 => { let w = words[dice(mut seed, words.len())]; story.push(" type $w,"); anew = w != field_of(a).typed; a.update(.Find(.Type(w.clone())), now) }
+                2 | 3 => { story.push(" arrow,"); a.update(.Find(.Move { down: dice(mut seed, 3) > 0 }), now); by_hand = true }
+                4 => { story.push(" narrow,"); let old = field_of(a).narrow; a.update(.Find(.Narrow { back: false }), now); anew = old != field_of(a).narrow }
                 5 => { let to = if field_of(a).agents { Shortcut.Find } else { Shortcut.FindAgent }; story.push(" other key,"); a.shortcut(to, now); anew = true }
                 6 => if !a.threads.is_empty() { let id = a.threads[who].id.clone(); story.push(" $id goes,"); gone(mut a, id) }
                 7 | 8 | 9 => if !a.threads.is_empty() { let s = if dice(mut seed, 2) == 0 { proto.Status.Exited } else { [proto.Status.Blocked, .Working, .Idle][dice(mut seed, 3)] }; story.push(" ${a.threads[who].id} is $s,"); a.threads[who].status = s }
@@ -485,11 +614,15 @@ test "whatever happens before Enter, nothing is done to a thread that the chosen
             if anew || at != was {
                 let all = lines_now(a)
                 chosen = match all.find_index({ l => l.0 == at }) { .Some(i) => all[i].1.clone(), .None => "" }
+                if !by_hand {
+                    assert (if may_choose(a, field_of(a)) { "" } else { "$story chose $at" }) == ""
+                    if at == "do stop" || at == "do remove" { alone += 1 }
+                }
                 was = at
             }
         }
     }
-    assert did > 150 && not > 150 && pointed > 50 && kinds.contains("ask") && kinds.contains("remove") && kinds.contains("open") && kinds.contains("close")
+    assert alone > 50 && did > 150 && not > 150 && pointed > 50 && kinds.contains("ask") && kinds.contains("remove") && kinds.contains("open") && kinds.contains("close")
 }
 
 test "an agent that is no longer shown is not opened by Enter" {
@@ -616,6 +749,10 @@ test "searching 500 agents is little work, for agents only and for everything" {
             let n = a.found().len()
             let asked = std.perf.heap_allocs() - before
             assert (if asked < 15_000 { "" } else { "$asked for '$typed'" }) == ""
+            before = std.perf.heap_allocs()
+            a.step_find(S)
+            asked = std.perf.heap_allocs() - before
+            assert (if asked < 17_000 { "" } else { "$asked for a frame with '$typed'" }) == ""
             let best = std.u64.MAX
             for _ in 0..5 {
                 let from = std.perf.now_ns()
@@ -627,4 +764,26 @@ test "searching 500 agents is little work, for agents only and for everything" {
             assert n == want
         }
     }
+}
+
+test "the work for a frame grows in step with the agents" {
+    let a = many(6000)
+    // The last ones, which go below, stand at the end.
+    for i in 5990..6000 { a.threads[i].status = .Exited }
+    finding(mut a, true, "")
+    // Both on the same computer and at the same time, so that it does not matter how fast that is.
+    let (search, frame) = (std.u64.MAX, std.u64.MAX)
+    for _ in 0..5 {
+        // One goes, and then there is a frame in which nothing has changed.
+        let _ = a.threads.pop() ?? info("", .Idle)
+        let from = std.perf.now_ns()
+        let n = a.found().len()
+        let between = std.perf.now_ns()
+        a.step_find(S)
+        a.step_find(S)
+        search = std.num.min(search, between - from)
+        frame = std.num.min(frame, std.perf.now_ns() - between)
+        assert field_of(a).lines.len() == n
+    }
+    assert frame < 5 * search
 }

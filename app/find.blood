@@ -53,9 +53,9 @@ enum FindMsg {
 
 /// A line below the field. `second` is the weaker text after its name: where an agent works, or why something cannot be done
 /// now, which is in `why` too. At the right stand the keys, or that the agent is in a tab. Only an agent has a `status`, and
-/// `agent` is its program.
+/// `agent` is its program. One that `waits` is never chosen by itself, only by an arrow or the pointer.
 struct Finding {
-    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None, agent: str = "",
+    key: str, label: str, sign: str = "", second: str = "", right: str = "", why: str = "", status: Option<proto.Status> = .None, agent: str = "", waits: bool = false,
     /// How well it fits, or without letters how much it matters. Then how long ago it was used, and its place before all that.
     score: u64 = 0, used: u64 = std.u64.MAX, place: u64 = 0,
     /// Where it stands already.
@@ -152,6 +152,9 @@ priv fn Finding.beside(x: Finding, y: Finding) -> Ordering {
     x.place.cmp(y.place)
 }
 
+/// Whether it stops an agent or takes it off the list.
+priv fn Finding.ends(x: Finding) -> bool { x.key == "do stop" || x.key == "do remove" }
+
 /// How a text fits that has a name in it: what is in the name counts more than all the rest.
 priv fn fits(words: [str], name: str, rest: str) -> Option<u64> {
     if fit_words(words, name) is .Some(n) { return .Some(IN_NAME + n) }
@@ -171,6 +174,17 @@ fn App.found(a: App) -> Vec<Finding> {
         out[i].used = a.used.find_index({ u => u == out[i].key }) ?? std.u64.MAX
         out[i].stands = stand.get_cloned(out[i].key) ?? std.u64.MAX
     }
+    // Whoever types what fits the name of an agent wants that one, and not what ends the one in front: that stands below all of
+    // them.
+    let least = std.u64.MAX
+    for x in out { if (x.status is .Some(_)) && x.score >= IN_NAME { least = std.num.min(least, x.score) } }
+    if least < std.u64.MAX {
+        for i in 0..out.len() {
+            if !out[i].ends() { continue }
+            out[i].waits = true
+            if out[i].score >= least { out[i].score = least; out[i].used = std.u64.MAX; out[i].place = out.len() }
+        }
+    }
     if !f.typed.trim().is_empty() || f.agents || f.narrow != .All { out.sort_by { x, y => x.beside(y) }; return out }
     // Before anything is typed, only the actions that were used last.
     let last: Vec<u64> = [x.used for x in out if x.status is .None && x.used != std.u64.MAX]
@@ -189,8 +203,12 @@ priv fn App.find_deeds(a: App, typed: str, mut out: Vec<Finding>) {
         if x.key == "find" { continue }
         let key = "do ${x.key}"
         if none && !a.used.contains(key) { continue }
-        let .Some(n) = match_words(typed, x.label) else { continue }
-        out.push(Finding { key, label: x.label.clone(), sign: x.sign.clone(), second: x.why.clone(), right: x.keys.clone(), why: x.why.clone(), score: if none { 0 } else { IN_NAME + n } })
+        // The name of what it is for counts like the rest of an agent's line.
+        let own = if x.own.is_empty() { x.label.clone() } else { x.own.clone() }
+        let score = if match_words(typed, own) is .Some(n) { IN_NAME + n } else if match_words(typed, x.label) is .Some(n) { n } else { continue }
+        out.push(Finding { key, label: x.label.clone(), sign: x.sign.clone(), second: x.why.clone(), right: x.keys.clone(), why: x.why.clone(), score: if none { 0 } else { score } })
+        let last = out.len() - 1
+        if out[last].ends() { let low = own.lower(); out[last].waits = !words.any({ w => is_at_start(low, w) }) }
     }
     for (part, name) in SETTING_NAMES {
         let key = "set $part"
@@ -284,14 +302,32 @@ fn App.close_find(mut a: App) {
     a.goes_back = a.down is .None
 }
 
-/// Finds anew for `f`, and chooses the first line.
+/// The line that is chosen by itself at `place`, or else the next one that can be, or the one before.
+priv fn App.by_itself(a: App, place: u64) -> Option<u64> {
+    let n = a.finds.len()
+    if n == 0 { return .None }
+    let from = std.num.min(place, n - 1)
+    for i in from..n { if !a.finds[i].waits { return .Some(i) } }
+    for i in 1..from + 1 { if !a.finds[from - i].waits { return .Some(from - i) } }
+    .None
+}
+
+/// Whether one of the lines `old` is not among those of `now`.
+priv fn lost(old: [str], now: [str]) -> bool {
+    let there: Set<str> = Set.new()
+    for k in now { let _ = there.insert(k.clone()) }
+    old.any { k => !there.contains(k) }
+}
+
+/// Finds anew for `f`, and chooses the first line that does not wait for more.
 priv fn App.look_for(mut a: App, f: Find) {
     a.tip = .None
     a.dialog = .Find(Find { lines: [], at: "", place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
     a.finds = a.found()
     let lines = [x.key.clone() for x in a.finds]
-    let at = if lines.is_empty() { "" } else { lines[0].clone() }
-    a.dialog = .Find(Find { lines, at, place: 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
+    let first = a.by_itself(0)
+    let at = match first { .Some(i) => lines[i].clone(), .None => "" }
+    a.dialog = .Find(Find { lines, at, place: first ?? 0, since_ns: 0, top: 0, rest: 0.0, ..f.clone() })
 }
 
 fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
@@ -305,7 +341,7 @@ fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
             let all = [x.key.clone() for x in a.finds]
             if all.is_empty() { return }
             // For the pointer the others have moved up, also before the next frame.
-            if f.lines.any({ k => !all.contains(k) }) { f.since_ns = now_ns }
+            if lost(f.lines.view_of(), all.view_of()) { f.since_ns = now_ns }
             // From a line that has gone, the next one is the one in its place.
             let to = match all.find_index({ k => k == f.at }) { .Some(at) => if down { at + 1 } else { std.num.max(at, 1) - 1 }, .None => if down { f.place } else { std.num.max(f.place, 1) - 1 } }
             f.place = std.num.min(to, all.len() - 1)
@@ -357,22 +393,21 @@ fn App.step_find(mut a: App, now_ns: u64) {
     let f = old.clone()
     a.finds = a.found()
     let all = [x.key.clone() for x in a.finds]
-    let gone = f.lines.any({ k => !all.contains(k) })
     if all != f.lines {
-        if gone || !all.contains(f.at) { f.since_ns = now_ns }
+        if lost(f.lines.view_of(), all.view_of()) || !all.contains(f.at) { f.since_ns = now_ns }
         f.lines = all.clone()
         a.tip = .None
     }
-    if all.find_index({ k => k == f.at }) is .Some(at) { f.place = at } else if !all.is_empty() && now_ns >= f.since_ns + TOO_SOON_NS {
-        f.place = std.num.min(f.place, all.len() - 1)
-        f.at = all[f.place].clone()
+    if all.find_index({ k => k == f.at }) is .Some(at) { f.place = at } else if now_ns >= f.since_ns + TOO_SOON_NS && a.by_itself(f.place) is .Some(at) {
+        f.place = at
+        f.at = all[at].clone()
     }
     if f != old { a.dialog = .Find(f) }
     a.keep_in_sight()
 }
 
 /// Whether a line can be chosen now in the place of the one that has gone.
-fn App.find_waits(a: App, now_ns: u64) -> bool { a.dialog is .Find(f) && !f.lines.is_empty() && now_ns >= f.since_ns + TOO_SOON_NS && !f.lines.contains(f.at) }
+fn App.find_waits(a: App, now_ns: u64) -> bool { a.dialog is .Find(f) && now_ns >= f.since_ns + TOO_SOON_NS && !f.lines.contains(f.at) && (a.by_itself(f.place) is .Some(_)) }
 
 /// Scrolls so that the chosen line is in sight, and no further than there are lines.
 priv fn App.keep_in_sight(mut a: App) {
@@ -398,6 +433,8 @@ fn App.scroll_find(mut a: App, dy: f32) {
     f.rest = to - f.top.to_f32() * FIND_LINE_H
     if f.lines.find_index({ k => k == f.at }) is .Some(at) {
         f.place = std.num.clamp(at, f.top, f.top + n - 1)
+        // It takes the one beside a line that waits.
+        if f.place != at && a.finds[f.place].waits { f.place = if f.place > f.top { f.place - 1 } else { std.num.min(f.place + 1, f.lines.len() - 1) } }
         f.at = f.lines[f.place].clone()
     }
     a.tip = .None
