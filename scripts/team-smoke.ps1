@@ -117,7 +117,7 @@ try {
     $lead = $Matches[1]
     $t = Get-Thread $lead
     Check ($t.tree.branch -eq 'vein/dark-mode' -and $t.cwd -eq (Join-Path $trees 'dark-mode') -and $t.tree.into -eq 'main') "the leader is in $($t.cwd) on $($t.tree.branch)"
-    Check ((Get-Arguments $lead) -match '^claude --settings .*--model opus --permission-mode acceptEdits Run this command and do what it says: \S+ team brief$') "the leader got: $(Get-Arguments $lead)"
+    Check ((Get-Arguments $lead) -match '^claude --settings .*--model opus --permission-mode acceptEdits Run this command in Bash and do what it says: \S+ team brief$') "the leader got: $(Get-Arguments $lead)"
     Check ((Vein 0 $lead 'team brief') -match '^You lead a team') 'the leader has no brief'
 
     # Its proposals.
@@ -197,7 +197,6 @@ try {
     Check ((Get-Thread $review).cwd -eq (Join-Path $trees 'dark-mode') -and (Get-Arguments $review) -match '--model sonnet --disallowedTools=Edit,Write,NotebookEdit Run') "review got: $(Get-Arguments $review)"
     Check ((Vein 3 $design 'team stop build') -match 'only the leader') 'a lead stopped one that is not below it'
     Vein 0 $lead 'team stop icons' | Out-Null
-    Vein 0 '' "wait $icons --for exited --timeout 15" | Out-Null
     $seen = Vein 0 $lead 'team show'
     Check ($seen -match "^$lead leads, 3 of 6 agents run, set up as Everyday" -and $seen -match "(?m)^  icons +$icons +exited" -and $seen -match '(?m)^build .*\(edits, vein/dark-mode-build\)  Theme switch$') "the team is not right: $seen"
     Check (((Vein 0 $lead 'team show --json') | ConvertFrom-Json).members.Count -eq 4) 'the JSON is not the team'

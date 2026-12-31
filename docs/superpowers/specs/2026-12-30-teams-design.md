@@ -206,7 +206,8 @@ the person points it at, and write a file in Vein's form with `vein team import`
 ## The leader
 
 It starts like any agent, as a terminal or, if chosen, as a chat. Its first message is
-one line that comes with the start of its program: `Run this command and do what it says: C:/.../vein.exe team brief`. The brief is not in the command line, because it is long and could not
+one line that comes with the start of its program: `Run this command and do what it says: C:/.../vein.exe team brief`.
+For Claude Code it says "in Bash", because in PowerShell it writes the path in a way that no rule allows. The brief is not in the command line, because it is long and could not
 go through `cmd.exe`, and because the leader can read it again after its conversation was summarized.
 
 `vein team brief` prints, for the thread that calls it:
