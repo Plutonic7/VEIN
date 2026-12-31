@@ -1,0 +1,63 @@
+/// What programs say about their own state with OSC 7501, revision 0.4 of the Program Status Protocol. The
+/// terminal has read each report already and drops those that break its rules.
+namespace hub
+
+/// How many records one terminal has at most.
+priv const MOST_RECORDS: u64 = 64
+/// How many characters of a message are shown.
+priv const WHY_CHARS: u64 = 200
+
+/// The records of one terminal, in the order in which they were changed.
+struct Reports { priv all: Vec<Record> }
+
+/// What the program said last about `id`, or about itself if that is empty. `msg` is base64.
+priv struct Record { id: str, state: vt.ProgramState, msg: str, changed_ns: u64 }
+
+/// What a program says about itself. `why` is its message as it can be shown: one short line.
+struct Reported { state: vt.ProgramState, why: str }
+
+fn Reports.new() -> Reports { Reports { all: [] } }
+
+/// Takes a report, which replaces all that was said about the same id.
+fn Reports.take(mut r: Reports, state: vt.ProgramState, fields: [vt.KittyKv], now_ns: u64) {
+    let id = field(fields, "id")
+    if state is .Clear {
+        let below = "$id/"
+        r.all.retain { x => !id.is_empty() && x.id != id && !x.id.starts_with(below) }
+        return
+    }
+    r.all.retain { x => x.id != id }
+    if r.all.len() >= MOST_RECORDS {
+        // Many can come at the same moment, and of those the first one was changed longest ago.
+        let oldest: u64 = 0
+        for i in 1..r.all.len() { if r.all[i].changed_ns < r.all[oldest].changed_ns { oldest = i } }
+        let _ = r.all.try_remove(oldest)
+    }
+    r.all.push(Record { id, state, msg: field(fields, "msg"), changed_ns: now_ns })
+}
+
+/// To be called when a shell shows a new prompt: what ran in it is over.
+fn Reports.at_prompt(mut r: Reports) { r.all.retain { x => !(x.state is .Working) && !(x.state is .Waiting) } }
+
+/// To be called when the program of the terminal has ended.
+fn Reports.over(mut r: Reports) { r.at_prompt() }
+
+/// To be called when the terminal was reset.
+fn Reports.reset(mut r: Reports) { r.all.clear() }
+
+/// What the program says about itself, if it does.
+fn Reports.root(r: Reports) -> Option<Reported> {
+    let .Some(at) = r.all.find_index({ x => x.id.is_empty() }) else { return .None }
+    .Some(Reported { state: r.all[at].state, why: gist(decoded(r.all[at].msg), WHY_CHARS) })
+}
+
+priv fn field(fields: [vt.KittyKv], key: str) -> str {
+    for f in fields { if f.key == key { return f.value.clone() } }
+    ""
+}
+
+/// The text in `msg`, which the terminal has found to be good base64 and good UTF-8.
+priv fn decoded(msg: str) -> str {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(msg), if msg.ends_with("=") { .Standard } else { .StandardNoPad }) ?? []
+    std.text.from_utf8_lossy(bytes.view_of())
+}

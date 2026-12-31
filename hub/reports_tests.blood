@@ -1,0 +1,260 @@
+namespace hub
+
+/// Takes the report that a program sends as OSC 7501 with `body`, if the terminal lets it through.
+priv fn hear(mut r: Reports, body: str, now_ns: u64 = 0) {
+    if vt.osc_ext_parse_program_status(std.bytes.of_str(body)) is .Some(.Report { state, fields }) { r.take(state, fields.view_of(), now_ns) }
+}
+
+priv fn heard(bodies: Vec<str>) -> Reports {
+    let r = Reports.new()
+    for b in bodies { hear(mut r, b) }
+    r
+}
+
+/// The records as `id=state`, by id.
+priv fn records(r: Reports) -> str {
+    let out: Vec<str> = [if x.id.is_empty() { "${x.state}" } else { "${x.id}=${x.state}" } for x in r.all]
+    out.sort()
+    std.text.join(out, " ").replace("ProgramState.", "")
+}
+
+priv fn b64(text: str) -> str { std.enc.base64_str(std.bytes.of_str(text), .Standard) }
+
+priv fn why_of(r: Reports) -> str { if r.root() is .Some(x) { x.why.clone() } else { "no root" } }
+
+/// What a program prints to report `body`.
+priv fn osc(body: str) -> str { "\x1b]7501;$body\x1b\\" }
+
+test "a report replaces all that was said about the same id" {
+    let r = heard(["state=blocked:msg=${b64("Which one?")}", "id=a:state=working"])
+    assert records(r) == "Waiting a=Working" && why_of(r) == "Which one?"
+    hear(mut r, "state=working")
+    assert records(r) == "Working a=Working" && why_of(r).is_empty()
+    hear(mut r, "id=a:state=error")
+    assert records(r) == "Working a=Failed"
+}
+
+test "there is no root while only others are known" {
+    assert Reports.new().root() is .None && heard(["id=a:state=working"]).root() is .None
+}
+
+test "clear removes the record and all below it, and without an id everything" {
+    let all: Vec<str> = ["state=idle", "id=a:state=working", "id=a/b:state=working", "id=a/b/c:state=done", "id=ab:state=done"]
+    let r = heard(all)
+    hear(mut r, "id=a/b:state=clear")
+    assert records(r) == "Idle a=Working ab=Done"
+    hear(mut r, "id=a:state=clear")
+    assert records(r) == "Idle ab=Done"
+    hear(mut r, "id=zz:state=clear")
+    assert records(r) == "Idle ab=Done"
+    hear(mut r, "state=clear")
+    assert records(r).is_empty()
+}
+
+test "a prompt and the end of the program remove what works or waits" {
+    let all: Vec<str> = ["state=working", "id=a:state=blocked", "id=b:state=done", "id=c:state=error", "id=d:state=idle"]
+    let prompt = heard(all)
+    prompt.at_prompt()
+    let over = heard(all)
+    over.over()
+    assert records(prompt) == "b=Done c=Failed d=Idle" && records(over) == records(prompt)
+    let done = heard(["state=done"])
+    done.at_prompt()
+    done.over()
+    assert records(done) == "Done"
+}
+
+test "the 65th record takes the place of the one that was changed longest ago" {
+    let r = Reports.new()
+    for i in 0..64 { hear(mut r, "id=n$i:state=working", i) }
+    hear(mut r, "id=n0:state=done", 64)
+    assert r.all.len() == 64
+    hear(mut r, "state=idle", 65)
+    assert r.all.len() == 64 && r.root() is .Some(_)
+    assert r.all.any({ x => x.id == "n0" }) && !r.all.any({ x => x.id == "n1" }) && r.all.any({ x => x.id == "n2" })
+}
+
+test "of records that came in one read the first one goes" {
+    let r = Reports.new()
+    for i in 0..64 { hear(mut r, "id=n$i:state=working") }
+    hear(mut r, "id=n0:state=done")
+    hear(mut r, "id=new:state=done")
+    assert r.all.any({ x => x.id == "n0" }) && !r.all.any({ x => x.id == "n1" })
+}
+
+test "a report that breaks the rules changes nothing" {
+    let long = "a".repeat(33)
+    let deep = "a/a/a/a/a/a/a/a/a"
+    let bad: Vec<str> = [
+        "id=:state=done", "id=/a:state=done", "id=a//b:state=done", "id=a b:state=done", "id=$long:state=done", "id=$deep:state=done"
+        "id=${std.text.join(["a".repeat(32), "a".repeat(32), "a".repeat(32), "a".repeat(32)], "/")}:state=done"
+        "state=busy", "msg=${b64("x")}", "state=", "", "state=done:state=busy"
+        "state=done:msg=a", "state=done:msg=YWJj=", "state=done:title=a", "state=done:msg=/w=="
+        "state=done:msg=${b64("a\nb")}", "state=done:msg=${b64("a\x1b[31mb")}", "state=done:msg=${b64("a\u{7f}")}", "state=done:msg=${b64("a\u{9b}b")}", "state=done:title=${b64("a\tb")}"
+        "state=done:msg=${b64("a".repeat(3000))}"
+    ]
+    for b in bad {
+        let r = heard(["state=working:msg=${b64("Building")}", b.clone()])
+        assert "$b: ${records(r)}, ${why_of(r)}" == "$b: Working, Building"
+    }
+}
+
+test "unknown keys do not matter, the last of a key counts, and base64 needs no padding" {
+    let r = heard(["state=done:colour=red:state=blocked:msg=${b64("no")}:msg=${b64("Go on?").replace("=", "")}"])
+    assert records(r) == "Waiting" && why_of(r) == "Go on?"
+    // To the terminal, a value with a character that no value can have is not there.
+    let odd = heard(["state=done:msg=a!b"])
+    assert records(odd) == "Done" && why_of(odd).is_empty()
+}
+
+test "a message is shown in one line of 200 characters without hidden marks" {
+    assert why_of(heard(["state=error:msg=${b64("  API   error  ")}"])) == "API error"
+    assert why_of(heard(["state=error:msg=${b64("ä".repeat(201))}"])) == "${"ä".repeat(199)}…"
+    let marks = "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{61c}\u{200b}\u{2028}"
+    let shown = why_of(heard(["state=error:msg=${b64("a${marks}b")}"]))
+    for c in marks.chars() { assert !shown.contains(std.text.from_scalar(c)) }
+    assert shown.starts_with("a") && shown.ends_with("b")
+}
+
+/// A thread that has printed nothing. What the program in it really prints is not read.
+priv fn silent(agent: str) -> Thread
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let t = Thread.spawn("t1", proto.RunParams { program: CMD, args: ["/d", "/q", "/k"], cwd: "C:\\", rows: 40, cols: 120 }, 0)?
+    t.info.agent = agent.clone()
+    t
+}
+
+/// The status of `t` once it has printed `text`, `after_ms` later.
+priv fn status_after(mut t: Thread, text: str, at_ms: u64, after_ms: u64 = 0) -> proto.Status needs { pty.PtySys, std.os.Libc } {
+    t.print(std.bytes.of_str(text), at_ms * MS)
+    refresh(mut t, (at_ms + after_ms) * MS)
+    t.info.status
+}
+
+/// The title of an agent that works, and the screen of one that asks, but not as Vein can read it for certain.
+priv const BUSY: str = "\x1b]2;◐ Fix login\x07"
+priv const LOOSE: str = "\x1b]2;x\x07\x1b[2J\x1b[HDo you want to proceed?\r\n"
+
+test "what the program says of itself counts, and not its title or the words on its screen" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        // Without a report all is as it was.
+        assert status_after(mut t, "$BUSY hello", 5000) == .Working
+        assert status_after(mut t, LOOSE, 5000) == .Blocked && t.is_asking()
+        for s in ["idle", "done", "error"] { assert status_after(mut t, "$BUSY${osc("state=$s")}", 5000) == .Idle && !t.is_asking() }
+        assert status_after(mut t, "\x1b]2;x\x07${osc("state=working")}", 5000) == .Working && !t.is_asking()
+        assert status_after(mut t, "\x1b[2J${osc("state=blocked")}", 5000) == .Blocked && t.is_asking()
+        // Another id says nothing about the program itself.
+        assert status_after(mut t, osc("id=a:state=working"), 5000) == .Blocked
+        assert status_after(mut t, osc("state=clear"), 5000) == .Idle
+        assert status_after(mut t, BUSY, 5000) == .Working
+    }
+}
+
+test "a question that can be read for certain is one whatever the program says" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        for s in ["idle", "working", "done", "error"] { assert status_after(mut t, "${osc("state=$s")}${drawn(CLAUDE_RUN)}", 5000) == .Blocked && t.is_asking() }
+        assert status_after(mut t, drawn(CLAUDE_PLAN), 5000) == .Idle
+    }
+}
+
+test "a program that reports is not judged by how long it is quiet" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("cmd")?
+        defer Thread.close(move t)
+        assert status_after(mut t, "building", 5000) == .Working
+        assert status_after(mut t, osc("state=done"), 5000) == .Idle
+        assert status_after(mut t, osc("state=working"), 5000, 60000) == .Working
+        // A shell shows a prompt again, and what ran in it is over.
+        assert status_after(mut t, "\x1b]133;A\x07C:\\>", 5000, 60000) == .Idle && t.reports.root() is .None
+    }
+}
+
+test "a report ends the wait for the first drawing, and without one it goes on" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        assert status_after(mut t, "\x1b]2;claude\x07", 5000) == .Working
+        assert status_after(mut t, osc("state=idle"), 5000) == .Idle
+    }
+}
+
+test "just after a message the old report does not make it idle" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        assert status_after(mut t, osc("state=idle"), 5000) == .Idle
+        t.info.status = .Working
+        t.sent_ns = 6000 * MS
+        assert status_after(mut t, "hi", 6200) == .Working
+        assert status_after(mut t, "hi", 7499) == .Working
+        assert status_after(mut t, "hi", 7500) == .Idle
+        t.info.status = .Working
+        t.sent_ns = 8000 * MS
+        assert status_after(mut t, osc("state=blocked"), 8200) == .Blocked
+    }
+}
+
+test "a report can come in two reads, cut anywhere" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        let whole = "\x1b]7501;state=blocked:msg=${b64("Which one?")}\x07"
+        for cut in 1..whole.len() {
+            t.print(std.bytes.of_str("${osc("state=idle")}${whole[0..cut]}"), 0)
+            assert t.reports.root() is .Some(a) && a.state is .Idle
+            t.print(std.bytes.of_str(whole[cut..whole.len()]), 0)
+            assert t.reports.root() is .Some(b) && b.state is .Waiting && b.why == "Which one?"
+        }
+    }
+}
+
+test "no report is lost among thousands of others" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        t.print(std.bytes.of_str("${"\x07".repeat(5000)}${osc("id=a:state=working").repeat(3000)}${osc("state=blocked")}"), 0)
+        assert records(t.reports) == "Waiting a=Working"
+    }
+}
+
+test "a full reset removes all records, and only that does" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let t = silent("claude")?
+        defer Thread.close(move t)
+        let two = "${osc("state=working")}${osc("id=a:state=done")}"
+        // A soft reset, the other screen and back, a set of characters, and the letter alone.
+        t.print(std.bytes.of_str("$two\x1b[!p\x1b[?1049h\x1b[?1049l\x1b(cc"), 0)
+        assert records(t.reports) == "Working a=Done"
+        t.print(std.bytes.of_str("$two\x1bc"), 0)
+        assert records(t.reports).is_empty()
+        t.print(std.bytes.of_str("$two\x1b"), 0)
+        assert records(t.reports) == "Working a=Done"
+        t.print(std.bytes.of_str("c"), 0)
+        assert records(t.reports).is_empty()
+        // What comes after it stays, also with something else inside the sequence.
+        t.print(std.bytes.of_str("$two\x1b\r\nc${osc("id=b:state=done")}"), 0)
+        assert records(t.reports) == "b=Done"
+        // The size is none.
+        let _ = t.resize(30, 90, 0)
+        assert records(t.reports) == "b=Done"
+    }
+}
+
+test "a real program is heard, and with its end it works no more" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-reports")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("said.txt")?, "${osc("id=a:state=done")}${osc("state=blocked:msg=${b64("Which one?")}")}ready")?
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start_claude(mut h, dir, "@type \"%~dp0said.txt\"\r\n@set /p x=\r\n")?
+        assert step_until(mut h, "thread.list", "t1", "Blocked") && why_of(h.threads[0].reports) == "Which one?"
+        assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"hi\"}", std.perf.now_ns()).contains("is asking something")
+        assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", std.perf.now_ns()).contains("null")
+        assert step_until(mut h, "thread.list", "t1", "Exited") && records(h.threads[0].reports) == "a=Done"
+    }
+}
