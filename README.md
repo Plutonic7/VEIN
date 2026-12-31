@@ -636,7 +636,7 @@ ones you started, and who started the others.
 A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
 from, that this is not the user, and how to reply. Programs that are no agents get only the text, and so do texts
 that start with `/`, unless an agent of a team sends them. Such an agent can also leave out the text of `vein send`
-and give it on stdin, which is safe from quoting. Windows PowerShell needs `$OutputEncoding=[Text.Encoding]::UTF8`
+and give it on stdin, which is safe from quoting; it gives up if nothing comes there within 5 seconds. Windows PowerShell needs `$OutputEncoding=[Text.Encoding]::UTF8`
 first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
 type anything.
 

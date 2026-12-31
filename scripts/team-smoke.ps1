@@ -269,6 +269,10 @@ try {
     Check ($said -match 'is for the person' -and $said -notmatch 'nswer with') "a member that asks was told to answer: $said"
     Check ((Vein 1 '' "send $lead hello") -match 'then answer with vein keys$') 'the person was not told how to answer'
 
+    # A send without a text gives up when nobody writes to its stdin.
+    $from = [Diagnostics.Stopwatch]::StartNew()
+    Check ((Finish (Begin $look "send $lead") 2 'send') -match 'no text .* on stdin' -and $from.Elapsed.TotalSeconds -lt 20) 'a send without a text did not give up'
+
     # Plans of another team are not for its agents, but the person and those outside of teams change them as before.
     Vein 0 $lead 'plan set' "look: Colours`n" | Out-Null
     foreach ($line in "plan done look --lead $lead", "plan start look --lead $lead", "plan drop --lead $lead") { Check ((Vein 3 $quick $line) -match "$lead is not in your team") "a leader ran in another team: $line" }
