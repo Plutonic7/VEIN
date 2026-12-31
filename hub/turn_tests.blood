@@ -1,0 +1,403 @@
+namespace hub
+
+/// The state of the first thread as the windows are told: its status, its detail and why.
+priv fn state_now(h: Hub) -> str {
+    let i = h.infos()[0]
+    "${i.status} ${i.detail} ${i.why}".replace("Status.", "").replace("Detail.", "").trim().clone()
+}
+
+/// Starts Claude Code as `t1`, which is a program that only shows `ready`. What it says and does comes from the test.
+/// Returns the time from which the test can count.
+priv fn start_agent(mut h: Hub, dir: std.r#test.TempDir) -> u64
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    start_claude(mut h, dir, "@echo ready\r\n@ping -n 90 127.0.0.1 >nul\r\n")?
+    assert step_until(mut h, "thread.read", "t1", "ready")
+    h.threads[0].info.subagents = true
+    std.perf.now_ns() / MS + 10000
+}
+
+/// The state once the program has printed `text` at `ms`, and the server has looked at it.
+priv fn says(mut h: Hub, text: str, ms: u64) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, HubSys } {
+    if !text.is_empty() { h.threads[0].print(std.bytes.of_str(text), ms * MS) }
+    let _ = h.step(ms * MS)
+    state_now(h)
+}
+
+/// The state once a hook has told `what` at `ms`, with more fields as JSON.
+priv fn hooked(mut h: Hub, what: str, more: str, ms: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let running = if more.contains("\"running\"") { "" } else { ",\"running\":[]" }
+    assert ask(mut h, "agents.report", "{\"thread\":\"t1\",\"what\":\"$what\"$running${if more.is_empty() { "" } else { ",$more" }}}", ms * MS).contains("null")
+    let _ = h.step(ms * MS)
+    state_now(h)
+}
+
+priv fn send_at(mut h: Hub, text: str, ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", ms * MS).contains("null")
+}
+
+priv fn put_away(mut h: Hub, ms: u64) -> str needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    assert ask(mut h, "thread.dismiss", "{\"id\":\"t1\"}", ms * MS).contains("\"result\":null")
+    state_now(h)
+}
+
+priv const WAIT_IDLE: str = "{\"id\":\"t1\",\"until\":[\"Idle\"],\"answer\":true}"
+
+test "what a program reports becomes a detail with its reason" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        assert says(mut h, osc("state=working:msg=${b64("Building")}"), at) == "Working Plain"
+        assert says(mut h, osc("state=blocked:msg=${b64("Which one?")}"), at + 100) == "Blocked Plain Which one?"
+        assert says(mut h, osc("state=error:msg=${b64("API error")}"), at + 200) == "Idle Failed API error"
+        assert says(mut h, osc("state=error"), at + 300) == "Idle Failed"
+        for s in ["idle", "done"] { assert says(mut h, osc("state=$s:msg=${b64("Ready")}"), at + 400) == "Idle Plain" }
+        // Something that it started has failed, and not the agent.
+        assert says(mut h, osc("id=a:state=error:msg=${b64("no")}"), at + 500) == "Idle Plain"
+        // Without a word of the program, a menu has no reason.
+        assert says(mut h, "\x1b[2J\x1b[H$TRUST_MENU", at + 600) == "Blocked Plain"
+    }
+}
+
+test "a program that ends with an error has failed, and one that a person ends has not" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for code in ["3", "0"] {
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            start(mut h, CMD, ["/d", "/c", "exit $code"])
+            assert step_until(mut h, "thread.list", "t1", "Exited")
+            let ended = if code == "3" { "Exited Failed exit code 3" } else { "Exited Plain" }
+            assert state_now(h) == ended
+            // An ended program stays as it ended.
+            assert put_away(mut h, 0) == ended
+        }
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        h.threads[0].print(std.bytes.of_str(osc("state=error")), std.perf.now_ns())
+        assert ask(mut h, "thread.kill", "{\"id\":\"t1\"}", std.perf.now_ns()).contains("null")
+        assert step_until(mut h, "thread.list", "t1", "Exited") && state_now(h) == "Exited Plain"
+    }
+}
+
+test "of an error, a question and what runs in the background the first counts" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        for a in ["a1", "a2"] { let _ = hooked(mut h, "Started", "\"agent\":\"$a\"", at) }
+        assert says(mut h, osc("state=idle"), at + 100) == "Idle Background 2 subagents"
+        let stop = "\"text\":\"Done. Shall I go on?\",\"commands\":2,\"running\":[\"a1\"]"
+        assert hooked(mut h, "Resting", stop, at + 200) == "Idle Asks Shall I go on?"
+        assert says(mut h, osc("state=error:msg=${b64("API error")}"), at + 300) == "Idle Failed API error"
+        assert says(mut h, osc("state=done"), at + 400) == "Idle Asks Shall I go on?"
+        assert says(mut h, osc("state=error:msg=${b64("API error")}"), at + 500) == "Idle Failed API error"
+        // Both go, and what runs is still told.
+        assert put_away(mut h, at + 500) == "Idle Background 2 commands, 1 subagent"
+        assert put_away(mut h, at + 600) == "Idle Background 2 commands, 1 subagent"
+        assert hooked(mut h, "Stopped", "\"agent\":\"a1\",\"text\":\"Shall I stop?\"", at + 700) == "Idle Background 2 commands"
+        assert hooked(mut h, "Resting", "\"commands\":1", at + 800) == "Idle Background 1 command"
+        assert hooked(mut h, "Resting", "", at + 900) == "Idle Plain"
+    }
+}
+
+test "a question goes with a message, a prompt, new work and when it is put away" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let shall = "\"text\":\"Shall I?\""
+        assert says(mut h, osc("state=idle"), at) == "Idle Plain"
+        assert hooked(mut h, "Answered", shall, at + 100) == "Idle Asks Shall I?"
+        assert hooked(mut h, "Asked", "\"text\":\"Yes\"", at + 200) == "Idle Plain"
+        // The end of the turn before is told late.
+        assert hooked(mut h, "Answered", shall, at + 300) == "Idle Plain"
+        assert hooked(mut h, "Answered", shall, at + 1000) == "Idle Asks Shall I?"
+        assert says(mut h, osc("state=working"), at + 1100) == "Working Plain" && says(mut h, osc("state=idle"), at + 1200) == "Idle Plain"
+        assert hooked(mut h, "Answered", shall, at + 1300) == "Idle Asks Shall I?"
+        assert put_away(mut h, at + 1300) == "Idle Plain" && says(mut h, osc("state=idle"), at + 1400) == "Idle Plain"
+        assert hooked(mut h, "Answered", shall, at + 2000) == "Idle Asks Shall I?"
+        send_at(mut h, "yes", at + 3000)
+        assert state_now(h) == "Working Plain" && says(mut h, "yes", at + 6000) == "Idle Plain"
+        // The longer answer has its question beside it.
+        assert hooked(mut h, "Answered", "\"text\":\"It works…\",\"question\":\"Shall  I\\u202e go on?\"", at + 7000) == "Idle Asks Shall I\\u{202e} go on?"
+        let long = "Shall I ${"x".repeat(191)}…"
+        assert hooked(mut h, "Answered", "\"text\":\"It works…\",\"question\":\"$long\"", at + 8000) == "Idle Asks $long"
+    }
+}
+
+test "an error that was put away stays away until the agent has worked again" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let error = osc("state=error:msg=${b64("API error")}")
+        assert says(mut h, error, at) == "Idle Failed API error" && put_away(mut h, at) == "Idle Plain"
+        // The program can say the same again.
+        assert says(mut h, error, at + 100) == "Idle Plain"
+        // Both come in one read, so nobody sees it work.
+        assert says(mut h, "${osc("state=working")}$error", at + 200) == "Idle Failed API error"
+        // A reset of the terminal forgets it too.
+        let _ = put_away(mut h, at + 200)
+        assert says(mut h, "\x1bcready$error", at + 250) == "Idle Failed API error"
+        // What is not there cannot be put away for later.
+        for s in ["working", "blocked", "idle"] {
+            let _ = says(mut h, osc("state=$s"), at + 300)
+            let _ = put_away(mut h, at + 300)
+            assert says(mut h, error, at + 400) == "Idle Failed API error"
+        }
+    }
+}
+
+test "thread.dismiss is told to the windows, and only knows threads" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        assert says(mut h, osc("state=error:msg=${b64("API error")}"), at) == "Idle Failed API error"
+        let _ = ask(mut h, "thread.watch", "{}", at * MS)
+        let _ = h.notices()
+        // While nothing changes, nothing is told.
+        for ms in [100u64, 200, 5000] { let _ = says(mut h, "", at + ms) }
+        assert h.notices().is_empty()
+        let _ = put_away(mut h, at + 5100)
+        let _ = says(mut h, "", at + 5200)
+        let told = h.notices()
+        assert told.len() == 1 && told[0].line.contains("thread.changed") && told[0].line.contains("\"detail\":\"Plain\"")
+        for id in ["t9", "t1/a1", ""] { assert ask(mut h, "thread.dismiss", "{\"id\":\"$id\"}", at * MS).contains("-32002") }
+    }
+}
+
+test "an agent is idle while only its background commands run, and a wait for it ends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        send_at(mut h, "start the server", at)
+        assert ask(mut h, "thread.wait", WAIT_IDLE, at * MS) == "later"
+        assert says(mut h, osc("state=working"), at + 200) == "Working Plain"
+        assert hooked(mut h, "Asked", "\"text\":\"start the server\"", at + 400) == "Working Plain"
+        assert says(mut h, osc("id=b1:state=working"), at + 2000) == "Working Plain" && h.due((at + 2000) * MS).is_empty()
+        // It goes on saying that it works, and only the hook tells that the turn is over.
+        assert says(mut h, osc("state=working"), at + 60000) == "Working Plain" && h.due((at + 60000) * MS).is_empty()
+        assert hooked(mut h, "Resting", "\"text\":\"It runs.\",\"commands\":1", at + 60200) == "Idle Background 1 command"
+        let done = h.due((at + 60200) * MS)
+        assert done.len() == 1 && done[0].1.contains("\"text\":\"It runs.\"") && done[0].1.contains("\"timed_out\":false") && done[0].1.contains("\"detail\":\"Background\"")
+        for ms in [61000u64, 600000] { assert says(mut h, osc("state=working"), at + ms) == "Idle Background 1 command" }
+        // The next message works, although the last turn is known to be over.
+        send_at(mut h, "and the tests", at + 700000)
+        for ms in [700100u64, 701600, 704900] { assert says(mut h, osc("state=working"), at + ms) == "Working Plain" }
+        assert hooked(mut h, "Asked", "\"text\":\"and the tests\"", at + 704950) == "Working Plain"
+        assert says(mut h, osc("state=working"), at + 720000) == "Working Plain"
+        assert hooked(mut h, "Resting", "\"text\":\"Done.\",\"commands\":1", at + 721000) == "Idle Background 1 command"
+    }
+}
+
+test "a message with which no turn begins does not make an agent work for ever" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let _ = says(mut h, "${osc("state=working")}${osc("id=b1:state=working")}", at)
+        assert hooked(mut h, "Resting", "\"commands\":1", at + 1000) == "Idle Background 1 command"
+        send_at(mut h, "/clear", at + 2000)
+        assert says(mut h, "cleared", at + 6900) == "Working Plain"
+        assert says(mut h, "", at + 7000) == "Idle Background 1 command"
+    }
+}
+
+test "the end of a turn can be told before and after the program says that it is idle" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let _ = hooked(mut h, "Asked", "", at)
+        assert says(mut h, osc("state=working"), at + 100) == "Working Plain"
+        // The hook first: nothing runs in the background, so the program is right that it still works.
+        assert hooked(mut h, "Resting", "\"text\":\"Shall I?\"", at + 1000) == "Working Plain"
+        assert says(mut h, osc("state=done"), at + 1100) == "Idle Asks Shall I?"
+        // The program first.
+        let _ = hooked(mut h, "Asked", "", at + 2000)
+        assert says(mut h, osc("state=working"), at + 2100) == "Working Plain"
+        assert says(mut h, osc("state=done"), at + 3000) == "Idle Plain"
+        assert hooked(mut h, "Resting", "\"text\":\"Shall I?\"", at + 3200) == "Idle Asks Shall I?"
+        // The next turn, first from the program and then from the hook, which comes before the end of the last one.
+        assert says(mut h, osc("state=working"), at + 4000) == "Working Plain"
+        assert hooked(mut h, "Asked", "", at + 4200) == "Working Plain"
+        assert hooked(mut h, "Resting", "\"text\":\"Shall I?\",\"commands\":1", at + 4300) == "Working Plain"
+    }
+}
+
+test "a turn that begins by itself once something in the background has ended" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for hook_first in [true, false] {
+            let dir = std.test.TempDir.with_prefix("vein-back")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            let at = start_agent(mut h, dir)?
+            let _ = hooked(mut h, "Asked", "\"text\":\"Test it\"", at)
+            let _ = says(mut h, "${osc("state=working")}${osc("id=b1:state=working")}${osc("id=b2:state=working")}", at + 100)
+            assert hooked(mut h, "Resting", "\"text\":\"I wait. Fine?\",\"commands\":2", at + 1000) == "Idle Asks Fine?"
+            assert put_away(mut h, at + 1000) == "Idle Background 2 commands"
+            // How many are left is only known when it is none.
+            assert says(mut h, osc("id=b1:state=done"), at + 2000) == "Idle Background 2 commands"
+            if hook_first {
+                assert hooked(mut h, "Asked", "", at + 3000) == "Working Plain"
+                assert says(mut h, osc("id=b2:state=clear"), at + 3100) == "Working Plain"
+            } else {
+                assert says(mut h, osc("id=b2:state=clear"), at + 3000) == "Working Plain"
+                assert hooked(mut h, "Asked", "", at + 3100) == "Working Plain"
+            }
+            assert says(mut h, osc("state=idle"), at + 5000) == "Idle Plain"
+            assert hooked(mut h, "Resting", "\"text\":\"All pass.\"", at + 5100) == "Idle Plain"
+        }
+    }
+}
+
+test "commands that the program lists no more do not run" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        // One that never lists any is believed.
+        assert says(mut h, osc("state=idle"), at) == "Idle Plain"
+        assert hooked(mut h, "Resting", "\"commands\":1", at + 1000) == "Idle Background 1 command"
+        assert says(mut h, osc("state=idle"), at + 9000) == "Idle Background 1 command"
+        assert says(mut h, osc("id=b1:state=working"), at + 9100) == "Idle Background 1 command"
+        assert says(mut h, osc("id=b1:state=done"), at + 9200) == "Idle Plain"
+        // What runs beside a turn says nothing about the time after it.
+        let _ = says(mut h, osc("id=b1:state=working"), at + 9300)
+        let _ = says(mut h, osc("id=b1:state=clear"), at + 9400)
+        assert hooked(mut h, "Resting", "\"commands\":2", at + 9500) == "Idle Background 2 commands"
+    }
+}
+
+test "a turn that a person stops ends without a hook" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for key in ["esc", "ctrl+c", "x"] {
+            let dir = std.test.TempDir.with_prefix("vein-stop")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.14.0")
+            defer Hub.close(move h)
+            let at = start_agent(mut h, dir)?
+            // Nothing runs beside it, and the program says that it is idle.
+            let _ = hooked(mut h, "Asked", "", at)
+            assert says(mut h, osc("state=working"), at + 100) == "Working Plain" && says(mut h, osc("state=idle"), at + 1000) == "Idle Plain"
+            // With a command in the background it goes on saying that it works, but its title stands still.
+            let _ = hooked(mut h, "Started", "\"agent\":\"a1\"", at + 2000)
+            let _ = hooked(mut h, "Asked", "", at + 2000)
+            let children = "${osc("id=a1:state=working")}${osc("id=b1:state=working")}"
+            assert says(mut h, "$BUSY${osc("state=working")}$children", at + 2100) == "Working Plain"
+            assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"$key\"]}", (at + 3000) * MS).contains("null")
+            assert says(mut h, BUSY, at + 5000) == "Working Plain"
+            let stopped = says(mut h, "\x1b]2;✳ Fix login\x07", at + 5100)
+            assert stopped == (if key == "x" { "Working Plain" } else { "Idle Background 1 command, 1 subagent" })
+            // It stays so until the next turn begins.
+            assert says(mut h, BUSY, at + 60000) == stopped
+            assert hooked(mut h, "Asked", "", at + 61000) == "Working Plain"
+        }
+    }
+}
+
+test "a program without hooks is as it says itself" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        h.threads[0].info.subagents = false
+        assert says(mut h, "${osc("state=working")}${osc("id=b1:state=working")}", at) == "Working Plain"
+        assert ask(mut h, "thread.input", "{\"id\":\"t1\",\"data\":\"Gw==\"}", (at + 100) * MS).contains("null")
+        assert says(mut h, "x", at + 3000) == "Working Plain"
+        assert says(mut h, osc("state=idle"), at + 3100) == "Idle Plain"
+    }
+}
+
+test "a subagent's answer never makes its thread ask" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-back")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let at = start_agent(mut h, dir)?
+        let _ = says(mut h, osc("state=idle"), at)
+        let _ = hooked(mut h, "Started", "\"agent\":\"a1\"", at)
+        assert hooked(mut h, "Stopped", "\"agent\":\"a1\",\"text\":\"Shall I?\",\"question\":\"Shall I?\"", at + 1000) == "Idle Plain"
+        assert hooked(mut h, "Said", "\"by\":\"a1\",\"to\":\"main\",\"text\":\"Shall I?\"", at + 1100) == "Idle Plain"
+    }
+}
+
+/// Steps in real time until the state is `state`, or for 20 seconds.
+priv fn state_until(mut h: Hub, state: str) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, HubSys } {
+    let until = std.perf.now_ns() + 20_000_000_000
+    while std.perf.now_ns() < until {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        if state_now(h) == state { return true }
+    }
+    false
+}
+
+test "a chat asks with its last entry, and has commands, subagents and an end too" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let _ = ask(mut h, "thread.run", chat_params(stand_in(tmp.path())?), std.perf.now_ns())
+        assert state_until(mut h, "Idle Plain")
+        // Its answer is the first message, `[]` and a question mark.
+        for text in ["env?", "env"] {
+            let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"$text\"}", std.perf.now_ns())
+            assert state_now(h) == "Working Plain"
+            assert state_until(mut h, if text == "env?" { "Idle Asks t1 []?" } else { "Idle Plain" })
+        }
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"env?\"}", std.perf.now_ns())
+        assert state_until(mut h, "Idle Asks t1 []?")
+        let later = std.perf.now_ns() / MS + 1000
+        assert hooked(mut h, "Resting", "\"text\":\"Done.\",\"commands\":1", later) == "Idle Asks t1 []?"
+        assert put_away(mut h, later) == "Idle Background 1 command"
+        let _ = h.step((later + 100) * MS)
+        assert state_now(h) == "Idle Background 1 command"
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"please ask\"}", std.perf.now_ns())
+        assert state_until(mut h, "Blocked Plain")
+        let _ = ask(mut h, "chat.answer", "{\"id\":\"t1\",\"ask\":\"q1\",\"answer\":[\"allow\"]}", std.perf.now_ns())
+        assert state_until(mut h, "Idle Background 1 command")
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"leave\"}", std.perf.now_ns())
+        assert state_until(mut h, "Exited Failed exit code 3") && put_away(mut h, 0) == "Exited Failed exit code 3"
+    }
+}
+
+test "a chat that a person ends has not failed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-detail")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.14.0")
+        defer Hub.close(move h)
+        let _ = ask(mut h, "thread.run", chat_params(stand_in(tmp.path())?), std.perf.now_ns())
+        assert state_until(mut h, "Idle Plain")
+        let _ = ask(mut h, "thread.kill", "{\"id\":\"t1\"}", std.perf.now_ns())
+        assert state_now(h) == "Exited Plain"
+    }
+}

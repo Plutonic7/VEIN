@@ -38,6 +38,12 @@ If several hold, the first of Failed, Asks, Background counts. Whether a person 
 
 An agent whose turn is over is `Idle` also while its background commands run, although Claude Code reports `working` then. Otherwise `vein ask` and `vein wait` would wait for a development server for ever.
 
+- The hooks tell when a turn begins and ends. A program without hooks is as it says itself.
+- `working` after the end of a turn means Idle only while something is known to run in the background: commands that the hook counted, subagents, or what the program lists as working in its own reports. If nothing is, the agent works: it goes on by itself.
+- A message that Vein sends begins a turn, but not every message does, such as `/clear`. If no hook has told of a turn after 5 seconds, the last one is still over.
+- No hook tells that a person has stopped a turn. After Escape or Ctrl+C, an agent that says it works, lists something in the background and has a screen that shows no work is Idle too.
+- The number of commands comes from the hook. Once the program has listed what it runs and lists nothing more, there are none.
+
 ## Reports of programs
 
 - The server keeps the records of each terminal as the protocol says: one for each id, replaced as a whole, removed with everything below it by `clear`, at most 64, the one that was changed longest ago goes first. `ESC c` removes all. The end of the program and a new prompt of a shell (OSC 133 A) remove `working` and `blocked`.
