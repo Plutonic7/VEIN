@@ -34,6 +34,7 @@ Every list, sound and wait in Vein rests on what an agent does just now. Vein re
 | Idle | Asks | its last answer ended with a question | the question |
 | Blocked | Plain | needs a person, as today | the program's message, if it gives one |
 | Exited | Failed | the program ended with a code other than 0, and not by Ctrl+C (`0xC000013A`, or 130 from a shell such as that of Git) | "exit code 1" |
+| Exited | Failed | the program has no exit code, and Vein did not end it: it crashed | "crashed" |
 
 If several hold, the first of Failed, Asks, Background counts. Whether a person has looked at what is done stays a matter of the window.
 
@@ -46,7 +47,8 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 - A message that Vein sends begins a turn, but not every message does, such as `/clear`. If no hook has told of a turn after 5 seconds, the last one is still over.
 - No hook tells that a person has stopped a turn. Claude Code reports `idle` then, also beside something in the background, and what it lists as working still runs.
 - The number of commands comes from the hook. Once the program has listed what it runs and lists nothing more, there are none. After a turn that was stopped or has failed the number is not certain, so `why` says "commands" without one until the next `Stop`.
-- Each hook is a program of its own, so they do not always come in order. An end that is told within 500 ms after a beginning is most likely that of the turn before. It is kept, and counts once the agent has neither looked at work nor asked anything for 3 seconds, unless the next turn or a message came. Its question counts only if the agent had worked for a second before and stopped then, because the answer of the turn before must never be taken for the new one.
+- Each hook is a program of its own, so they do not always come in order. An end that is told within 500 ms after a beginning is most likely that of the turn before. It is kept, and counts once the agent has neither looked at work nor asked anything for 3 seconds, unless the next turn or a message came. Its question counts only if the agent had worked for a second before and stopped then, because the answer of the turn before must never be taken for the new one. If a turn that was told of had not ended when the next one began, the second counts from that beginning.
+- An error can come at once, so it is taken also right after a message. If the agent works after it, it was that of the turn before, and `vein wait` and `vein ask` go on waiting for the new answer.
 - What a program said of itself before a turn began does not end that turn.
 
 ## Reports of programs
@@ -59,6 +61,7 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 - `settle` stays: an agent that was just sent something is not called idle before it has had time to react.
 - The texts come from the program. They are only shown, in one line, without control characters and without marks that turn the direction of the text, and nothing is ever done because of them.
 - This also works for an agent that a person started inside a shell.
+- The name that someone gives a thread is made fit to be shown by the server too: one line of at most 100 characters, with hidden marks written out. If nothing is left of it, the thread is called after its program, as without a name.
 
 ## Questions at the end of an answer
 
@@ -78,10 +81,10 @@ An agent whose turn is over is `Idle` also while its background commands run, al
 | `end` | nothing: the thread was removed |
 
 - The questions that are open already come right after the first states.
-- `id` of a message is who sent it. Each of the `choices` has `id`, `label` and `detail`. `code` is null if the program has none, such as one that a person has ended.
+- `id` of a message is who sent it. Each of the `choices` has `id`, `label` and `detail`. `code` is null if the program has none, such as one that a person has ended or that has crashed.
 - Subagents are `working` or `exited`. Agents of other tools have what the tool says, and an `end` when it takes them back. The end of a thread is that of its subagents too.
 - Everything but plain ASCII is escaped, so that no text can break a line or a terminal, and PowerShell reads it right.
-- A line for a change comes once. A question that cannot be answered for a moment, such as after a change of the size, is not told again.
+- A line for a change comes once. A question that cannot be answered for a moment, such as after a change of the size, is not told again, and neither is one that is still there unchanged after a key.
 
 With `--agent t2` it has that thread and what belongs to it, such as its subagents and the agents of other tools below it, but not other threads that it has started. If there is no such agent, it ends with exit code 1. When nobody reads its output any more, it ends without a word. The end of the server ends it with exit code 1 and a line on stderr. Words that are not in the table are not printed, so the form can be relied on. `vein ls` shows the detail in words at the end of the line, so that its columns stay as they are: "failed", "asks" or "busy in the background", and after a colon the reason.
 

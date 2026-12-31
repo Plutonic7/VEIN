@@ -445,13 +445,16 @@ vein ask $id                      # waits for the answer
 
 `vein events` prints a line of JSON for each thing that happens: an agent has another state, asks something,
 sends a message or is removed. It begins with the state of every agent and goes on until you stop it. This beeps
-and says who asks whenever an agent waits for a decision:
+and says who asks whenever an agent waits for a decision, or ends its answer with a question:
 
 ```powershell
-vein events --kind question | ForEach-Object {
+vein events --kind question --kind state | ForEach-Object {
     $e = $_ | ConvertFrom-Json
-    [console]::Beep(880, 200)
-    "$($e.name) asks: $($e.title)"
+    $asked = if ($e.kind -eq 'question') { $e.title } elseif ($e.detail -eq 'asks') { $e.why }
+    if ($asked) {
+        [console]::Beep(880, 200)
+        "$($e.name) asks: $asked"
+    }
 }
 ```
 

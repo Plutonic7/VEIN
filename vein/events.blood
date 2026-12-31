@@ -25,9 +25,9 @@ fn event_form(args: [str]) -> EventForm fails { Usage } {
     form
 }
 
-/// What is known of an agent. `parent` is only that of a guest. `state` is what was told of it last, `asked` the
-/// questions that were told since it had none, and `title` that of the last one.
-priv struct Known { name: str, parent: str = "", state: str = "", asked: Vec<str>, title: str = "" }
+/// What is known of an agent. `parent` is only that of a guest. `state` is what was told of it last, `asked` and
+/// `title` are the id and the title of the question that was told of it last, also once that has gone.
+priv struct Known { name: str, parent: str = "", state: str = "", asked: str = "", title: str = "" }
 
 /// Turns what the server tells into lines, each with its end, or into nothing.
 struct Story { priv form: EventForm, priv known: Map<str, Known>, said_n: u64 = 0 }
@@ -92,34 +92,31 @@ priv fn Story.guest(mut s: Story, g: proto.Guest, at: u64) -> str {
 priv fn plain_state(status: proto.Status) -> str { "\"state\":\"${status_name(status)}\",\"detail\":\"plain\",\"why\":\"\"${if status == .Exited { ",\"code\":null" } else { "" }}" }
 
 priv fn Story.know(mut s: Story, id: str, name: str, parent: str) {
-    let k = s.known.remove(id) ?? Known { name: "", asked: [] }
+    let k = s.known.remove(id) ?? Known { name: "" }
     k.name = name.clone()
     k.parent = parent.clone()
     s.known.insert(id.clone(), move k)
 }
 
 priv fn Story.state(mut s: Story, id: str, state: str, at: u64) -> str {
-    let k = s.known.remove(id) ?? Known { name: id.clone(), asked: [] }
+    let k = s.known.remove(id) ?? Known { name: id.clone() }
     let is_new = k.state != state
     k.state = state.clone()
     s.known.insert(id.clone(), move k)
     if is_new && s.wants(id) { s.line("state", id, state, at) } else { "" }
 }
 
-/// While a question cannot be answered, such as after the window has got another size, the server tells it with
-/// another id and without its choices. That is nothing new.
+/// An id stands for one question for good, so one that comes back unchanged, as after a key that did nothing, is not
+/// new. Neither is one that cannot be answered for a while, which the server tells with another id.
 priv fn Story.question(mut s: Story, a: proto.Asking, at: u64) -> str {
-    let k = s.known.remove(a.id) ?? Known { name: a.id.clone(), asked: [] }
+    let k = s.known.remove(a.id) ?? Known { name: a.id.clone() }
     let told = ""
-    if a.ask is .Some(q) {
-        let is_known = k.asked.contains(q.id) || (!k.asked.is_empty() && q.choices.is_empty() && q.title == k.title)
-        if !is_known {
-            k.asked.push(q.id.clone())
-            k.title = q.title.clone()
-            let choices = std.text.join(["{\"id\":${quoted(c.id)},\"label\":${quoted(c.label)},\"detail\":${quoted(c.detail)}}" for c in q.choices], ",")
-            told = "\"title\":${quoted(q.title)},\"choices\":[$choices]"
-        }
-    } else { k.asked.clear() }
+    if a.ask is .Some(q) && q.id != k.asked && !(q.title == k.title && hub.is_on_hold(q)) {
+        k.asked = q.id.clone()
+        k.title = q.title.clone()
+        let choices = std.text.join(["{\"id\":${quoted(c.id)},\"label\":${quoted(c.label)},\"detail\":${quoted(c.detail)}}" for c in q.choices], ",")
+        told = "\"title\":${quoted(q.title)},\"choices\":[$choices]"
+    }
     s.known.insert(a.id.clone(), move k)
     if !told.is_empty() && s.wants(a.id) { s.line("question", a.id, told, at) } else { "" }
 }
@@ -168,8 +165,8 @@ priv fn quoted(text: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Prints what happens until the server ends or nobody reads it any more.
-fn tell_events(move c: proto.Client, form: EventForm) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError, std.sys.IoError } {
+/// Prints what happens until the server ends or nobody reads any more what goes to `output`.
+fn tell_events(move c: proto.Client, form: EventForm, output: Option<Handle>) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError, std.sys.IoError } {
     let s = proto.Session.start(move c)?
     defer proto.Session.close(move s)
     let threads = s.post("thread.watch", proto.NoParams {})?
@@ -198,7 +195,7 @@ fn tell_events(move c: proto.Client, form: EventForm) -> u8 needs { std.sys.Net,
             text = ""
         }
         if !events.is_empty() { continue }
-        if is_unread() { return 0 }
+        if is_unread(output) { return 0 }
         std.sys.Clock.sleep(std.time.millis(LISTEN_MS))
     }
 }
