@@ -232,15 +232,17 @@ message and the briefs name the whole path, as long as no shell needs quotes for
 
 **Its own rights.** So that Claude Code does not ask for every step, the file of settings that Vein already gives it with
 `--settings` allows the leader and leads `vein team`, `vein plan`, `vein ls`, `vein read`, `vein diff` and `vein send`, and
-helpers `vein team brief`, `vein team report`, `vein plan done`, `vein plan fail` and `vein send`. The server knows who is what and refuses the rest. Not among them are `vein run`, `vein keys`,
-`vein push`, `vein pr` and `vein rm`. 
+helpers `vein team brief`, `vein team report`, `vein plan done`, `vein plan fail`, `vein diff` and `vein send`. A leader or lead that may edit is also allowed `vein commit`.
+The server knows who is what and refuses the rest. Not among them are `vein run`, `vein keys`,
+`vein push`, `vein pr` and `vein rm`. An agent of a team can send messages only within its team, because a shell would run the text as a command,
+and each message says who sent it.
 
 **Editing and committing.** With the switch "Edit and commit in the team's own worktrees" on, members start so that they can change files
-there and commit them without a question: Claude Code with `--permission-mode acceptEdits` and with `git add`, `git commit`,
-`git status`, `git diff` and `git log` allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `--mode accept-edits`. A member with
-`reads` gets no line of git in that file, because `git diff` and `git log` can write files with `--output`; Claude Code runs what only reads without one. The
+there and commit them without a question: Claude Code with `--permission-mode acceptEdits` and with `git add` and `git commit`
+allowed in that file, Codex with `--sandbox workspace-write`, Antigravity with `--mode accept-edits`. A member with
+`reads` gets no line of git in that file. Nobody gets one for `git status`, `git diff` or `git log`, because the last two can write any file with `--output`; Claude Code runs what only reads without one. The
 leader may in addition `git merge` in its own worktree. Each member commits its own work before it ends its task, but not one of Codex: a trial showed that its
-sandbox lets it change files and not `.git`. The brief of whoever is above it says to commit that work with `vein commit`, which is allowed there for this. With the switch off,
+sandbox lets it change files and not `.git`. The brief of whoever is above it says to commit that work with `vein commit`, which a leader or lead may run for this. With the switch off,
 no such argument is given, and each agent asks as the person has it set. Every other setting of the person stays.
 
 ## The team

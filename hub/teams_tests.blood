@@ -616,6 +616,74 @@ test "agents of a team start others only with vein team start" {
     }
 }
 
+/// Sends `text` from `from` to `to`, over a connection that belongs to neither.
+priv fn send_as(mut h: Hub, from: str, to: str, text: str, answer: bool = false) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    team_call(mut h, STRANGER, "thread.send", proto.SendParams { id: to.clone(), text: text.clone(), from: from.clone(), answer })
+}
+
+test "an agent of a team writes only to its team" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "build")
+        let _ = bring(mut h, "t2", "tests")
+        for _ in 0..2 { start(mut h, CMD, []) }
+        let _ = team_call(mut h, PERSON, "team.new", proto.TeamNew { setup: everyday(6), program: CMD, cwd: "C:\\" })
+        // Terminals outside of teams and those of another team, for `vein send` and for `vein ask`.
+        for from in ["t1", "t2", "t2/a", "t3"] {
+            for to in ["t4", "t6"] {
+                for answer in [false, true] {
+                    let got = send_as(mut h, from, to, "whoami", answer)
+                    assert got.contains("-32008") && got.contains("$to is not in your team")
+                }
+            }
+        }
+        assert h.threads[3].asked.is_empty() && h.threads[5].asked.is_empty()
+        // In the team in every direction, and as before for the person and for those outside of teams.
+        for (from, to) in [("t1", "t3"), ("t3", "t1"), ("t2/a", "t3"), ("", "t2"), ("", "t4"), ("t4", "t2"), ("t4", "t5")] { assert send_as(mut h, from, to, "Hi").contains("\"result\":null") }
+    }
+}
+
+test "a chat outside of the team hears nothing of it either" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-team")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let program = stand_in(tmp.path())?
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let s = everyday(6)
+        s.chat = true
+        let _ = result_of<proto.ThreadInfo>(ask_as(mut h, PERSON, "team.new", std.json.encode(proto.TeamNew { setup: move s, program: program.clone(), cwd: "C:\\" })))?
+        let _ = propose_as(mut h, LEADER, CREW)
+        let _ = agree_to(mut h, 1)
+        assert bring(mut h, "t1", "build").contains("\"id\":\"t2\"")
+        assert ask(mut h, "thread.run", chat_params(program), 0).contains("\"id\":\"t3\"")
+        for from in ["t1", "t2"] {
+            let got = send_as(mut h, from, "t3", "Hi")
+            assert got.contains("-32008") && got.contains("t3 is not in your team")
+        }
+        assert send_as(mut h, "", "t3", "Hi").contains("\"result\":null")
+        // Its leader takes this for a message, and not for a command of its own.
+        assert send_as(mut h, "t2", "t1", "/clear").contains("\"result\":null")
+        assert h.chats[0].talk.queued().any({ q => q.starts_with("[Message from t2 ") && q.ends_with("] /clear") })
+    }
+}
+
+test "an agent of a team cannot give another one a command" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = led(6, CREW)
+        defer Hub.close(move h)
+        let _ = bring(mut h, "t1", "build")
+        start(mut h, CMD, [])
+        for i in 0..2 { h.threads[i].info.agent = "claude" }
+        for (from, by) in [("t1", "[Message from t1 "), ("t1/a", "[Message from another agent"), ("", "/clear"), ("t3", "/clear")] {
+            let text = h.signed(proto.SendParams { id: "t2", text: "/clear", from: from.clone() })
+            assert text.starts_with(by) && text.ends_with("/clear")
+        }
+    }
+}
+
 priv fn teams_told(mut h: Hub) -> Vec<str> { [n.line.clone() for n in h.notices() if n.line.contains("\"method\":\"agents.team\"")] }
 
 test "windows hear of a team, but not what its members were told" {
