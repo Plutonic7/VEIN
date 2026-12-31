@@ -1,5 +1,8 @@
 # Tabs and spaces: design
 
+**Partly out of date:** where tabs are, how they come about and how the left side looks is now in
+`2026-12-30-tabs-on-top-design.md`. What this document says about spaces still counts.
+
 What marks a decision: **(Quinn)** was chosen by Quinn in the conversation on 2026-12-30. Everything else is a proposal of
 the author, and approved with this document. A mockup to click through is in `docs/design/spaces/tabs.html`; it shows
 behaviour, not colours or spacing.
