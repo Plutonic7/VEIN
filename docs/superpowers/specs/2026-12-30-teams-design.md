@@ -412,7 +412,7 @@ for members of a team, because the person has agreed to these.
 ## In the server
 
 - `hub/teams.blood` has the teams: setup, agreed members and which thread each is, the open proposal, questions that are with
-  the leader, and the record. In memory, like plans. It ends when its leader is removed.
+  the leader, and the record. In memory, like plans. It ends when its leader is removed, which is refused while a member runs.
 - `proto/teams.blood` has the types, the check of a proposal and the reading of a preset, which the command line, the
   server and the window need alike.
 - New methods: `team.new`, `team.propose`, `team.decide`, `team.start`, `team.wait`, `team.answer`, `team.change`, `team.show`, `team.end`, `team.offer` for an import from a thread, and
@@ -449,7 +449,7 @@ Each is a pull request, and after each Vein is whole:
    - Nothing changes the leader, the kinds or the four switches of a preset yet, so the switch for editing and committing is always on, and those
      for answering and allowing do nothing.
    - A person ends a team with `vein team end ID`; the button "End the team" in the window comes later. Removing the leader's thread makes
-     Vein forget the team. There is no "Start the leader again" yet.
+     Vein forget the team, and is refused while a member's program runs, because the limits would go with it. There is no "Start the leader again" yet.
    - `vein answer` and `vein keys` are not refused yet to agents of a team.
    - That `wait` tells of a member that ended its turn with a question, or that failed, and that one which is busy in the background does not
      "rest": these three come with the agent states, later.

@@ -268,6 +268,15 @@ try {
     $said = Vein 4 $look "ask $lead hello --timeout 20"
     Check ($said -match 'is for the person' -and $said -notmatch 'nswer with') "a member that asks was told to answer: $said"
     Check ((Vein 1 '' "send $lead hello") -match 'then answer with vein keys$') 'the person was not told how to answer'
+
+    # While members run, their leader's thread stays, because the limits go with it.
+    Vein 0 '' "keys $lead enter" | Out-Null
+    Vein 0 '' "wait $lead --for exited --timeout 20" | Out-Null
+    foreach ($how in '', ' --force', ' --keep') { Check ((Vein 3 '' "rm $lead$how") -eq "vein: members of its team still run; vein team end $lead ends them") "rm$how of a leader" }
+    Check ((Test-Path $of.lead) -and (Vein 3 $look "send $other hello") -match 'not in your team') 'the limits of a team are gone'
+    Vein 0 '' "team end $lead" | Out-Null
+    Vein 0 '' "rm $lead" | Out-Null
+    Check (-not (Test-Path $of.lead)) 'the worktree of the leader is still there'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

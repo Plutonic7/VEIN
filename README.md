@@ -400,9 +400,9 @@ You can remove the thread of a member that has ended also while others go on. A 
 stays until the last of them is removed. A member that starts again without its old worktree gets a new one, and if the old
 branch has commits that are not in it, `vein team start` names that branch.
 
-If the leader's program ends, the members go on and nobody can start more. End the team before you remove the leader's
-thread: `vein team end` needs it, and without it Vein forgets the team and holds no limit for members that still run.
-A team is only in memory and is gone when the server stops.
+If the leader's program ends, the members go on and nobody can start more. While one of them runs, Vein does not remove
+the leader's thread, also not with `--force`, because the limits of the team would go with it: `vein team end` ends them
+first. Once the thread is removed, Vein forgets the team. A team is only in memory and is gone when the server stops.
 
 ## Chats
 
