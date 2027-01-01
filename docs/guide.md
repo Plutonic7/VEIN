@@ -943,8 +943,13 @@ no agent, such as PowerShell, gets the lines one by one, as you would type them.
 
 A text that comes before Claude Code or Codex has drawn anything waits until the agent shows its empty field. Otherwise its Enter
 could answer the question about the folder that is drawn first. If that question comes, the text is refused. If something else
-stands still on the screen for 2 seconds, the text goes, and after 30 seconds without a field it is refused. Keys do not wait. With
-`--force` a text waits as well, but after the 30 seconds it is sent.
+stands still on the screen for 2 seconds, the text goes, and after 30 seconds without a field it is refused. Each text has its own 30
+seconds. Keys do not wait. With `--force` a text waits as well, but after its time it is sent. If you stop `vein send` or `vein ask`
+before the text is typed, or close the window that sends it, it is dropped. Only the first task, and what the agents of a team send
+each other, stay.
+
+An agent can print a line before its first question, and a text that comes just then does not wait. So in a new folder, wait for
+the first screen of the agent before you send it something.
 
 Vein knows an agent by the program that it has started. One that you start inside another, as with `ssh` or `wsl` or by typing its
 name in PowerShell, is not protected in this way: a text goes to it whatever it asks.

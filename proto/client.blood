@@ -44,10 +44,9 @@ pub fn Client.connect(home: str) -> Client needs { std.sys.Net, std.sys.Fs, std.
     }
 }
 
-/// Waits for the first line without blocking, so a silent stranger cannot hang the caller.
-priv fn first_line(mut c: Client) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, LineTooLong } {
+/// Waits for the next line without blocking, until `deadline`. A silent stranger cannot hang the caller then.
+priv fn next_line(mut c: Client, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, LineTooLong } {
     std.sys.Net.set_nonblocking(c.fd, true)?
-    let deadline = std.perf.now_ns() + HELLO_TIMEOUT_NS
     while std.perf.now_ns() < deadline {
         if c.lines.next() is .Some(line) {
             std.sys.Net.set_nonblocking(c.fd, false)?
@@ -65,7 +64,7 @@ priv fn first_line(mut c: Client) -> Option<str> needs { std.sys.Net, std.sys.Cl
 
 priv fn hello(mut c: Client, token: str) needs { std.sys.Net, std.sys.Clock } fails { ClientError } {
     let id = c.send_request("hello", HelloParams { token: token.clone() })?
-    let got = try { first_line(mut c)? } catch { std.sys.IoError { .. } | LineTooLong { .. } => .None }
+    let got = try { next_line(mut c, std.perf.now_ns() + HELLO_TIMEOUT_NS)? } catch { std.sys.IoError { .. } | LineTooLong { .. } => .None }
     let .Some(line) = got else { fail .NotRunning }
     let said = decode<HelloResult>(id, line)?
     c.version = said.version.clone()
@@ -83,6 +82,18 @@ pub fn Client.call<P: std.Json, R: std.Json>(mut c: Client, method: str, params:
 pub fn Client.tell<P: std.Json>(mut c: Client, method: str, params: P) needs { std.sys.Net } fails { ClientError } {
     let (id, line) = c.round_trip(method, params)?
     let _ = response(id, line)?
+}
+
+/// The same, but only until `deadline`. Returns whether the answer has come. The client is of no use any more if not.
+pub fn Client.tell_until<P: std.Json>(mut c: Client, method: str, params: P, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { ClientError } {
+    let id = c.send_request(method, params)?
+    let got = try { next_line(mut c, deadline)? } catch {
+        std.sys.IoError { .. } => fail lost(),
+        LineTooLong { .. } => fail .Broken { detail: "the server's answer was too long" },
+    }
+    if got is .Some(line) { let _ = response(id, line)?; return true }
+    if std.perf.now_ns() < deadline { fail .Broken { detail: "the server closed the connection" } }
+    false
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net } {

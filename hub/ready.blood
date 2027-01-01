@@ -82,34 +82,50 @@ fn Thread.is_before_picture(t: Thread) -> bool { t.has_early() || (is_known(t.in
 
 priv fn Thread.is_blank(t: Thread) -> bool { t.text(STATUS_LINES).trim().is_empty() }
 
-/// Whether the messages at the front, the first of which came at `from_ns`, need not wait for a picture any more. They are then judged
-/// like any other, or have been refused here because there was none in time. That also decides over a text of several lines.
+/// Whether the message at the front, which came at `from_ns`, need not wait for a picture any more. At the field of the agent none
+/// behind it has to either, and each is then judged like any other. Without one in time it is refused here, or goes alone if it is a
+/// forced one: those behind it have their own time.
 fn Thread.meets_field(mut t: Thread, from_ns: u64, now_ns: u64) -> bool {
     if !t.is_asking() {
         let (force, still) = (t.queue[0].force, if t.is_blank() { 0 } else { ms_between(t.last_output_ns, now_ns) })
         let in_time = ms_between(from_ns, now_ns) < PICTURE_MS
         if !force && t.may_be_asking(now_ns) { if still < SURE_STILL_MS && in_time { return false } } else if !t.shows_empty_field() && still < STILL_MS {
             if in_time { return false }
-            if !force { t.refuse_early(); return true }
+            if force { t.goes_now(0, now_ns) } else { t.refuse_late() }
+            return true
         }
     }
-    t.turn.was_sent(now_ns)
-    t.sent_ns = now_ns
     let i: u64 = 0
     while i < t.queue.len() {
         if t.queue[i].early_ns is .None { i += 1; continue }
-        t.queue[i].early_ns = .None
-        // By now the agent can have said that it takes a text of several lines as one.
-        let text = t.queue[i].text.clone()
-        t.queue[i].bytes = t.term.encode_paste(text)
-        if t.queue[i].force || !t.breaks_lines(text) { i += 1; continue }
-        if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, breaks(t.info.id, "send")))) }
-        let _ = t.queue.try_remove(i)
+        t.goes_now(i, now_ns)
+        if t.queue[i].force || !t.breaks_lines(t.queue[i].text) { i += 1; continue }
+        t.refuse(i, breaks(t.info.id, "send"))
     }
     true
 }
 
-priv fn Thread.refuse_early(mut t: Thread) {
-    if t.queue.any({ i => i.is_task }) { t.task_comes_back() }
-    t.drop_queue(jsonrpc.RpcError.new(proto.ERR_BUSY, "${t.info.id} has not shown its field within ${PICTURE_MS / 1000} seconds, so the text was not sent. Look at its screen, and send it again once it is ready"))
+/// Message `i` waits no longer for a picture. By now the agent can have said that it takes a text of several lines as one.
+priv fn Thread.goes_now(mut t: Thread, i: u64, now_ns: u64) {
+    t.turn.was_sent(now_ns)
+    t.sent_ns = now_ns
+    t.queue[i].early_ns = .None
+    t.queue[i].bytes = t.term.encode_paste(t.queue[i].text)
+}
+
+/// Takes message `i` out again, and tells its sender `why`.
+priv fn Thread.refuse(mut t: Thread, i: u64, why: jsonrpc.RpcError) {
+    if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) }
+    if t.queue[i].is_task { t.task_comes_back() }
+    let _ = t.queue.try_remove(i)
+}
+
+priv fn Thread.refuse_late(mut t: Thread) {
+    t.refuse(0, jsonrpc.RpcError.new(proto.ERR_BUSY, "${t.info.id} has not shown its field within ${PICTURE_MS / 1000} seconds, so the text was not sent. Look at its screen, and send it again once it is ready"))
+}
+
+/// Connection `conn` has gone. Its messages of which nothing was typed yet go with it, or they would come twice when they are sent
+/// again. One that is being typed has no teller any more.
+fn Thread.forget_sender(mut t: Thread, conn: u64) {
+    t.queue.retain { i => i.outlives || !(i.teller is .Some(who) && who.conn == conn) }
 }
