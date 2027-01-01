@@ -1,7 +1,7 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.22.0"
+priv const VERSION: str = "0.23.0"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
 const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
@@ -10,12 +10,12 @@ priv const BAD_USAGE: u8 = 2
 priv const PROTECTED: u8 = 3
 /// The agent has a question of its own.
 priv const ASKS: u8 = 4
-priv const TIMED_OUT: u8 = 124
+const TIMED_OUT: u8 = 124
 
-bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc, hub.HubSys }
+bundle Needs = { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, pty.PtySys, std.os.Libc, hub.HubSys, work.WorkSys, ProcessSys }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, PipeSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, work.WorkSys, ProcessSys, PipeSys } {
         try { command_line()? } catch {
             proto.ClientError.NotRunning => complain("the server is not running")
             proto.ClientError.Refused { code, message } => refused_by(code, message)
@@ -35,7 +35,7 @@ fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Tells why the server refused something, with `code`, and gives the code to end with.
-fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), why) }
+fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), if code == NO_METHOD { OLD_SERVER } else { why }) }
 
 fn exit_code(code: i32) -> u8 { if code == proto.ERR_TEAM { PROTECTED } else { FAILED } }
 
@@ -57,26 +57,27 @@ priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError,
             if code != 0 { std.sys.Stdio.eprintln("vein: a server is already running here") }
             code
         }
-        .Run(p) => {
-            p.program = proto.find_program(p.program, cwd)
-            let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
-            defer proto.Client.close(move c)
-            if p.chat && !proto.has_agent(c.version, proto.agent_name(p.program)) { return complain(OLD_SERVER) }
-            say("${c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id}\n")?
-            0
-        }
-        .RunInTree { run, name, base } => {
-            let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
-            defer proto.Client.close(move c)
-            if c.version == BEFORE_TREES || (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) { return complain(OLD_SERVER) }
-            let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
-            let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
-            let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
-                proto.ClientError.Refused { code, message } => { work.undo_tree(tree); return refused_by(code, message) }
-                _ => ?
+        .Run(p) => run_here(p, home, cwd)?
+        .RunFor { run, file } => match read_task(file) { .Ok(task) => run_here(proto.RunParams { task: task.clone(), ..run.clone() }, home, cwd)?, .Err(why) => misused(why) }
+        .RunInTree { run, name, base, piped, file } => {
+            if piped {
+                let .Some(all) = piped_start() else { return misused("the variables and the task have to come on stdin") }
+                run.vars = all.vars.clone()
+                run.task = all.task.clone()
             }
-            say("${info.id}\n")?
-            0
+            if file is .Some(f) { match read_task(f) { .Ok(task) => run.task = task.clone(), .Err(why) => return misused(why) } }
+            let code = run_in_tree(run, work.NewTree { name: name.clone(), base: base.clone(), home }, cwd)?
+            // The window says so itself.
+            if !piped { tell_unready(run) }
+            code
+        }
+        .RunAs(f) => {
+            if f.file is .Some(file) { match read_task(file) { .Ok(task) => f.run.task = task.clone(), .Err(why) => return misused(why) } }
+            // The variables are taken from here, where whoever starts it has set them. The server can be older than they are.
+            match start_as(f, proto.AgentPresets.load(home), { name => std.sys.Env.var(name) }) {
+                .Ok((run, tree)) => if tree.is_empty() { run_here(run, home, cwd)? } else { let code = run_in_tree(run, work.NewTree { name: tree.clone(), base: f.base.clone(), home }, cwd)?; tell_unready(run); code }
+                .Err(why) => complain(why)
+            }
         }
         .Events(form) => tell_events(proto.Client.connect(home)?, form, own_output())?
         .Team(form) => team(form, home, cwd)?
@@ -86,6 +87,36 @@ priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError,
             ask(mut c, other)?
         }
     }
+}
+
+priv fn run_here(p: proto.RunParams, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, std.sys.IoError } {
+    let run = proto.RunParams { program: proto.find_program(p.program, cwd), ..p.clone() }
+    let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
+    defer proto.Client.close(move c)
+    if is_too_old(c, run) { return complain(OLD_SERVER) }
+    say("${c.call<proto.RunParams, proto.ThreadInfo>(proto.run_method(run), run)?.id}\n")?
+    tell_unready(run)
+    0
+}
+
+/// Says that a person has to send the task of `run`, if that is so.
+priv fn tell_unready(run: proto.RunParams) needs { std.sys.Stdio } {
+    let says = unready_words(run)
+    if !says.is_empty() { std.sys.Stdio.eprintln("vein: $says") }
+}
+
+/// Whether the server of `c` would start something else than `run`.
+priv fn is_too_old(c: proto.Client, run: proto.RunParams) -> bool { (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) || (!run.task.is_empty() && !c.tasks) }
+
+/// Starts `run` in the new worktree `want`.
+priv fn run_in_tree(run: proto.RunParams, want: work.NewTree, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
+    let c = proto.ensure_server(want.home, std.sys.Process.self_path()?)?
+    defer proto.Client.close(move c)
+    if c.version == BEFORE_TREES || is_too_old(c, run) { return complain(OLD_SERVER) }
+    let (made, folder) = made_for(run.cwd, want)?
+    let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: folder, tree: .Some(made.tree.clone()), ..run.clone() }
+    start_in(mut c, proto.run_method(inside), inside, .Some(made))?
+    0
 }
 
 priv fn misused(problem: str) -> u8 needs { std.sys.Stdio } {
@@ -131,6 +162,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             let r = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?
             say("${status_name(r.info.status)}\n")?
             if r.timed_out { return TIMED_OUT }
+            if r.info.task_waits is .Some(_) { std.sys.Stdio.eprintln("vein: $id ${task_words(r.info)}") }
         }
         .Diff { id, form, files } => return show_diff(mut c, id, form, files)?
         .Kill { id, from } => c.tell("thread.kill", proto.KillParams { id: id.clone(), from: .Some(from.clone()) })?
@@ -145,7 +177,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunFor { .. } | .RunInTree { .. } | .RunAs(_) | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }
@@ -158,7 +190,9 @@ priv fn ask_agent(mut c: proto.Client, id: str, text: str, from: str, timeout_ms
         if ready.text is .None && !ready.timed_out { return complain(OLD_SERVER) }
         if ready.timed_out { return stopped(TIMED_OUT, "$id is still busy; the message was not sent") }
         if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.", asks_in_team(mut c, ready, from)?)? }
-        c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true, force })?
+        // The server drops what is still to be sent once this connection closes.
+        let sent = c.tell_until("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true, force }, until)?
+        if !sent { return stopped(TIMED_OUT, "$id has not taken the message in time, so it is not sent any more, unless it was just being typed; look with vein read $id before you send it again") }
     }
     let r = wait_answer(mut c, id, until, .Said)?
     if r.timed_out { return stopped(TIMED_OUT, "$id is still working; vein ask $id waits for its answer") }
@@ -214,7 +248,7 @@ fn status_name(s: proto.Status) -> str {
 fn row(t: proto.ThreadInfo, self_id: str) -> str {
     let parent = t.parent ?? ""
     let whose = if t.id == self_id { "  (you)" } else if parent.is_empty() { "" } else if parent == self_id { "  (yours)" } else { "  (from $parent)" }
-    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}"
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}${if t.task_waits is .None { "" } else { "  ${task_words(t)}" }}"
 }
 
 /// What the state of `t` leaves open, and why.

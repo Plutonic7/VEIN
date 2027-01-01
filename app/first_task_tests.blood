@@ -1,0 +1,484 @@
+namespace app
+
+priv const LOGIN: str = "Fix the login\nand add a test"
+
+/// Agent `id` of `a` has a first task at `stage`, as the server tells it.
+priv fn given(mut a: App, id: str, stage: proto.TaskStage, why: str = "", status: proto.Status = .Idle) {
+    let .Some(at) = a.thread(id) else { assert false; return }
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status, task_waits: .Some(proto.TaskWaits { text: LOGIN, stage, why: why.clone() }), ..a.threads[at].clone() })), S)
+}
+priv fn taken(mut a: App, id: str) {
+    let .Some(at) = a.thread(id) else { assert false; return }
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { task_waits: .None, ..a.threads[at].clone() })), S)
+}
+/// The window with the card of agent `t1`, whose first task is at `stage`.
+priv fn card_of(stage: proto.TaskStage) -> App {
+    let a = all_kinds()
+    given(mut a, "t1", stage)
+    peeks_at(mut a, "t1", .List, S)
+    let _ = done(mut a)
+    a
+}
+priv fn does_first(mut a: App, act: FirstAct, now_ns: u64 = S) { on_card(mut a, "t1", .First(act.clone()), now_ns) }
+priv fn view_of(a: App) -> TaskView { a.task_view("t1") }
+priv fn text_of_task(a: App) -> str { match view_of(a).edit { .Some(l) => l.text.clone(), .None => "closed" } }
+/// The card of `t1` while its task is changed.
+priv fn editing() -> App {
+    let a = card_of(.Waits)
+    does_first(mut a, .Edit)
+    a.task_told("t1", .Read, .Ok(LOGIN))
+    let _ = done(mut a)
+    a
+}
+/// The window with a form that knows of tasks.
+priv fn with_form() -> App {
+    let a = three()
+    a.home = "C:\\home"
+    a.tasks = true
+    a.update(.NewThread, S)
+    a
+}
+priv fn writes_task(mut a: App, text: str) { a.update(.FirstTask(.Paste(text.clone())), S) }
+priv fn ran_task(mut a: App) -> str { let out = ""; for e in a.effects { if e is .Run(p) { out = "${p.name}|${p.task}" } }; a.effects.clear(); out }
+
+test "an agent starts with what the form says, and no other program is given anything" {
+    let a = with_form()
+    writes_task(mut a, "  $LOGIN \n")
+    a.update(.Create, S)
+    assert ran_task(mut a) == "|$LOGIN"
+    for program in ["codex", "opencode", "grok", "agy", "cursor-agent"] { let .Ok(p) = Form { program: program.clone(), folder: "C:\\x", task: Lines.of("do it") }.params() else { assert false; return }; assert p.task == "do it" }
+    for command in ["npm run dev", "pwsh.exe", "cmd /k"] {
+        let f = Form { program: "", command: command.clone(), folder: "C:\\x", task: Lines.of("do it") }
+        let .Ok(p) = f.params() else { assert false; return }
+        assert p.task.is_empty() && !f.takes_task()
+    }
+    // What was written is there again with an agent.
+    let b = with_form()
+    writes_task(mut b, "do it")
+    b.update(.Program(""), S)
+    assert !b.offers_task()
+    b.update(.Program("codex"), S)
+    assert b.offers_task() && form(b).task.text == "do it"
+}
+
+test "an older server is not offered a task" {
+    let a = with_form()
+    writes_task(mut a, "do it")
+    a.tasks = false
+    assert !a.offers_task()
+    a.update(.Create, S)
+    assert ran_task(mut a) == "|"
+}
+
+test "a task that is too long stays in the form, which says so" {
+    let a = with_form()
+    writes_task(mut a, "x".repeat(900_001))
+    a.update(.Create, S)
+    assert done(mut a).is_empty() && form(a).problem == "the task is too long" && !form(a).busy
+}
+
+test "the form for another one keeps everything but the name and the task" {
+    for own_tree in [false, true] {
+        let a = with_form()
+        a.update(.Program("codex"), S)
+        if own_tree { a.update(.OwnTree, S) }
+        a.update(.Name("login"), S)
+        writes_task(mut a, LOGIN)
+        a.update(.CreateMore, S)
+        // Pressed twice, it starts one.
+        a.update(.CreateMore, S)
+        assert a.effects.len() == 1 && form(a).busy
+        if own_tree { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { name: "login", ..info("t9", .Working) })), S); a.finished(.Start { n: 1 }, done_with(0, "t9\n", ""), S) }
+        else { a.ran(.Ok(proto.ThreadInfo { name: "login", ..info("t9", .Working) }), S) }
+        let f = form(a)
+        assert f == Form { folder: f.folder.clone(), program: "codex", own_tree, told: "login has started." }
+        a.effects.clear()
+        writes_task(mut a, "the next")
+        assert form(a).told.is_empty()
+        a.update(.Create, S)
+        assert form(a).busy
+        if own_tree { a.finished(.Start { n: 2 }, done_with(0, "t10\n", ""), S) } else { a.ran(.Ok(info("t10", .Working)), S) }
+        assert a.dialog == .None && a.task_drafts.is_empty()
+    }
+}
+
+test "a preset stays chosen for another one, and has no task" {
+    let a = with_form()
+    let p = proto.AgentPreset { name: "Reviewer", program: "claude", args: ["--model", "opus"] }
+    a.presets = proto.AgentPresets { all: [p.clone()] }
+    a.update(.Presets(.Choose { name: "Reviewer" }), S)
+    writes_task(mut a, "secret plan")
+    a.update(.CreateMore, S)
+    a.ran(.Ok(info("t9", .Working)), S)
+    assert form(a).preset == .Some(p) && form(a).task == Lines {}
+    writes_task(mut a, "secret plan")
+    a.update(.Presets(.FromForm), S)
+    assert a.dialog is .Presets(b) && !"${b.sheet}".contains("secret plan") && !"${a.presets}".contains("secret plan")
+}
+
+test "a start that fails keeps the task, and what was written since then stays too" {
+    let a = with_form()
+    writes_task(mut a, LOGIN)
+    a.update(.CreateMore, S)
+    a.ran(.Err("there is no folder X"), S)
+    assert form(a).task.text == LOGIN && !form(a).busy && form(a).told.is_empty()
+    a.update(.CreateMore, S)
+    a.update(.FirstTask(.Line("and two tests")), S)
+    a.update(.Name("more"), S)
+    a.ran(.Ok(info("t9", .Working)), S)
+    assert form(a).task.text == "Fix the login\nand two tests" && form(a).name == "more"
+}
+
+test "a closed form does not lose what was written, until it has started" {
+    let a = with_form()
+    writes_task(mut a, LOGIN)
+    a.update(.CloseDialog, S)
+    a.update(.NewThread, S)
+    assert form(a).task.text == LOGIN
+    a.update(.Create, S)
+    a.update(.CloseDialog, S)
+    // It was on its way, and is given by now.
+    a.ran(.Ok(info("t9", .Working)), S)
+    a.update(.NewThread, S)
+    assert form(a).task == Lines {}
+    writes_task(mut a, LOGIN)
+    let folder = form(a).folder.clone()
+    a.lost("gone")
+    assert a.dialog == .Notice { why: "The connection to Vein's server was lost, so the box that was open has closed. What you wrote there is kept." }
+    a.update(.CloseDialog, S)
+    a.link = .Live
+    a.ask_new(folder)
+    assert form(a).task.text == LOGIN
+}
+
+test "of two starts on their way, each takes only its own task out of the form" {
+    let a = with_form()
+    a.update(.OwnTree, S)
+    writes_task(mut a, "one")
+    a.update(.Create, S)
+    a.update(.CloseDialog, S)
+    a.update(.NewThread, S)
+    a.update(.OwnTree, S)
+    a.update(.FirstTask(.Line("two")), S)
+    a.update(.Create, S)
+    a.finished(.Start { n: 1 }, done_with(0, "t8\n", ""), S)
+    assert form(a).busy && form(a).task.text == "two"
+    a.finished(.Start { n: 2 }, done_with(1, "", "no room"), S)
+    assert form(a).task.text == "two" && form(a).problem == "no room"
+    // The same text twice: the first start is no reason to take it from the second one, which can fail.
+    a.update(.Create, S)
+    a.update(.CloseDialog, S)
+    a.update(.NewThread, S)
+    a.update(.OwnTree, S)
+    // While the start is on its way, its text is not offered for another one.
+    assert form(a).task == Lines {} && !form(a).kept
+    writes_task(mut a, "two")
+    a.update(.Create, S)
+    a.finished(.Start { n: 3 }, done_with(0, "t9\n", ""), S)
+    assert form(a).busy && form(a).task.text == "two"
+}
+
+test "the form says that its text is from one that was closed, and only for the same folder" {
+    let a = with_form()
+    writes_task(mut a, LOGIN)
+    assert !form(a).kept
+    let folder = form(a).folder.clone()
+    a.update(.CloseDialog, S)
+    // Another project has nothing to do with it.
+    a.ask_new("C:\\elsewhere")
+    assert form(a).task == Lines {} && !form(a).kept
+    writes_task(mut a, "other")
+    a.update(.CloseDialog, S)
+    a.ask_new(folder)
+    assert form(a).task.text == LOGIN && form(a).kept
+    a.update(.CloseDialog, S)
+    a.ask_new("c:/Elsewhere/")
+    assert form(a).task.text == "other" && form(a).kept
+    // Cleared, it does not come again.
+    a.update(.FirstTask(.Clear), S)
+    assert form(a).task.text.is_empty() && !form(a).kept
+    a.update(.CloseDialog, S)
+    a.ask_new("C:\\elsewhere")
+    assert form(a).task.is_blank() && !form(a).kept
+    a.update(.CloseDialog, S)
+    // Whoever goes on writing has made it a new one.
+    a.ask_new(folder)
+    a.update(.FirstTask(.Line("!")), S)
+    assert !form(a).kept && form(a).task.text.contains("!")
+}
+
+test "the text of a start that is on its way is only offered again if that fails" {
+    for own_tree in [false, true] {
+        let a = with_form()
+        if own_tree { a.update(.OwnTree, S) }
+        writes_task(mut a, LOGIN)
+        a.update(.Create, S)
+        a.update(.CloseDialog, S)
+        a.update(.NewThread, S)
+        assert form(a).task == Lines {} && !form(a).kept
+        a.update(.CloseDialog, S)
+        if own_tree { a.finished(.Start { n: 1 }, done_with(1, "", "no room"), S) } else { a.ran(.Err("no room"), S) }
+        // Nobody would hear of it otherwise, because the form has closed.
+        assert a.later.any({ d => d is .Notice { why } && why.contains("no room") })
+        a.later.clear()
+        a.update(.NewThread, S)
+        assert form(a).task.text == LOGIN && form(a).kept
+    }
+}
+
+test "moving about in a kept text leaves it a kept one" {
+    let a = with_form()
+    writes_task(mut a, LOGIN)
+    a.update(.CloseDialog, S)
+    a.update(.NewThread, S)
+    for m in [LinesMsg.Up, .Down, .At { at: 0 }, .Line("Fix the login")] { a.update(.FirstTask(m.clone()), S); assert form(a).kept && form(a).task.text == LOGIN }
+    a.update(.FirstTask(.Break), S)
+    assert !form(a).kept
+}
+
+test "a second form that is closed does not take the place of a start that is on its way" {
+    for fails in [true, false] {
+        let a = with_form()
+        writes_task(mut a, "first")
+        a.update(.Create, S)
+        a.update(.CloseDialog, S)
+        a.update(.NewThread, S)
+        writes_task(mut a, "second")
+        a.update(.CloseDialog, S)
+        // While the first one is on its way, only the second one is offered.
+        a.update(.NewThread, S)
+        assert form(a).task.text == "second"
+        a.update(.CloseDialog, S)
+        a.ran(if fails { .Err("no room") } else { .Ok(info("t9", .Working)) }, S)
+        a.later.clear()
+        a.dialog = .None
+        let folder = a.task_drafts[0].0.clone()
+        let seen: Vec<str> = []
+        for _ in 0..3 { a.ask_new(folder); seen.push(form(a).task.text.clone()); a.update(.FirstTask(.Clear), S); a.update(.CloseDialog, S) }
+        assert seen == if fails { ["first", "second", ""] } else { ["second", "", ""] }
+    }
+}
+
+test "the form says before the start for whom the person has to send the task" {
+    let yours = "Vein cannot tell when Aider is ready. You send the task yourself."
+    for (program, command, says) in [("", "aider", yours.clone()), ("", "C:\\tools\\aider.exe --model x", yours.clone()), ("", "npm run dev", ""), ("claude", "", ""), ("codex", "", ""), ("opencode", "", "")] {
+        assert (Form { program: program.clone(), command: command.clone() }).task_waits_for_you() == says
+    }
+}
+
+test "the task is not in what the window keeps" {
+    let a = with_form()
+    writes_task(mut a, "secret plan")
+    a.update(.CreateMore, S)
+    a.update(.CloseDialog, S)
+    given(mut a, "t1", .Waits)
+    a.moved = true
+    let .Some(kept) = a.to_save() else { assert false; return }
+    assert !kept.text().contains("secret plan") && !kept.text().contains("login")
+}
+
+test "every stage has its words in the list, the head and the tip, and a question comes first" {
+    for (stage, state, words) in [(proto.TaskStage.Waits, State.Tasked, "waits with its task"), (.Held, .Tasked, "waits with its task"), (.Unsent, .Unsent, "its first task was not sent"), (.InField, .Unsent, "its first task was not sent"), (.Unclear, .Unsure, "its first task may not have arrived")] {
+        let a = three()
+        given(mut a, "t1", stage, "It was not ready after 2 minutes. Look at it.")
+        assert state_of(a.threads[0]) == state && word_of(a.threads[0]) == raised(words)
+        assert said_of(a.threads[0]) == "${raised(words)}: Fix the login and add a test · It was not ready after 2 minutes."
+        given(mut a, "t1", stage, "", .Blocked)
+        assert state_of(a.threads[0]) == .NeedsYou && said_of(a.threads[0]) == "Needs you"
+        given(mut a, "t1", stage, "It has ended.", .Exited)
+        assert state_of(a.threads[0]) == state
+    }
+    let b = three()
+    given(mut b, "t1", .Held, "", .Working)
+    assert state_of(b.threads[0]) == .Working
+    given(mut b, "t1", .Waits, "", .Working)
+    assert state_of(b.threads[0]) == .Tasked
+}
+
+priv fn alerts_at(mut al: Alerts, a: App, at: u64) -> Vec<str> { [x.title.clone() for x in al.step(a.threads.view_of(), [], at * S)] }
+
+test "only a task that needs a person is told of, and once" {
+    let al = Alerts.new()
+    let a = three()
+    assert alerts_at(mut al, a, 1).is_empty()
+    given(mut a, "t1", .Waits, "", .Working)
+    assert alerts_at(mut al, a, 2).is_empty()
+    given(mut a, "t1", .Unsent, "", .Working)
+    assert alerts_at(mut al, a, 3) == ["name-t1 has not got its first task"] && alerts_at(mut al, a, 4).is_empty()
+}
+
+test "the card sends, and a refusal is shown and keeps the task" {
+    for stage in [proto.TaskStage.Waits, .Held, .Unsent, .InField, .Unclear] {
+        let a = card_of(stage)
+        does_first(mut a, .Send)
+        // Pressed twice, it asks once.
+        does_first(mut a, .Send)
+        assert done(mut a) == ["task Send t1 Send |"]
+        a.task_told("t1", .Send, .Err((proto.ERR_BLOCKED, "t1 is asking something; use --force")))
+        assert view_of(a).problem == "It was not sent, because the agent has just asked something." && a.shows_task("t1")
+        does_first(mut a, .Send)
+        taken(mut a, "t1")
+        a.task_told("t1", .Send, .Ok(""))
+        assert !a.shows_task("t1") && view_of(a) == TaskView { id: "t1" } && told_agents(mut a) == ["task Send t1 Send |"]
+        // A late press finds nothing to send.
+        does_first(mut a, .Send)
+        assert told_agents(mut a).is_empty()
+    }
+}
+
+test "a terminal whose questions cannot be seen is sent to by the server's judgement" {
+    let a = all_kinds()
+    a.threads[0].agent = "grok"
+    given(mut a, "t1", .Held)
+    peeks_at(mut a, "t1", .List, S)
+    let _ = done(mut a)
+    assert peek_line(a).starts_with("Vein cannot surely see")
+    does_first(mut a, .Send)
+    assert done(mut a) == ["task Send t1 Send |"]
+    a.task_told("t1", .Send, .Err((proto.ERR_BLOCKED, "it may be asking something; use --force")))
+    assert view_of(a).problem == "It was not sent, because the agent may be asking something. Open it and look."
+}
+
+test "nothing is sent while it asks, has ended or is changed" {
+    for status in [proto.Status.Blocked, .Exited] {
+        let a = all_kinds()
+        given(mut a, "t1", .Unsent, "", status)
+        peeks_at(mut a, "t1", .List, S)
+        let _ = done(mut a)
+        does_first(mut a, .Send)
+        assert done(mut a).is_empty() && !a.task_stays("t1").is_empty()
+    }
+    let b = editing()
+    does_first(mut b, .Send)
+    assert done(mut b).is_empty()
+}
+
+test "a task is changed as the server has it, and only then put in its place" {
+    let a = editing()
+    assert text_of_task(a) == LOGIN && view_of(a).was == LOGIN
+    does_first(mut a, .Write(.Line("and two tests")))
+    does_first(mut a, .Save)
+    assert done(mut a) == ["task Save t1 Edit Fix the login\nand two tests|$LOGIN"]
+    a.task_told("t1", .Save, .Ok(""))
+    assert text_of_task(a) == "closed"
+    // An empty one is no task.
+    let b = editing()
+    b.task_views[0].edit = .Some(Lines {})
+    does_first(mut b, .Save)
+    assert done(mut b).is_empty() && view_of(b).problem == "the task is empty"
+}
+
+test "another window that was faster is not written over without a word" {
+    let a = editing()
+    does_first(mut a, .Write(.Line("mine")))
+    does_first(mut a, .Save)
+    let _ = done(mut a)
+    a.task_told("t1", .Save, .Err((proto.ERR_CHANGED, "changed")))
+    assert text_of_task(a) == "Fix the login\nmine" && view_of(a).problem.starts_with("Another window has changed the task")
+    does_first(mut a, .Save)
+    assert done(mut a) == ["task Save t1 Edit Fix the login\nmine|"]
+}
+
+test "a task that went while it was changed leaves the text to copy" {
+    let a = editing()
+    does_first(mut a, .Write(.Line("mine")))
+    does_first(mut a, .Save)
+    taken(mut a, "t1")
+    a.task_told("t1", .Save, .Err((proto.ERR_STALE, "gone")))
+    assert text_of_task(a) == "Fix the login\nmine" && a.shows_task("t1") && view_of(a).problem.contains("has its task already")
+    let _ = done(mut a)
+    does_first(mut a, .Copy)
+    assert done(mut a) == ["copy Fix the login\nmine"]
+    does_first(mut a, .Leave)
+    assert !a.shows_task("t1") && done(mut a).is_empty()
+}
+
+test "who changes nothing lets the task go again" {
+    for way in 0..3 {
+        let a = editing()
+        match way { 0 => does_first(mut a, .Leave), 1 => a.update(.CloseDialog, S), _ => peeks_at(mut a, "t2", .List, S) }
+        assert told_agents(mut a) == ["task Leave t1 Edit $LOGIN|$LOGIN"] && text_of_task(a) == "closed"
+    }
+    // The card closed before the server had answered.
+    let b = card_of(.Waits)
+    does_first(mut b, .Edit)
+    b.update(.CloseDialog, S)
+    let _ = done(mut b)
+    b.task_told("t1", .Read, .Ok(LOGIN))
+    assert told_agents(mut b) == ["task Leave t1 Edit $LOGIN|$LOGIN"] && text_of_task(b) == "closed"
+}
+
+test "a changed text waits for the card to open again, and goes to no other agent" {
+    let a = editing()
+    does_first(mut a, .Write(.Line("mine")))
+    a.update(.CloseDialog, S)
+    assert told_agents(mut a).is_empty()
+    peeks_at(mut a, "t1", .List, S)
+    assert text_of_task(a) == "Fix the login\nmine"
+    // The agent goes, and its text can be copied from the card.
+    t1_goes(mut a)
+    assert a.peek_text() == "Fix the login\nmine" && a.task_views.is_empty()
+    a.receive(note("thread.changed", std.json.encode(info("t1", .Idle))), S)
+    given(mut a, "t1", .Waits)
+    assert view_of(a).edit is .None
+    let b = editing()
+    does_first(mut b, .Write(.Line("mine")))
+    b.lost("gone")
+    assert b.peek_text() == "Fix the login\nmine" && b.task_views.is_empty()
+}
+
+test "a changed task that no card shows is not lost without a word when the connection ends" {
+    for other in [false, true] {
+        let a = editing()
+        does_first(mut a, .Write(.Line("mine")))
+        a.update(.CloseDialog, S)
+        if other { peeks_at(mut a, "t2", .List, S) }
+        let name = a.name_of("t1")
+        a.lost("gone")
+        assert a.remark is .Some(r) && r.text == "What you changed in the first task of $name was not saved." && a.task_views.is_empty()
+    }
+    // Who changed nothing hears nothing, and neither does who still has it on the card.
+    let b = editing()
+    b.update(.CloseDialog, S)
+    b.lost("gone")
+    assert b.remark is .None
+    let c = editing()
+    does_first(mut c, .Write(.Line("mine")))
+    c.lost("gone")
+    assert c.remark is .None && c.peek_text() == "Fix the login\nmine"
+}
+
+test "dropping a task takes two presses that are not one double press" {
+    let a = card_of(.Unsent)
+    does_first(mut a, .Drop, 10 * S)
+    does_first(mut a, .Drop, 10 * S + a.double_ns / 2)
+    assert done(mut a).is_empty() && view_of(a).drop_ns == .Some(10 * S)
+    does_first(mut a, .Drop, 12 * S)
+    assert done(mut a) == ["task Drop t1 Drop |"]
+    // Anything else in between takes it back.
+    let b = card_of(.Unsent)
+    does_first(mut b, .Drop, 10 * S)
+    does_first(mut b, .Copy, 11 * S)
+    b.task_told("t1", .Copy, .Ok(LOGIN))
+    does_first(mut b, .Drop, 12 * S)
+    assert done(mut b) == ["task Copy t1 Edit |", "copy $LOGIN"]
+}
+
+priv fn card_line(stage: proto.TaskStage, why: str) -> str { task_line(proto.TaskWaits { text: LOGIN, stage, why: why.clone() }, false).0.clone() }
+
+test "the card says once why a task waits" {
+    assert card_line(.Held, "Someone is changing it, so it waits.") == "Someone is changing it, so it waits." && card_line(.Held, "") == "Its first task waits."
+    assert card_line(.Unsent, "The agent has ended.") == "Its first task was not sent. The agent has ended."
+}
+
+test "the menus and the finding field lead to a task that waits, and only then" {
+    let a = three()
+    a.update(.Open { id: "t1" }, S)
+    assert !a.menu("t1").any({ e => e.label == "First task…" })
+    for (stage, status) in [(proto.TaskStage.Waits, proto.Status.Idle), (.Unsent, .Exited), (.Held, .Blocked), (.Held, .Working)] {
+        given(mut a, "t1", stage, "", status)
+        assert a.menu("t1").count({ e => e.label == "First task…" }) == 1 && a.menu("t1").len() <= 12 && a.pane_actions(0).any({ x => x.key == "first task" })
+    }
+    a.update(a.task_action("t1").m.clone(), S)
+    assert carded(a) == "t1"
+}

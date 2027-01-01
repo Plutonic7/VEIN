@@ -57,6 +57,8 @@ struct Win {
     peek_said: Option<(str, str)> = .None,
     /// Whether the settings were open when the editors were last looked for, if they were at all.
     looked: Option<bool> = .None,
+    /// Whether the presets were shown at the last look.
+    presets_open: bool = false,
     /// What the disk is being asked.
     asked: Vec<std.sys.Thread<FromDisk>>,
     /// How many pixels wide the logos are that the window has.
@@ -119,6 +121,7 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let c = proto.ensure_server(home, server_exe())?
     w.app.server = c.version.clone()
+    w.app.tasks = c.tasks
     w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }, std.perf.now_ns())
     w.app.saved = Saved.load(home)
     let s = proto.Session.start(move c)?
@@ -134,6 +137,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let sizes: Vec<(i64, str)> = []
     // Messages and answers of which the server has not said yet whether it took them.
     let told: Vec<(i64, str, Sent)> = []
+    // What it was asked to do with first tasks.
+    let tasks: Vec<(i64, str, TaskJob)> = []
     // Agents whose last lines it was asked for.
     let glances: Vec<(i64, str)> = []
     // Agents that the server was told to stop, until it has answered.
@@ -156,6 +161,15 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                         let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(if told[at].2 is .Told { .. } { untaken_why(e.code, e.message) } else { e.message.clone() }), .None => .Ok(()) }
                         w.app.said(told[at].1, told[at].2, r)
                         let _ = told.try_remove(at)
+                    }
+                    if tasks.find_index({ r => r.0 == id }) is .Some(at) {
+                        let (_, who, job) = tasks[at].clone()
+                        let r: std.Result<str, (i32, str)> = match result.error() {
+                            .Some(e) => .Err((e.code, e.message.clone()))
+                            .None => match try proto.result_of<proto.TextResult>(result) { .Ok(t) => .Ok(t.text.clone()), .Err(_) => .Ok("") }
+                        }
+                        w.app.task_told(who, job, r)
+                        let _ = tasks.try_remove(at)
                     }
                     if glances.find_index({ r => r.0 == id }) is .Some(at) {
                         w.app.glanced(glances[at].1, match try proto.result_of<proto.TextResult>(result) { .Ok(r) => .Some(r.text.clone()), .Err(_) => .None })
@@ -196,7 +210,18 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
         if w.app.to_save() is .Some(kept) { kept.save(home) }
         for e in w.take_effects() {
             if e is .Run(p) {
-                started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+                // This window has the variables of the person, and the server can be older than one of them.
+                match proto.resolved_vars(p.vars, { name => std.sys.Env.var(name) }) {
+                    .Ok(vars) => started = s.post(proto.run_method(p), proto.RunParams { program: proto.find_program(p.program, p.cwd), vars: vars.clone(), ..p.clone() })?
+                    .Err(why) => w.app.ran(.Err(why.clone()), std.perf.now_ns())
+                }
+            } else if e is .StartTree { n, args, with } {
+                let exe = server_exe()
+                let problem = match proto.resolved_vars(with.vars, { name => std.sys.Env.var(name) }) {
+                    .Ok(all) => try { jobs.start_with(.Start { n }, exe, args, std.json.encode(proto.HandedOver { vars: all.clone(), task: with.task.clone() }))?; "" } catch { e => "could not run $exe: $e" }
+                    .Err(why) => why.clone()
+                }
+                if !problem.is_empty() { w.app.finished(.Start { n }, Done { code: 1, out: "", problem }, std.perf.now_ns()) }
             } else if e is .Shell { p, by } {
                 shells.push((s.post("thread.run", p.clone())?, by.clone()))
             } else if e is .Resize { id, rows, cols } {
@@ -205,6 +230,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                 told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Message { text: text.clone() }))
             } else if e is .Tell { id, text } {
                 told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Told { text: text.clone() }))
+            } else if e is .Task { job, p } {
+                tasks.push((s.post("thread.task", p.clone())?, p.id.clone(), job))
             } else if e is .Glance { id, lines } {
                 glances.push((s.post("thread.read", proto.ReadParams { id: id.clone(), lines })?, id.clone()))
             } else if e is .Answer { id, ask, answer } {
@@ -222,6 +249,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else if e is .Where { cwd } {
                 try { jobs.start(.Where { cwd: cwd.clone() }, "git", repo_args(cwd))? } catch { e => w.app.finished(.Where { cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
+            } else if e is .Envs { top } {
+                try { jobs.start(.Envs { top: top.clone() }, "git", work.env_args(top))? } catch { e => w.app.finished(.Envs { top: top.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
             } else if e is .Branch { n, cwd } {
                 try { jobs.start(.Branch { n, cwd: cwd.clone() }, "git", branch_args(cwd))? } catch { e => w.app.finished(.Branch { n, cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
             } else if e is .Sync { answers } {
@@ -306,6 +335,21 @@ priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Clock, st
     if w.app.next_program() is .Some(program) { w.ask(.Program(program)) }
 }
 
+/// Does with the file of the presets what the person has asked for, and reads it each time that the window begins to show them,
+/// because another window or an editor can have changed it.
+priv fn Win.ready_presets(mut w: Win) needs { std.sys.Fs } {
+    if w.home.is_empty() { return }
+    if w.app.preset_work() is .Some(what) {
+        let r = proto.AgentPresets.change(w.home, what)
+        // The list shows what the file says by now.
+        if r is .Err(_) { w.app.presets = proto.AgentPresets.load(w.home) }
+        w.app.presets_kept(what, r)
+    }
+    let open = w.app.shows_presets()
+    if open && !w.presets_open { w.app.presets = proto.AgentPresets.load(w.home); w.dirty = true }
+    w.presets_open = open
+}
+
 /// Has the disk asked beside the window, and `hear` takes the answer.
 priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, Win32 } {
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
@@ -334,6 +378,7 @@ priv fn Win.hear(mut w: Win) {
             .SeenKept(how) => w.app.seen_shelf.wrote(how, std.perf.now_ns())
             .NotesRead(f) => w.app.take_notes(f, std.perf.now_ns())
             .NotesKept { how, now } => w.app.notes_kept(how, now, std.perf.now_ns())
+            .Include { top, there } => w.app.include_seen(top, there)
         }
         w.dirty = true
     }
@@ -419,7 +464,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -453,6 +498,8 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
                 .OpenUrl { url } => open_url(url)
                 .Look { n, folder, program, file } => w.ask(.Folder { n, folder, program, file })
                 .Seek { n, paths } => w.ask(.Files { n, paths })
+                .Include { top, repo } => w.ask(.Include { top, repo })
+                .WriteInclude { top, files } => { try { work.write_include(top, files)? } catch { p => w.app.not_written(top, p.message) } }
                 .Start { program, args, .. } => {
                     let problem = start_or_say(program, args)
                     if !problem.is_empty() { w.app.say(problem, std.perf.now_ns()) }
@@ -485,6 +532,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys
     // Its end can be among the events that are still to come.
     if w.app.saving && n < EVENTS && !holds_left(w.sh.host_handle()) { w.app.lose_press() }
     w.app.set_away(is_out_of_sight(w.sh.host_handle()))
+    if w.app.dialog is .New(f) { w.app.own_drive = is_on_own_disk(drive_of(f.place()), { l => drive_device(l) }, { r => is_own_drive(r) }) }
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
@@ -498,6 +546,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys
     w.apply()
     w.ready_fonts()
     w.ready_editors()
+    w.ready_presets()
     w.hear()
     w.keep_files()
     if w.app.quits { w.quit = true }
@@ -760,7 +809,14 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         // The arrows would also move the caret in a field, and the others scroll.
         if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
         // A field takes one line, so text with more of them does not go through it.
-        if w.app.peek_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) && w.app.peek_shown() is .Some(p) {
+        if w.app.lines_at(w.scene.focused()) is .Some(to) && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
+            let text = w.sh.clipboard_read() ?? ""
+            if text.contains("\n") {
+                w.app.update(to.msg(.Paste(text)), now_ns)
+                w.dirty = true
+                return
+            }
+        } else if w.app.peek_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) && w.app.peek_shown() is .Some(p) {
             let text = w.sh.clipboard_read() ?? ""
             if text.contains("\n") {
                 w.app.update(.Peek(.To { id: p.id.clone(), act: .Paste(text) }), now_ns)
@@ -811,7 +867,9 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     // A line of the field stands for what it does.
     let .Some(does) = a.meant(move m, std.perf.now_ns()) else { return move cmds }
     let part = if does is .Settings(.Show { part }) { part.clone() } else { "" }
-    let opens_form = (does is .NewThread) || (does is .NewIn { .. })
+    // A press on a preset in the form leaves the keyboard there.
+    let opens_form = (does is .NewThread) || (does is .NewIn { .. }) || (does is .Presets(.Choose { .. })) && !(a.dialog is .New(_))
+    let opens_presets = does is .Presets(.Open | .New | .Edit { .. } | .FromForm)
     let goes: Option<SyncMove> = if does is .Sync(.Move(to)) { .Some(to) } else { .None }
     let opens_menu = (does is .Menu { .. }) || (does is .MoveMenu { .. }) || (does is .FolderMenu { .. })
     let opens_team = does is .Team(.New)
@@ -825,6 +883,8 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let peeks = (does is .Peek(.Open { .. } | .Step { .. })) || (does is .Next(.Write { .. }))
     let picks = does is .Settings(.Pick { .. })
     let goes_on = does is .Review(.NextUnseen)
+    let writes: Option<LinesOf> = match does { .FirstTask(what) if !(what is .Line(_)) => .Some(.Form), .Peek(.To { id, act: .First(.Write(what)) }) if !(what is .Line(_)) => .Some(.Card { id: id.clone() }), _ => .None }
+    let prepares = does == .CreateMore
     let list = a.open_list()
     a.update(move does, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
@@ -836,6 +896,9 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
     if peeks && a.dialog == .Peek { cmds.focus(a.peek_field() ?? ui.NO_KEY) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
+    if writes is .Some(to) { cmds.focus(if to == .Form { task_field() } else { a.task_field() ?? ui.NO_KEY }) }
+    if prepares && (a.dialog is .New(_)) { cmds.focus(a.next_field()) }
+    if opens_presets && a.dialog is .Presets(b) { cmds.focus(if b.sheet is .Some(_) { sheet_field(b, "name") } else { team_panel("presets").child("all").child("foot").child("buttons").child("new") }) }
     if opens_team && a.dialog is .NewTeam(f) { cmds.focus(preset_id(f.preset)) }
     if goes_on && a.file_to is .Some(at) { cmds.focus(file_row(at).child("open")) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }

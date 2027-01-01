@@ -7,11 +7,12 @@ const CHOICES: [(str, str); 7] = [
     ("OpenCode", "opencode"), ("PowerShell", "powershell"), ("Other command", "")
 ]
 
-/// `program` is empty for `command`. `own_tree` asks for a git worktree. `busy` means that the
+/// `program` is empty for `command`, and neither counts with a `preset`. `own_tree` asks for a git worktree. `busy` means that the
 /// thread is being started, by the job `Start { n: start }` if it gets a worktree, for which `start` is
-/// not 0. `chat` asks for a conversation and not a terminal.
+/// not 0. `chat` asks for a conversation and not a terminal. With `more` the form stays for another one, `sent_name` is what it
+/// had in "Name" when the start was asked for, and `told` says who has started. `kept` is whether the task is from a form that was closed.
 @derive(Eq, Show)
-struct Form { program: str = "claude", command: str = "", folder: str = "", name: str = "", own_tree: bool = false, problem: str = "", busy: bool = false, start: u64 = 0, chat: bool = false }
+struct Form { program: str = "claude", command: str = "", folder: str = "", name: str = "", own_tree: bool = false, problem: str = "", busy: bool = false, start: u64 = 0, chat: bool = false, preset: Option<proto.AgentPreset> = .None, task: Lines = Lines {}, more: bool = false, sent_name: str = "", told: str = "", kept: bool = false }
 
 /// Whether what the form starts can run as a chat.
 fn Form.can_chat(f: Form) -> bool { f.agent() is .Some(_) }
@@ -22,11 +23,29 @@ priv fn Form.agent(f: Form) -> Option<chat.Agent> {
 }
 
 /// The program and its arguments.
-priv fn Form.words(f: Form) -> Vec<str> { if f.program.is_empty() { split_command(f.command) } else { [f.program.clone()] } }
+fn Form.words(f: Form) -> Vec<str> {
+    if f.preset is .Some(p) {
+        let out: Vec<str> = [p.program.clone()]
+        for w in p.args { out.push(w.clone()) }
+        return out
+    }
+    if f.program.is_empty() { split_command(f.command) } else { [f.program.clone()] }
+}
+
+/// Whether what the form starts is an agent, which can be given something to do. Any other program could take it for a command.
+fn Form.takes_task(f: Form) -> bool { let words = f.words(); !words.is_empty() && proto.reads_words(proto.agent_name(words[0])) }
+
+/// Why the person has to send the task, or empty.
+fn Form.task_waits_for_you(f: Form) -> str {
+    let words = f.words()
+    let why = if words.is_empty() || (f.chat && f.can_chat()) { "" } else { proto.ready_fault(proto.agent_name(words[0])) }
+    if why.is_empty() { "" } else { "$why You send the task yourself." }
+}
 
 /// What the button says that starts it.
 fn Form.to_start(f: Form) -> str {
     if f.busy { return "Starting…" }
+    if f.preset is .Some(p) { return "Start ${p.name}" }
     match CHOICES.find_index({ c => c.1 == f.program }) { .Some(at) if !f.program.is_empty() => "Start ${CHOICES[at].0}", _ => "Start" }
 }
 
@@ -54,16 +73,32 @@ fn Form.about_kind(f: Form) -> str {
 /// Whether the answer to `Effect.Run` is for this form.
 fn Form.waits_for_server(f: Form) -> bool { f.busy && f.start == 0 }
 
+/// The folder as it is meant. Windows Explorer copies a path with quotes around it.
+fn Form.place(f: Form) -> str { f.folder.replace("\"", "").trim().clone() }
+
+/// Whether the folder is a whole path on this computer.
+fn Form.is_local(f: Form) -> bool { is_whole(f.place()) && !f.place().replace("/", "\\").starts_with("\\\\") }
+
 /// What to run, without a size, or what is wrong with the form.
 fn Form.params(f: Form) -> std.Result<proto.RunParams, str> {
     let words = f.words()
     if words.is_empty() || words[0].is_empty() { return .Err("Type the command to run.") }
-    // Windows Explorer copies a path with quotes around it.
-    let folder = f.folder.replace("\"", "").trim().clone()
+    if proto.is_option(words[0]) { return .Err(proto.OPTION_SAID) }
+    let folder = f.place()
     if !is_whole(folder) { return .Err("Give the whole path of the folder, such as C:\\code\\app.") }
     let program = words[0].clone()
     let _ = words.try_remove(0)
-    .Ok(proto.RunParams { program, args: words, cwd: folder, name: f.name.trim().clone(), chat: f.chat && f.can_chat() })
+    let run = proto.RunParams { program, args: words, cwd: folder, name: f.name.trim().clone(), chat: f.chat && f.can_chat() }
+    if f.preset is .Some(p) {
+        if run.name.is_empty() { run.name = p.name.clone() }
+        run.vars = p.vars.clone()
+    }
+    if f.takes_task() && !f.task.is_blank() {
+        let why = proto.task_fault(f.task.text)
+        if !why.is_empty() { return .Err(why) }
+        run.task = f.task.text.trim().clone()
+    }
+    .Ok(run)
 }
 
 /// The arguments with which `vein` starts `p` in a worktree of its own.
@@ -73,6 +108,8 @@ fn tree_args(p: proto.RunParams) -> Vec<str> {
     let name = if !p.name.is_empty() { p.name.clone() } else if dot.is_empty() { program } else { dot }
     let args: Vec<str> = ["run"]
     if p.chat { args.push("--chat") }
+    // They come on stdin, and so does the task.
+    if !p.vars.is_empty() || !p.task.is_empty() { args.push("--start-stdin") }
     for a in ["--worktree", name, "--cwd", p.cwd.clone(), "--rows", "${p.rows}", "--cols", "${p.cols}", p.program.clone()] { args.push(a.clone()) }
     for a in p.args { args.push(a.clone()) }
     args

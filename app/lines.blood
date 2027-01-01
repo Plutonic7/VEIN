@@ -1,0 +1,139 @@
+/// A text of several lines in the window, of which one is in a field and the others stand above and below it. The library has
+/// no field for several lines on Windows.
+namespace app
+
+@derive(Eq, Show) struct Lines { text: str = "", at: u64 = 0 }
+
+@derive(Eq, Show)
+enum LinesMsg {
+    /// What the line in the field says now.
+    Line(str),
+    /// A new line below it.
+    Break,
+    /// Takes away the line in the field, which is empty.
+    Back,
+    Up,
+    Down,
+    /// Puts line `at` into the field.
+    At { at: u64 },
+    Paste(str),
+    Clear,
+}
+
+/// Whose text it is: the first task in the form, or the one of agent `id` on its card.
+@derive(Eq, Show) enum LinesOf { Form, Card { id: str } }
+
+fn LinesOf.msg(to: LinesOf, move m: LinesMsg) -> Msg { match to { .Form => Msg.FirstTask(m), .Card { id } => Msg.Peek(.To { id: id.clone(), act: .First(.Write(m)) }) } }
+
+/// The last line is in the field at first.
+fn Lines.of(text: str) -> Lines { Lines { text: text.clone(), at: text.split("\n").len() - 1 } }
+
+fn Lines.is_blank(l: Lines) -> bool { l.text.trim().is_empty() }
+
+fn Lines.take(mut l: Lines, m: LinesMsg) {
+    let all: Vec<str> = [p.clone() for p in l.text.split("\n")]
+    let last = all.len() - 1
+    let at = std.num.min(l.at, last)
+    match m {
+        .Line(t) => all[at] = t.clone()
+        .Break => { at += 1; all.insert(at, "") ?? () }
+        .Back => if all[at].is_empty() && last > 0 { let _ = all.try_remove(at); at = std.num.max(at, 1) - 1 }
+        .Up => at = std.num.max(at, 1) - 1
+        .Down => at = std.num.min(at + 1, last)
+        .At { at: to } => at = std.num.min(to, last)
+        .Paste(more) => {
+            let new = more.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            all[at].push(new[0])
+            for i in 1..new.len() { at += 1; all.insert(at, new[i].clone()) ?? () }
+        }
+        .Clear => { all = [""]; at = 0 }
+    }
+    l.text = std.text.join(all, "\n")
+    l.at = at
+}
+
+/// Whose text the field `id` has, if it is one of these.
+fn App.lines_at(a: App, id: ui.Id) -> Option<LinesOf> {
+    if id.is_none() { return .None }
+    if a.offers_task() && id == task_field() { return .Some(.Form) }
+    if a.task_field() == .Some(id) && a.peek_shown() is .Some(p) { .Some(.Card { id: p.id.clone() }) } else { .None }
+}
+
+/// How high the line in the field is, one row of any other, and the words for those that have no room.
+priv const FIELD_H: f32 = 24.0
+priv const ROW_OF_TEXT: f32 = 18.0
+/// No line beside the field takes more rows than this, and no more letters of it are looked at.
+priv const MOST_BESIDE: f32 = 4.0
+priv const MOST_PASTED: u64 = 600
+
+/// The field of `draw_written` in the part `part`.
+fn lines_field(part: ui.Id) -> ui.Id { part.child("box").child("line").child("field") }
+
+/// The text in a box that is `high` points high and has `room` points of width for it, under its `label`.
+fn draw_written(a: App, mut v: ui.View<Msg>, key: str, label: str, l: Lines, to: LinesOf, room: f32, high: f32) {
+    let all = l.text.split("\n")
+    let at = std.num.min(l.at, all.len() - 1)
+    let font = ui.Font.sized(13.0, SANS)
+    let wide = room - 2.0 * 10.0 - 2.0
+    // What is nearest to the field is seen first.
+    let left = high - FIELD_H - 10.0
+    let (from, end) = (at, at + 1)
+    let heights: Map<u64, f32> = Map.new()
+    for part in [0.7f32, 1.0] {
+        let free = left - (high - FIELD_H - 10.0) * (1.0 - part)
+        while from > 0 {
+            let h = row_h(mut v, all[from - 1], font, wide)
+            if h > free - if from > 1 { ROW_OF_TEXT } else { 0.0 } { break }
+            from -= 1; free -= h; left -= h
+            heights.insert(from, h)
+        }
+        while part == 1.0 && end < all.len() {
+            let h = row_h(mut v, all[end], font, wide)
+            if h > left - ROW_OF_TEXT * (if from > 0 { 1.0 } else { 0.0 } + if end + 1 < all.len() { 1.0 } else { 0.0 }) { break }
+            heights.insert(end, h)
+            end += 1; left -= h
+        }
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.text("label", label, words(mut v, 12.0, a.grey()))
+        let edge = v.style(ui.Style { bg: .Some(color(MAIN_BG)), border_w: 1.0, border: .Some(color(FAINT)), radius: 4.0, pad: ui.Insets.xy(0.0, 4.0), clip_children: true })
+        v.col("box", ui.Box { style: edge, w: .Fill, h: .Fixed { pt: high } }) { mut v =>
+            if from > 0 { draw_more(a, mut v, "above", from, to.msg(.At { at: from - 1 })) }
+            for i in from..at { draw_beside(mut v, i, all[i], heights.get_cloned(i) ?? ROW_OF_TEXT, to) }
+            v.stack("line", ui.Box { w: .Fill, h: .Fixed { pt: FIELD_H } }) { mut v =>
+                let look = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(color(TEXT)), pad: ui.Insets.xy(10.0, 3.0) })
+                v.field("field", "", all[at], ui.FieldSpec { h: .Fixed { pt: FIELD_H }, font: .Some(font), style: look }) { move t => to.msg(.Line(t)) }
+                v.on_key(.Enter, ui.Mods {}, to.msg(.Break))
+                v.on_key(.Enter, ui.Mods { shift: true }, to.msg(.Break))
+                if at > 0 { v.on_key(.Up, ui.Mods {}, to.msg(.Up)) }
+                if at + 1 < all.len() { v.on_key(.Down, ui.Mods {}, to.msg(.Down)) }
+                if all[at].is_empty() && all.len() > 1 { v.on_key(.Backspace, ui.Mods {}, to.msg(.Back)) }
+                v.describe_label(if all.len() == 1 { label.clone() } else { "$label, line ${at + 1} of ${all.len()}" })
+            }
+            for i in at + 1..end { draw_beside(mut v, i, all[i], heights.get_cloned(i) ?? ROW_OF_TEXT, to) }
+            if end < all.len() { draw_more(a, mut v, "below", all.len() - end, to.msg(.At { at: end })) }
+            // A press below the text is meant for its end.
+            v.rect("rest", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+            v.on_click(to.msg(.At { at: all.len() - 1 }))
+            v.decorative()
+        }
+    }
+}
+
+priv fn some_of_line(text: str) -> str { if text.len() <= MOST_PASTED { clean(text) } else { "${clean(text[0..std.text.floor_char_boundary(text, MOST_PASTED)].clone())}…" } }
+
+priv fn row_h(mut v: ui.View<Msg>, text: str, font: ui.Font, wide: f32) -> f32 { ROW_OF_TEXT * std.num.min<f32>(lines_in(mut v, some_of_line(text), font, wide), MOST_BESIDE) }
+
+/// A line that is not in the field. A press puts it there.
+priv fn draw_beside(mut v: ui.View<Msg>, i: u64, text: str, h: f32, to: LinesOf) {
+    v.row("l$i", ui.Box { w: .Fill, h: .Fixed { pt: h }, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { clip_children: true, bg: .Some(ui.Color.clear()), hover_bg: .Some(color(LINE)) }) }) { mut v =>
+        v.text_box("text", some_of_line(text), .Fill, .Hug, words(mut v, 13.0, TEXT))
+    }
+    v.on_click(to.msg(.At { at: i }))
+    v.describe_label("Line ${i + 1}: $text")
+}
+
+priv fn draw_more(a: App, mut v: ui.View<Msg>, side: str, n: u64, move m: Msg) {
+    v.row(side, ui.Box { w: .Fill, h: .Fixed { pt: ROW_OF_TEXT }, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v => v.text("text", "${counted(n, "more line")} $side", words(mut v, 12.0, a.grey())) }
+    v.on_click(move m)
+}

@@ -116,6 +116,7 @@ pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc,
             refresh(mut h.threads[i], now_ns, subs.get_cloned(h.threads[i].info.id) ?? 0)
             h.tidy_awaited(i, now_ns)
         }
+        h.step_tasks(now_ns)
         h.announce()
         h.end_subs()
         h.step_guests(now_ns)
@@ -137,6 +138,8 @@ fn refresh(mut t: Thread, now_ns: u64, subs: u64 = 0) {
     if since_send < REACT_MS && t.last_output_ns <= t.sent_ns { return }
     let text = t.text(STATUS_LINES)
     t.drawn = t.drawn || !text.is_empty()
+    // It is about to get a message, so nobody is to take it for idle.
+    if t.has_early() { return }
     // A program that says that it works or waits is there, also if it has yet to draw.
     let begun = t.drawn || t.reports.state() is .Some(.Working | .Waiting)
     if !begun && is_known(t.info.agent) && ms_between(t.started_ns, now_ns) < START_MS { return }
@@ -186,8 +189,9 @@ pub fn Hub.forget(mut h: Hub, key: u64) {
     h.viewers.retain { v => v.conn != key }
     h.followers.retain { f => f.conn != key }
     h.forget_plan_waits(key)
-    for i in 0..h.threads.len() { h.threads[i].awaited.forgets(key) }
+    for i in 0..h.threads.len() { h.threads[i].awaited.forgets(key); h.threads[i].forget_sender(key) }
     h.forget_team_waits(key)
+    h.forget_editor(key)
 }
 
 /// To be called when `w` was answered. If its caller sends a message now, the others wait until that has come.
@@ -209,7 +213,7 @@ priv fn Hub.must_wait(h: Hub, w: Wait, now_ns: u64) -> bool {
 fn Hub.outcome(h: Hub, w: Wait, now_ns: u64) -> Option<str> {
     let .Some(info) = h.info_of(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
     let is_answered = w.gone_on && h.find(w.thread) is .Some(at) && (h.threads[at].awaited.answer(w.message) is .Some(_) || (w.is_own && h.threads[at].awaited.is_lost(w.message)))
-    let reached = is_answered || info.status == .Exited || (w.until.contains(info.status) && !(info.status == .Idle && h.must_wait(w, now_ns)))
+    let reached = is_answered || info.status == .Exited || (w.until.contains(info.status) && !(info.status == .Idle && (h.has_task_ahead(w.thread) || h.must_wait(w, now_ns))))
     let late = match w.deadline_ns { .Some(d) => now_ns >= d, .None => false }
     if !late && (!reached || (w.answer && h.is_telling(w, now_ns))) { return .None }
     let said: Option<str> = if w.answer && reached { h.answer_of(w) } else { .None }

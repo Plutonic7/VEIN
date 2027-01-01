@@ -21,7 +21,7 @@ pub struct Screen { pub title: str, pub text: str, pub quiet_ms: u64 }
 /// background, its turn is over, although it says that it works.
 fn Thread.seen(t: Thread, text: str, quiet_ms: u64, waits: bool = false) -> proto.Status {
     let .Some(state) = t.reports.state() else { return detect(t.info.agent, Screen { title: t.term.title().clone(), text: text.clone(), quiet_ms }) }
-    if state is .Waiting || has_menu(tail_of(text)) || is_sure(t.info.agent, t.term) { return .Blocked }
+    if state is .Waiting || has_menu(tail_of(text)) || (t.info.agent == "codex" && codex_asks(text)) || is_sure(t.info.agent, t.term) { return .Blocked }
     if state is .Working && !waits { .Working } else { .Idle }
 }
 
@@ -30,7 +30,7 @@ pub fn detect(agent: str, s: Screen) -> proto.Status {
     if s.title.contains("Action Required") { return .Blocked }
     if starts_with_spinner(s.title) { return .Working }
     let tail = tail_of(s.text)
-    if asks(tail) { return .Blocked }
+    if asks(tail) || (agent == "codex" && codex_asks(s.text)) { return .Blocked }
     if tail.contains("esc to interrupt") && (is_known(agent) || s.quiet_ms < STALE_MS) { return .Working }
     if !is_known(agent) && s.quiet_ms < QUIET_MS { return .Working }
     .Idle
@@ -47,6 +47,33 @@ priv fn has_menu(tail: str) -> bool {
         || tail.contains("tab to amend") || tail.contains("do you want to")
     )
     menu || (tail.contains("enter continue") && tail.contains("esc skip"))
+}
+
+/// Whether the screen of Codex ends with the keys of one of the questions that it starts with: trust in the folder, signing in, another
+/// model, the folder of a session. Its field always has a line below it, so what an answer quotes never comes last.
+priv fn codex_asks(text: str) -> bool {
+    let lines = [l.clone() for l in text.lines()]
+    while lines.len() > 0 && lines[lines.len() - 1].trim().is_empty() { let _ = lines.try_remove(lines.len() - 1) }
+    if lines.is_empty() { return false }
+    let last = lines.len() - 1
+    // A narrow one takes two lines. The line below the field stands apart from what is written in it.
+    let from = if last > 0 && !lines[last - 1].trim().is_empty() { last - 1 } else { last }
+    for i in 0..lines.len() {
+        let at = lines.len() - 1 - i
+        let said = lines[at].trim()
+        let is_field = said.starts_with("›")
+        // What is quoted in an answer or in the field is further in.
+        if !is_field && !lines[at].starts_with("> ") { continue }
+        // In these questions a number stands behind the sign of the field.
+        if is_field { let c = said.replace("›", "").trim().clone(); if c.is_empty() || !std.text.is_ascii_digit(c.byte(0)) { return false } }
+        from = std.num.max(from, at + 1)
+        break
+    }
+    for i in from..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i].trim())
+        if low.starts_with("enter continue") || low.starts_with("enter/esc confirm") || low.starts_with("press enter to continue") { return true }
+    }
+    false
 }
 
 /// Whether the rules here know what this agent looks like while it works.
@@ -69,7 +96,8 @@ priv fn starts_with_spinner(title: str) -> bool {
 
 priv fn tail_of(text: str) -> str {
     let kept: Vec<str> = []
-    for line in text.lines() { if !line.trim().is_empty() { kept.push(line.clone()) } }
+    // `esc to cancel` is no key of a question in this one.
+    for line in without_broken_hints([l.clone() for l in text.lines()].view_of()) { if !line.trim().is_empty() && !std.text.ascii_lower_str(line).contains(GOES_ON) { kept.push(line.clone()) } }
     let start = if kept.len() > TAIL_LINES { kept.len() - TAIL_LINES } else { 0 }
     let out = ""
     for i in start..kept.len() { out.push("${kept[i]}\n") }

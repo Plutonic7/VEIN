@@ -125,9 +125,15 @@ function Get-Told { $f = Join-Path $root 'lines.txt'; if (Test-Path $f) { @(Get-
 function Get-Widths { $f = Join-Path $root 'widths.txt'; if (Test-Path $f) { @(Get-Content $f) } else { @() } }
 
 $reader = @'
+# Like the real one it takes a text of several lines as one paste, and only Enter sends it. So it reads keys: a line would lose the breaks.
 $file = Join-Path (Get-Location) 'src\cart.ts'
+[Console]::Write([string][char]27 + '[?2004h')
 Write-Host 'Ready.'
-while ($null -ne ($line = [Console]::In.ReadLine())) {
+$text = ''
+while ($true) {
+  $c = [Console]::ReadKey($true).KeyChar
+  if ($c -ne [char]13) { if ($c -ne [char]0) { $text += $c }; continue }
+  $line = $text -replace "$([char]27)?\[20[01]~"; $text = ''
   if ($line -match '^change (\d+)$') {
     $n = [int]$Matches[1]
     $all = [IO.File]::ReadAllText($file).Split("`n"); $all[$n - 1] = "export const price$n = (n: number) => round(n * $n);"
@@ -208,7 +214,7 @@ try {
         'src/cart.ts, line 6 of the old version:', '```', '-export const price6 = (n: number) => n * 6;', '```', 'And here?') -join "`n"
     try { Wait-Until { (Get-Told) -eq $want } 'the notes' | Out-Null } catch { throw "the agent should have read:`n$want`nand has read:`n$(Get-Told)" }
     $screen = @(& $Vein read $agent) -join "`n"
-    foreach ($line in 'read: Say it in the file.', 'read: And here?') { if (-not $screen.Contains($line)) { throw "'$line' is not in what the agent shows:`n$screen" } }
+    foreach ($line in 'read: Notes on your changes.', 'Say it in the file.', 'And here?') { if (-not $screen.Contains($line)) { throw "'$line' is not in what the agent shows:`n$screen" } }
     Wait-Until { -not (Get-Kept 'notes.json').Contains('price') } 'the sent notes to leave the disk' | Out-Null
     Start-Sleep -Milliseconds 1500
     Save-Step '5-sent'

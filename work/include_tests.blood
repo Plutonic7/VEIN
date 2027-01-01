@@ -1,0 +1,545 @@
+namespace work
+
+/// Made-up files that git ignores in `repo`, and the list that names them.
+fn with_secrets(repo: str, names: str) needs { Real } fails { Problem, std.sys.IoError } {
+    put("$repo\\.gitignore", ".env*\nkeys/\nnode_modules/\n*.pem\n.worktreeinclude\n")?
+    save(repo, "ignore")?
+    for d in ["keys\\deep", "node_modules\\left", "web"] { std.sys.Fs.make_dir_all("$repo\\$d")? }
+    put("$repo\\web\\page.txt", "page\n")?
+    save(repo, "page")?
+    for f in [".env", ".env.local", "keys\\one.pem", "keys\\deep\\two.pem", "node_modules\\left\\.env", "node_modules\\left\\pad.js", "web\\.env"] { put("$repo\\$f", "made up: $f\n")? }
+    put("$repo\\$INCLUDE", names)?
+}
+
+/// The names of what was copied, and of what was left out with the reason.
+fn told(c: Copied) -> (str, str) { (std.text.join(c.files, " "), std.text.join(["${l.0}: ${l.1}" for l in c.left], "; ")) }
+
+fn linked(link: str, to: str) needs { Real } fails { std.sys.IoError } {
+    let shell = std.sys.command(std.sys.Env.var_non_empty("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe")
+    shell.args = ["/d", "/c", "mklink", "/J", link.clone(), to.clone()]
+    let _ = std.sys.Process.run_status(shell)?
+    assert std.sys.Fs.stat(link)?.kind == .Symlink
+}
+
+fn text_in(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// What keeps `t`, with the names of the copies that were changed.
+fn changed_in(t: proto.Tree) -> Vec<str> needs { Real } fails { Problem } {
+    try { let _ = remove_tree(t, false)?; [] } catch { Unsaved { changed, .. } => changed.clone(), Problem { message } => fail Problem { message: message.clone() } }
+}
+
+test "a new worktree gets the ignored files that the project names" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        with_secrets(repo, "# ours\n\n/.env*\n!.env.local\nweb/.env\n")?
+        let t = new_tree(repo, "x", "", "$dir\\home")?
+        assert told(copy_ignored(repo, t.path)) == (".env web/.env", "")
+        assert text_in("${t.path}\\.env") == "made up: .env\n" && text_in("${t.path}\\web\\.env") == "made up: web\\.env\n"
+        assert !there("${t.path}\\.env.local") && !there("${t.path}\\keys") && unsaved_files(t.path)? == 0
+        // What is known of the copies is not in the project and not in the worktree, and has nothing of their text.
+        let list = text_in("${t.path}.copied.json")
+        assert list.contains("web/.env") && !list.contains("made up")
+        assert remove_tree(t, false)? == .None && !there(t.path) && !there("${t.path}.copied.json")
+    }
+}
+
+test "without that file nothing is copied" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert told(copy_ignored(repo, t.path)) == ("", "")
+        std.sys.Fs.remove("$repo\\$INCLUDE")?
+        assert told(copy_ignored(repo, t.path)) == ("", "") && !there("${t.path}.copied.json")
+    }
+}
+
+test "an ignored folder is copied only if it is named" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "*.pem\n.env\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert told(copy_ignored(repo, t.path)) == (".env web/.env", "keys: $NOT_NAMED; node_modules: $NOT_NAMED")
+        put("$repo\\$INCLUDE", "keys/one.pem\n")?
+        assert told(copy_ignored(repo, new_tree(repo, "y", "", tmp.path())?.path)) == ("keys/one.pem", "")
+        put("$repo\\$INCLUDE", "keys\n")?
+        assert told(copy_ignored(repo, new_tree(repo, "z", "", tmp.path())?.path)) == ("keys/deep/two.pem keys/one.pem", "")
+    }
+}
+
+test "a list that names everything takes only what git ignores, and nothing of git's own" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "*\n.git/config\n/.git\n**/config\n")?
+        put("$repo\\mine.txt", "not ignored\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let (files, left) = told(copy_ignored(repo, t.path))
+        assert files == ".env .env.local .worktreeinclude web/.env"
+        assert left == "keys: $NOT_NAMED; mine.txt: $NOT_IGNORED; node_modules: $NOT_NAMED" && !there("${t.path}\\mine.txt")
+    }
+}
+
+test "nothing from outside the project is copied" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        std.sys.Fs.make_dir_all("$dir\\other")?
+        put("$dir\\other\\.env", "made up: outside\n")?
+        put("$dir\\.env", "made up: above\n")?
+        with_secrets(repo, "../.env\n../*\n$dir\\other\\.env\n${dir.replace("\\", "/")}/other/.env\n/../other/.env\nkeys/link/**\n")?
+        linked("$repo\\keys\\link", "$dir\\other")?
+        linked("$repo\\keys\\round", "$repo\\web")?
+        let t = new_tree(repo, "x", "", "$dir\\home")?
+        let c = copy_ignored(repo, t.path)
+        assert c.files.is_empty() && c.left.all({ l => l.0.starts_with("keys/link") && l.1 == IS_LINK })
+        assert !there("${t.path}\\keys") && !there("$dir\\home\\worktrees\\code\\.env")
+        // Nor does it follow a link that leads back into the project.
+        put("$repo\\$INCLUDE", "keys/\n")?
+        let c = copy_ignored(repo, t.path)
+        assert c.files == ["keys/deep/two.pem", "keys/one.pem"] && !c.left.is_empty() && c.left.all({ l => l.1 == IS_LINK })
+    }
+}
+
+test "a list that is a link or too long is not read" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, ".env\n${"#".repeat(70000)}\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert told(copy_ignored(repo, t.path)) == ("", "$INCLUDE: it is too long")
+        std.sys.Fs.remove("$repo\\$INCLUDE")?
+        linked("$repo\\$INCLUDE", "$repo\\keys")?
+        assert told(copy_ignored(repo, t.path)) == ("", "$INCLUDE: $IS_LINK")
+    }
+}
+
+test "nothing is written through a link in the new worktree, nor over what is there" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        with_secrets(repo, "keys/\n.env\n")?
+        let t = new_tree(repo, "x", "", "$dir\\home")?
+        std.sys.Fs.make_dir_all("$dir\\other")?
+        linked("${t.path}\\keys", "$dir\\other")?
+        put("${t.path}\\.env", "mine\n")?
+        let (files, left) = told(copy_ignored(repo, t.path))
+        assert files == "web/.env" && left.contains(".env: $IS_THERE") && left.contains("keys/one.pem: $IS_LINK")
+        assert text_in("${t.path}\\.env") == "mine\n" && (std.sys.Fs.list("$dir\\other")?).is_empty()
+    }
+}
+
+test "names that could lead elsewhere are no names" {
+    for good in [".env", "a/b.txt", "a b/.gitkeep", "é/日本", ".github/x", "..a", "con-fig/x", "comb/lpta.txt"] { assert is_fit(good) }
+    for bad in ["", "/a", "a/", "../a", "a/../b", "a/./b", "a//b", "C:/a", "C:a", "a:b", "a\\b", ".git/config", "a/.GIT/x", ".git", "git~1/config", ".git./x", "a /b", "a./b", "a\nb", "a\rb", "a\u{1b}b", "nul", "a/CON", "com1.txt", "LPT9"] { assert !is_fit(bad) }
+}
+
+test "a name with a line break stays one name" {
+    assert names_in("a\nvein: b\0c d\0\0") == ["a\nvein: b", "c d"]
+    let c = Copied { files: [], left: [] }
+    provide { std.sys.Host, WorkSys } { c.take("C:\\none", "C:\\none2", ["a\nb"], std.u64.MAX) }
+    assert c.files.is_empty() && c.left == [("a\nb", NO_NAME)]
+}
+
+test "a tracked file that is named stays as the commit has it" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "a.txt\n.env\n")?
+        let _ = git(repo, ["add", "-f", ".env"])?
+        let _ = git(repo, ["commit", "-q", "-m", "tracked"])?
+        put("$repo\\a.txt", "not saved\n")?
+        put("$repo\\.env", "not saved\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert told(copy_ignored(repo, t.path)) == ("web/.env", "node_modules: $NOT_NAMED")
+        assert text_in("${t.path}\\a.txt") == "one\n" && text_in("${t.path}\\.env") == "made up: .env\n"
+    }
+}
+
+test "a file that another program has open is left out, and the others are copied" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env*\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let held = std.sys.Fs.open("$repo\\.env", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move held)
+        std.sys.Fs.lock(held, .RangeExclusive { start: 0, len: 1000 })?
+        assert told(copy_ignored(repo, t.path)) == (".env.local", ".env: $UNREADABLE") && !there("${t.path}\\.env")
+    }
+}
+
+test "there is a limit to how much is copied" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "keys/\n")?
+        std.sys.Fs.make_dir_all("$repo\\keys\\many")?
+        for n in 0..MAX_COPIES + 3 { put("$repo\\keys\\many\\${n + 1000}", "x")? }
+        let c = copy_ignored(repo, new_tree(repo, "x", "", tmp.path())?.path)
+        // The two that `with_secrets` has made are part of it.
+        assert c.files.len() == MAX_COPIES && c.left.len() == 5 && c.left.all({ l => l.1 == TOO_MANY })
+        std.sys.Fs.remove_tree("$repo\\keys\\many")?
+        let big = std.bytes.of_str("x".repeat(MAX_COPIED))
+        std.sys.Fs.write_atomic("$repo\\keys\\big", big.view_of())?
+        let c = copy_ignored(repo, new_tree(repo, "y", "", tmp.path())?.path)
+        assert told(c) == ("keys/big", "keys/deep/two.pem: $TOO_MUCH; keys/one.pem: $TOO_MUCH")
+    }
+}
+
+test "a copy that git would show as new is taken back" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\nkeys/\n")?
+        // The rule for the keys is only in the checkout, not in the commit.
+        put("$repo\\.gitignore", ".env\n")?
+        let _ = git(repo, ["commit", "-q", "-m", "less", ".gitignore"])?
+        put("$repo\\.gitignore", ".env\nkeys/\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert told(copy_ignored(repo, t.path)) == (".env", "keys/deep/two.pem: $WOULD_SHOW; keys/one.pem: $WOULD_SHOW")
+        assert !there("${t.path}\\keys") && unsaved_files(t.path)? == 0
+    }
+}
+
+test "removing a worktree asks about a copy only if it was changed" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env*\nkeys/\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files.len() == 4
+        put("${t.path}\\.env", "made up: changed\n")?
+        std.sys.Fs.remove("${t.path}\\.env.local")?
+        // The same length, and other words.
+        put("${t.path}\\keys\\one.pem", "MADE UP: keys\\one.pem\n")?
+        assert changed_in(t)? == [".env", "keys/one.pem"] && there("${t.path}\\.env")
+        // Everything else that is not saved counts as before.
+        put("${t.path}\\new.txt", "new\n")?
+        assert kept_by(t)?.files == 1
+        std.sys.Fs.remove("${t.path}\\new.txt")?
+        // Back as it was, it is a plain copy again.
+        put("${t.path}\\.env", "made up: .env\n")?
+        assert changed_in(t)? == ["keys/one.pem"]
+        assert remove_tree(t, true)? == .None && !there(t.path) && !there("${t.path}.copied.json")
+    }
+}
+
+test "a changed copy that was committed is saved work" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files == [".env"]
+        put("${t.path}\\.env", "made up: changed\n")?
+        let _ = git(t.path, ["add", "-f", ".env"])?
+        let _ = git(t.path, ["commit", "-q", "-m", "on purpose"])?
+        assert changed_in(t)?.is_empty() && !there(t.path)
+    }
+}
+
+test "if the list of copies cannot be read, removing asks" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files == [".env"]
+        put("${t.path}.copied.json", "nonsense")?
+        assert kept_by(t)?.unsure && there(t.path)
+        assert remove_tree(t, true)? == .None && !there("${t.path}.copied.json")
+    }
+}
+
+test "copies do not stay when git has let go of the folder" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env*\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files.len() == 2
+        put("${t.path}\\.env", "made up: changed\n")?
+        std.sys.Fs.remove("${t.path}\\.git")?
+        // Nobody was asked about the one that was changed.
+        assert remove_tree(t, false)? == .Some(t.path.clone())
+        assert there("${t.path}\\.env") && !there("${t.path}\\.env.local")
+        let u = new_tree(repo, "u", "", tmp.path())?
+        let _ = copy_ignored(repo, u.path)
+        undo_tree(u)
+        assert !there(u.path) && !there("${u.path}.copied.json")
+    }
+}
+
+test "the files come from the checkout that the worktree is made from, or else from the main one" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        let one = new_tree("$repo\\sub", "one", "", tmp.path())?
+        assert copy_into(one, "$repo\\sub").files == [".env"]
+        put("${one.path}\\.env", "made up: of one\n")?
+        let two = new_tree(one.path, "two", "", tmp.path())?
+        assert copy_into(two, one.path).files == [".env"] && text_in("${two.path}\\.env") == "made up: .env\n"
+        put("${one.path}\\$INCLUDE", "/.env\n")?
+        let three = new_tree(one.path, "three", "", tmp.path())?
+        assert copy_into(three, one.path).files == [".env"] && text_in("${three.path}\\.env") == "made up: of one\n"
+    }
+}
+
+test "the files that a project could name are those that git ignores and that hold variables" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "")?
+        let out = git(repo, env_args(repo).view_of())?
+        assert env_files(out) == [".env", ".env.local", "web/.env"]
+        std.sys.Fs.remove("$repo\\$INCLUDE")?
+        write_include(repo, env_files(out))?
+        assert text_in("$repo\\$INCLUDE").ends_with("\n/.env\n/.env.local\n/web/.env\n")
+        assert (try write_include(repo, ["other"])) is .Err(_) && !text_in("$repo\\$INCLUDE").contains("other")
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files == [".env", ".env.local", "web/.env"]
+    }
+}
+
+test "a name with signs that mean something in a pattern is written as it is" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "")?
+        std.sys.Fs.remove("$repo\\$INCLUDE")?
+        for f in [".env[a]", ".enva", ".env #1"] { put("$repo\\$f", "x")? }
+        write_include(repo, [".env[a]", ".env #1"])?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        assert copy_ignored(repo, t.path).files == [".env #1", ".env[a]"]
+    }
+}
+
+/// Gives the folder `web` of `repo` its name on the disk in capitals. The commit has it in small letters.
+fn in_capitals(repo: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename("$repo\\web", "$repo\\other")?
+    std.sys.Fs.rename("$repo\\other", "$repo\\WEB")?
+}
+
+test "a changed copy is asked about also where the disk and the commit write its folder differently" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "**/.env\n")?
+        in_capitals(repo)?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let c = copy_ignored(repo, t.path)
+        assert [f.lower() for f in c.files] == [".env", "web/.env"]
+        put("${t.path}\\web\\.env", "made up: changed\n")?
+        assert [f.lower() for f in changed_in(t)?] == ["web/.env"] && there("${t.path}\\web\\.env")
+    }
+}
+
+test "a copy that git would show as new is taken back also if its folder is written differently" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "web/.env\n")?
+        put("$repo\\.gitignore", "keys/\n")?
+        let _ = git(repo, ["commit", "-q", "-m", "less", ".gitignore"])?
+        put("$repo\\.gitignore", ".env*\nkeys/\n")?
+        in_capitals(repo)?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let c = copy_ignored(repo, t.path)
+        assert c.files.is_empty() && c.left.any({ l => l.0.lower() == "web/.env" && l.1 == WOULD_SHOW })
+        assert !there("${t.path}\\web\\.env") && unsaved_files(t.path)? == 0
+    }
+}
+
+test "a bare repository inside another project does not get the files of that one" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        with_secrets(repo, "/.env\n")?
+        let _ = git(dir, ["clone", "-q", "--bare", repo.clone(), "$repo\\inner.git"])?
+        let _ = git("$repo\\inner.git", ["worktree", "add", "-q", "$dir\\own", "main"])?
+        let t = new_tree("$dir\\own", "x", "", "$dir\\home")?
+        assert copy_into(t, "$dir\\own") == Copied { files: [], left: [] } && !there("${t.path}\\.env")
+    }
+}
+
+test "the list of a worktree that was removed with git goes, and a new one of that name does not take it over" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        for next in ["x", "other"] {
+            let t = new_tree(repo, "x", "", tmp.path())?
+            assert copy_ignored(repo, t.path).files == [".env"]
+            let kept = new_tree(repo, "kept", "", tmp.path())?
+            let _ = copy_ignored(repo, kept.path)
+            let _ = git(repo, ["worktree", "remove", "--force", t.path.clone()])?
+            let _ = git(repo, ["branch", "-D", t.branch.clone()])?
+            assert there("${t.path}.copied.json")
+            let n = new_tree(repo, next, "", tmp.path())?
+            assert !there("${t.path}.copied.json") && there("${kept.path}.copied.json")
+            assert remove_tree(n, true)? == .None && remove_tree(kept, true)? == .None
+            let _ = git(repo, ["branch", "-D", n.branch.clone()])?
+            let _ = git(repo, ["branch", "-D", kept.branch.clone()])?
+        }
+    }
+}
+
+test "the list does not say how long a copy is, and the same file has another sum in each" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        let sums: Vec<str> = []
+        for name in ["x", "y"] {
+            let t = new_tree(repo, name, "", tmp.path())?
+            assert copy_ignored(repo, t.path).files == [".env"]
+            let list = text_in("${t.path}.copied.json")
+            let plain = std.enc.hex_32(std.hash.blake3(std.bytes.of_str("made up: .env\n")))
+            assert !list.contains(plain) && !list.contains("len")
+            sums.push(list)
+        }
+        assert sums[0] != sums[1]
+    }
+}
+
+/// A disk on which a file can be made only once the list of copies names it.
+priv layer ListFirst: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how == .ReadWriteCreateNew {
+            let at = path.find("\\.env") ?? 0
+            if !(std.sys.Fs.read_text("${path[0..at]}.copied.json") ?? "").contains(path[at + 1..path.len()]) { fail std.sys.IoError { path: path.clone(), kind: .Denied } }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "the list is there before the first copy" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env*\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let c = { provide { ListFirst } { copy_ignored(repo, t.path) } }
+        assert told(c) == (".env .env.local", "")
+    }
+}
+
+/// A disk where the folder of a new file becomes a link to elsewhere just before the file is made.
+priv layer TurnsAway: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let at = path.find("\\worktrees\\") ?? 0
+        std.sys.Fs.open(if how == .ReadWriteCreateNew { "${path[0..at]}\\elsewhere" } else { path.clone() }, how)?
+    }
+    ..
+}
+
+test "nothing is written if the new file turns out to be elsewhere" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env\n")?
+        let t = new_tree(repo, "x", "", tmp.path())?
+        let c = { provide { TurnsAway } { copy_ignored(repo, t.path) } }
+        assert told(c) == ("", ".env: $IS_LINK")
+        assert !there("${tmp.path()}\\elsewhere") && !there("${t.path}\\.env") && !there("${t.path}.copied.json")
+    }
+}
+
+test "a repository or a submodule in a folder that is named is said as left out" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir\\more")?
+        let other = new_repo("$dir\\more")?
+        let repo = new_repo(dir)?
+        with_secrets(repo, "keys/\n")?
+        let _ = git(repo, ["clone", "-q", other.clone(), "$repo\\keys\\nested"])?
+        let t = new_tree(repo, "x", "", dir)?
+        assert told(copy_ignored(repo, t.path)) == ("keys/deep/two.pem keys/one.pem", "keys/nested: $OWN_REPO")
+        let _ = git(repo, ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "-f", other.clone(), "keys/sub"])?
+        let _ = git(repo, ["commit", "-q", "-m", "sub"])?
+        let u = new_tree(repo, "y", "", dir)?
+        // Git tracks something in `keys` now, and so gives the folders in it one by one.
+        assert told(copy_ignored(repo, u.path)) == ("keys/one.pem", "keys/deep: $NOT_NAMED; keys/nested: $OWN_REPO; keys/sub: $OWN_REPO")
+    }
+}
+
+test "a program that the repository has git run to watch files is not run" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        with_secrets(repo, "/.env\n")?
+        let t = new_tree(repo, "x", "", dir)?
+        put("$dir\\watch.sh", "#!/bin/sh\necho ran > '${dir.replace("\\", "/")}/mark'\n")?
+        let _ = git(repo, ["config", "core.fsmonitor", "${dir.replace("\\", "/")}/watch.sh"])?
+        assert copy_ignored(repo, t.path).files == [".env"]
+        put("${t.path}\\.env", "made up: changed\n")?
+        assert changed_copies(t.path)? == .Some([".env"])
+        let _ = git(repo, env_args(repo).view_of())?
+        assert !there("$dir\\mark")
+        // It does run where git is asked as usual.
+        let _ = git(repo, ["status"])?
+        assert there("$dir\\mark")
+    }
+}
+
+test "what takes too long is left out" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-copy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = new_repo(tmp.path())?
+        with_secrets(repo, "/.env*\nkeys/\n")?
+        // Each look at the clock takes this long. The first is too slow for git, and the second for the last copies.
+        let cases: Vec<(str, i64, bool)> = [("x", 30_000, false), ("y", 1500, true)]
+        for (name, step, some) in cases {
+            let t = new_tree(repo, name, "", tmp.path())?
+            let c = {
+                provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.set_step(std.time.millis(step))
+                    copy_ignored(repo, t.path)
+                }
+            }
+            assert !c.left.is_empty() && c.left.all({ l => l.1 == TOO_SLOW }) && c.files.is_empty() != some
+            for f in c.files { assert there("${t.path}\\${windows_path(f)}") }
+            for l in c.left { assert !there("${t.path}\\${windows_path(l.0)}") }
+        }
+    }
+}

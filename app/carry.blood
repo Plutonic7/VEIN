@@ -1,0 +1,128 @@
+/// The question of the form whether new worktrees get the files with variables that git ignores.
+namespace app
+
+/// For so long the folder in the form has to stay the same before anything is asked about it.
+const STILL_NS: u64 = 400_000_000
+/// So many names stand in the question.
+priv const NAMES_ASKED: u64 = 4
+
+/// The folder in the form, since when it is that, and whether git was asked about it.
+struct Rested { folder: str, since_ns: u64, asked: bool = false }
+
+/// The files with variables that git ignores in the checkout `main`, from which worktrees made in the checkout `top` get
+/// them: none as long as that is not known. `taken` is whether the person wants them copied.
+@derive(Eq, Show) struct Carry { top: str, main: str, files: Vec<str> = [], taken: bool = false }
+
+fn Carry.says(c: Carry) -> str {
+    let first = [chat.visible(f) for f in c.files]
+    let more = first.len() - std.num.min(first.len(), NAMES_ASKED)
+    first.truncate(NAMES_ASKED)
+    let names = "${std.text.join(first, ", ")}${if more > 0 { " and $more more" } else { "" }}"
+    let one = c.files.len() == 1
+    let place = if folder_key(c.main) == folder_key(c.top) { "" } else { ", which ${if one { "is" } else { "are" }} in ${chat.visible(c.main)}" }
+    if c.taken { "New worktrees will have $names$place." } else { "New worktrees will not have $names$place. Copy ${if one { "it" } else { "them" }}?" }
+}
+
+/// The top of the drive that the whole path `path` begins with, or empty.
+fn drive_of(path: str) -> str { if path.len() > 2 && path.byte(1) == ':' { "${path[0..2]}\\" } else { "" } }
+
+/// What git said about `folder`, if it has.
+fn App.root_at(a: App, folder: str) -> Option<Root> {
+    let key = folder_key(folder)
+    for r in a.roots { if r.0 == key { return r.1.clone() } }
+    .None
+}
+
+/// Asks about the folder in the form once nobody types there any more: git which checkout it is in, and the disk whether
+/// the project says which files a new worktree gets. A folder on another computer would have Windows sign in there.
+fn App.step_form(mut a: App, now_ns: u64) {
+    let .New(f) = a.dialog else { a.rested = .None; return }
+    let folder = f.place()
+    let was = a.rested.clone()
+    let .Some(r) = was else { a.rested = .Some(Rested { folder, since_ns: now_ns }); return }
+    if r.folder != folder { a.rested = .Some(Rested { folder, since_ns: now_ns }); return }
+    if now_ns < r.since_ns + STILL_NS || !f.is_local() || !a.own_drive { return }
+    if !r.asked {
+        a.rested = .Some(Rested { asked: true, ..r.clone() })
+        let _ = a.repo_at(folder, now_ns)
+    }
+    if !f.own_tree { return }
+    let .Some(root) = a.root_at(folder) else { return }
+    // Whoever keeps the home folder in git has everything else in it too.
+    if folder_key(root.top) == folder_key(a.home) || folder_key(root.main()) == folder_key(a.home) { return }
+    if a.env_told.contains(folder_key(root.main())) || (a.carry is .Some(c) && c.top == root.top) { return }
+    a.carry = .Some(Carry { top: root.top.clone(), main: root.main() })
+    a.effects.push(.Include { top: root.top.clone(), repo: root.main() })
+}
+
+/// Whether the project has its list, as the disk says.
+fn App.include_seen(mut a: App, top: str, there: bool) { if !there && a.carry is .Some(c) && c.top == top { a.effects.push(.Envs { top: c.main.clone() }) } }
+
+/// What git said about the files in `main`.
+fn App.found_envs(mut a: App, main: str, done: Done) {
+    if done.code != 0 { return }
+    let .Some(c) = a.carry.clone() else { return }
+    if c.main != main || c.taken { return }
+    a.carry = .Some(Carry { files: work.env_files(done.out), ..c })
+    a.stale = true
+}
+
+/// What the form asks or says about them now.
+fn App.to_carry(a: App) -> Option<Carry> {
+    let .New(f) = a.dialog else { return .None }
+    let .Some(c) = a.carry else { return .None }
+    if f.own_tree && !c.files.is_empty() && a.root_at(f.place()) is .Some(r) && r.top == c.top { .Some(c.clone()) } else { .None }
+}
+
+/// The answer of the person. Only this has the list written.
+fn App.answer_carry(mut a: App, copy: bool) {
+    let .Some(c) = a.to_carry() else { return }
+    if c.taken { return }
+    a.carry_told()
+    a.carry = .Some(if copy { Carry { taken: true, ..c.clone() } } else { Carry { top: c.top.clone(), main: c.main.clone() } })
+    if copy { a.effects.push(.WriteInclude { top: c.main.clone(), files: c.files.clone() }) }
+}
+
+/// The project that the form asks about is not asked about again.
+fn App.carry_told(mut a: App) {
+    let .Some(c) = a.to_carry() else { return }
+    for r in a.roots {
+        let .Some(root) = r.1 else { continue }
+        if root.top != c.top { continue }
+        let key = folder_key(root.main())
+        if !a.env_told.contains(key) { a.env_told.push(key); a.moved = true }
+        return
+    }
+}
+
+/// The list could not be written in `top`. The form looks again, because there can be one by now.
+fn App.not_written(mut a: App, top: str, why: str) {
+    let keys = [folder_key(root.main()) for r in a.roots if r.1 is .Some(root) && root.main() == top]
+    a.env_told.retain { k => !keys.contains(k) }
+    a.moved = true
+    a.carry = .None
+    a.stale = true
+    if a.dialog is .New(old) { a.dialog = .New(Form { problem: why.clone(), ..old.clone() }) } else { a.later.push(.Notice { why: why.clone() }) }
+}
+
+/// Says in passing what `vein` told of the files that it copied into a new worktree, and gives the rest.
+fn App.say_copies(mut a: App, done: Done, now_ns: u64) -> Done {
+    if done.code != 0 { return done.clone() }
+    let (copies, rest): (Vec<str>, Vec<str>) = ([], [])
+    for l in done.problem.split("\n") {
+        if l.starts_with("copied ") || l.starts_with("did not copy ") { copies.push(sentence(l)) } else if !l.is_empty() { rest.push(l.clone()) }
+    }
+    if !copies.is_empty() { a.say(std.text.join(copies, " "), now_ns) }
+    Done { problem: std.text.join(rest, "\n"), ..done.clone() }
+}
+
+fn draw_carry(a: App, c: Carry, mut v: ui.View<Msg>) {
+    v.col("carry", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { left: 28.0, top: 8.0 } }) { mut v =>
+        v.text_box("says", c.says(), .Fill, .Hug, words(mut v, 12.0, if c.taken { a.grey() } else { TEXT }))
+        if c.taken { return }
+        v.row("answers", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            button(mut v, "copy", "Copy them from now on", .Plain, true, Msg.Carry { copy: true })
+            button(mut v, "no", "No", .Plain, true, Msg.Carry { copy: false })
+        }
+    }
+}

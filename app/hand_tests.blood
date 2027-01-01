@@ -2,7 +2,7 @@
 namespace app
 
 /// Each kind of box that can be open while somebody writes in the review.
-const BOXES: [str; 11] = ["a message of Vein", "a pull request", "a question whether to stop", "a new agent", "the settings", "the search", "sync", "the notes", "a card", "a menu", "a note of an agent that has gone"]
+const BOXES: [str; 14] = ["a message of Vein", "a pull request", "a question whether to stop", "a new agent", "the settings", "the search", "sync", "the notes", "a card", "a menu", "a start with a task", "a preset", "a first task on a card", "a note of an agent that has gone"]
 
 fn opens_box(mut a: App, what: str) { asks_for_box(mut a, what); assert ("$what", a.dialog == .None) == ("$what", false) }
 
@@ -20,6 +20,14 @@ fn asks_for_box(mut a: App, what: str) {
         "the notes" => { if a.kept("t1").notes.is_empty() { notes_on(mut a, 1, "a note") }; noted(mut a, .Ask { only: 0 }) }
         "a card" => peeks_at(mut a, "t2", .List, now)
         "a menu" => a.update(.Menu { id: "t1" }, now)
+        "a start with a task" => { a.update(.NewThread, now); a.update(.FirstTask(.Paste("one\ntwo")), now) }
+        "a preset" => { a.update(.NewThread, now); a.update(.Presets(.FromForm), now) }
+        "a first task on a card" => {
+            peeks_at(mut a, "t2", .List, now)
+            if a.thread("t2") is .Some(at) { a.threads[at].task_waits = .Some(proto.TaskWaits { stage: .Held, text: "one" }) }
+            a.update(.Peek(.To { id: "t2", act: .First(.Edit) }), now)
+            a.task_told("t2", .Read, .Ok("one"))
+        }
         _ => { a.left_notes.push(LeftNotes { n: 900, notes: AgentNotes { server: "s0", id: "t9", name: "old", notes: [NoteOnDisk { key: 9, path: "a", old: false, from: 1, to: 1, quoted: ["+a"], lines: 1, around: Beside {}, text: "b", unsure: false }] } }); a.show_left() }
     }
 }
@@ -181,7 +189,7 @@ test "only what the person does changes who gets the next letter, in any order o
             let some = if a.threads.is_empty() { "t1" } else { a.threads[dice(mut seed, a.threads.len())].id.clone() }
             let (kind, before) = (dice(mut seed, 20), a.hand_behind())
             let own = true
-            if kind < 9 { a.heed_escape(key(65, 0)); waits = kind == 2; leaves = waits }
+            if kind < 9 { a.heed_escape(key(65, 0)); if a.dialog == .None { waits = kind == 2; leaves = waits } }
             if kind < 9 && a.dialog != .None {
                 a.update(.CloseDialog, now)
                 own = false
@@ -207,7 +215,8 @@ test "only what the person does changes who gets the next letter, in any order o
                         a.show_new("t$count", now)
                         a.keep_hand(w)
                         // Who has asked for it and has written nothing since goes where it is, but not out of a view.
-                        waits = n >= 2
+                        // A key for a box is not for anybody else.
+                        waits = n >= 2 || a.dialog != .None
                         leaves = false
                         if n < 2 { a.heed_escape(key(65, 0)) }
                         a.receive(note("thread.changed", std.json.encode(info("t$count", .Working))), now); story.push(" t$count opens${if n < 2 { " late" } else { "" }},")
@@ -231,6 +240,7 @@ test "only what the person does changes who gets the next letter, in any order o
             }
             rests(mut a, now + 100_000_000)
             if a.dialog is .Notice { why } && is_about_letters(why) { told = true }
+            if a.dialog is .Send(b) && b.gone.starts_with("name-") { told = true }
             let h = a.hand()
             // What the window asks before it gives a letter to a terminal, to a chat or to the view says the same.
             let (pane, view) = ((a.typing_in() is .Some(_)) || (a.message_field() is .Some(_)), a.edge_key() is .Some(_))
@@ -239,7 +249,9 @@ test "only what the person does changes who gets the next letter, in any order o
             let goes = (h is .Pane { .. }) || (h is .View { .. })
             // While somebody else has the letters anyway, a pane may change, because the person looks where they are when they come back.
             let free = own || (waits && (leaves || !(mine is .View { .. }))) || told || mine.stays(h) || mine == .Nobody || (!a.active && mine is .Pane { .. })
-            assert (if goes && !free { "$h has what was for $mine. ${story[story.len() - std.num.min(story.len(), 130)..story.len()]}" } else { "" }) == ""
+            assert (if goes && !free { "$h for $mine: ${story[story.len() - std.num.min(story.len(), 125)..story.len()]}" } else { "" }) == ""
+            // They can have gone elsewhere under a box that they have opened.
+            if own && kind < 2 && h is .Box && a.hand_behind() != before { mine = a.hand_behind(); told = false }
             if goes { mine = h; told = false } else if own && h == .Nobody { mine = h }
         }
     }
@@ -312,4 +324,25 @@ test "a box that closes because the person gets what they have pressed says noth
         if by_server { hear_team(mut a, team_now(crew(), 0, []), 4 * S) } else { a.finished(.Decide { id: "t1", n: agree_box(a).n }, done_with(0, "", ""), 4 * S) }
         assert "$by_server ${a.hand()}" == "$by_server ${Hand.Pane { id: "t1" }}"
     }
+}
+
+test "a start that leaves the form open for the next one takes the keyboard from no review" {
+    for late in [false, true] { for more in [false, true] { for writing in [false, true] {
+        let a = if writing { writes_review() } else { typing_to_t2() }
+        a.tasks = true
+        a.update(.NewIn { folder: "C:\\code" }, 4 * S)
+        a.update(if more { Msg.CreateMore } else { .Create }, 4 * S)
+        let id = if late { "t7" } else { "t3" }
+        // The server tells of it after the answer, or the folder is known only later.
+        if late { a.roots = [] }
+        a.ran(.Ok(proto.ThreadInfo { cwd: if late { "C:\\web" } else { "C:\\code" }, ..info(id, .Working) }), 4 * S)
+        let story = "$late $more $writing"
+        assert "$story ${a.dialog is .New(_)}" == "$story $more"
+        if more { a.update(.FirstTask(.Paste("next")), 5 * S); a.heed_escape(key(65, 0)) }
+        if late { a.finished(.Where { cwd: "C:\\web" }, done_with(1, "", "no"), 5 * S) }
+        rests(mut a, 5 * S)
+        a.update(.CloseDialog, 6 * S)
+        let want = if more && writing { Hand.View { tool: .Changes, id: "t1" } } else { Hand.Pane { id: id.clone() } }
+        assert "$story ${a.hand()}" == "$story $want"
+    } } }
 }

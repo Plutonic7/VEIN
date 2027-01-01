@@ -1,0 +1,81 @@
+namespace hub
+
+/// A made-up value that has to reach the program and nobody else.
+priv const MARKED: str = "made-up-7f3a"
+
+priv fn run_with(mut h: Hub, p: proto.RunParams) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, proto.run_method(p), std.json.encode(p), std.perf.now_ns()) }
+
+priv fn marked(name: str) -> Vec<proto.Var> { [proto.Var { name: name.clone(), value: MARKED }] }
+
+test "the variables of a start reach its program, and nobody hears their values" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-vars")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}\\note.cmd", "@set MODE > got.txt\r\n@set VEIN_ >> got.txt\r\n@set path >> got.txt\r\n@echo wrote it\r\n")?
+        let h = Hub.new("s", "0.5.0", tmp.path())
+        defer Hub.close(move h)
+        let heard: Vec<str> = [ask(mut h, "thread.watch", "{}", 0)]
+        let vars = marked("MODE")
+        vars.push(proto.Var { name: "pAtH", value: "C:\\made-up" })
+        heard.push(run_with(mut h, proto.RunParams { program: "${tmp.path()}\\note.cmd", args: [], cwd: tmp.path().clone(), vars }))
+        for n in notices_until(mut h, "Exited", 10000) { heard.push(n.line.clone()) }
+        for method in ["thread.list", "thread.agents"] { heard.push(ask(mut h, method, "{}", std.perf.now_ns())) }
+        heard.push(ask(mut h, "thread.read", "{\"id\":\"t1\"}", std.perf.now_ns()))
+        let got = std.sys.Fs.read_text("${tmp.path()}\\got.txt")?
+        assert got.contains("MODE=$MARKED") && got.contains("VEIN_THREAD=t1") && got.contains("VEIN_HOME=${tmp.path()}")
+        // What the person wrote is in front, and `vein` is still found.
+        let folder = std.path.parent_in(.Windows, own_path())?
+        assert got.contains("=C:\\made-up;$folder\r\n")
+        assert heard[heard.len() - 1].contains("wrote it") && heard[1].contains("\"id\":\"t1\"") && !std.text.join(heard, "\n").contains(MARKED)
+    }
+}
+
+test "a chat gets the variables too" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-vars")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        // Vein takes that mark of another session out, but not if the person has written it.
+        let info = run_with(mut h, proto.RunParams { program: stand_in(tmp.path())?, args: [], cwd: "C:\\", chat: true, vars: marked("CLAUDECODE") })
+        assert info.contains("\"id\":\"t1\"") && !info.contains(MARKED)
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"env\"}", std.perf.now_ns())
+        assert step_until(mut h, "thread.read", "t1", "t1 [$MARKED]")
+        assert !ask(mut h, "thread.list", "{}", std.perf.now_ns()).contains(MARKED)
+    }
+}
+
+test "a start that fails says no value" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-vars")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}\\bad.exe", "no program")?
+        let script = stand_in(tmp.path())?
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let good = proto.RunParams { program: CMD, args: [], cwd: "C:\\", vars: marked("MODE") }
+        for chat in [false, true] {
+            for (program, arg, cwd) in [("${tmp.path()}\\claude.exe", "a", "C:\\"), (script.clone(), "a", "C:\\no such folder"), (script.clone(), "a%b", "C:\\"), ("${tmp.path()}\\bad.exe", "a", "C:\\")] {
+                let said = run_with(mut h, proto.RunParams { program: program.clone(), args: [arg.clone()], cwd: cwd.clone(), chat, ..good.clone() })
+                assert said.contains("\"error\"") && !said.contains(MARKED)
+            }
+        }
+        for name in ["VEIN_THREAD", "vein_home", "Vein_Any", "A B", "", "A=$MARKED"] {
+            let said = run_with(mut h, proto.RunParams { vars: marked(name), ..good.clone() })
+            assert said.contains("-32602") && !said.contains(MARKED)
+        }
+        let twice = marked("Mode")
+        twice.push(proto.Var { name: "MODE", value: MARKED })
+        assert run_with(mut h, proto.RunParams { vars: twice, ..good.clone() }).contains("MODE is there twice")
+        assert run_with(mut h, proto.RunParams { vars: [proto.Var { name: "MODE", value: "$MARKED\u{0}" }], ..good.clone() }).contains("MODE has a character")
+        assert !ask(mut h, "thread.run_with_vars", "{\"program\":\"x\",\"args\":[],\"cwd\":\"C:\\\\\",\"vars\":[\"$MARKED\"]}", 0).contains(MARKED)
+        assert ask(mut h, "thread.list", "{}", 0).contains("\"result\":[]")
+    }
+}
+
+test "the variables of a chat take the place of the server's" {
+    let vars: Vec<proto.Var> = [proto.Var { name: "Mode", value: "a=b" }, proto.Var { name: "EMPTY", value: "" }]
+    assert chat_env(["MODE=1", "X=2"], "t1", "", "", vars.view_of()) == ["X=2", "VEIN_THREAD=t1", "Mode=a=b", "EMPTY="]
+    assert chat_env(["Path=C:\\w"], "t1", "", "Path=C:\\x;C:\\v", [proto.Var { name: "PATH", value: "C:\\x" }]) == ["VEIN_THREAD=t1", "Path=C:\\x;C:\\v"]
+}

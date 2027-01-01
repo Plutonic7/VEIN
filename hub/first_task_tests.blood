@@ -1,0 +1,887 @@
+namespace hub
+
+/// What the agents of these tests have on their screens. A test draws it, so that it knows when that happens.
+priv const AT_REST: str = "\x1b[2J\x1b[Hready\r\n> "
+priv const AT_WORK: str = "\x1b[2J\x1b[Hworks (esc to interrupt)\r\n"
+// What Claude Code 2.1.358 asks first, as it was recorded.
+priv const TRUSTS: str = "\x1b[2J\x1b[H Trust this folder?\r\n C:\\code\\app\r\n Files here can run code without asking. Learn more\r\n ❯ No, exit\r\n   Yes, I trust this folder\r\n enter to confirm · esc to cancel"
+priv const MAY_TRUST: str = "\x1b[2J\x1b[HDo you trust the files in this folder? (y/n)"
+// What Codex can ask before its field is there: openai/codex, rust-v0.179.0, codex-rs/tui/src, onboarding/trust_directory.rs,
+// onboarding/auth.rs (two), model_migration.rs and cwd_prompt.rs, with other names.
+priv const CODEX_TRUSTS: str = "\x1b[2J\x1b[H  Folder access\r\n  C:\\code\\app\r\n\r\n  Trust this folder? Codex can read, edit, and run files here,\r\n  subject to your permission settings. Folder settings can run code\r\n  automatically, even without a model request. Continue only if you\r\n  trust these files. Your trust decision will be saved.\r\n\r\n› 1. Trust and continue\r\n  2. Quit\r\n\r\n  enter continue and create sandbox · esc quit"
+priv const CODEX_SIGNS_IN: str = "\x1b[2J\x1b[H  Choose how you want to use Codex.\r\n\r\n> 1. Sign in with ChatGPT\r\n     Usage included with Plus, Pro, Business, and Enterprise plans\r\n\r\n  2. Sign in with Device Code\r\n     Sign in from another device with a one-time code\r\n\r\n  3. Sign in another way\r\n     Use an API key or another provider\r\n\r\n  Press enter to continue"
+priv const CODEX_TAKES_KEY: str = "\x1b[2J\x1b[H> \x1b[1mUse your own OpenAI API key for usage-based billing\x1b[0m\r\n\r\n  Paste or type your API key below.\r\n\r\n╭API key─────────────────────────╮\r\n│\x1b[2mPaste or type your API key\x1b[0m      │\r\n╰────────────────────────────────╯"
+priv const CODEX_UPGRADES: str = "\x1b[2J\x1b[H  Codex just got an upgrade. Introducing\r\n  the-new-one.\r\n\r\n  You can continue using the-old-one if you prefer.\r\n\r\n› 1. Try new model\r\n  2. Use existing model\r\n\r\n  enter/esc confirm · ⌃c quit"
+priv const CODEX_FOLDER: str = "\x1b[2J\x1b[H  Working directory · resume\r\n  Session = latest cwd recorded in the resumed session\r\n  Current = your current working directory\r\n\r\n› 1. Use session directory (C:\\code\\old)\r\n  2. Use current directory (C:\\code\\app)\r\n  3. Always use session directory\r\n  4. Always use current directory\r\n\r\n  enter continue · esc use session · ⌃c quit"
+priv const CODEX_ASKS: [str; 5] = [CODEX_TRUSTS, CODEX_SIGNS_IN, CODEX_TAKES_KEY, CODEX_UPGRADES, CODEX_FOLDER]
+
+/// The question about trust that `name` begins with.
+priv fn trust_of(name: str) -> str { if name == "claude" { TRUSTS } else if name == "codex" { CODEX_TRUSTS } else { MAY_TRUST } }
+
+/// What `name` shows when it is ready, with its empty field. What stands there by itself is faint.
+priv fn rested(name: str) -> str {
+    let line = "─".repeat(40)
+    let screen = match name {
+        "claude" => "Welcome back!\r\n\r\n$line\r\n❯ \x1b[7mT\x1b[0;2mry \"fix the login\"\x1b[0m\r\n$line\r\n  ? for shortcuts"
+        "codex" => "  >_ OpenAI Codex (v0.179.0)\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[0m\r\n\r\n  ? for shortcuts             100% context left\x1b[3;3H"
+        "grok" => "╭──────────────────────────────╮\r\n│ ❯                            │\r\n╰──────────── some-model ──────╯\r\n  always-approve · Shift+Tab mode\x1b[2;5H"
+        "opencode" => "  ┃\r\n  ┃  Ask anything... \"Fix broken tests\"\r\n  ┃\r\n  ┃  Build  Some Model\r\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\r\n   tab agents   ctrl+p commands\x1b[2;6H"
+        "gemini" => "╭──────────────────────────────╮\r\n│ > Type your message          │\r\n╰──────────────────────────────╯\r\n ~/app      no sandbox      some-model\x1b[2;5H"
+        "agy" => "$line\r\n> \r\n$line\r\n? for shortcuts                         some-model\x1b[2;3H"
+        "copilot" => " ~/app [main]                           some-model\r\n$line\r\n❯ Enter @ to mention files or / for commands\r\n$line\r\n Ctrl+c Exit\x1b[3;3H"
+        "aider" => "Tokens: 2.1k sent, 53 received.\r\n$line\r\n> "
+        _ => "  ┌──────────────────────────────┐\r\n  │ → Plan, search, build anything │\r\n  └──────────────────────────────┘\r\n  Some Model\r\n  / commands · @ files · ! shell\x1b[2;7H"
+    }
+    "\x1b[2J\x1b[H$screen"
+}
+
+/// What their task is.
+priv const FIX: str = "Fix the login"
+
+/// Starts a program called `name` that prints nothing any more, with the first task `task`. Gives the answer of the server.
+priv fn start_silent(mut h: Hub, dir: str, name: str, task: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    std.sys.write_text("$dir\\$name.cmd", "@echo off\r\necho up\r\n:again\r\npause >nul\r\ngoto again\r\n")?
+    let p = proto.RunParams { program: "$dir\\$name.cmd", args: [], cwd: dir.clone(), task: task.clone() }
+    let said = ask(mut h, proto.run_method(p), std.json.encode(p), std.perf.now_ns())
+    if said.contains("\"error\"") { return said }
+    // The console clears the screen once, and that can come late. It is over once the program has printed something. The
+    // thread is then as if it had only just been started.
+    let at = h.threads.len() - 1
+    let from = std.perf.now_ns()
+    while !h.threads[at].text(20).contains("up") && std.perf.now_ns() < from + 15_000 * MS { let _ = h.threads[at].pump(from); std.sys.Clock.sleep(std.time.millis(1)) }
+    h.threads[at].term.feed(std.bytes.of_str("\x1b[2J\x1b[H"))
+    h.threads[at].drawn = false
+    // Its time begins a little before that of a test.
+    h.threads[at].started_ns = std.perf.now_ns() - 50 * MS
+    said
+}
+
+/// A clock that goes only when a test says so, from the start of a thread on. After 1500 ms the state of an agent is no
+/// longer that of its start.
+@derive(Copy) struct Since { start_ns: u64, ms: u64 = 0 }
+
+/// Waits for the program of the first thread to end, which takes time of its own.
+priv fn Since.until_ended(mut s: Since, mut h: Hub) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 10_000 * MS
+    while h.threads[0].info.status != .Exited && std.perf.now_ns() < until { s.goes(mut h, 1); std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+fn Since.now(s: Since) -> u64 { s.start_ns + s.ms * MS }
+
+/// Lets `ms` go by.
+fn Since.goes(mut s: Since, mut h: Hub, ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, HubSys } {
+    let to = s.ms + ms
+    while s.ms < to { s.ms = std.num.min(s.ms + 50, to); let _ = h.step(s.now()) }
+}
+
+fn Since.draws(s: Since, mut h: Hub, at: u64, screen: str) needs { pty.PtySys, std.os.Libc } { h.threads[at].print(std.bytes.of_str(screen), s.now()) }
+
+/// What Enter was pressed after in thread `at` last, or nothing.
+priv fn entered(h: Hub, at: u64) -> str { if h.threads[at].sent is .Some(s) { s.text.clone() } else { "" } }
+
+priv fn stage_of(h: Hub, at: u64) -> Option<proto.TaskStage> { if h.threads[at].info.task_waits is .Some(w) { .Some(w.stage) } else { .None } }
+
+priv fn does(mut h: Hub, s: Since, act: proto.TaskAct, text: str = "", id: str = "t1") -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "thread.task", std.json.encode(proto.TaskParams { id: id.clone(), act, text: text.clone() }), s.now()) }
+
+priv fn types(mut h: Hub, s: Since, keys: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "thread.input", std.json.encode(proto.BytesParams { id: "t1", data: std.enc.base64_str(std.bytes.of_str(keys), .Standard) }), s.now()) }
+
+test "a first task goes once its agent has been idle for a second, and only once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for name in ["claude", "codex", "grok"] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let said = start_silent(mut h, tmp.path(), name, FIX)?
+            assert said.contains("\"task_waits\":{\"stage\":\"Waits\",\"text\":\"$FIX\"")
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            // An agent that prints nothing for long is not ready.
+            s.goes(mut h, 40_000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Waits)
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 900)
+            assert entered(h, 0) == "" && h.threads[0].enter_due_ns is .None
+            // The screen of an agent that Vein does not know has to be still for 2 seconds before it counts as idle.
+            s.goes(mut h, if name == "grok" { 2700 } else { 500 })
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+            let first_ns = if h.threads[0].sent is .Some(x) { x.at_ns } else { 0 }
+            s.draws(mut h, 0, AT_WORK)
+            s.goes(mut h, 3000)
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 130_000)
+            assert h.threads[0].sent is .Some(x) && x.at_ns == first_ns && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "an agent that has only cleared the screen is not ready" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, asks) in [("claude", TRUSTS), ("codex", CODEX_TRUSTS), ("grok", MAY_TRUST)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            // This is what the console does by itself, also after the program has printed a line, and what comes next can be a question.
+            s.draws(mut h, 0, "loading")
+            s.goes(mut h, 100)
+            s.draws(mut h, 0, "\x1b[?25l\x1b[2J\x1b[m\x1b[H\x1b]0;cmd.exe\u{7}\x1b[?25h")
+            s.goes(mut h, 20_000)
+            assert entered(h, 0) == "" && h.threads[0].typing is .None && stage_of(h, 0) == .Some(.Waits)
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 20_000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Waits)
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == FIX
+        }
+    }
+}
+
+test "a question about trust comes first, and whoever answers it does not hold the task" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // By button or command, with a number, with the arrows, and as Windows tells keys, of which each is let go as well.
+        for (name, keys) in [("claude", ""), ("claude", "1"), ("claude", "\x1b[B\x1b[A\r"), ("claude", "\x1b[49;2;49;1;0;1_\x1b[49;2;49;0;0;1_\x1b[13;28;13;1;0;1_"), ("grok", "y"), ("grok", "\r")] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.goes(mut h, 300)
+            s.draws(mut h, 0, trust_of(name))
+            s.goes(mut h, 30_000)
+            assert entered(h, 0) == "" && h.threads[0].typing is .None && stage_of(h, 0) == .Some(.Waits)
+            let said = if keys.is_empty() { ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", s.now()) } else { types(mut h, s, keys) }
+            assert said.contains("null")
+            s.goes(mut h, 200)
+            s.draws(mut h, 0, rested(name))
+            // The end of the key that has answered comes after the question has gone.
+            if keys.contains("_") { let _ = types(mut h, s, "\x1b[13;28;13;0;0;1_") }
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "an agent is ready when it shows its own empty field, and not when its screen only stands still" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for name in ["claude", "codex", "grok", "opencode", "gemini", "agy", "copilot", "cursor-agent", "agent"] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            let sign = if name == "codex" { "›" } else if name == "agy" || name == "gemini" { ">" } else if name == "agent" || name == "cursor-agent" { "→" } else { "❯" }
+            for screen in ["starting $name ...", "Loading the model list", "Welcome\r\n\r\n$sign half a text", "$sign 1. Yes", "$sign\r\n\r\nLog in first:\r\n$sign Go on", "C:\\code>", "Press any key"] {
+                s.draws(mut h, 0, "\x1b[2J\x1b[H$screen")
+                s.goes(mut h, 6000)
+                assert entered(h, 0) == "" && h.threads[0].typing is .None && stage_of(h, 0) == .Some(.Waits)
+            }
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 5000)
+            assert (if entered(h, 0) == FIX { "" } else { "$name did not get it" }) == ""
+        }
+    }
+}
+
+test "no question of Codex gets the first task by itself, however long it is open" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for asks in CODEX_ASKS {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "codex", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 110_000)
+            assert entered(h, 0) == "" && h.threads[0].typing is .None && stage_of(h, 0) == .Some(.Waits)
+            s.goes(mut h, 15_000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Unsent) && h.threads[0].info.task_waits is .Some(w) && w.why.contains("2 minutes")
+        }
+    }
+}
+
+// The next two need that the questions of Codex are known, in detect.blood and choice.blood.
+test "no question of Codex is answered by what a person sends, nor by the Enter after a task" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for asks in CODEX_ASKS {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "codex", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 100)
+            assert (if does(mut h, s, .Send).contains("-32006") && entered(h, 0) == "" && stage_of(h, 0) == .Some(.Waits) { "" } else { "sent at $asks" }) == ""
+            s.draws(mut h, 0, rested("codex"))
+            while h.threads[0].enter_due_ns is .None && s.ms < 8000 { s.goes(mut h, 50) }
+            assert h.threads[0].enter_due_ns is .Some(_)
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 1000)
+            assert (if entered(h, 0) == "" && stage_of(h, 0) == .Some(.InField) { "" } else { "Enter at $asks" }) == ""
+        }
+    }
+}
+
+test "whoever answers Codex's question about trust does not hold the task" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for keys in ["\r", "1", "\x1b[49;2;49;1;0;1_\x1b[49;2;49;0;0;1_\x1b[13;28;13;1;0;1_"] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "codex", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, CODEX_TRUSTS)
+            s.goes(mut h, 3000)
+            let _ = types(mut h, s, keys)
+            s.goes(mut h, 200)
+            s.draws(mut h, 0, rested("codex"))
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "a task for Aider is a person's to send, because nothing shows when it is ready" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        assert start_silent(mut h, tmp.path(), "aider", FIX)?.contains("Vein cannot tell when Aider is ready")
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, rested("aider"))
+        s.goes(mut h, 30_000)
+        assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Unsent)
+        assert does(mut h, s, .Send) == "later"
+        s.goes(mut h, 300)
+        assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+    }
+}
+
+test "a task of several lines does not go while each of them would be a message" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, late) in [("claude", false), ("claude", true), ("grok", false)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, "Fix the login.\nRun the tests")?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, if late { 125_000 } else { 20_000 })
+            assert entered(h, 0) == "" && h.threads[0].typing is .None && stage_of(h, 0) == .Some(if late { .Unsent } else { .Waits })
+            if late { assert h.threads[0].info.task_waits is .Some(w) && w.why.contains("each line") }
+            let no = does(mut h, s, .Send)
+            assert no.contains("each line for a message of its own") && entered(h, 0) == "" && h.threads[0].queue.is_empty()
+            s.draws(mut h, 0, "\x1b[?2004h")
+            if late { assert does(mut h, s, .Send) == "later" }
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == "Fix the login.\nRun the tests"
+        }
+        // The end of a line behind the task is none.
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", "$FIX\r\n")?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 3000)
+        assert entered(h, 0) == FIX
+    }
+}
+
+/// Starts a program that prints this by PowerShell, and waits for its "up".
+priv fn prints(mut h: Hub, dir: str, what: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    std.sys.write_text("$dir\\prints.ps1", "$$e = [char]27; [Console]::Write(\"$what up\"); Start-Sleep 20")?
+    let p = proto.RunParams { program: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$dir\\prints.ps1"], cwd: dir.clone() }
+    let _ = ask(mut h, proto.run_method(p), std.json.encode(p), std.perf.now_ns())
+    let from = std.perf.now_ns()
+    while !h.threads[0].text(20).contains("up") && std.perf.now_ns() < from + 15_000 * MS { let _ = h.threads[0].pump(from); std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+test "the console of Windows passes on what shows that an agent is ready" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        prints(mut h, tmp.path(), "$$e[?2004hwelcome`r`n> $$e[2mSome words$$e[22m`r`n")?
+        h.threads[0].info.agent = "claude"
+        assert !h.threads[0].breaks_lines("one\ntwo")
+        assert h.threads[0].shows_empty_field()
+    }
+}
+
+test "a window that goes while it changes the task does not hold it for good" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (typed, other) in [(false, false), (true, false), (false, true)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, AT_REST)
+            s.goes(mut h, 200)
+            let edit = std.json.encode(proto.TaskParams { id: "t1", act: .Edit })
+            let _ = ask_over(mut h, 41, "thread.task", edit, s.now() / MS)
+            if other { let _ = ask_over(mut h, 42, "thread.task", edit, s.now() / MS) }
+            if typed { let _ = types(mut h, s, "a") }
+            s.goes(mut h, 3000)
+            assert stage_of(h, 0) == .Some(.Held)
+            h.forget(41)
+            s.goes(mut h, 3000)
+            assert (entered(h, 0) == FIX) == !(typed || other)
+            h.forget(42)
+            s.goes(mut h, 3000)
+            assert (entered(h, 0) == FIX) == !typed
+        }
+    }
+}
+
+test "a task that did not go because of its lines says so only as long as it has them" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", "one\ntwo")?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 125_000)
+        for (text, says) in [("one\nthree", true), ("one, two", false)] {
+            let _ = ask_over(mut h, 41, "thread.task", std.json.encode(proto.TaskParams { id: "t1", act: .Edit, text: text.clone() }), s.now() / MS)
+            assert h.threads[0].info.task_waits is .Some(w) && w.stage == .Unsent && w.text == text.replace("\n", " ") && w.why.contains("Make it one line") == says
+        }
+        assert does(mut h, s, .Send) == "later"
+        s.goes(mut h, 300)
+        assert entered(h, 0) == "one, two"
+    }
+}
+
+test "the server takes no task that is too long, however it comes" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        assert start_silent(mut h, tmp.path(), "claude", "x".repeat(900_001))?.contains("the task is too long") && h.threads.is_empty()
+    }
+}
+
+test "once a person has typed into the agent, its task waits until it is sent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // A text while it asks is none of the answers, and any key after that can have left something in the field.
+        for (screen, keys) in [(TRUSTS, "x"), (TRUSTS, "no"), (TRUSTS, "\x1b[200~1\x1b[201~"), (TRUSTS, "\x1b[88;45;120;1;0;1_"), (AT_REST, "a"), (AT_REST, "1"), (AT_REST, "\r"), (AT_REST, "\x1b[A"), ("", "l"), ("send", "")] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, if screen == "send" { AT_REST } else { screen })
+            s.goes(mut h, 500)
+            if screen == "send" { let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"hello\"}", s.now()) } else { let _ = types(mut h, s, keys) }
+            s.goes(mut h, 300)
+            s.draws(mut h, 0, AT_REST)
+            s.goes(mut h, 10_000)
+            assert entered(h, 0) != FIX && stage_of(h, 0) == .Some(.Held)
+            assert h.threads[0].info.task_waits is .Some(w) && w.why.contains("typed") && w.why.contains("behind what stands in the field")
+            assert does(mut h, s, .Send) == "later"
+            s.goes(mut h, 300)
+            let told = h.sent()
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None && told[told.len() - 1].1.contains("\"result\":null")
+        }
+    }
+}
+
+test "the pointer, a change of the focus and a message of another agent do not hold the task" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 300)
+        for keys in ["\x1b[I", "\x1b[O", "\x1b[<0;5;5M\x1b[<0;5;5m", "\x1b[<65;5;5M", "\x1b[16;42;0;1;16;1_", "\x1b[17;29;0;1;8;1_"] { let _ = types(mut h, s, keys) }
+        let _ = ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"by the way\",\"from\":\"t9\"}", s.now())
+        s.goes(mut h, 300)
+        assert entered(h, 0).contains("by the way") && stage_of(h, 0) == .Some(.Waits)
+        s.goes(mut h, 5000)
+        assert entered(h, 0) == FIX
+    }
+}
+
+test "a question that comes up just as the task is given is not answered with it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, asks, rests_ms) in [("claude", TRUSTS, 4000u64), ("grok", MAY_TRUST, 6000)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, rested(name))
+            // The text is typed, and Enter is still to come.
+            while h.threads[0].enter_due_ns is .None && s.ms < rests_ms { s.goes(mut h, 50) }
+            assert h.threads[0].enter_due_ns is .Some(_) && entered(h, 0) == ""
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 1000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.InField)
+            assert h.threads[0].info.task_waits is .Some(w) && w.why.contains("Enter was not pressed") && w.why.contains("look there")
+            // It would stand there twice, so it does not go again by itself.
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 20_000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.InField)
+            assert does(mut h, s, .Send) == "later"
+            s.goes(mut h, 300)
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "the server judges what a person sends, and says why it does not go" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, asks) in [("claude", TRUSTS), ("grok", MAY_TRUST)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            // A question about trust may be what it is about to draw.
+            assert does(mut h, s, .Send).contains("t1 has not shown anything yet") && entered(h, 0) == ""
+            s.draws(mut h, 0, asks)
+            s.goes(mut h, 100)
+            let no = does(mut h, s, .Send)
+            assert no.contains("-32006") && no.contains("asking something") && stage_of(h, 0) == .Some(.Waits)
+            s.goes(mut h, 1000)
+            assert entered(h, 0) == "" && h.threads[0].typing is .None
+            // That did not hold it.
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == FIX
+            assert does(mut h, s, .Send).contains("has no task that waits")
+        }
+    }
+}
+
+test "a task behind a message that cannot be sent waits again" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 100)
+        let _ = ask(mut h, "thread.send", std.json.encode(proto.SendParams { id: "t1", text: "Hello", from: "t9" }), s.now())
+        assert does(mut h, s, .Send) == "later"
+        while h.threads[0].enter_due_ns is .None && s.ms < 3000 { s.goes(mut h, 10) }
+        s.draws(mut h, 0, TRUSTS)
+        s.goes(mut h, 1000)
+        assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Waits) && h.threads[0].queue.is_empty()
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 3000)
+        assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+    }
+}
+
+test "a task that is sent twice at once goes once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 100)
+        assert does(mut h, s, .Send) == "later"
+        for act in [proto.TaskAct.Send, .Edit, .Drop] { assert does(mut h, s, act).contains("is being sent") }
+        // The window that has sent it goes away. That changes nothing.
+        h.forget(7)
+        s.goes(mut h, 5000)
+        assert entered(h, 0) == FIX && h.threads[0].queue.is_empty()
+        for act in [proto.TaskAct.Send, .Edit, .Drop] { assert does(mut h, s, act).contains("has no task that waits") }
+    }
+}
+
+test "the task of an agent that is not ready in time or ends stays, and goes only when a person sends it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for ends in ["late", "asks", "works", "kill"] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            if ends == "kill" {
+                assert ask(mut h, "thread.kill", "{\"id\":\"t1\"}", s.now()).contains("null")
+                s.until_ended(mut h)
+                s.goes(mut h, 100)
+                assert stage_of(h, 0) == .Some(.Unsent) && h.threads[0].info.task_waits is .Some(w) && w.why.contains("ended")
+                assert does(mut h, s, .Send).contains("has exited") && does(mut h, s, .Edit, "More").contains("has exited")
+                // Nothing of it is lost.
+                assert does(mut h, s, .Edit).contains("\"text\":\"$FIX\"") && stage_of(h, 0) == .Some(.Unsent)
+                assert does(mut h, s, .Drop).contains("null") && stage_of(h, 0) is .None
+                continue
+            }
+            if ends != "late" { s.draws(mut h, 0, if ends == "asks" { TRUSTS } else { AT_WORK }) }
+            s.goes(mut h, 119_900 - s.ms)
+            assert stage_of(h, 0) == .Some(.Waits)
+            s.goes(mut h, 200)
+            assert stage_of(h, 0) == .Some(.Unsent) && h.threads[0].info.task_waits is .Some(w) && w.why.contains("2 minutes")
+            s.draws(mut h, 0, AT_REST)
+            s.goes(mut h, 20_000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Unsent)
+            assert does(mut h, s, .Send) == "later"
+            s.goes(mut h, 300)
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "nobody gets the task of another agent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0", tmp.path())
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", "one")?
+        let _ = start_silent(mut h, tmp.path(), "codex", "two")?
+        let _ = start_silent(mut h, tmp.path(), "claude", "")?
+        let s = Since { start_ns: h.threads[2].started_ns, ms: 1600 }
+        for (at, name) in [(0u64, "claude"), (1, "codex"), (2, "claude")] { s.draws(mut h, at, rested(name)) }
+        s.goes(mut h, 5000)
+        assert entered(h, 0) == "one" && entered(h, 1) == "two" && entered(h, 2) == ""
+        // The server keeps them only in memory. Another one gives the same ids again, to other agents.
+        let _ = start_silent(mut h, tmp.path(), "claude", "three")?
+        let next = Hub.new("s", "0.5.0", tmp.path())
+        defer Hub.close(move next)
+        let _ = start_silent(mut next, tmp.path(), "claude", "")?
+        assert stage_of(h, 3) == .Some(.Waits) && stage_of(next, 0) is .None && does(mut next, s, .Send).contains("has no task that waits")
+    }
+}
+
+test "a task of several lines and one that begins with a slash go as they are" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for task in ["Fix the login.\n\nThen run the tests\nand say what they say", "/review the login"] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "claude", task)?
+            assert h.threads[0].info.task_waits is .Some(w) && !w.text.contains("\n") && task.starts_with(w.text[0..10])
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, "\x1b[?2004h$AT_REST")
+            s.goes(mut h, 1400)
+            assert entered(h, 0) == task
+            // What a command does need not look like work.
+            s.goes(mut h, 30_000)
+            assert stage_of(h, 0) == (if task.starts_with("/") { .None } else { .Some(.Unclear) })
+        }
+    }
+}
+
+test "if nothing shows that the agent has begun with its task, Vein says so and does not send it again" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, then, unclear) in [("claude", AT_REST, true), ("claude", AT_WORK, false), ("claude", TRUSTS, true), ("grok", rested("grok"), false)] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, rested(name))
+            while entered(h, 0).is_empty() && s.ms < 5000 { s.goes(mut h, 50) }
+            let sent_ns = s.now()
+            s.goes(mut h, 50)
+            s.draws(mut h, 0, then)
+            // It can begin after a question, however long that is open.
+            s.goes(mut h, if then == TRUSTS { 15_000 } else { 9000 })
+            assert entered(h, 0) == FIX && stage_of(h, 0) is .None
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 14_000)
+            assert stage_of(h, 0) == (if unclear { .Some(.Unclear) } else { .None })
+            assert h.threads[0].sent is .Some(x) && x.at_ns <= sent_ns
+            if !unclear { continue }
+            assert h.threads[0].info.task_waits is .Some(w) && w.why.contains("Look there")
+            assert does(mut h, s, .Send) == "later"
+            s.goes(mut h, 300)
+            assert h.threads[0].sent is .Some(x) && x.at_ns > sent_ns && stage_of(h, 0) is .None
+        }
+    }
+}
+
+test "a task that someone changes does not go meanwhile" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let long = "$FIX. ${"All of it. ".repeat(100)}"
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", long)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        assert h.threads[0].info.task_waits is .Some(w) && w.text.len() < 300
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 500)
+        assert does(mut h, s, .Edit).contains(std.json.encode(proto.TextResult { text: long }))
+        s.goes(mut h, 5000)
+        assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Held)
+        assert does(mut h, s, .Edit, " \n").contains("empty")
+        assert does(mut h, s, .Edit, "Fix the logout").contains("\"result\"") && h.threads[0].info.task_waits is .Some(w) && w.text == "Fix the logout" && w.stage == .Waits
+        s.goes(mut h, 1500)
+        assert entered(h, 0) == "Fix the logout"
+    }
+}
+
+test "a change that another one came before does not count" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        for _ in 0..2 { assert does(mut h, s, .Edit).contains(FIX) }
+        assert !ask(mut h, "thread.task", std.json.encode(proto.TaskParams { id: "t1", act: .Edit, text: "One", was: FIX }), s.now()).contains("error")
+        // Neither the other window nor its "Cancel" puts the old one back.
+        for text in ["Two", FIX] { assert ask(mut h, "thread.task", std.json.encode(proto.TaskParams { id: "t1", act: .Edit, text: text.clone(), was: FIX }), s.now()).contains("-32010") }
+        assert stage_of(h, 0) == .Some(.Waits) && h.threads[0].first is .Some(f) && f.text == "One"
+    }
+}
+
+test "a changed task still waits if someone has typed into the agent" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for first in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            s.draws(mut h, 0, AT_REST)
+            s.goes(mut h, 200)
+            if first { let _ = types(mut h, s, "a") }
+            let _ = does(mut h, s, .Edit)
+            if !first { let _ = types(mut h, s, "a") }
+            let _ = does(mut h, s, .Edit, "Fix the logout")
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == "" && stage_of(h, 0) == .Some(.Held)
+            assert does(mut h, s, .Drop).contains("null") && stage_of(h, 0) is .None
+            s.goes(mut h, 5000)
+            assert entered(h, 0) == ""
+        }
+    }
+}
+
+test "every window hears how it stands with the task, also one that opens later" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let one = Conn { key: 1, authed: true }
+        let two = Conn { key: 2, authed: true }
+        let watch = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"thread.watch\",\"params\":{}}"
+        let _ = h.handle(mut one, watch, 0)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 100)
+        // The first one closes, and another one opens.
+        h.forget(1)
+        let _ = h.notices()
+        assert shown(h.handle(mut two, watch, s.now())).contains("\"stage\":\"Waits\"")
+        let _ = h.handle(mut one, watch, s.now())
+        let _ = types(mut h, s, "a")
+        s.goes(mut h, 100)
+        for key in [1u64, 2] { assert h.waiting.any({ n => n.conn == key && n.line.contains("\"stage\":\"Held\"") }) }
+        let _ = h.notices()
+        let _ = does(mut h, s, .Drop)
+        s.goes(mut h, 100)
+        for key in [1u64, 2] { assert h.waiting.any({ n => n.conn == key && n.line.contains("\"task_waits\":null") }) }
+    }
+}
+
+test "the task is what the agent works on, before it has it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.goes(mut h, 100)
+        assert h.about_now(s.now())[0].task == FIX
+        let _ = does(mut h, s, .Edit, "Fix the logout")
+        s.goes(mut h, 100)
+        assert h.about_now(s.now())[0].task == "Fix the logout"
+        let _ = does(mut h, s, .Drop)
+        s.goes(mut h, 100)
+        assert h.about_now(s.now())[0].task == ""
+    }
+}
+
+test "whoever waits for the agent waits for its task as well" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", FIX)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 300)
+        assert h.threads[0].info.status == .Idle && ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\"]}", s.now()) == "later"
+        while entered(h, 0).is_empty() && s.ms < 5000 { s.goes(mut h, 50); assert h.due(s.now()).is_empty() }
+        s.draws(mut h, 0, AT_WORK)
+        s.goes(mut h, 2000)
+        assert h.due(s.now()).is_empty()
+        s.draws(mut h, 0, AT_REST)
+        s.goes(mut h, 2000)
+        assert h.due(s.now()).len() == 1
+    }
+}
+
+test "a program that is no agent gets no task" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-first")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.5.0")
+        defer Hub.close(move h)
+        assert start_silent(mut h, tmp.path(), "powershell", "dir")?.contains("only an agent can be given a task") && h.threads.is_empty()
+        // White space is no task.
+        assert !start_silent(mut h, tmp.path(), "claude", " \n")?.contains("Waits") && h.threads.len() == 1
+    }
+}
+
+test "a chat gets its task at once, and it stays if the chat ends before" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for ends in [false, true] {
+            let tmp = std.test.TempDir.with_prefix("vein-first")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let script = stand_in(tmp.path())?
+            if ends { std.sys.write_text(script, "@exit 3\r\n")? }
+            let h = Hub.new("s", "0.5.0")
+            defer Hub.close(move h)
+            let p = proto.RunParams { program: script, args: [], cwd: "C:\\", chat: true, task: "env please" }
+            assert ask(mut h, proto.run_method(p), std.json.encode(p), std.perf.now_ns()).contains("\"id\":\"t1\"")
+            let _ = h.step(std.perf.now_ns())
+            assert h.about_now(std.perf.now_ns())[0].task == "env please"
+            if !ends {
+                assert step_until(mut h, "thread.read", "t1", "t1 [")
+                let _ = h.step(std.perf.now_ns() + 100 * MS)
+                assert h.chats[0].first is .None && h.chats[0].info.task_waits is .None
+                let got = std.sys.Fs.read_text("${tmp.path()}\\got.txt")?
+                assert got.split("env please").len() == 2
+                continue
+            }
+            assert step_until(mut h, "thread.read", "t1", "ended with code 3")
+            let s = Since { start_ns: std.perf.now_ns() }
+            s.goes(mut h, 100)
+            assert h.chats[0].info.task_waits is .Some(w) && w.stage == .Unsent && w.text == "env please"
+            assert does(mut h, s, .Send).contains("has exited") && does(mut h, s, .Edit).contains("env please") && does(mut h, s, .Drop).contains("null")
+            assert h.chats[0].info.task_waits is .None
+        }
+    }
+}
+
+/// What has become of the tasks of a round, by what the windows are told last.
+@derive(Copy) priv struct Fates { sent: u64 = 0, held: u64 = 0, unsent: u64 = 0, in_field: u64 = 0, unclear: u64 = 0, dropped: u64 = 0 }
+
+priv fn first_dice(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
+
+/// Two agents with a task each, while anything happens to both. Gives whether all was right.
+priv fn a_round(mut seed: u64, round: u64, mut all: Fates) -> bool
+needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("vein-first")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let h = Hub.new("s", "0.5.0")
+    defer Hub.close(move h)
+    let names: Vec<str> = [["claude", "codex", "grok"][first_dice(mut seed, 3)].clone(), ["claude", "opencode"][first_dice(mut seed, 2)].clone()]
+    for at in 0..2u64 { let _ = start_silent(mut h, tmp.path(), names[at], "task $at of $round")? }
+    let s = Since { start_ns: h.threads[1].started_ns, ms: 1600 }
+    // What is on each screen now, whether a person has typed into it, how often its task has gone, and how often it may.
+    let asks: Vec<bool> = [false, false]
+    let typed: Vec<bool> = [false, false]
+    let is_dropped: Vec<bool> = [false, false]
+    let gone: Vec<u64> = [0, 0]
+    let allowed: Vec<u64> = [1, 1]
+    let last_ns: Vec<u64> = [0, 0]
+    let log = "round $round:"
+    for _ in 0..40 {
+        let at = first_dice(mut seed, 2)
+        let id = "t${at + 1}"
+        let what = first_dice(mut seed, 24)
+        log.push("\n${s.ms} $id $what")
+        if what < 6 { s.draws(mut h, at, rested(names[at])); asks[at] = false }
+        else if what < 10 { s.draws(mut h, at, if names[at] == "codex" { CODEX_ASKS[first_dice(mut seed, 5)] } else { trust_of(names[at]) }); asks[at] = true }
+        else if what < 12 { s.draws(mut h, at, AT_WORK); asks[at] = false }
+        else if what == 12 {
+            let _ = ask(mut h, "thread.input", std.json.encode(proto.BytesParams { id, data: std.enc.base64_str(std.bytes.of_str("q"), .Standard) }), s.now())
+            // What is in the field already goes.
+            if h.threads[at].enter_due_ns is .None { typed[at] = true }
+        } else if what < 15 {
+            let before = stage_of(h, at)
+            if does(mut h, s, .Send, "", id) == "later" {
+                if before == .Some(.InField) || before == .Some(.Unclear) { allowed[at] += 1 }
+                typed[at] = false
+            }
+        } else if what < 17 {
+            let _ = does(mut h, s, .Edit, "", id)
+            if first_dice(mut seed, 2) == 0 { let _ = does(mut h, s, .Edit, "task $at of $round", id) }
+        } else if what == 17 && first_dice(mut seed, 3) == 0 && does(mut h, s, .Drop, "", id).contains("result") { is_dropped[at] = true }
+        let steps = [1u64, 2, 3, 10, 30, 60, 240, 1200][first_dice(mut seed, 8)]
+        for _ in 0..steps {
+            s.goes(mut h, 50)
+            // It begins to ask between the text and Enter.
+            for i in 0..2u64 { if (h.threads[i].enter_due_ns is .Some(_)) && !asks[i] && first_dice(mut seed, 6) == 0 { s.draws(mut h, i, trust_of(names[i])); asks[i] = true; log.push("\n${s.ms} t${i + 1} asks") } }
+            for i in 0..2u64 {
+                let (text, at_ns) = if h.threads[i].sent is .Some(x) { (x.text.clone(), x.at_ns) } else { ("", 0u64) }
+                if at_ns == last_ns[i] { continue }
+                last_ns[i] = at_ns
+                gone[i] += 1
+                // Only this test draws, so the screen is still as it was when Enter was pressed.
+                let right = text == "task $i of $round" && !asks[i] && !typed[i] && !is_dropped[i] && gone[i] <= allowed[i]
+                if !right { std.sys.Stdio.eprintln("$log\n${s.ms} t${i + 1} ${names[i]} got $text, ${gone[i]} of ${allowed[i]}"); return false }
+            }
+        }
+    }
+    for i in 0..2u64 {
+        match stage_of(h, i) {
+            .None => if is_dropped[i] { all.dropped += 1 } else if gone[i] > 0 { all.sent += 1 } else { std.sys.Stdio.eprintln("$log\nt${i + 1} has lost its task"); return false }
+            .Some(.Held) => all.held += 1
+            .Some(.Unsent) => all.unsent += 1
+            .Some(.InField) => all.in_field += 1
+            .Some(.Unclear) => all.unclear += 1
+            .Some(.Waits) => {}
+        }
+    }
+    true
+}
+
+test "at random: a task goes at most once, to its own agent, and never while that may be asking" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let seed: u64 = 77
+        let all = Fates {}
+        for round in 0..24u64 { assert a_round(mut seed, round, mut all)? }
+        // So that this does not become a test of nothing.
+        assert all.sent > 5 && all.held > 0 && all.unsent > 0 && all.in_field > 2 && all.unclear > 2 && all.dropped > 2
+    }
+}

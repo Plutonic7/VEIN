@@ -1,0 +1,131 @@
+/// Whether an agent can take its first task: it shows its own field, and nothing is in that. A screen that only stands still can
+/// be that of an agent that still starts, or a question that nobody has recorded here.
+///
+/// A message that comes before Claude Code or Codex has drawn anything waits for that field as well. Typed at once, its Enter would
+/// wait in the input of the agent, and answer the question about trust that is drawn after it.
+namespace hub
+
+/// A message waits for the field so long. If something else is drawn and then nothing for `STILL_MS`, it goes, because the look of the
+/// field can change. What only looks like a choice is one if nothing is drawn for `SURE_STILL_MS`.
+priv const PICTURE_MS: u64 = 30_000
+priv const STILL_MS: u64 = 2000
+priv const SURE_STILL_MS: u64 = 500
+
+/// What stands in an empty field, besides what is written more faintly than everything else.
+priv const HINTS_IN_FIELD: [str; 8] = ["ask codex to do anything", "try \"", "type your message", "enter @ to mention", "add a follow-up", "plan, search, build", "ask anything", "describe a task"]
+/// A field of Codex into which nothing can be written looks like an empty one.
+priv const NO_FIELD: str = "input disabled"
+
+/// The signs with which the field of `agent` begins. That of OpenCode has none, and is known by its words.
+priv fn field_signs(agent: str) -> str {
+    match agent {
+        "claude" => "❯>"
+        "codex" => "›"
+        "agy" | "gemini" => ">"
+        "grok" | "copilot" => "❯"
+        "cursor-agent" | "agent" => "→"
+        _ => ""
+    }
+}
+
+/// Whether the agent shows its own field, and that is empty. The last line that looks like the field counts, whatever else
+/// there is further up.
+fn Thread.shows_empty_field(t: Thread) -> bool {
+    let signs = field_signs(t.info.agent)
+    let row = t.term.rows()
+    while row > 0 {
+        row -= 1
+        let cs: Vec<u32> = []
+        for c in t.term.row_text(row).chars() { let n: u32 = c; cs.push(n) }
+        let (from, to) = (0u64, cs.len())
+        while from < to && (is_blank(cs[from]) || is_side(cs[from])) { from += 1 }
+        // The block is a cursor that the agent draws itself.
+        while to > from && (is_blank(cs[to - 1]) || is_side(cs[to - 1]) || cs[to - 1] == 0x2588) { to -= 1 }
+        if from == to { continue }
+        if signs.is_empty() {
+            if from > 0 && starts_like_hint(said_in(cs.view_of()[from..to])) { return true }
+            continue
+        }
+        if !signs.contains(std.text.from_scalar(cs[from])) || (from + 1 < cs.len() && !is_blank(cs[from + 1])) { continue }
+        from += 1
+        while from < to && is_blank(cs[from]) { from += 1 }
+        if from >= to { return true }
+        let said = said_in(cs.view_of()[from..to])
+        return !said.starts_with(NO_FIELD) && (starts_like_hint(said) || t.is_faint(row, from, cs.view_of()[from..to]))
+    }
+    false
+}
+
+priv fn starts_like_hint(said: str) -> bool { HINTS_IN_FIELD.to_vec().any({ h => said.starts_with(h) }) }
+
+/// Whether all of `cs`, which begins at this place, is faint. The cursor can be on the first letter.
+priv fn Thread.is_faint(t: Thread, row: u64, from: u64, cs: [u32]) -> bool {
+    for i in 0..cs.len {
+        let s = t.term.style_at(row, from + i)
+        if !is_blank(cs[i]) && !s.has_attr(vt.ATTR_DIM) && !(i == 0 && cs.len > 1 && s.has_attr(vt.ATTR_REVERSE)) { return false }
+    }
+    true
+}
+
+priv fn said_in(cs: [u32]) -> str { let out = ""; for c in cs { out.push(std.text.from_scalar(c)) }; std.text.ascii_lower_str(out) }
+
+/// Also the space at which a terminal does not break a line.
+priv fn is_blank(c: u32) -> bool { c == ' ' || c == 0xa0 }
+/// The side of a frame around the field.
+priv fn is_side(c: u32) -> bool { c == '|' || c == 0x2502 || c == 0x2503 || c == 0x2551 }
+
+/// Whether a message waits for the first picture of `t`.
+fn Thread.has_early(t: Thread) -> bool { t.queue.any({ i => i.early_ns is .Some(_) }) }
+
+/// Whether a message that comes now has to wait for that.
+fn Thread.is_before_picture(t: Thread) -> bool { t.has_early() || (is_known(t.info.agent) && !t.drawn && t.is_blank()) }
+
+priv fn Thread.is_blank(t: Thread) -> bool { t.text(STATUS_LINES).trim().is_empty() }
+
+/// Whether the message at the front, which came at `from_ns`, need not wait for a picture any more. At the field of the agent none
+/// behind it has to either, and each is then judged like any other. Without one in time it is refused here, or goes alone if it is a
+/// forced one: those behind it have their own time.
+fn Thread.meets_field(mut t: Thread, from_ns: u64, now_ns: u64) -> bool {
+    if !t.is_asking() {
+        let (force, still) = (t.queue[0].force, if t.is_blank() { 0 } else { ms_between(t.last_output_ns, now_ns) })
+        let in_time = ms_between(from_ns, now_ns) < PICTURE_MS
+        if !force && t.may_be_asking(now_ns) { if still < SURE_STILL_MS && in_time { return false } } else if !t.shows_empty_field() && still < STILL_MS {
+            if in_time { return false }
+            if force { t.goes_now(0, now_ns) } else { t.refuse_late() }
+            return true
+        }
+    }
+    let i: u64 = 0
+    while i < t.queue.len() {
+        if t.queue[i].early_ns is .None { i += 1; continue }
+        t.goes_now(i, now_ns)
+        if t.queue[i].force || !t.breaks_lines(t.queue[i].text) { i += 1; continue }
+        t.refuse(i, breaks(t.info.id, "send"))
+    }
+    true
+}
+
+/// Message `i` waits no longer for a picture. By now the agent can have said that it takes a text of several lines as one.
+priv fn Thread.goes_now(mut t: Thread, i: u64, now_ns: u64) {
+    t.turn.was_sent(now_ns)
+    t.sent_ns = now_ns
+    t.queue[i].early_ns = .None
+    t.queue[i].bytes = t.term.encode_paste(t.queue[i].text)
+}
+
+/// Takes message `i` out again, and tells its sender `why`.
+priv fn Thread.refuse(mut t: Thread, i: u64, why: jsonrpc.RpcError) {
+    if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) }
+    if t.queue[i].is_task { t.task_comes_back() }
+    let _ = t.queue.try_remove(i)
+}
+
+priv fn Thread.refuse_late(mut t: Thread) {
+    t.refuse(0, jsonrpc.RpcError.new(proto.ERR_BUSY, "${t.info.id} has not shown its field within ${PICTURE_MS / 1000} seconds, so the text was not sent. Look at its screen, and send it again once it is ready"))
+}
+
+/// Connection `conn` has gone. Its messages of which nothing was typed yet go with it, or they would come twice when they are sent
+/// again. One that is being typed has no teller any more.
+fn Thread.forget_sender(mut t: Thread, conn: u64) {
+    t.queue.retain { i => i.outlives || !(i.teller is .Some(who) && who.conn == conn) }
+}

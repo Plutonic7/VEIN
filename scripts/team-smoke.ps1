@@ -95,8 +95,9 @@ function Get-Left { @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessI
 $code = 1
 try {
     New-Item -ItemType Directory $bin, $broken, $repo, $plain | Out-Null
+    # Each says that it is there: a text waits for the first picture of an agent.
     foreach ($agent in 'claude', 'codex', 'agy') {
-        Set-Content -Encoding ascii (Join-Path $bin "$agent.cmd") "@echo off`r`n>`"%~dp0args-%VEIN_THREAD%.txt`" echo %~n0 %*`r`nset /p line=`r`nif not `"%line:~0,3%`"==`"ask`" exit 7`r`necho enter to confirm - esc to cancel`r`nset /p line=`r`nexit 7"
+        Set-Content -Encoding ascii (Join-Path $bin "$agent.cmd") "@echo off`r`n>`"%~dp0args-%VEIN_THREAD%.txt`" echo %~n0 %*`r`necho ready`r`nset /p line=`r`nif not `"%line:~0,3%`"==`"ask`" exit 7`r`necho enter to confirm - esc to cancel`r`nset /p line=`r`nexit 7"
         $found = @(Get-Command $agent -All -CommandType Application)
         Check ($found.Count -eq 1 -and $found[0].Source -eq (Join-Path $bin "$agent.cmd")) "the script would find a real $agent"
     }

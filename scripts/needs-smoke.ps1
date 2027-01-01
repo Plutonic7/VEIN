@@ -122,8 +122,17 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 '@
 $reader = @'
+# Like the real one it takes a text of several lines as one paste, and only Enter sends it. So it reads keys: a line would lose the breaks.
+[Console]::Write([string][char]27 + '[?2004h')
 Write-Host 'Ready.'
-while ($null -ne ($line = [Console]::In.ReadLine())) { Add-Content "$PSScriptRoot\lines.txt" $line; Write-Host "read: $line" }
+$text = ''
+while ($true) {
+  $c = [Console]::ReadKey($true).KeyChar
+  if ($c -eq [char]13) {
+    $text = $text -replace "$([char]27)?\[20[01]~" -replace "`n", ' / '
+    Add-Content "$PSScriptRoot\lines.txt" $text; Write-Host "read: $text"; $text = ''
+  } elseif ($c -ne [char]0) { $text += $c }
+}
 '@
 
 $code = 1
@@ -188,7 +197,7 @@ try {
     Send-Text 'and more'
     Start-Sleep -Milliseconds 700
     Save-Picture
-    $got = 'from the row', 'and more'
+    $got = @('from the row / and more')
     Send-Key $Enter
     Wait-Lines 'lines' ($got -join '; ') 'the text from the card of the row'
     Send-Key $Escape
