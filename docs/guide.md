@@ -104,6 +104,12 @@ while the tab that you see stays. Shift+F10 and the menu key open the menu of wh
 one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
 itself.
 
+What you copy from a terminal comes without what an agent puts around it: the indentation that all lines have, a frame such
+as "│" that every line has, and spaces at the ends of lines. What is further in than the rest stays so. Lines that only the
+width of the pane has cut become one line again, and those that the agent itself has cut stay cut. Less than one line stays
+as it is, and so does a rectangle, which you select with Alt held. "Copy exactly" in the menu of a right click copies what
+stands there with its indentation and its frame.
+
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
 branch" the branch that git names at that moment. In the menus of a pane and a tab they are behind "Folder…", and in that
@@ -140,7 +146,7 @@ restarted; the size of the window itself does not.
 | A folder | A new thread there, and what opens or copies the folder |
 | A space | What opens or copies the folder, and taking the space off the list |
 | The free part of the row of tabs | A new tab, and bringing back what was closed |
-| The text in a terminal | Copy, paste, and open or copy the link under the pointer |
+| The text in a terminal | Copy, copy exactly, paste, and open or copy the link under the pointer |
 
 | Keys | What they do |
 | --- | --- |
