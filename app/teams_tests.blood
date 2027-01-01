@@ -1,0 +1,464 @@
+namespace app
+
+/// A member of the kind for hard thinking, which is Claude Opus.
+fn hand(name: str, under: str, task: str) -> proto.Member {
+    proto.Member { name: name.clone(), under: under.clone(), kind: "Hard thinking", task: task.clone(), model: proto.Model { agent: "claude", model: "opus" } }
+}
+
+/// The same with the suggestion to take Claude Sonnet.
+fn cheaper(m: proto.Member) -> proto.Member { proto.Member { hint: .Some(proto.Hint { model: proto.Model { agent: "claude", model: "sonnet" }, why: "Two small changes, no new logic" }), ..m.clone() } }
+
+/// What the leader `t1` proposes at first.
+fn crew() -> Vec<proto.Member> {
+    [hand("build", "", "Theme switch"), hand("tests", "build", "Tests for the switch"), cheaper(proto.Member { reads: true, ..hand("review", "", "Reads both branches") })]
+}
+
+/// The team of `t1`, with those that were agreed to, and proposal `n` for `next` unless that is 0.
+fn team_now(agreed: Vec<proto.Member>, n: u64, next: Vec<proto.Member>) -> proto.Team {
+    proto.Team { id: "t1", setup: proto.presets()[1].clone(), members: agreed.clone(), open: if n == 0 { .None } else { .Some(proto.Proposal { n, members: next.clone() }) } }
+}
+
+fn hear_team(mut a: App, t: proto.Team, now_ns: u64) { a.receive(note("agents.team", std.json.encode(t)), now_ns) }
+
+fn hear_thread(mut a: App, id: str, status: proto.Status, now_ns: u64) { a.receive(note("thread.changed", std.json.encode(info(id, status))), now_ns) }
+
+/// A window whose server knows of teams.
+fn with_teams() -> App {
+    let a = three()
+    a.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([]) }, 0)
+    a
+}
+
+/// The chat `t2` leads a team, is in the only pane and does what `status` says.
+fn chat_leads(status: proto.Status) -> App {
+    let a = idle_chat()
+    a.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([]) }, 0)
+    a.threads[1].status = status
+    let _ = done(mut a)
+    a
+}
+
+/// The chat `t2` proposes a team, or nothing if `n` is 0.
+fn chat_offers(mut a: App, n: u64, now_ns: u64) { hear_team(mut a, proto.Team { id: "t2", ..team_now([], n, crew()) }, now_ns) }
+
+/// The box with proposal 1 of `t1` has been open for a second.
+fn agreeing(members: Vec<proto.Member>) -> App {
+    let a = with_teams()
+    hear_team(mut a, team_now([], 1, members), 0)
+    team_do(mut a, .See { id: "t1" }, 0)
+    a.tick(SECOND)
+    a
+}
+
+fn team_do(mut a: App, m: TeamMsg, now_ns: u64) { a.update(.Team(m.clone()), now_ns) }
+
+fn agree_box(a: App) -> AgreeBox { match a.dialog { .Agree(b) => b.clone(), _ => AgreeBox { id: "none", n: 0 } } }
+priv fn team_form(a: App) -> TeamForm { match a.dialog { .NewTeam(f) => f.clone(), _ => TeamForm { folder: "none" } } }
+
+test "a leader is started with vein, in the folder of the space" {
+    let a = with_teams()
+    team_do(mut a, .New, 0)
+    // The one that most jobs are for is chosen.
+    assert team_form(a) == (TeamForm { preset: 1, folder: "C:\\code" })
+    team_do(mut a, .Preset { at: 0 }, 0)
+    team_do(mut a, .Start, 0)
+    team_do(mut a, .Start, 0)
+    assert team_form(a).busy && done(mut a) == ["Job.Team { n: 1 }: [team, new, --preset, Quick fix, --cwd, C:\\code]"]
+    // It stays as it is while the leader starts.
+    team_do(mut a, .Preset { at: 2 }, 0)
+    assert team_form(a).preset == 0
+    hear_thread(mut a, "t4", .Working, 0)
+    a.homes.push(Home { thread: "t4", folder: "C:\\code" })
+    a.finished(.Team { n: 1 }, done_with(0, "t4\r\n", ""), 0)
+    a.tick(0)
+    assert a.dialog == .None && a.pane_of("t4") is .Some(_)
+}
+
+test "what vein says about the folder is shown, and why a leader did not start" {
+    let a = with_teams()
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Start, 0)
+    a.finished(.Team { n: 1 }, done_with(1, "", "claude is not there"), 0)
+    assert !team_form(a).busy && team_form(a).problem == "claude is not there"
+    team_do(mut a, .Start, 0)
+    hear_thread(mut a, "t4", .Working, 0)
+    a.homes.push(Home { thread: "t4", folder: "C:\\code" })
+    a.finished(.Team { n: 2 }, done_with(0, "t4\r\n", "1 file with changes not committed, which the team will not have"), 0)
+    a.tick(0)
+    assert a.pane_of("t4") is .Some(_) && team_form(a).started.starts_with("1 file with changes") && team_form(a).problem.is_empty()
+    let _ = done(mut a)
+    team_do(mut a, .Start, 0)
+    assert done(mut a).is_empty()
+}
+
+test "a box that was closed while the leader starts hides nothing" {
+    let a = with_teams()
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Start, 0)
+    a.update(.CloseDialog, 0)
+    a.finished(.Team { n: 1 }, done_with(1, "", "no"), 0)
+    a.tick(0)
+    assert a.dialog == .Notice { why: "no" }
+    a.dialog = .None
+    a.finished(.Team { n: 1 }, done_with(0, "t4", "C:\\code is in no git repository"), 0)
+    a.tick(0)
+    assert team_form(a).started == "C:\\code is in no git repository"
+}
+
+test "orchestration is only there with a server that knows it, and a space to work in" {
+    let a = three()
+    a.set_agents(std.json.decode<proto.Agents>("{\"subs\":[],\"messages\":[]}")?, 0)
+    assert !a.can_lead()
+    team_do(mut a, .New, 0)
+    assert a.dialog == .None
+    a.set_agents(std.json.decode<proto.Agents>("{\"subs\":[],\"messages\":[],\"teams\":[]}")?, 0)
+    assert a.can_lead()
+    a.chosen = .None
+    assert !a.can_lead()
+    a.chosen = .Some(0)
+    a.lost("gone")
+    a.link = .Live
+    assert !a.can_lead()
+}
+
+test "an open proposal makes its leader need the person, until it is decided" {
+    let a = with_teams()
+    let as_was = a.needs().len()
+    hear_team(mut a, team_now([], 1, crew()), 5 * SECOND)
+    assert as_was == 0 && [n.id.clone() for n in a.needs()] == ["t1"] && a.waiting() == 1
+    // What the server says of the thread meanwhile does not hide it.
+    hear_thread(mut a, "t1", .Idle, 6 * SECOND)
+    assert a.needs().len() == 1 && a.waiting() == 1
+    hear_thread(mut a, "t1", .Working, 6 * SECOND)
+    assert a.needs().len() == 1 && a.waiting() == 1
+    a.update(.NextBlocked, 6 * SECOND)
+    assert a.pane_of("t1") is .Some(_)
+    hear_team(mut a, team_now(crew(), 0, []), 7 * SECOND)
+    assert a.needs().is_empty() && a.waiting() == 0
+    // One that asks something of its own goes on to need the person.
+    hear_team(mut a, team_now(crew(), 2, crew()), 8 * SECOND)
+    hear_thread(mut a, "t1", .Blocked, 8 * SECOND)
+    hear_team(mut a, team_now(crew(), 0, []), 9 * SECOND)
+    assert a.needs().len() == 1 && a.waiting() == 1
+    // The server says it all again to a window that opens.
+    let b = three()
+    b.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([team_now([], 1, crew())]) }, 0)
+    assert b.needs().len() == 1
+}
+
+test "an open proposal leaves what the server says of its leader as it is" {
+    let a = with_teams()
+    let all = a.at_work()
+    hear_team(mut a, team_now([], 1, crew()), SECOND)
+    assert a.threads[0].status == .Working && a.at_work() == all
+    for status in [proto.Status.Idle, .Blocked, .Working, .Idle] {
+        hear_thread(mut a, "t1", status, 2 * SECOND)
+        assert a.threads[0].status == status && a.needs().len() == 1
+    }
+    // Also the whole list, and a newer proposal, change nothing about that.
+    a.set_threads([info("t1", .Working), info("t2", .Working)], 3 * SECOND)
+    assert a.threads[0].status == .Working && a.needs().len() == 1
+    hear_team(mut a, team_now([], 2, crew()), 3 * SECOND)
+    hear_thread(mut a, "t1", .Idle, 4 * SECOND)
+    hear_team(mut a, team_now(crew(), 0, []), 5 * SECOND)
+    assert a.threads[0].status == .Idle && a.needs().is_empty()
+    // One that has ended needs nobody.
+    hear_team(mut a, team_now(crew(), 3, crew()), 6 * SECOND)
+    hear_thread(mut a, "t1", .Exited, 7 * SECOND)
+    assert a.threads[0].status == .Exited && a.needs().is_empty() && a.waiting() == 0 && a.rows()[0].state == .Ended
+}
+
+test "a leader with an open proposal needs the person wherever agents are shown" {
+    for status in [proto.Status.Working, .Idle, .Blocked] {
+        let a = chat_leads(status)
+        chat_offers(mut a, 1, SECOND)
+        let at = a.rows().find_index({ r => r.id == "t2" }) ?? 99
+        assert a.rows()[at].state == .NeedsYou && a.rows()[at].word == "Needs you"
+        assert a.tab_faces()[0].state == .Some(.NeedsYou) && a.tab_faces()[0].waits
+        assert box_of(a.diagram(1000.0), "t2").said.state == .NeedsYou && box_of(a.diagram(1000.0), "t2").said.word.starts_with("Needs you")
+        assert [n.id.clone() for n in a.needs()] == ["t2"] && a.waiting() == 1 && a.tally(0).words() == "1 needs you"
+        chat_offers(mut a, 0, 2 * SECOND)
+        assert a.rows()[at].state == plain_state(status) && a.tab_faces()[0].state == .Some(plain_state(status)) && a.threads[1].status == status
+    }
+}
+
+test "an open proposal comes before what its leader has failed at or asks, which is there again after that" {
+    for (detail, state, said) in [(proto.Detail.Failed, State.Failed, "Failed: API error"), (.Asks, .Asks, "Asks you something: API error"), (.Background, .Background, "Busy in the background: API error")] {
+        let a = chat_leads(.Idle)
+        a.threads[1].detail = detail
+        a.threads[1].why = "API error"
+        let at = a.rows().find_index({ r => r.id == "t2" }) ?? 99
+        for open in [false, true, false] {
+            chat_offers(mut a, if open { 1 } else { 0 }, SECOND)
+            let now: State = if open { .NeedsYou } else { state }
+            assert a.rows()[at].state == now && a.rows()[at].word == (if open { "Needs you" } else { said })
+            assert a.state_at("t2") == .Some((now, if open { "" } else { "API error" })) && a.can_put_away("t2") == (!open && detail != .Background)
+            assert a.tab_faces()[0].state == .Some(now) && a.tab_faces()[0].waits == open
+            let box = box_of(a.diagram(1000.0), "t2").said
+            assert box.state == now && box.line.contains("API error") == !open
+            let t = a.tally(0)
+            assert t.waiting == (if open { 1 } else { 0 }) && t.failed + t.asking == (if open || detail == .Background { 0 } else { 1 })
+            assert a.needs().len() == t.waiting
+        }
+    }
+}
+
+test "a leader that works while its proposal is open counts as both" {
+    let a = chat_leads(.Working)
+    let working = a.tally(0).working
+    chat_offers(mut a, 1, SECOND)
+    assert a.tally(0).waiting == 1 && a.tally(0).working == working
+}
+
+test "a closed dropdown shows a leader with an open proposal" {
+    let a = with_teams()
+    a.threads[0].parent = .Some("t2")
+    assert !a.rows().any({ r => r.id == "t1" })
+    hear_team(mut a, team_now([], 1, crew()), 0)
+    assert a.rows().any({ r => r.id == "t1" && r.state == .NeedsYou })
+}
+
+test "open next goes to a leader with an open proposal, and on from there" {
+    let a = with_teams()
+    hear_team(mut a, team_now([], 1, crew()), 0)
+    hear_thread(mut a, "t3", .Blocked, 0)
+    for id in ["t1", "t3", "t1"] { a.update(.NextBlocked, 0); assert a.panes[a.focus].id == id }
+}
+
+test "a space that is shown for the first time opens the leader with an open proposal" {
+    let a = two_projects()
+    a.set_agents(proto.Agents { subs: [], messages: [], teams: .Some([]) }, S)
+    a.set_threads([works_in("t2", APP), works_in("t3", WEB), works_in("t4", WEB), works_in("t5", WEB)], S)
+    hear_team(mut a, proto.Team { id: "t4", ..team_now([], 1, crew()) }, S)
+    a.update(.Space { at: 1 }, S)
+    assert a.panes[a.focus].id == "t4"
+}
+
+test "a proposal waits as long as it has been there" {
+    let a = with_teams()
+    hear_team(mut a, team_now([], 1, crew()), 5 * SECOND)
+    needs_you(mut a, "t2", approve("q1", "rm a"), 7 * SECOND)
+    a.know_about(proto.About { id: "t2", since_ms: 0 }, 7 * SECOND)
+    a.know_about(proto.About { id: "t1", since_ms: 0 }, 9 * SECOND)
+    assert [n.id.clone() for n in a.needs()] == ["t1", "t2"]
+}
+
+test "a press counts only after the box has been the same for half a second" {
+    let a = with_teams()
+    hear_team(mut a, team_now([], 1, crew()), 0)
+    team_do(mut a, .See { id: "t1" }, SECOND)
+    a.tick(SECOND + 400_000_000)
+    for m in [TeamMsg.Decide { n: 1, agreed: true }, .Decide { n: 1, agreed: false }, .Use { n: 1, name: "review" }] { team_do(mut a, m, SECOND) }
+    assert done(mut a).is_empty() && !agree_box(a).ready && agree_box(a).used.is_empty()
+    a.stale = false
+    a.tick(SECOND + 500_000_000)
+    assert agree_box(a).ready && a.stale
+    team_do(mut a, .Decide { n: 1, agreed: true }, 2 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 2 * SECOND)
+    assert done(mut a) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, yes]"]
+    // The server tells that it is decided, and then vein ends.
+    hear_team(mut a, team_now(crew(), 0, []), 2 * SECOND)
+    assert a.dialog == .None
+    a.finished(.Decide { id: "t1", n: 1 }, done_with(0, "", ""), 2 * SECOND)
+    a.tick(2 * SECOND)
+    assert a.dialog == .None
+}
+
+test "a new proposal takes the place of the open one, and an answer to the old one agrees to nothing" {
+    let a = agreeing(crew())
+    team_do(mut a, .Use { n: 1, name: "review" }, SECOND)
+    team_do(mut a, .Why("Too many"), SECOND)
+    hear_team(mut a, team_now([], 2, [hand("other", "", "Something else")]), 2 * SECOND)
+    let b = agree_box(a)
+    assert b.n == 2 && !b.ready && b.used.is_empty() && b.why == "Too many" && b.problem == "The leader has a new proposal."
+    // The press was made for what stood there before.
+    a.tick(3 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: true }, 3 * SECOND)
+    assert done(mut a).is_empty() && !agree_box(a).busy && agree_box(a).problem == "The leader has a new proposal."
+    team_do(mut a, .Decide { n: 2, agreed: true }, 3 * SECOND)
+    assert done(mut a) == ["Job.Decide { id: t1, n: 2 }: [team, decide, t1, 2, yes]"]
+}
+
+test "an answer that comes too late at the server agrees to nothing, and says so" {
+    let refused = done_with(1, "", "the leader has made a new proposal")
+    let next = team_now([], 2, crew())
+    for told_first in [true, false] {
+        let a = agreeing(crew())
+        team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+        let _ = done(mut a)
+        if told_first { hear_team(mut a, next, 2 * SECOND) }
+        a.finished(.Decide { id: "t1", n: 1 }, refused, 2 * SECOND)
+        assert !agree_box(a).busy && agree_box(a).problem.contains("new proposal")
+        if !told_first { hear_team(mut a, next, 2 * SECOND) }
+        let b = agree_box(a)
+        assert b.n == 2 && !b.busy && !b.ready && b.problem == "The leader has a new proposal." && done(mut a).is_empty()
+    }
+    // Without the box it is said all the same.
+    let a = agreeing(crew())
+    team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+    a.update(.CloseDialog, SECOND)
+    a.finished(.Decide { id: "t1", n: 1 }, refused, SECOND)
+    a.tick(SECOND)
+    assert a.dialog == .Notice { why: "the leader has made a new proposal" }
+}
+
+test "an answer that the server does not take can be given again" {
+    let a = agreeing(crew())
+    team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+    let _ = done(mut a)
+    a.finished(.Decide { id: "t1", n: 1 }, done_with(3, "", "build runs, but is not in the proposal"), 2 * SECOND)
+    assert agree_box(a).problem == "Build runs, but is not in the proposal." && !agree_box(a).ready
+    a.tick(3 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 3 * SECOND)
+    assert done(mut a).len() == 1
+}
+
+test "a box that is opened again while its answer is on the way takes no other answer" {
+    let a = agreeing(crew())
+    team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+    let _ = done(mut a)
+    a.update(.CloseDialog, SECOND)
+    team_do(mut a, .See { id: "t1" }, 2 * SECOND)
+    assert agree_box(a).busy
+    a.tick(3 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 3 * SECOND)
+    assert done(mut a).is_empty()
+    // The answer was not taken, so another one can be given.
+    a.finished(.Decide { id: "t1", n: 1 }, done_with(3, "", "no"), 3 * SECOND)
+    a.tick(4 * SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, 4 * SECOND)
+    assert agree_box(a).busy && done(mut a) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, no]"]
+    // That to an older proposal does not hold up the answer to a newer one.
+    a.update(.CloseDialog, 5 * SECOND)
+    hear_team(mut a, team_now([], 2, crew()), 5 * SECOND)
+    team_do(mut a, .See { id: "t1" }, 5 * SECOND)
+    assert !agree_box(a).busy
+}
+
+test "a second leader that is started while the first one still starts is not dropped" {
+    let a = with_teams()
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Start, 0)
+    a.update(.CloseDialog, 0)
+    team_do(mut a, .New, 0)
+    team_do(mut a, .Preset { at: 2 }, 0)
+    team_do(mut a, .Start, 0)
+    assert done(mut a) == ["Job.Team { n: 1 }: [team, new, --preset, Everyday, --cwd, C:\\code]", "Job.Team { n: 2 }: [team, new, --preset, Big feature, --cwd, C:\\code]"]
+    // What came of the first one says nothing about the second.
+    a.finished(.Team { n: 1 }, done_with(1, "", "no"), 0)
+    assert team_form(a).busy && team_form(a).n == 2 && team_form(a).problem.is_empty()
+}
+
+test "a suggestion counts only if it was pressed" {
+    let two = crew()
+    two.push(cheaper(hand("docs", "", "The manual")))
+    let a = agreeing(two)
+    // One that is not there, and one that was not suggested.
+    for name in ["nobody", "build", "review"] { team_do(mut a, .Use { n: 1, name: name.clone() }, SECOND) }
+    team_do(mut a, .Decide { n: 1, agreed: true }, SECOND)
+    assert done(mut a) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, yes, --model, review=claude/sonnet]"]
+    let b = agreeing(two)
+    team_do(mut b, .Use { n: 1, name: "review" }, SECOND)
+    team_do(mut b, .Use { n: 1, name: "review" }, SECOND)
+    team_do(mut b, .Decide { n: 1, agreed: true }, SECOND)
+    assert done(mut b) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, yes]"]
+}
+
+test "not yet goes to the leader, with the reason if there is one" {
+    let a = agreeing(crew())
+    team_do(mut a, .Why("  Too many,\nand \"tests\" is missing "), SECOND)
+    team_do(mut a, .Decide { n: 1, agreed: false }, SECOND)
+    assert done(mut a) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, no, Too many, and \"tests\" is missing]"]
+    let b = agreeing(crew())
+    team_do(mut b, .Decide { n: 1, agreed: false }, SECOND)
+    assert done(mut b) == ["Job.Decide { id: t1, n: 1 }: [team, decide, t1, 1, no]"]
+}
+
+test "the box closes when the leader ends, is removed, or the team is over" {
+    for how in ["ended", "removed", "over", "decided"] {
+        let a = agreeing(crew())
+        match how {
+            "ended" => hear_thread(mut a, "t1", .Exited, SECOND)
+            "removed" => a.receive(note("thread.removed", "{\"id\":\"t1\"}"), SECOND)
+            "over" => hear_team(mut a, proto.Team { over: true, ..team_now([], 1, crew()) }, SECOND)
+            _ => hear_team(mut a, team_now(crew(), 0, []), SECOND)
+        }
+        // A box says so, which keeps the keyboard from the agents.
+        assert (a.dialog is .Notice { why }) && why == TEAM_GONE && a.needs().is_empty()
+        a.update(.CloseDialog, SECOND)
+        team_do(mut a, .See { id: "t1" }, SECOND)
+        assert a.dialog == .None && done(mut a).is_empty()
+    }
+    // That of another leader stays.
+    let a = agreeing(crew())
+    hear_thread(mut a, "t2", .Exited, SECOND)
+    assert agree_box(a).ready
+}
+
+test "a second proposal shows what is new or different, and who leaves" {
+    let first = team_rows(team_now([], 1, crew()))
+    assert [(r.member.name.clone(), r.depth, r.fresh) for r in first.rows] == [("build", 0, Fresh.New), ("tests", 1, Fresh.New), ("review", 0, Fresh.New)]
+    assert first.first && first.same == 0 && first.leave.is_empty()
+    // Agreed members have threads and texts that a proposal does not have.
+    let agreed = crew()
+    agreed[0].thread = "t2"
+    agreed.push(hand("docs", "", "The manual"))
+    agreed.push(hand("old", "", "Not needed"))
+    let next = crew()
+    next[2].reads = false
+    next[2].task = "Reads and corrects"
+    next.push(hand("docs", "", "The manual"))
+    next.push(hand("icons", "build", "Redraw 12 icons"))
+    let now = team_rows(team_now(agreed, 2, next))
+    // `build` has not changed, but someone new is below it.
+    assert [(r.member.name.clone(), r.depth, r.fresh) for r in now.rows] == [("build", 0, Fresh.Same), ("icons", 1, Fresh.New), ("review", 0, Fresh.Changed)]
+    assert now.rows[2].changes == ["another task", "may change files now"] && now.leave == ["old"] && now.same == 2 && !now.first
+    let none = team_rows(team_now(crew(), 3, crew()))
+    assert none.rows.is_empty() && none.same == 3 && none.leave.is_empty()
+}
+
+test "each thing that can change is said" {
+    let was = hand("a", "", "x")
+    let changed = [
+        (hand("A", "b", "x"), "under b now"), (proto.Member { own: true, ..was.clone() }, "a worktree of its own now"), (proto.Member { reads: true, ..was.clone() }, "only reads now")
+        (proto.Member { kind: "Design", model: proto.Model { agent: "codex", model: "gpt-6.3-astra" }, ..was.clone() }, "Design now, Codex gpt-6.3-astra instead of Claude Opus"), (cheaper(was), "a suggestion for its model")
+    ]
+    for (now, text) in changed { assert std.text.join(changes_of(was, now), ", ") == text }
+    assert changes_of(hand("a", "B", "x"), hand("a", "b", "x")).is_empty() && changes_of(cheaper(was), cheaper(was)).is_empty() && changes_of(cheaper(was), was).is_empty()
+}
+
+test "a member that hangs below nobody is shown all the same" {
+    let odd = team_rows(team_now([], 1, [hand("a", "b", "x"), hand("b", "a", "y"), hand("c", "gone", "z")]))
+    assert odd.rows.len() == 3
+}
+
+test "models are called as a person knows them" {
+    let names = [("claude", "opus", "Claude Opus"), ("claude", "claude-opus-5[1m]", "Claude Code claude-opus-5[1m]"), ("codex", "gpt-6.3-astra", "Codex gpt-6.3-astra"), ("agy", "gemini-helium", "Antigravity gemini-helium")]
+    for (agent, model, title) in names { assert model_title(proto.Model { agent: agent.clone(), model: model.clone() }) == title }
+}
+
+test "a leader with an open proposal is found as one that needs the person, and its words say so while it is about to be stopped" {
+    for detail in [proto.Detail.Plain, .Failed, .Background] {
+        let a = chat_leads(.Idle)
+        a.threads[1].detail = detail
+        a.threads[1].why = "API error"
+        chat_offers(mut a, 1, SECOND)
+        let t = a.threads[1].clone()
+        // It is the only one that needs anybody, and the keyboard is in its pane.
+        a.set_focus(a.pane_of("t2") ?? 9, SECOND)
+        assert action(a, "next").why == "Nobody else needs you" && a.urgency(t) == 2 * State.NeedsYou.weight()
+        finding(mut a, true, "")
+        let all = a.found()
+        let at = all.find_index({ x => x.key == "agent t2" }) ?? 99
+        assert at == 0 && all[at].state == .Some(.NeedsYou) && all[at].reason.is_empty()
+        a.update(.Find(.Narrow { back: false }), SECOND)
+        assert field_of(a).narrow == .NeedsYou && keys_found(a) == ["agent t2"]
+        a.update(.CloseDialog, SECOND)
+        a.stop_later("t2", SECOND)
+        assert a.word_for(t) == "Needs you, $STOPS_SAID" && a.said_for(t) == "Needs you, $STOPS_SAID"
+        // Once that is decided, its own state is there again.
+        a.save_stopped("t2")
+        chat_offers(mut a, 0, SECOND)
+        assert a.said_for(t) == said_of(t) && a.word_for(t) == word_of(t)
+    }
+}

@@ -24,9 +24,10 @@ fn Hub.plans_now(h: Hub) -> Vec<proto.Plan> { h.plans.all.clone() }
 
 /// Takes a new plan, or a longer one, and tells `agents.plan`. Answers it with what can be begun. Always
 /// that of `p.id` itself, so that a helper cannot replace the plan of its lead by mistake.
-fn Hub.set_plan(mut h: Hub, p: proto.Plan, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
+fn Hub.set_plan(mut h: Hub, p: proto.PlanSet, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
     if h.has_ended(p.id) is .None { fail nobody(p.id) }
-    if p.tasks.is_empty() { h.forget_plan(p.id); return p.clone() }
+    h.check_reach(p.from, p.id)?
+    if p.tasks.is_empty() { h.forget_plan(p.id); return proto.Plan { id: p.id.clone(), tasks: [] } }
     try { proto.check_tasks(p.tasks)? } catch { proto.PlanFault { why, .. } => fail jsonrpc.RpcError.invalid_params(why) }
     let old: Vec<proto.PlanTask> = match h.plan_at(p.id) { .Some(i) => h.plans.all[i].tasks.clone(), .None => [] }
     let new = proto.Plan { id: p.id.clone(), tasks: [] }
@@ -46,6 +47,7 @@ fn Hub.set_plan(mut h: Hub, p: proto.Plan, now_ns: u64) -> proto.Plan fails { js
 }
 
 fn Hub.change_plan(mut h: Hub, p: proto.PlanChange, now_ns: u64) -> proto.Plan fails { jsonrpc.RpcError } {
+    h.check_reach(p.from, p.id)?
     let lead = h.lead_of(p.id)?
     let new = lead.clone()
     let .Some(at) = task_at(new, p.task) else { fail h.no_task(lead, p.task) }
@@ -137,21 +139,25 @@ fn Hub.forget_plan(mut h: Hub, id: str) {
 
 priv fn Hub.plan_at(h: Hub, id: str) -> Option<u64> { h.plans.all.find_index { p => p.id == id } }
 
-/// Keeps `p` with what can be begun now, tells the windows if that is new, and ends the waits that it settles.
-/// They end here and not later, because a task that is over can be begun again.
+/// Keeps `p` with what can be begun now, tells the windows if that is new and an agent of a team what is over, and
+/// ends the waits that it settles. They end here and not later, because a task that is over can be begun again.
 priv fn Hub.keep_plan(mut h: Hub, p: proto.Plan) -> proto.Plan {
     let new = p.clone()
     for i in 0..new.tasks.len() {
         if new.tasks[i].state == .Waiting || new.tasks[i].state == .Ready { new.tasks[i].state = if new.unfinished(i).is_empty() { .Ready } else { .Waiting } }
     }
+    let over: Vec<u64> = []
     match h.plan_at(new.id) {
         .Some(at) => {
-            if h.plans.all[at] == new { return new }
+            let was = h.plans.all[at]
+            if was == new { return new }
+            over = [i for i in 0..new.tasks.len() if has_come(new.tasks[i].state) && !was.tasks.any({ t => t.id == new.tasks[i].id && t.state == new.tasks[i].state })]
             h.plans.all[at] = new.clone()
         }
         .None => h.plans.all.push(new.clone())
     }
     h.tell_agents(new.id, "agents.plan", new)
+    h.tell_over(new, over)
     for w in h.plans.waits { if w.lead == new.id && is_settled(new, w) { h.plans.over.push((w.conn, result_line(w.request, proto.PlanResult { plan: new.clone() }))) } }
     h.plans.waits.retain { w => w.lead != new.id || !is_settled(new, w) }
     new
@@ -173,7 +179,7 @@ priv fn Hub.lead_of(h: Hub, id: str) -> proto.Plan fails { jsonrpc.RpcError } {
 }
 
 /// The first plan from `id` upwards, or with `task` the first one that has it.
-priv fn Hub.plan_from(h: Hub, id: str, task: str) -> Option<u64> {
+fn Hub.plan_from(h: Hub, id: str, task: str) -> Option<u64> {
     let seen: Vec<str> = []
     let who = id.clone()
     // Agents can name each other as parent.
@@ -186,7 +192,7 @@ priv fn Hub.plan_from(h: Hub, id: str, task: str) -> Option<u64> {
 }
 
 /// The agent that started `id`, or empty.
-priv fn Hub.above(h: Hub, id: str) -> str {
+fn Hub.above(h: Hub, id: str) -> str {
     if h.guest(id) is .Some(at) { return h.guests.all[at].guest.parent.clone() }
     if h.sub(id) is .Some(at) {
         let s = h.subs[at].info
@@ -197,7 +203,7 @@ priv fn Hub.above(h: Hub, id: str) -> str {
 
 /// Whether the program of agent `id` is over, or `.None` if there is no such agent. Every step asks this for
 /// each task that is worked on, so nothing is copied here, and only the list that can have the agent is searched.
-priv fn Hub.has_ended(h: Hub, id: str) -> Option<bool> {
+fn Hub.has_ended(h: Hub, id: str) -> Option<bool> {
     if id.starts_with(proto.GUEST) { return if h.guest(id) is .Some(at) { .Some(h.guests.all[at].guest.status == .Exited) } else { .None } }
     if h.sub(id) is .Some(at) { return .Some(h.subs[at].info.done) }
     if h.find_chat(id) is .Some(at) { return .Some(h.chats[at].info.status == .Exited) }

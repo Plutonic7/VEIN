@@ -61,3 +61,5 @@ code 3 means that work would be lost: do not use `--force`. Never stop the serve
 - `vein events --agent t2` prints a line of JSON whenever something happens to `t2`. It never ends by itself, so run
   it only in the background. To wait for one agent, use `vein wait` or `vein ask`.
 - `vein run --chat claude` opens a conversation without a terminal.
+- In a team (`vein team`), begin with `vein team brief`: it has your task and the commands.
+- There `vein run` is refused to you.

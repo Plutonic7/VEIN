@@ -1,0 +1,328 @@
+/// Teams of agents: starting a leader, and agreeing to what it proposes. The window decides nothing itself and hands
+/// `vein team` what a person pressed.
+namespace app
+
+/// A reason for "Not yet" is cut here.
+priv const MOST_REASON: u64 = 1000
+/// Said when what the box was about is gone.
+const TEAM_GONE: str = "What the leader proposed is no longer open, so the box has closed."
+/// What the box says when the leader has proposed something else meanwhile.
+priv const NEWER: str = "The leader has a new proposal."
+
+@derive(Eq, Show)
+enum TeamMsg {
+    /// Opens the box that starts a leader.
+    New,
+    Preset { at: u64 },
+    Start,
+    /// Opens the box with what the leader `id` proposes.
+    See { id: str },
+    /// Takes the model that the leader suggests for a member, or the one that was set before.
+    Use { n: u64, name: str },
+    /// Shows the whole task of a member, or only its start again.
+    Whole { name: str },
+    Why(str),
+    /// The answer to proposal `n`.
+    Decide { n: u64, agreed: bool },
+    Scroll(TeamScroll),
+}
+
+@derive(Copy, Eq, Show) enum TeamScroll { Up, Down, PageUp, PageDown, Top, End }
+
+/// A leader that is to be started. `n` tells its start from others. Once it runs, `started` is what `vein` said about
+/// it, if that was anything.
+@derive(Eq, Show) struct TeamForm { preset: u64 = 1, folder: str, busy: bool = false, n: u64 = 0, problem: str = "", started: str = "" }
+
+/// Proposal `n` of the leader `id`, as a person sees it.
+@derive(Eq, Show)
+struct AgreeBox {
+    id: str,
+    n: u64,
+    /// The members for whom the suggested model was pressed.
+    used: Vec<str> = [],
+    why: str = "",
+    /// The member whose task is shown whole.
+    whole: str = "",
+    /// Since when it has been the same, and whether that is long enough for a press to be meant for it.
+    since_ns: u64 = 0,
+    ready: bool = false,
+    busy: bool = false,
+    problem: str = "",
+}
+
+/// `since_ns` is when its open proposal came.
+struct KnownTeam { team: proto.Team, since_ns: u64 }
+
+/// Whether a leader can be started here. A server that knows of no teams says nothing about them.
+fn App.can_lead(a: App) -> bool { a.link == .Live && (a.teams is .Some(_)) && (a.chosen is .Some(_)) }
+
+fn App.team_at(a: App, id: str) -> Option<u64> { match a.teams { .Some(all) => all.find_index({ k => k.team.id == id }), .None => .None } }
+
+/// Whether the leader `id` proposes something that can be agreed to.
+fn App.has_proposal(a: App, id: str) -> bool {
+    match a.teams { .Some(all) => all.any({ k => k.team.id == id && !k.team.over && (k.team.open is .Some(_)) }) && a.threads.any({ t => t.id == id && t.status != .Exited }), .None => false }
+}
+
+/// How `t` is shown where a person looks for who needs them: one whose proposal is open does, whatever it does itself.
+/// What it can be told or asked now goes by its own `status`, which is what the server says.
+fn App.shown_as(a: App, t: proto.ThreadInfo) -> State { if a.has_proposal(t.id) { .NeedsYou } else { state_of(t) } }
+
+fn App.needs_person(a: App, t: proto.ThreadInfo) -> bool { a.shown_as(t) == .NeedsYou }
+
+/// The word for `shown_as`, the one for even less room, and all that is known of it. Whether it is about to be stopped is not in
+/// them, see `App.word_for`.
+fn App.state_word(a: App, t: proto.ThreadInfo) -> str { if a.has_proposal(t.id) { "Needs you" } else { word_of(t) } }
+fn App.short_for(a: App, t: proto.ThreadInfo) -> str { if a.has_proposal(t.id) { "Needs you" } else { short_of(t) } }
+fn App.state_said(a: App, t: proto.ThreadInfo) -> str { if a.has_proposal(t.id) { "Needs you" } else { said_of(t) } }
+
+/// Why it is so, if that is known. What a leader does itself is no reason for its proposal.
+fn App.why_for(a: App, t: proto.ThreadInfo) -> str { if a.has_proposal(t.id) { "" } else { t.why.clone() } }
+
+/// What the leader `id` proposes, as long as that can be agreed to.
+fn App.proposal_of(a: App, id: str) -> Option<proto.Proposal> {
+    if !a.has_proposal(id) { return .None }
+    match (a.team_at(id), a.teams) { (.Some(at), .Some(all)) => all[at].team.open.clone(), _ => .None }
+}
+
+/// Since when the proposal of `id` is open.
+fn App.proposed_ns(a: App, id: str) -> Option<u64> {
+    if !a.has_proposal(id) { return .None }
+    match (a.team_at(id), a.teams) { (.Some(at), .Some(all)) => .Some(all[at].since_ns), _ => .None }
+}
+
+/// The leaders whose proposal is open, and its number, or `.None` as long as no team is known about.
+fn App.open_proposals(a: App) -> Option<Vec<(str, u64)>> {
+    match a.teams { .Some(all) => .Some([(k.team.id.clone(), number_of(k.team)) for k in all if a.has_proposal(k.team.id)]), .None => .None }
+}
+
+/// Those that lead others and only wait for something in the background, which is most likely `vein team wait`.
+fn App.awaiting_team(a: App) -> Vec<str> {
+    let .Some(all) = a.teams else { return [] }
+    [t.id.clone() for t in a.threads if state_of(t) == .Background && all.any({ k => !k.team.over && leads_in(k.team, t.id) })]
+}
+
+/// Whether thread `id` is the leader of `t`, or a member with others below it.
+priv fn leads_in(t: proto.Team, id: str) -> bool { t.id == id || t.members.any({ m => m.thread == id && t.members.any({ o => o.under == m.name }) }) }
+
+/// What the server knows of teams when the window opens, or `.None` if it is too old for them.
+fn App.set_teams(mut a: App, all: Option<Vec<proto.Team>>, now_ns: u64) {
+    a.forget_teams()
+    if all is .Some(some) { a.teams = .Some([KnownTeam { team: t.clone(), since_ns: now_ns } for t in some]) }
+    a.see_leaders(now_ns)
+}
+
+fn App.forget_teams(mut a: App) { a.teams = .None }
+
+fn App.know_team(mut a: App, t: proto.Team, now_ns: u64) {
+    let all: Vec<KnownTeam> = std.mem.replace(mut a.teams, .None) ?? []
+    let new = KnownTeam { team: t.clone(), since_ns: now_ns }
+    if all.find_index({ k => k.team.id == t.id }) is .Some(at) {
+        if number_of(all[at].team) == number_of(t) { new.since_ns = all[at].since_ns }
+        all[at] = move new
+    } else { all.push(move new) }
+    a.teams = .Some(move all)
+    a.see_leaders(now_ns)
+}
+
+priv fn number_of(t: proto.Team) -> u64 { match t.open { .Some(p) => p.n, .None => 0 } }
+
+/// Thread `id` is gone.
+fn App.forget_team(mut a: App, id: str) {
+    if a.teams is .Some(all) { a.teams = .Some([k.clone() for k in all if k.team.id != id]) }
+    if a.dialog is .Agree(b) && b.id == id { a.lose_agree() }
+}
+
+/// The box closes by itself. Somebody may be typing a reason in it, and the next key could say yes to an agent, so another box
+/// has the keyboard until it is closed, as in `App.lose_menu`. One that the person has answered closes without a word.
+priv fn App.lose_agree(mut a: App) {
+    let .Agree(b) = a.dialog else { return }
+    a.dialog = if b.busy { .None } else { .Notice { why: TEAM_GONE } }
+}
+
+/// The server has said how the thread `id` is, or how all of them are if that is empty.
+fn App.heard_of(mut a: App, id: str, now_ns: u64) { if id.is_empty() || (a.team_at(id) is .Some(_)) { a.see_leaders(now_ns) } }
+
+/// Shows the box as long as its proposal is open.
+priv fn App.see_leaders(mut a: App, now_ns: u64) {
+    if a.teams is .None { return }
+    if a.dialog is .Agree(b) {
+        match a.proposal_of(b.id) {
+            .None => a.lose_agree()
+            // What was typed is still the person's, but what was pressed was for the old one.
+            .Some(p) => if p.n != b.n {
+                a.dialog = .Agree(AgreeBox { id: b.id.clone(), n: p.n, why: b.why.clone(), since_ns: now_ns, problem: NEWER })
+                a.team_scroll = .Some(.Top)
+            }
+        }
+    }
+    // The strip that leads to the box takes room in the leader's pane.
+    a.fit(now_ns)
+    a.stale = true
+}
+
+/// Notices when the box has been the same for long enough.
+fn App.step_team(mut a: App, now_ns: u64) {
+    if a.dialog is .Agree(b) && !b.ready && now_ns >= b.since_ns + TOO_SOON_NS { a.dialog = .Agree(AgreeBox { ready: true, ..b.clone() }); a.stale = true }
+}
+
+fn App.team_msg(mut a: App, m: TeamMsg, now_ns: u64) {
+    match m {
+        .New => if a.can_lead() && a.dialog == .None && a.chosen is .Some(at) { a.dialog = .NewTeam(TeamForm { folder: a.spaces[at].folder.clone() }) }
+        .Preset { at } => if a.dialog is .NewTeam(f) && !f.busy && f.started.is_empty() { a.dialog = .NewTeam(TeamForm { preset: at, problem: "", ..f.clone() }) }
+        .Start => a.start_leader()
+        .See { id } => if a.dialog == .None && a.proposal_of(id) is .Some(p) { a.dialog = .Agree(AgreeBox {
+            // An answer can still be on its way from before the box was closed.
+            id: id.clone(), n: p.n, since_ns: now_ns, busy: a.running.contains(Job.Decide { id: id.clone(), n: p.n })
+        }) }
+        .Whole { name } => a.change_agree({ mut b => b.whole = if b.whole == name { "" } else { name.clone() } })
+        .Why(text) => a.change_agree({ mut b => if !b.busy { b.why = text.clone() } })
+        .Use { n, name } => a.take_hint(n, name)
+        .Decide { n, agreed } => a.decide_team(n, agreed)
+        .Scroll(by) => a.team_scroll = .Some(by)
+    }
+}
+
+priv fn App.change_agree(mut a: App, change: |mut AgreeBox| -> ()) {
+    if a.dialog is .Agree(old) {
+        let b = old.clone()
+        change(mut b)
+        a.dialog = .Agree(b)
+    }
+}
+
+priv fn App.start_leader(mut a: App) {
+    let .NewTeam(old) = a.dialog else { return }
+    let all = proto.presets()
+    if old.busy || !old.started.is_empty() || old.preset >= all.len() { return }
+    a.starts += 1
+    let f = TeamForm { busy: true, n: a.starts, problem: "", ..old.clone() }
+    a.cli(.Team { n: f.n }, ["team", "new", "--preset", all[f.preset].name.clone(), "--cwd", f.folder.clone()])
+    a.dialog = .NewTeam(f)
+}
+
+/// The box, if a press that was made for proposal `n` counts in it.
+priv fn App.agrees_on(mut a: App, n: u64) -> Option<AgreeBox> {
+    let .Agree(b) = a.dialog else { return .None }
+    if b.n != n { a.change_agree({ mut b => b.problem = NEWER }); return .None }
+    if b.ready && !b.busy { .Some(b.clone()) } else { .None }
+}
+
+priv fn App.take_hint(mut a: App, n: u64, name: str) {
+    let .Some(b) = a.agrees_on(n) else { return }
+    let .Some(p) = a.proposal_of(b.id) else { return }
+    if !p.members.any({ m => m.name == name && (offered(m) is .Some(_)) }) { return }
+    a.change_agree({ mut b => if b.used.contains(name) { b.used.retain { u => u != name } } else { b.used.push(name.clone()) } })
+}
+
+/// What the leader suggests for `m`, unless the person has set that already.
+fn offered(m: proto.Member) -> Option<proto.Hint> { match m.hint { .Some(h) => if h.model == m.model { .None } else { .Some(h.clone()) }, .None => .None } }
+
+priv fn App.decide_team(mut a: App, n: u64, agreed: bool) {
+    let .Some(b) = a.agrees_on(n) else { return }
+    let .Some(p) = a.proposal_of(b.id) else { return }
+    let args: Vec<str> = ["team", "decide", b.id.clone(), "$n", if agreed { "yes" } else { "no" }]
+    if agreed {
+        for m in p.members { if b.used.contains(m.name) && offered(m) is .Some(h) { args.push("--model"); args.push("${m.name}=${h.model.agent}/${h.model.model}") } }
+    } else {
+        let why = proto.in_a_line(clean(b.why), MOST_REASON)
+        if !why.is_empty() { args.push(why) }
+    }
+    a.cli(.Decide { id: b.id.clone(), n }, args)
+    a.change_agree({ mut b => b.busy = true; b.problem = "" })
+}
+
+/// What came of a job for a team. False if `job` is another one.
+fn App.team_told(mut a: App, job: Job, done: Done, now_ns: u64) -> bool {
+    match job {
+        .Team { n } => {
+            // The box may be about another leader by now, or gone.
+            if a.dialog is .NewTeam(f) && f.busy && f.n == n {
+                if done.code != 0 { a.dialog = .NewTeam(TeamForm { busy: false, problem: failure(done), ..f.clone() }); return true }
+                a.dialog = if done.problem.is_empty() { .None } else { .NewTeam(TeamForm { busy: false, started: done.problem.clone(), ..f.clone() }) }
+                a.show_new(done.out.trim(), now_ns)
+            } else if done.code != 0 { a.later.push(.Notice { why: failure(done) }) } else if !done.problem.is_empty() { a.later.push(.NewTeam(TeamForm { folder: "", n, started: done.problem.clone() })) }
+        }
+        .Decide { id, n } => {
+            let shown: Option<u64> = if a.dialog is .Agree(b) && b.id == id { .Some(b.n) } else { .None }
+            if done.code == 0 { if shown == .Some(n) { a.dialog = .None } }
+            else if shown is .None { a.later.push(.Notice { why: failure(done) }) }
+            else if shown == .Some(n) {
+                a.change_agree({ mut b => b.busy = false; b.ready = false; b.since_ns = now_ns; b.problem = sentence(failure(done)) })
+                a.team_scroll = .Some(.Top)
+            }
+            // The box with a newer proposal already says that there is one.
+        }
+        _ => return false
+    }
+    true
+}
+
+/// How a member differs from what was agreed to before.
+@derive(Copy, Eq, Show) enum Fresh { New, Changed, Same }
+
+/// A member in the box, `depth` below the leader. One that is the `Same` only shows who the ones below it are under.
+struct TeamRow { member: proto.Member, depth: u64, fresh: Fresh, changes: Vec<str> }
+
+/// What there is to agree to. `same` counts those that stay as they are and are not in `rows`.
+struct TeamRows { rows: Vec<TeamRow>, same: u64, leave: Vec<str>, first: bool }
+
+priv fn is_name(x: str, y: str) -> bool { x.lower() == y.lower() }
+
+/// The members of the open proposal, each below the one it is under.
+fn team_rows(t: proto.Team) -> TeamRows {
+    let out = TeamRows { rows: [], same: 0, leave: [], first: t.members.is_empty() }
+    let .Some(p) = t.open else { return out }
+    let all: Vec<TeamRow> = []
+    let left = p.members.clone()
+    // The next one is the first that is under the last one, or else under the one above that.
+    let above: Vec<str> = []
+    while !left.is_empty() {
+        let under = if above.is_empty() { "" } else { above[above.len() - 1].clone() }
+        let next = left.find_index({ m => is_name(m.under, under) })
+        if next is .None && !above.is_empty() { let _ = above.pop() ?? ""; continue }
+        // The server lets nobody hang below no one, but all of them have to be seen.
+        let first = next ?? 0
+        let m = left[first].clone()
+        let _ = left.try_remove(first)
+        let was = t.members.find_index({ o => is_name(o.name, m.name) })
+        let changes: Vec<str> = match was { .Some(at) => changes_of(t.members[at], m), .None => [] }
+        let fresh: Fresh = if was is .None { .New } else if changes.is_empty() { .Same } else { .Changed }
+        all.push(TeamRow { member: m.clone(), depth: above.len(), fresh, changes })
+        above.push(m.name.clone())
+    }
+    for i in 0..all.len() {
+        // Those below it follow it, until one that is not deeper.
+        let leads = false
+        for k in i + 1..all.len() { if all[k].depth <= all[i].depth { break }; if all[k].fresh != .Same { leads = true } }
+        if all[i].fresh != .Same || leads { out.rows.push(all[i].clone()) } else { out.same += 1 }
+    }
+    out.leave = [m.name.clone() for m in t.members if !p.members.any({ n => is_name(n.name, m.name) })]
+    out
+}
+
+/// What is different in `now`, in words.
+fn changes_of(was: proto.Member, now: proto.Member) -> Vec<str> {
+    let out: Vec<str> = []
+    if !is_name(was.under, now.under) { out.push(if now.under.is_empty() { "directly under the leader now" } else { "under ${now.under} now" }) }
+    if was.task != now.task { out.push("another task") }
+    if was.kind != now.kind { out.push("${now.kind} now") }
+    if was.model != now.model { out.push("${model_title(now.model)} instead of ${model_title(was.model)}") }
+    if was.reads != now.reads { out.push(if now.reads { "only reads now" } else { "may change files now" }) }
+    if was.own != now.own { out.push(if now.own { "a worktree of its own now" } else { "no worktree of its own now" }) }
+    if offered(now) is .Some(h) && now.hint != was.hint && was.model != h.model { out.push("a suggestion for its model") }
+    out
+}
+
+/// Whether Claude calls a model so for short, such as `opus`.
+priv fn is_short(m: proto.Model) -> bool { m.agent == "claude" && !m.model.is_empty() && std.bytes.of_str(m.model).all({ b => b >= 'a' && b <= 'z' }) }
+
+/// What a person calls a model, with its agent.
+fn model_title(m: proto.Model) -> str {
+    if is_short(m) { return "Claude ${model_name(m)}" }
+    let agent = m.agent.clone()
+    for c in CHOICES { if c.1 == m.agent { agent = c.0.clone() } }
+    proto.in_a_line(clean("$agent ${m.model}"), 80)
+}
+
+/// The same without its agent, for a button.
+fn model_name(m: proto.Model) -> str { if is_short(m) { "${m.model[0..1].upper()}${m.model[1..m.model.len()]}" } else { proto.in_a_line(clean(m.model), 24) } }
