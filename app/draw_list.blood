@@ -44,8 +44,9 @@ fn draw_places(a: App, mut v: ui.View<Msg>) {
     }
     let rows = a.rows()
     let folds = rows.any { r => r.kind == .Agent && r.fold != .Nothing }
+    let shown = a.listed_names(rows.view_of(), { t, font => v.measure_text(t, font) })
     v.scroll("rows", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 8.0 } }) { mut v =>
-        for r in rows { match r.kind { .Agent => draw_row(a, r, folds, mut v), .Folder { main } => draw_folder(a, r, main, mut v), .Sub | .Done { .. } => draw_small(a, r, mut v) } }
+        for i in 0..rows.len() { let r = rows[i]; match r.kind { .Agent => draw_row(a, r, shown[i], folds, mut v), .Folder { main } => draw_folder(a, r, main, mut v), .Sub | .Done { .. } => draw_small(a, r, shown[i], mut v) } }
     }
 }
 
@@ -86,17 +87,60 @@ priv fn draw_space(a: App, at: u64, name: str, mut v: ui.View<Msg>) {
 
 priv fn indent(depth: u64) -> f32 { INDENT * std.num.min(depth, MAX_DEPTH).to_f32() }
 
-/// The name of a row, no wider than `room`. If that cuts it, the row has a place whose tip begins with all of it.
-priv fn row_name(mut v: ui.View<Msg>, name: str, font: ui.Font, room: f32) -> str {
-    let out = shortened(mut v, name, font, room, false)
-    if out != name { v.spacer("cut", .Fill, .Fill) }
+/// If the row says `shown` instead of `name`, it has a place whose tip begins with all of that.
+priv fn cut_place(mut v: ui.View<Msg>, name: str, shown: str) { if shown != name { v.spacer("cut", .Fill, .Fill) } }
+
+/// What is left and right of the face of an agent's row, and what is between its parts. `folds` is whether one of them has an arrow.
+priv fn row_gaps(folds: bool) -> (f32, f32) { if folds { (2.0, 6.0) } else { (10.0, 10.0) } }
+
+/// The font of the name in row `r`, and the room for it. An agent's leaves room for news and for the arrow also while there are none,
+/// so that no name jumps because of what an agent does.
+priv fn name_room(r: Row) -> (ui.Font, f32) {
+    if r.kind != .Agent { return (ui.Font.sized(13.0, SANS), SIDE_W - 16.0 - SUB_LEFT - 14.0 - 7.0 - 8.0 - indent(r.depth)) }
+    let (start, gap) = row_gaps(true)
+    // What the paddings, the arrow, the sign, the gaps and the logo leave.
+    let taken = start + 4.0 + 16.0 + 3.0 * gap + FOLD_W
+    (ui.Font.sized(14.0, SANS_MEDIUM), SIDE_W - 16.0 - taken - SLOT_W - indent(r.depth) - 17.0)
+}
+
+/// What the rows of agents and subagents say. Those in one folder are told apart, also from those that are not listed now: whether they
+/// are depends on what they do. `wide` says how wide a text is.
+fn App.listed_names(a: App, rows: [Row], wide: |str, ui.Font| -> f32) -> Vec<str> {
+    let out = [if r.kind is .Done { .. } { r.word.clone() } else { r.title.clone() } for r in rows]
+    for ids in a.in_folders() {
+        let cut = a.names_in_folder(rows, ids, wide)
+        for (at, name) in cut { out[at] = name.clone() }
+    }
+    out
+}
+
+/// The names of those of `ids`, all of one folder, that have a row, each with the number of that.
+priv fn App.names_in_folder(a: App, rows: [Row], ids: Vec<str>, wide: |str, ui.Font| -> f32) -> Vec<(u64, str)> {
+    let own = [row_with(rows, id) for id in ids]
+    let names = [a.name_of(id) for id in ids]
+    let cut = a.cut_names(names.view_of(), ids.view_of(), { i, t => if own[i] is .Some(at) { let (font, room) = name_room(rows[at]); wide(t, font) <= room } else { true } })
+    [(own[i] ?? 0, cut[i].clone()) for i in 0..own.len() if own[i] is .Some(_)]
+}
+
+/// The row of the agent or subagent `id`.
+priv fn row_with(rows: [Row], id: str) -> Option<u64> { for i in 0..rows.len { if rows[i].id == id && (rows[i].kind is .Agent | .Sub) { return .Some(i) } }; .None }
+
+/// The agents of each folder of this space, and then their subagents.
+priv fn App.in_folders(a: App) -> Vec<Vec<str>> {
+    let .Some(space) = a.chosen else { return [] }
+    let out: Vec<Vec<str>> = []
+    for c in a.checkouts(space) {
+        let ids = [t.id.clone() for t in c.threads]
+        for s in a.subs { if c.threads.any({ t => t.id == s.thread }) { ids.push(s.id.clone()) } }
+        out.push(ids)
+    }
     out
 }
 
 /// The colour of an agent's name: an open one stands out from those that are in no tab.
 fn App.name_rgb(a: App, r: Row) -> u32 { if r.open { TEXT } else { a.grey() } }
 
-priv fn draw_row(a: App, r: Row, folds: bool, mut v: ui.View<Msg>) {
+priv fn draw_row(a: App, r: Row, shown: str, folds: bool, mut v: ui.View<Msg>) {
     let deep = indent(r.depth)
     v.col(r.id, ui.Box { h: .Fixed { pt: ROW_H }, pad: ui.Insets { left: deep } }) { mut v =>
         let here = v.hover_within(v.scope_id())
@@ -105,18 +149,15 @@ priv fn draw_row(a: App, r: Row, folds: bool, mut v: ui.View<Msg>) {
             let bg = if r.focus { color(ACTIVE_BG) } else if waits { color(WAIT_BG) } else if r.shown { color(OPEN_BG) } else { ui.Color.clear() }
             row_button(mut v, bg, r.focus, r.label(), Msg.Open { id: r.id.clone() }, r.id)
             if a.is_meant(.Thread { id: r.id.clone() }) { draw_meant(mut v) }
-            let gap: f32 = if folds { 6.0 } else { 10.0 }
-            let start: f32 = if folds { 2.0 } else { 10.0 }
-            // What the paddings, the arrow, the sign, the gaps and the logo leave.
-            let taken = start + 4.0 + 16.0 + 2.0 * gap + if folds { FOLD_W + gap } else { 0.0 }
+            let (start, gap) = row_gaps(folds)
             let named = a.is_named_in_row(r.id)
-            let name = if named { "" } else { row_name(mut v, r.title, ui.Font.sized(14.0, SANS_MEDIUM), SIDE_W - 16.0 - taken - SLOT_W - deep - if r.unseen { 17.0 } else { 0.0 }) }
+            if !named { cut_place(mut v, r.title, shown) }
             v.row("face", ui.Box { h: .Fill, gap, align: .Center, pad: ui.Insets { left: start, right: 4.0 } }) { mut v =>
                 if r.fold != .Nothing { draw_fold(mut v, r, a.grey()) } else if folds { v.spacer("none", .Fixed { pt: FOLD_W }, .Fixed { pt: 1.0 }) }
                 draw_mark(mut v, r.state, r.stops)
                 v.row("title", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     if named && a.naming is .Some(n) { draw_row_naming(n, r.title, mut v); return }
-                    v.text("name", name, written(mut v, 14.0, SANS_MEDIUM, a.name_rgb(r)))
+                    v.text("name", shown, written(mut v, 14.0, SANS_MEDIUM, a.name_rgb(r)))
                     if r.unseen { draw_news(mut v) }
                 }
                 if here && !r.shown && !named { tool(mut v, "beside", Sign { label: "Open ${r.title} beside the others", sign: SIGN_OPEN_BESIDE, on: a.can_join(r.id), tight: true }, Msg.OpenBeside { id: r.id.clone() }) }
@@ -156,7 +197,8 @@ priv fn draw_folder(a: App, r: Row, main: bool, mut v: ui.View<Msg>) {
             row_button(mut v, ui.Color.clear(), false, r.label(), Msg.FoldFolder { folder: r.path.clone() })
             if a.is_meant(.Folder { path: r.path.clone() }) { draw_meant(mut v) }
             // The paddings, the two signs, the four gaps, and what is at the right end.
-            let name = row_name(mut v, r.title, ui.Font.sized(13.0, SANS), SIDE_W - 16.0 - FOLDER_LEFT - 4.0 - 28.0 - 28.0 - SLOT_W)
+            let name = shortened(mut v, r.title, ui.Font.sized(13.0, SANS), SIDE_W - 16.0 - FOLDER_LEFT - 4.0 - 28.0 - 28.0 - SLOT_W, false)
+            cut_place(mut v, r.title, name)
             v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, pad: ui.Insets { left: FOLDER_LEFT, right: 4.0 } }) { mut v =>
                 draw_letter(mut v, "arrow", arrow_of(r.fold), 14.0, a.grey())
                 draw_letter(mut v, "sign", if main { SIGN_FOLDER } else { SIGN_BRANCH }, 14.0, a.grey())
@@ -170,18 +212,18 @@ priv fn draw_folder(a: App, r: Row, main: bool, mut v: ui.View<Msg>) {
 }
 
 /// A subagent, or the line for those that have finished.
-priv fn draw_small(a: App, r: Row, mut v: ui.View<Msg>) {
+priv fn draw_small(a: App, r: Row, shown: str, mut v: ui.View<Msg>) {
     v.col(r.id, ui.Box { h: .Fixed { pt: SUB_H }, pad: ui.Insets { left: indent(r.depth) } }) { mut v =>
         v.stack("row", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let folds = r.fold != .Nothing
             let bg = if r.focus { color(ACTIVE_BG) } else if r.shown { color(OPEN_BG) } else { ui.Color.clear() }
             row_button(mut v, bg, r.focus, r.label(), if folds { Msg.Fold { id: r.id.clone() } } else { Msg.Open { id: r.id.clone() } }, if folds { "" } else { r.id.clone() })
             if a.is_meant(.Thread { id: r.id.clone() }) { draw_meant(mut v) }
-            let name = row_name(mut v, if folds { r.word } else { r.title }, ui.Font.sized(13.0, SANS), SIDE_W - 16.0 - SUB_LEFT - 14.0 - 7.0 - 8.0 - indent(r.depth))
+            cut_place(mut v, if folds { r.word } else { r.title }, shown)
             v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, pad: ui.Insets { left: SUB_LEFT, right: 8.0 } }) { mut v =>
                 let rgb = if r.focus { TEXT } else if r.state == .Ended { a.dim() } else { a.grey() }
                 draw_letter(mut v, "sign", if folds { arrow_of(r.fold) } else { SIGN_SUBAGENT }, 14.0, rgb)
-                v.text("name", name, words(mut v, 13.0, rgb))
+                v.text("name", shown, words(mut v, 13.0, rgb))
             }
         }
     }

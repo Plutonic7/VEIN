@@ -286,10 +286,77 @@ priv fn back_with_care(mut a: App, now_ns: u64) -> str {
         for t in was { if !t.2.is_empty() && !now.any({ x => x.0 == t.0 && x.2 == t.2 }) { return "${t.2} are not as they were" } }
         return if panes.is_empty() == a.panes.is_empty() && !panes.is_empty() && open_ids(a) != panes || a.panes.is_empty() { "$panes are now ${open_ids(a)}" } else { "" }
     }
+    if next.arranged is .Some(o) {
+        // Nobody comes and nobody goes, but a tab that was out of sight is seen now.
+        let now = tab_story(a)
+        for t in was { if !now.any({ x => x.0 == t.0 && x.1 == t.1 && x.2.len() == t.2.len() && !t.2.any({ id => !x.2.contains(id) }) }) { return "${t.2} are not together any more" } }
+        return if now.len() == was.len() && a.shown_tab() == .Some(o.at) { "" } else { "the old arrangement is not there" }
+    }
     let came: Vec<str> = match next.coming { .Some(c) => [x.id.clone() for x in c.comers], .None => [] }
     if bare && !came.is_empty() && a.spaces[a.chosen ?? 0].tabs[a.shown_tab() ?? 0].mark != mark { return "$came did not come back into their tab, where nobody was" }
     wrong_after_back(mut a, was, panes, came, stood)
 }
+
+/// Arranges the panes at once or with the keys, between which something else may happen, or makes a new pane. Returns what it did, or what
+/// is wrong then: somebody has come or gone, a pane is too small, or undoing it at once leaves something else than there was.
+priv fn arranges(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let n = dice(mut seed, 8)
+    if n == 0 {
+        let ids = open_ids(a)
+        a.update(.NewPane, now_ns)
+        let now = open_ids(a)
+        if ids.any({ id => !now.contains(id) }) || now.len() > ids.len() + 1 { return "new pane WRONG: $ids are now $now" }
+        return if now.len() == ids.len() { "" } else { "new pane" }
+    }
+    let story = ""
+    let before = a.clone()
+    let stays = false
+    if n < 4 {
+        let shape = [Shape.Columns, .Grid, .Large][dice(mut seed, 3)]
+        a.update(.Arrange { shape }, now_ns)
+        story = "arrange $shape"
+    } else {
+        if a.dialog != .None || a.is_covered() { return "" }
+        for _ in 0..1 + dice(mut seed, 4) { presses_key(mut a, now_ns) }
+        if a.outline is .None { return "" }
+        story = "outline $n"
+        if n == 5 { story.push(" ${between_keys(mut a, mut seed, now_ns)}") }
+        before = a.clone()
+        stays = n > 5 || a.outline_rects().is_empty()
+        if n == 6 { let _ = a.outline_hears(key(ui.engine.HOST_KEY_ESCAPE, CTRL | SHIFT), now_ns) }
+        let _ = a.outline_hears(ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 0, a: 0, b: 0, t_ns: 0 }, now_ns)
+        if n == 7 { let _ = a.outline_hears(ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0, a: 0, b: 0, t_ns: 0 }, now_ns) }
+        a.settle_outline(now_ns)
+        if a.outline is .Some(_) { return "$story WRONG: it is still outlined" }
+    }
+    let (was, now) = (seen_now(before), seen_now(a))
+    if stays && was != now { return "$story WRONG: $was is now $now" }
+    if open_ids(a) != open_ids(before) || tab_sizes(a) != tab_sizes(before) { return "$story WRONG: ${open_ids(before)} are now ${open_ids(a)}" }
+    if a.entries == before.entries { return if was == now { "" } else { "$story WRONG: nobody can undo it" } }
+    if a.panes[a.focus].id != before.panes[before.focus].id { return "$story WRONG: another pane has the focus" }
+    let .Some(l) = a.layout else { return "$story WRONG: no layout" }
+    for e in l.areas(a.whole_room()) { if e.1.w < MIN_PANE_W - 1.0 || e.1.h < MIN_PANE_H - 1.0 { return "$story WRONG: ${e.0} is too small" } }
+    let b = a.clone()
+    b.shortcut(.BringBack, now_ns)
+    let undone = seen_now(b)
+    if undone == was { story } else { "$story WRONG: $was is $undone after undoing it" }
+}
+
+/// Something that happens while the keys are held. Nobody ends by it, because the test counts who was stopped.
+priv fn between_keys(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let n = dice(mut seed, 5)
+    match n {
+        0 | 1 => { a.resized([700.0f32, 1240.0][n], 700.0, now_ns); "another size" }
+        2 => { a.receive(note("thread.changed", std.json.encode(works_in("k${now_ns / S}", APP))), now_ns); "k${now_ns / S} starts" }
+        3 => { a.update(.ClosePane { at: dice(mut seed, a.panes.len()) }, now_ns); "a pane closes" }
+        _ => { a.update(.Split { at: a.focus, down: false }, now_ns); "a split" }
+    }
+}
+
+priv fn presses_key(mut a: App, now_ns: u64) { let ev = key(101, CTRL | SHIFT); if !a.outline_hears(ev, now_ns) { a.press_shortcut(ev, .Arrange, now_ns) } }
+
+/// How many are in each tab.
+priv fn tab_sizes(a: App) -> Vec<u64> { [t.2.len() for t in tab_story(a)] }
 
 /// Closes the other tabs, and brings them back with one press after agents have come, gone and left for the other space in
 /// between. Returns what is wrong then: each tab that has somebody left stands where it stood, and what was in sight still is, with
@@ -733,6 +800,8 @@ test "anything in any order leaves every agent in one space, below one folder an
     let promises: u64 = 0
     // Agents that were saved, or stopped without waiting, and steps with several in the line.
     let (saves, hurries, together): (u64, u64, u64) = (0, 0, 0)
+    // How often the panes were arranged.
+    let shaped: u64 = 0
     // Steps with somebody whose time is over while "Undo" is held down, lost connections, and gaps with somebody in the line.
     let (straddles, breaks, gaps): (u64, u64, u64) = (0, 0, 0)
     // More take longer than the 30 seconds that a test has while the computer is busy.
@@ -743,11 +812,18 @@ test "anything in any order leaves every agent in one space, below one folder an
         let promise = Promise { who: [], space: "", until_ns: 0 }
         let fates = Fates { until: [], due: [], sent: [] }
         let luck: u64 = first * 6121 + 3
+        let turns: u64 = first * 3571 + 11
         let now_ns = S
         for _ in 0..60 {
             now_ns += S
             let did = anything(mut a, mut seed, now_ns)
             let chosen = fate(mut a, mut fates, mut luck, now_ns)
+            if dice(mut turns, 2) == 0 {
+                let way = arranges(mut a, mut turns, now_ns)
+                assert (if way.contains("WRONG") { "$way $story $did, $chosen" } else { "" }) == ""
+                if way.starts_with("arrange") || way.starts_with("outline") { shaped += 1 }
+                if !way.is_empty() { story.push(" $way,") }
+            }
             if !chosen.is_empty() { story.push(" $chosen,") }
             if chosen.starts_with("save") { saves += 1 }
             if chosen == "stop now" { hurries += 1 }
@@ -807,6 +883,7 @@ test "anything in any order leaves every agent in one space, below one folder an
     assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
     assert (if given > 400 && left > 150 { "" } else { "$given $left" }) == ""
     assert (if backs > 50 && places > 25 && doubles > 3 && promises > 300 && refusals > 100 { "" } else { "$backs $places $doubles $promises $refusals" }) == ""
+    assert (if shaped > 200 { "" } else { "$shaped" }) == ""
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
 
@@ -910,7 +987,7 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
     let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
     if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
     match m {
-        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Peek(.Open { id: who, .. }) | .Talk { id: who, .. } => who == id
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .CopyExactly { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Peek(.Open { id: who, .. }) | .Talk { id: who, .. } => who == id
         .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
         // What starts a program is only ever for the folder that the menu named.
         .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
@@ -929,6 +1006,8 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
         .DropSpace { at } => of_menu.about == .Space { folder: a.spaces[at].folder.clone() }
         .BringBack { entry } => entry == a.held_back
         .NewTab => of_menu.about == .Row
+        // They are for the tab that is shown.
+        .NewPane | .Arrange { .. } => of_menu.about == .Row || (of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.shown_tab() is .Some(shown) && a.spaces[a.chosen ?? 0].tabs[shown].mark == mark)
         _ => false
     }
 }

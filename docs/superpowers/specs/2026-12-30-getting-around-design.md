@@ -143,8 +143,10 @@ keyboard.
 Ctrl+Shift+E goes through the arrangements that fit: columns, grid, and one large with the rest in a column beside it, which begins with the focused
 pane. A line says which one it is, and "Undo" stands beside it.
 
-- An outline is shown first, for as long as Ctrl and Shift are held; letting go takes it, and Escape leaves everything as it is. So the
-  terminals get a new size once and not at every step.
+- An outline is shown first, for as long as Ctrl and Shift are held, and letting go takes it. So the terminals get a new size once and not
+  at every step. The last step is "As it is now", with the outline of the arrangement that is there: letting go there changes nothing, and
+  the next E begins again with the first one. Escape is not the way out, because Ctrl+Shift+Esc opens the Task Manager. Another key, a click
+  and losing the front also end it and leave everything as it is.
 - From the menu and the field, each arrangement is an entry of its own and is taken at once.
 - One that would make a pane smaller than the smallest size is left out. If none fits, the line says why.
 - The order of the panes stays: from left to right, then down.
@@ -160,7 +162,8 @@ pane. A line says which one it is, and "Undo" stands beside it.
 - **What is opened.** Only a file that exists, on a local drive. Paths to other computers (`\\server\share`, `//server`), devices (`\\.\`,
   `NUL`, `CON`) and streams (`file:name`) are not even looked for, because Windows would send the person's name to another computer by looking.
   A drive that is a network drive is left out too.
-- **How.** The file is always an argument for the editor. It is never opened "with Windows", so a `.bat` or `.lnk` is shown and not run.
+- **How.** The file is always an argument for the editor. It is never opened "with Windows", so a `.bat` is shown and not run. A `.lnk` is given to no editor:
+  some open what it leads to, and that can be on another computer.
 - **The editor** is a setting: Visual Studio Code, Cursor, Zed, Sublime Text, Notepad++ and Notepad, of which those are offered that are there, and
   "Other" with a program and its arguments, where `{file}`, `{line}` and `{column}` stand for the place. To begin with it is the first that is there.
 - The program itself is started, an `.exe`, with separate arguments. A `.cmd` or `.bat` is refused, because `cmd.exe` would read signs in a file's name as commands.

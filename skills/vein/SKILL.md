@@ -49,6 +49,10 @@ Give your own tool as much time as `--timeout`. Exit codes:
 - 4: it asks for permission, trust or a decision. Do not answer that. Tell your user which agent asks, and the
   whole question.
 
+If `send` or `ask` says that an agent "may be asking something", look with `vein read t2`. Use `--force` only if you have
+looked and it is no question; if it is one, tell your user. If it says that the text stands in the agent's field, do not
+send it again: that would double it.
+
 ## When you close
 
 Close only agents that are `(yours)` and whose work is done and accepted. For all others, ask your user. Exit

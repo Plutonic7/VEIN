@@ -1,0 +1,243 @@
+/// Names that are cut and stay different: of several that would look the same, each keeps the part in which it differs from
+/// the others. It depends on nothing but the names and the room that they have.
+namespace app
+
+/// How many signs of a name stay at its start, if what has to be seen of it allows more than that.
+priv const LEAST_HEAD: u64 = 4
+/// How often names that still look the same are cut anew, each time nearer to their start.
+priv const TRIES: u64 = 6
+
+/// How one of them is cut. `same` is how much of it is the same in another one that would look like it, and `more` what stands behind
+/// it because another one is the same in full.
+priv struct Cut { same: Option<u64> = .None, more: str = "" }
+
+/// The names as they are shown. `fits` says whether a text has room in the place of a name. One without room is cut at its end, and
+/// if another one would look the same then, in the middle. Two that are the same in full get what `more` has for them, if that is
+/// something, and so do those that differ in more places than there is room for.
+fn cut_alike(names: [str], fits: |u64, str| -> bool, more: |u64| -> str) -> Vec<str> {
+    let out = names.to_vec()
+    let cuts: Vec<Cut> = [Cut {} for _ in names]
+    let behind = [more(i) for i in 0..names.len]
+    for i in twins_in(names) { cuts[i].more = behind[i].clone() }
+    let due: Vec<u64> = [i for i in 0..names.len]
+    let (tries, last): (u64, bool) = (0, false)
+    while !due.is_empty() {
+        for i in due { out[i] = cut_as(i, names[i], cuts[i], fits) }
+        due = if last { [] } else if tries == 0 { look_alike(names, out.view_of(), mut cuts) } else if tries < TRIES { still_alike(names, out.view_of(), mut cuts) } else { [] }
+        tries += 1
+        if !due.is_empty() || last { continue }
+        last = true
+        for i in twins_in(out.view_of()) { if out[i] != names[i] && cuts[i].more.is_empty() { cuts[i].more = behind[i].clone(); due.push(i) } }
+    }
+    out
+}
+
+/// The places of those that are the same, for each text that is there more than once.
+priv fn alike_in(all: [str]) -> Vec<Vec<u64>> {
+    let places: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len { let p = places.lookup(all[i]) ?? []; p.push(i); places.insert(all[i].clone(), p) }
+    let out: Vec<Vec<u64>> = []
+    for key in places.keys_view() { let p = places.lookup(key) ?? []; if p.len() > 1 { out.push(p) } }
+    out
+}
+
+/// Those that are the same in full as another one.
+priv fn twins_in(names: [str]) -> Vec<u64> { let out: Vec<u64> = []; for group in alike_in(names) { for i in group { out.push(i) } }; out }
+
+/// Which of those that were cut at their ends look like another name begins, and how much of them is the same. It does not matter
+/// whether that one is cut too. When all are sorted they stand near each other, so that not every name is compared with every other.
+priv fn look_alike(names: [str], now: [str], mut cuts: Vec<Cut>) -> Vec<u64> {
+    let order = [i for i in 0..names.len]
+    order.sort_by({ a, b => names[a].cmp(names[b]) })
+    let out: Vec<u64> = []
+    for at in 0..order.len() {
+        let own = order[at]
+        if now[own] == names[own] { continue }
+        let seen = now[own][0..now[own].len() - "…".len()].trim_end().len()
+        let most = std.num.max(nearest(names, order.view_of(), at, true, seen), nearest(names, order.view_of(), at, false, seen))
+        if most >= seen && most > 0 { cuts[own].same = .Some(most); out.push(own) }
+    }
+    out
+}
+
+/// How much of the name at `order[at]` is the same in the nearest other one before it, or after it. It stops where that is less than
+/// `least`.
+priv fn nearest(names: [str], order: [u64], at: u64, back: bool, least: u64) -> u64 {
+    let own = names[order[at]]
+    let (k, same) = (at, own.len())
+    while (if back { k > 0 } else { k + 1 < order.len }) {
+        let was = order[k]
+        k = if back { k - 1 } else { k + 1 }
+        same = std.num.min(same, same_start(names[was], names[order[k]]))
+        if same < least { return 0 }
+        if names[order[k]] != own { return same }
+    }
+    0
+}
+
+/// Which of them still look the same although they were cut in the middle. They differ before what is seen of that.
+priv fn still_alike(names: [str], now: [str], mut cuts: Vec<Cut>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in alike_in(now) {
+        for i in group {
+            let least = cuts[i].same ?? names[i].len()
+            for j in group { if names[i] != names[j] { least = std.num.min(least, same_start(names[i], names[j])) } }
+            if cuts[i].same != .Some(least) && now[i] != names[i] { cuts[i].same = .Some(least); out.push(i) }
+        }
+    }
+    out
+}
+
+/// Name `i`, cut as `c` says.
+priv fn cut_as(i: u64, name: str, c: Cut, fits: |u64, str| -> bool) -> str {
+    if !c.more.is_empty() { return with_more(i, name, c.more, fits) }
+    if fits(i, name) { return name.clone() }
+    if c.same is .Some(n) { middle_cut(i, name, n, fits) } else { end_cut(i, name, fits) }
+}
+
+/// Where the sign that `at` is in begins. One that a person sees can have several parts, such as a flag or a letter with its accent.
+priv fn sign_start(name: str, at: u64) -> u64 {
+    if at == 0 || at >= name.len() { return std.num.min(at, name.len()) }
+    // Two letters without anything special are two signs.
+    if name.byte(at) < 128 && name.byte(at - 1) < 128 && name.byte(at) != '\n' { return at }
+    let start: u64 = 0
+    loop {
+        let next = std.text.next_grapheme(name, start)
+        if next > at { return start }
+        if next == at { return at }
+        start = next
+    }
+}
+
+/// How much of the start of name `i` has room before "…" and `rest`, between `from`, which has, and `to`.
+priv fn furthest(i: u64, name: str, from: u64, to: u64, rest: str, fits: |u64, str| -> bool) -> u64 {
+    let (least, most) = (from, to)
+    while least < most {
+        let at = sign_start(name, (least + most + 1) / 2)
+        // No sign begins between the two.
+        if at <= least { at = std.text.next_grapheme(name, least) }
+        if at <= most && fits(i, "${name[0..at]}…$rest") { least = at } else { most = sign_start(name, std.num.min(at, most) - 1) }
+        if most < least { most = least }
+    }
+    least
+}
+
+/// As much of the start as has room, and "…".
+priv fn end_cut(i: u64, name: str, fits: |u64, str| -> bool) -> str { "${name[0..furthest(i, name, 0, name.len(), "", fits)]}…" }
+
+priv fn in_word(name: str, at: u64) -> bool { let b = name.byte(at); b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The parts of `name` of which one has to be seen because of what is behind its first `same` bytes, which another one has too, the best
+/// one first. They begin with a word, and those that are not its end end with one.
+priv fn telling_parts(name: str, same: u64) -> Vec<(u64, u64)> {
+    let len = name.len()
+    let at = sign_start(name, std.num.min(same, len))
+    // All of it is the start of the other one, so its end tells them apart.
+    if at == len {
+        while at > 0 && !in_word(name, at - 1) { at -= 1 }
+        at = sign_start(name, at)
+        if at > 0 { at = sign_start(name, at - 1) }
+    }
+    if at == len { return [] }
+    let word = at
+    while word > 0 && in_word(name, at) && in_word(name, word - 1) { word -= 1 }
+    let to = at
+    while to < len && !in_word(name, to) { to += 1 }
+    while to < len && in_word(name, to) { to += 1 }
+    word = sign_start(name, word)
+    if word > 0 && !in_word(name, word - 1) { word = sign_start(name, word - 1) }
+    [(word, len), (word, to), (at, len), (at, to)]
+}
+
+/// `name` with what tells it apart from another one that begins with the same bytes. Of what is between its start and that, as much is
+/// left out as it takes.
+priv fn middle_cut(i: u64, name: str, same: u64, fits: |u64, str| -> bool) -> str {
+    let (from, rest) = (0u64, "")
+    for (start, end) in telling_parts(name, same) {
+        if from > 0 { continue }
+        let part = "${name[start..end]}${if end < name.len() { "…" } else { "" }}"
+        if start > 0 && fits(i, "${name[0..least_head(name, start)]}…$part") { from = start; rest = part }
+    }
+    // Without such a part it is cut at its end.
+    if from == 0 { return end_cut(i, name, fits) }
+    let head = furthest(i, name, least_head(name, from), from, rest, fits)
+    if head == from { "${name[0..head]}$rest" } else { "${name[0..whole_words(name, head)].trim_end()}…$rest" }
+}
+
+/// Where the first signs end that stay in any case, if there are so many before `from`.
+priv fn least_head(name: str, from: u64) -> u64 { let n: u64 = 0; for _ in 0..LEAST_HEAD { if n < from { n = std.text.next_grapheme(name, n) } }; std.num.min(n, from) }
+
+/// `head`, or the end of the word before the one that it has cut, if that does not cost much.
+priv fn whole_words(name: str, head: u64) -> u64 {
+    if head == 0 || head >= name.len() || !in_word(name, head) || !in_word(name, head - 1) { return head }
+    let start = head
+    while start > 0 && in_word(name, start - 1) { start -= 1 }
+    while start > 0 && !in_word(name, start - 1) { start -= 1 }
+    if start * 3 >= head * 2 { start } else { head }
+}
+
+/// The name with `more` behind it, for which it is cut if it has to be.
+priv fn with_more(i: u64, name: str, more: str, fits: |u64, str| -> bool) -> str {
+    let whole = "$name · $more"
+    if fits(i, whole) { return whole }
+    if !fits(i, "… · $more") { return end_cut(i, name, fits) }
+    "${name[0..furthest(i, name, 0, name.len(), " · $more", fits)].trim_end()}… · $more"
+}
+
+/// What stands behind name `at`: the shortest part of its folder that the others with this name do not have, or else its id.
+fn told_apart(names: [str], folders: [str], ids: [str], at: u64) -> str {
+    let twins = [i for i in 0..names.len if names[i] == names[at]]
+    let own = parts_of(folders[at])
+    let others = [parts_of(folders[i]) for i in twins if i != at]
+    if own.is_empty() || others.is_empty() || others.any({ o => is_end_of(own.view_of(), o) && o.len() == own.len() }) { return ids[at].clone() }
+    for n in 1..own.len() + 1 {
+        let part = own[own.len() - n]
+        if !others.any({ o => o.any({ p => p.lower() == part.lower() }) }) { return part.clone() }
+    }
+    for n in 2..own.len() + 1 {
+        let end = own.view_of()[own.len() - n..own.len()].to_vec()
+        if !others.any({ o => is_end_of(end.view_of(), o) }) { return std.text.join(end, "\\") }
+    }
+    ids[at].clone()
+}
+
+/// Whether the folder `all` ends with these parts.
+priv fn is_end_of(end: [str], all: Vec<str>) -> bool {
+    if end.len > all.len() { return false }
+    for i in 0..end.len { if end[i].lower() != all[all.len() - end.len + i].lower() { return false } }
+    true
+}
+
+/// The names of agents, or of tabs with these agents first in them, as they are shown next to each other. An empty tab has nobody, and a
+/// subagent has no id that says something to a person.
+fn App.cut_names(a: App, names: [str], ids: [str], fits: |u64, str| -> bool) -> Vec<str> {
+    let folders = [match a.thread(id) { .Some(t) => a.threads[t].cwd.clone(), .None => "" } for id in ids]
+    let known = [if a.thread(id) is .Some(_) { id.clone() } else { "" } for id in ids]
+    cut_alike(names, fits, { i => told_apart(names, folders.view_of(), known.view_of(), i) })
+}
+
+/// All agents that can stand in the list by turn or in Next, with their names. Who is there depends on what they do, and how a name is
+/// cut must not.
+priv fn App.all_named(a: App) -> (Vec<str>, Vec<str>) {
+    let ids = [t.id.clone() for t in a.threads]
+    for g in a.guests { ids.push(g.guest.id.clone()) }
+    (ids.clone(), [one_line(a.name_of(id)) for id in ids])
+}
+
+/// What the rows of the list by turn say, by the id of the agent, with `room` points for each name. `wide` says how wide a text is.
+fn App.turn_names(a: App, room: f32, wide: |str| -> f32) -> Map<str, str> {
+    let (ids, names) = a.all_named()
+    let cut = a.cut_names(names.view_of(), ids.view_of(), { _, t => wide(t) <= room })
+    let out: Map<str, str> = Map.new()
+    for i in 0..ids.len() { out.insert(ids[i].clone(), cut[i].clone()) }
+    out
+}
+
+/// The name of agent `id` where it stands by itself, cut as if all others stood beside it.
+fn App.name_among(a: App, id: str, name: str, fits: |str| -> bool) -> str {
+    let (ids, names) = a.all_named()
+    // A subagent.
+    if !ids.contains(id) { ids.push(id.clone()); names.push(name.clone()) }
+    let own = ids.find_index({ i => i == id }) ?? 0
+    a.cut_names(names.view_of(), ids.view_of(), { i, t => i != own || fits(t) })[own].clone()
+}

@@ -46,6 +46,10 @@ enum Msg {
     ScrollTabs { back: bool },
     /// Makes an empty pane beside pane `at`, or below it.
     Split { at: u64, down: bool },
+    /// Makes one in the largest pane, along its longer side.
+    NewPane,
+    /// Arranges the panes of this tab at once, see arrange.blood.
+    Arrange { shape: Shape },
     Focus { at: u64 },
     /// Shows a space.
     Space { at: u64 },
@@ -117,8 +121,12 @@ enum Msg {
     CopyText(str),
     /// Opens an address in the browser.
     OpenLink { url: str },
+    /// Does this with the file that the text of agent `id` names.
+    NamedFile { id: str, names: Vec<Named>, act: FileAct },
     /// Copies what is selected in the terminal of thread `id`, or pastes into it.
     CopyFrom { id: str },
+    /// The same with the indentation and the frame that it has there, see tidy.blood.
+    CopyExactly { id: str },
     PasteInto { id: str },
     Team(TeamMsg),
     /// Something in the conversation of thread `id`.
@@ -149,9 +157,11 @@ enum Effect {
     /// Give the terminal of this thread what is on the clipboard.
     Paste { id: str },
     OpenUrl { url: str },
-    /// Look at the disk whether this folder can be opened and, if there is one, whether `program` can be started, and give
+    /// Look at the disk whether this folder, or this file, can be opened and, if there is one, whether `program` can be started, and give
     /// `App.looked` what is wrong.
-    Look { n: u64, folder: str, program: str },
+    Look { n: u64, folder: str, program: str, file: bool = false },
+    /// Look at the disk which of these paths is a file, and give `App.files_seen` the answer.
+    Seek { n: u64, paths: Vec<str> },
     /// Start a program for this folder. `program` is an .exe by its whole path.
     Start { program: str, args: Vec<str>, folder: str },
     Run(proto.RunParams),
@@ -253,6 +263,9 @@ struct App {
     one_step: u64 = 0,
     /// What the window says at its bottom for a while.
     remark: Option<Remark> = .None,
+    /// How the panes would be arranged if the keys were let go, and where the line with "Undo" is after that.
+    outline: Option<Outline> = .None,
+    undo_rect: Option<ui.Rect> = .None,
     /// Those that are about to be stopped, and when that was looked at last.
     stopping: Vec<Stopping>,
     counted_ns: u64 = 0,
@@ -366,6 +379,8 @@ struct App {
     /// What is asked of the disk or of git for a folder, and how much was asked so far.
     looks: Vec<Looking>,
     asked_disk: u64 = 0,
+    /// The pointer with Ctrl held, and the files that are named there, see named_files.blood.
+    aim: Aim = Aim {},
     /// Whether the window has the keyboard, and whether nobody can see it, as when it is minimized.
     active: bool = true,
     is_away: bool = false,
@@ -475,6 +490,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .InFolder { path, by, act } => a.in_folder(path, by, act, now_ns)
         .Move { id, to } => match to { .Some(at) => if at < a.spaces.len() { a.move_to(id, a.spaces[at].folder.clone(), now_ns) }, .None => a.pick_for(.Move { id: id.clone() }) }
         .Split { at, down } => a.split(at, down, now_ns)
+        .NewPane => a.new_pane(now_ns)
+        .Arrange { shape } => a.arrange(shape, now_ns)
         .Focus { at } => a.set_focus(at, now_ns)
         .Alone { at } => a.show_alone(at, now_ns)
         .Menu { id } => a.show_menu(.Pane { id: id.clone() }, .None)
@@ -529,7 +546,9 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Press(s) => a.shortcut(s, now_ns)
         .CopyText(text) => a.effects.push(.Copy { text: text.clone() })
         .OpenLink { url } => a.open_link(.Url(url.clone()))
+        .NamedFile { id, names, act } => a.seek_named(id, names.view_of(), act, now_ns)
         .CopyFrom { id } => if a.pane_of(id) is .Some(at) { a.copy_from(at, now_ns) }
+        .CopyExactly { id } => if a.pane_of(id) is .Some(at) { a.copy_from(at, now_ns, true) }
         .PasteInto { id } => if a.pane_of(id) is .Some(at) && a.takes_keys(at) {
             // Several lines ask first, and that is answered in the pane.
             a.set_focus(at, now_ns)
@@ -666,7 +685,7 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
-    let card = a.peek_cut_off()
+    let (card, unsure) = a.peek_cut_off()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
@@ -698,6 +717,7 @@ fn App.lost(mut a: App, why: str) {
     a.focus = 0
     a.dialog = .None
     a.remark = .None
+    if !unsure.is_empty() { a.say(unsure, a.now_ns) }
     // The disk can still answer without the server.
     a.looks.retain { l => l.act != .Shell && l.act != .Branch }
     a.hold_stopping()
@@ -879,8 +899,10 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.step_asking(now_ns)
     a.step_peek(now_ns)
     if a.find_waits(now_ns) { a.stale = true }
+    a.keep_outline()
     a.end_remark(now_ns)
     a.end_looks(now_ns)
+    a.end_seeks(now_ns)
     a.end_due(now_ns)
     a.step_team(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
@@ -1000,10 +1022,12 @@ fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.p
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
-/// Copies what is selected in pane `at`, and ends the selection.
-priv fn App.copy_from(mut a: App, at: u64, now_ns: u64) {
+/// Copies what is selected in pane `at`, tidied unless it is wanted `exactly`, and ends the selection.
+priv fn App.copy_from(mut a: App, at: u64, now_ns: u64, exactly: bool = false) {
     if a.panes[at].term.selection is .None { return }
+    let before = a.effects.len()
     a.input(at, .Copy, now_ns)
+    if !exactly { for i in before..a.effects.len() { if a.effects[i] is .Copy { text } { a.effects[i] = .Copy { text: tidied_from(a.panes[at].term, text) } } } }
     // The next Ctrl+C has to reach the program.
     a.panes[at].term.selection = .None
     a.panes[at].term.dirty = true
@@ -1035,7 +1059,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         // Copying and pasting are for the message, which has them of its own.
         if s == .Copy || s == .Paste { return }
         if s == .ClosePane || (s == .Review && (a.review is .Some(_))) { a.uncover(); return }
-        if s == .SplitRight || s == .SplitDown || s == .Alone || (s is .Go(_)) { return }
+        if s == .SplitRight || s == .SplitDown || s == .Alone || s == .Arrange || (s is .Go(_)) { return }
     }
     match s {
         .Review => if a.focus < a.panes.len() && (a.thread(a.panes[a.focus].id) is .Some(_)) { a.start_review(a.panes[a.focus].id.clone()) }
@@ -1045,6 +1069,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .PrevTab => a.step_tab(a.shown_tab() ?? 0, true, now_ns)
         .NewTab => a.update(.NewTab, now_ns)
         .BringBack => a.update(.BringBack { entry: 0 }, now_ns)
+        .Arrange => a.arrange_next(now_ns)
         .NextBlocked => a.step_blocked(now_ns)
         .NextSpace => a.step_space(false, now_ns)
         .PrevSpace => a.step_space(true, now_ns)
@@ -1090,6 +1115,7 @@ priv fn App.place_in(a: App, ids: [str]) -> u64 {
 fn App.activate(mut a: App, on: bool, now_ns: u64) {
     a.active = on
     a.pressed = .None
+    if !on { a.drop_outline() }
     a.input(a.focus, .Focus(on), now_ns)
 }
 
@@ -1112,7 +1138,7 @@ fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id
 fn App.main_area(a: App) -> ui.Rect { a.area_beside(a.taken_by_tree()) }
 
 /// The same if the tree takes `taken` points of it.
-priv fn App.area_beside(a: App, taken: f32) -> ui.Rect { ui.Rect { x: SIDE_W, y: TOP_H, w: std.num.max<f32>(a.w - SIDE_W - taken, 0.0), h: std.num.max<f32>(a.h - TOP_H, 0.0) } }
+fn App.area_beside(a: App, taken: f32) -> ui.Rect { ui.Rect { x: SIDE_W, y: TOP_H, w: std.num.max<f32>(a.w - SIDE_W - taken, 0.0), h: std.num.max<f32>(a.h - TOP_H, 0.0) } }
 
 /// Whether pane `at` has a place in the window at the moment.
 fn App.is_shown(a: App, at: u64) -> bool { match a.alone { .Some(id) => a.panes[at].id == id, .None => true } }
@@ -1210,7 +1236,7 @@ fn App.empty_id(mut a: App) -> str {
     "empty ${a.empties}"
 }
 
-priv fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
+fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
     let id = a.empty_id()
     let .Some(l) = a.with_split(at, id, down) else { return }
     let folder = a.folder_of(at)

@@ -1,0 +1,142 @@
+/// Text from a terminal as it is meant once it is copied: without the indentation and the frame that an agent puts around it,
+/// and without spaces at the ends of its lines. Nothing else of it is lost.
+namespace app
+
+/// What agents draw beside their text. The last one is also a sign of its own in code, so it has to be on both sides.
+priv const FRAMES: [str; 4] = ["│", "┃", "▎", "|"]
+
+/// A line of the terminal, of which the part from `from` to `to` was selected.
+priv struct CopiedLine { all: str, from: u64, to: u64 }
+
+/// `text` without what its lines have in common. `before` and `after` are what stands in its first line before it, and in its last
+/// line after it: a selection mostly begins at the first letter, behind the indentation and the frame that the other lines have.
+/// What is less than a line stays as it is. Lines that only the width of the terminal has cut are joined already.
+fn tidied(text: str, before: str = "", after: str = "") -> str {
+    let lines = text.split("\n")
+    let last = lines.len() - 1
+    if last == 0 && (!before.is_empty() || !after.trim().is_empty()) { return text.clone() }
+    let parts: Vec<CopiedLine> = []
+    for i in 0..lines.len() {
+        let from = if i == 0 { before.len() } else { 0 }
+        parts.push(CopiedLine { all: "${if i == 0 { before } else { "" }}${lines[i]}${if i == last { after } else { "" }}", from, to: from + lines[i].len() })
+    }
+    for i in 0..parts.len() { parts[i].trim_end() }
+    // There can be an indentation around a frame, and another one in it.
+    while take_indent(mut parts) || take_frame(mut parts) {}
+    std.text.join([p.selected() for p in parts], "\n")
+}
+
+priv fn CopiedLine.trim_end(mut p: CopiedLine) { p.cut_to(p.all.trim_end().len()) }
+
+/// Nothing is left of it after `len`.
+priv fn CopiedLine.cut_to(mut p: CopiedLine, len: u64) {
+    p.all = p.all[0..len].clone()
+    p.to = std.num.min(p.to, len)
+    p.from = std.num.min(p.from, p.to)
+}
+
+/// The first `len` bytes of it go.
+priv fn CopiedLine.drop(mut p: CopiedLine, len: u64) {
+    p.all = p.all[len..p.all.len()].clone()
+    p.from -= std.num.min(p.from, len)
+    p.to -= std.num.min(p.to, len)
+}
+
+/// What is selected of it, without spaces at its end.
+priv fn CopiedLine.selected(p: CopiedLine) -> str { p.all[p.from..p.to].trim_end() }
+
+/// What is before the first letter that is selected, or nothing if none is.
+priv fn CopiedLine.head(p: CopiedLine) -> Option<str> {
+    let own = p.selected()
+    if own.is_empty() { .None } else { .Some(p.all[0..p.from + own.len() - own.trim_start().len()].clone()) }
+}
+
+/// How much of `a` is the same in `b`.
+fn same_start(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+/// Takes away the indentation that all lines have. Returns whether there was one. If the first line was selected from the middle on,
+/// the others are compared with each other, but what is right of where the selection begins stays right of it.
+priv fn take_indent(mut parts: Vec<CopiedLine>) -> bool {
+    let common: Option<str> = .None
+    let most = std.u64.MAX
+    for i in 0..parts.len() {
+        let .Some(head) = parts[i].head() else { continue }
+        if !head.trim().is_empty() { most = std.text.str_width_range(head, 0, head.len()); continue }
+        common = .Some(match common { .Some(c) => c[0..same_start(c, head)].clone(), .None => head.clone() })
+    }
+    let n = std.num.min((common ?? "").len(), most)
+    if n == 0 { return false }
+    for i in 0..parts.len() { parts[i].lose(n) }
+    true
+}
+
+/// Takes away `n` columns at its start, of which those in the selection are blank.
+priv fn CopiedLine.lose(mut p: CopiedLine, n: u64) {
+    let (at, wide): (u64, u64) = (0, 0)
+    while at < p.all.len() && wide < n {
+        let next = std.text.next_grapheme(p.all, at)
+        // A tab is one letter of the indentation that is compared.
+        wide += if p.all.byte(at) == '\t' { 1 } else { std.text.str_width_range(p.all, at, next) }
+        at = next
+    }
+    p.drop(at)
+}
+
+/// Whether `all` begins with `sign`, and a space behind it if there is more.
+priv fn is_framed(all: str, sign: str) -> bool { all.starts_with(sign) && (all.len() == sign.len() || all.byte(sign.len()) == ' ') }
+
+/// Takes away a frame that every line has at its start, and also at its end if all have it there. Returns whether there was one. A table
+/// keeps its edges: it has the same sign between its columns, or a line below its head. The selection can end with an empty line,
+/// because it began the next one, and that has no frame.
+priv fn take_frame(mut parts: Vec<CopiedLine>) -> bool {
+    let n = parts.len()
+    if n > 1 && parts[n - 1].all.is_empty() {
+        let last = parts.try_remove(n - 1)
+        let took = take_frame_of(mut parts)
+        if last is .Some(l) { parts.push(l.clone()) }
+        return took
+    }
+    take_frame_of(mut parts)
+}
+
+/// Whether the line `all` of a table is the one below its head.
+priv fn is_rule(all: str) -> bool { all.contains("-") && all.replace("|", "").replace("-", "").replace(":", "").trim().is_empty() }
+
+priv fn take_frame_of(mut parts: Vec<CopiedLine>) -> bool {
+    let .Some(which) = FRAMES.find_index { s => parts[0].all.starts_with(s) } else { return false }
+    let sign = FRAMES[which]
+    if parts.any({ p => !is_framed(p.all, sign) }) { return false }
+    let closed = !parts.any({ p => p.all.len() <= sign.len() || !p.all.ends_with(" $sign") })
+    if sign == "|" && (!closed || parts.any({ p => is_rule(p.all) })) { return false }
+    if closed && !parts.any({ p => !p.all[sign.len()..p.all.len() - sign.len()].contains(sign) }) { return false }
+    for i in 0..parts.len() {
+        if closed { parts[i].cut_to(parts[i].all.len() - sign.len()) }
+        parts[i].drop(std.num.min(sign.len() + 1, parts[i].all.len()))
+        parts[i].trim_end()
+    }
+    true
+}
+
+/// What a selection of the same kind as `sel` would have from `a` to `b`.
+priv fn between(s: vt.Screen, sel: vt.Selection, a: vt.AbsPoint, b: vt.AbsPoint) -> str { vt.selection_extract_text(s, vt.Selection { anchor: a, focus: b, kind: sel.kind }) }
+
+/// `text`, which was just copied from the terminal `t`, tidied. A rectangle stays as it was drawn, and so does what is not the
+/// selection that the terminal has now.
+fn tidied_from(t: ui.terminal.PaneState, text: str) -> str {
+    let .Some(sel) = t.term.selection() else { return text.clone() }
+    if sel.kind == .Block || t.term.selected_text() != text { return text.clone() }
+    let s = if t.term.modes().screen is .Alternate { t.term.alt } else { t.term.primary }
+    let (from, to) = sel.ordered()
+    let (.Some(first), .Some(last)) = (s.selection_line_range(vt.Selection { anchor: from, focus: from, kind: sel.kind }), s.selection_line_range(vt.Selection { anchor: to, focus: to, kind: sel.kind })) else { return text.clone() }
+    let edge = std.num.max(s.cols, 1) - 1
+    let (ends, starts) = (vt.AbsPoint.new(first.1, edge), vt.AbsPoint.new(last.0, 0))
+    // The whole line less what of it is selected, because what a terminal gives has no spaces at its end.
+    let (whole, rest) = (between(s, sel, vt.AbsPoint.new(first.0, 0), ends), between(s, sel, from, ends))
+    let (line, start) = (between(s, sel, starts, vt.AbsPoint.new(last.1, edge)), between(s, sel, starts, to))
+    if !whole.ends_with(rest) || !line.starts_with(start) { return text.clone() }
+    tidied(text, whole[0..whole.len() - rest.len()].clone(), line[start.len()..line.len()].clone())
+}

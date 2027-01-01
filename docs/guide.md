@@ -102,6 +102,11 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
+If two names in the row, or two in one folder of the list, would look alike because they are cut, each keeps the part in
+which they differ: "Implement… tests" and "Implement… docs". Two that are the same have the part of the folder behind them
+that tells them apart, such as "review · shop", or else the id of the agent. A name that is cut stays as it is while agents
+work. The tip has all of it.
+
 To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
 finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
 Enter or a press elsewhere takes the name, and Escape leaves the old one. It is one line of at most 80 characters, and
@@ -136,21 +141,40 @@ the header of a pane, or the text in a terminal. It chooses nothing. What you se
 until you choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu
 closes and a box says so, so that the next key is for no agent. A program that asked for the mouse gets the right click
 itself; hold Shift for the menu. In a terminal the menu copies what is selected, pastes, and opens or copies the link
-under the pointer. "Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
+under the pointer. Over the name of a file it opens that in the editor, shows its folder in Explorer, or copies its path.
+"Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
 while the tab that you see stays. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from
 one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
 itself.
+
+Hold Ctrl over the name of a file in a terminal or a chat, and if there is such a file it is underlined. A click opens
+it in your editor, at its line if the name has one, as in `src/app.ts:42`, `src/app.ts:42:7`, `src/app.ts(42,7)` or
+`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. If there is no
+`a/src/app.ts` or `b/src/app.ts`, as a diff writes them, it is tried without the `a/` or `b/`, and `/c/code/app.ts` is
+`C:\code\app.ts`. A name with spaces needs quotes around it. Vein only gives a file to the editor as something to show:
+it runs no script, and it gives no shortcut (`.lnk`) to an editor, because that can lead to another computer. It does
+not look for files on other computers or on network drives. A drive letter made with `subst` counts as the folder that
+it stands for, if that is on this computer. Files that tell an editor which folders to open, such as `.code-workspace`,
+stay closed, because those folders can be on another computer. A program that asked for the mouse gets the click itself,
+as with links; there, Shift and a right click open the menu, which has the file too.
+
+What you copy from a terminal comes without what an agent puts around it: the indentation that all lines have, a frame such
+as "│" that every line has, and spaces at the ends of lines. What is further in than the rest stays so. Lines that only the
+width of the pane has cut become one line again, and those that the agent itself has cut stay cut. Less than one line stays
+as it is, and so does a rectangle, which you select with Alt held. "Copy exactly" in the menu of a right click copies what
+stands there with its indentation and its frame.
 
 If an agent is removed elsewhere while you type in its pane or in its review, that closes, and a box says so. It has the
 keyboard until you close it, so that the next key is for no other agent.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
-PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
-branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind "Folder…".
-Vein opens a folder only if it is there and on this computer, and otherwise says
-why not. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
-space that the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not
-give it those.
+PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and
+"Copy branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind
+"Folder…". Vein opens a folder only if it is there and on this computer, and otherwise says why not. It opens none on a
+network drive, and one on a drive letter made with `subst` only if that stands for a folder of this computer. If the
+disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the space that
+the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not give it
+those.
 
 "Put away" is in the menus of an agent, a pane and a tab, and in the field that finds things, while the agent asks you
 something or has failed, and when its program has ended with an error. The agent then has the sign of what is left: idle,
@@ -160,10 +184,19 @@ and can ask or fail again.
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
-one. Drag the gaps between panes to change the sizes.
+one. Drag the gaps between panes to change the sizes. "New pane", in the menu of the free part of the row of tabs and in the
+field that finds things, splits the largest pane along its longer side.
+
+Ctrl+Shift+E arranges the panes of a tab: in columns, in a grid, or with the pane that has the keyboard large at the left and
+the others in a column beside it. Hold Ctrl and Shift, and each press of E shows the outline of the next one. Let go to take it.
+The last step is "As it is now": let go there, and nothing changes. The next press begins again with the first one. Another key, a
+click or going to another window also ends it and leaves everything as it is. The order of the panes stays, from the left to the
+right and then down, and every program gets its new size only once. An arrangement in which a pane would be too small is left
+out. The same menu and the field have each arrangement by itself. "Undo" in the line that appears then, or Ctrl+Shift+U, brings
+the old places and sizes back.
 
 Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
-It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of
+It also undoes "Move to a tab of its own" and arranging the panes. Press it again for what was closed before that: Vein remembers the last 20 of
 each space until you close the window, and the tabs that "Close the other tabs" closed count as one of them. "Bring back" is
 also in the menu that a press with the right button on the row of tabs opens. An agent that is in another tab or space by
 then stays there, and its old place beside the others says so, with "Go there". Agents that have no room in a small window
@@ -175,12 +208,12 @@ restarted; the size of the window itself does not.
 | Right click on | What the menu offers |
 | --- | --- |
 | An agent, in the list or in the tree | Open it here, in a new tab or beside the others, or peek at it. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
-| A tab | Rename the tab, split, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
+| A tab | Rename the tab, split or arrange the panes, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
 | The header of a pane, or its "…" | All that you can do with the pane and its agent, with the keys for it |
 | A folder | A new thread there, and what opens or copies the folder |
 | A space | What opens or copies the folder, and taking the space off the list |
-| The free part of the row of tabs | A new tab, and bringing back what was closed |
-| The text in a terminal | Copy, paste, and open or copy the link under the pointer |
+| The free part of the row of tabs | A new tab, bringing back what was closed, a new pane, and arranging the panes |
+| The text in a terminal | Copy, copy exactly, paste, and open or copy the link under the pointer, or open the file that is named there, show its folder or copy its path |
 
 | Keys | What they do |
 | --- | --- |
@@ -189,13 +222,14 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
-| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, and with more presses those before it |
+| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, or the panes as they were before they were arranged, and with more presses what was before that |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
 | Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
+| Ctrl+Shift+E | Arrange the panes: once more goes to the next arrangement and at the end to the one that is there, and letting go takes it |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
@@ -583,8 +617,8 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
-- The text is plain: no bold, no links to click, and no selecting with the mouse. The button beside a message
-  copies all of it. It shows when the pointer is there.
+- The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
+  Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
 
 ### Going on with another agent
@@ -695,8 +729,8 @@ vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
 vein ls [--json]
 vein read <id> [--lines N]
-vein ask <id> [<text>] [--timeout SECONDS]
-vein send <id> <text>
+vein ask [--force] <id> [<text>] [--timeout SECONDS]
+vein send [--force] <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
@@ -764,8 +798,22 @@ as it does in a chat, and for Claude Code and Codex in a terminal when Vein can 
 or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
 `vein ask t1`. `vein send`, `vein wait` and
 `vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
-would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
-and `vein wait` says `blocked`.
+would pick an answer. It ends once Enter is pressed. If a question comes up in the moment before that, Enter is not
+pressed: `vein send` says that the text stands in the agent's field, and ends with code 1. Do not send it again then, or
+it stands there twice. Once the question is answered, `vein keys t1 enter` sends it. A menu that the agent draws in the few
+milliseconds between Vein's last look and the typing can still get the text, but never Enter, unless you use `--force`. A
+menu that takes single keys, such as `y`, can find one in the text. If two messages go to the same agent
+within half a second of each other, and its menu repeats the words of the first, Vein cannot tell that menu from the first
+message, and the second one can answer it.
+
+In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
+Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
+a number or a sign such as `❯`, keys side by side such as `[a]` and `[q]` or `enter submit` and `esc dismiss`, or words such
+as `y/n`, `allow` or `esc to` near the cursor. The choices of Grok Build, such as `1 (●) Yes`, count anywhere on the screen. A
+list in an answer with an empty field below it is none. Cursor is known as `cursor-agent` and as `agent`. What it asks before
+it uses an MCP server has never been tried here, so look at it yourself when you send to Cursor. This is a guess on the safe side, and the agent is not shown as one that needs you. Look with
+`vein read t4`; if it asks nothing, `vein send --force t4 "..."` sends the text all the same, and so does
+`vein ask --force`. Into a question that Vein knows, nothing is sent with `--force` either.
 
 ```powershell
 $id = vein run --worktree fix-login claude
