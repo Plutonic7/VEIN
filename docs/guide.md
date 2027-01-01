@@ -768,7 +768,9 @@ would pick an answer. It ends once Enter is pressed. If a question comes up in t
 pressed: `vein send` says that the text stands in the agent's field, and ends with code 1. Do not send it again then, or
 it stands there twice. Once the question is answered, `vein keys t1 enter` sends it. A menu that the agent draws in the few
 milliseconds between Vein's last look and the typing can still get the text, but never Enter, unless you use `--force`. A
-menu that takes single keys, such as `y`, can find one in the text.
+menu that takes single keys, such as `y`, can find one in the text. If two messages go to the same agent
+within half a second of each other, and its menu repeats the words of the first, Vein cannot tell that menu from the first
+message, and the second one can answer it.
 
 In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
 Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
