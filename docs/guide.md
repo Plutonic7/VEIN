@@ -238,6 +238,8 @@ restarted; the size of the window itself does not.
 | Shift+F10, or the menu key | The menu of what has the keyboard |
 | Space | On an agent in the list or in the agent tree: look at it and write to it without opening it. On a file in a review: marks it as seen |
 | N | In a review: the next file that you have not seen |
+| Up, down, C | In a review: choose a line, with Shift several, and write a note on it |
+| Ctrl+Enter | In a note: done. Enter starts another line |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |
@@ -739,6 +741,16 @@ work on one repository without touching each other's files or yours.
   the tick goes and the file says "changed since"; "Next not seen" or N leads to what is left. You can commit without any tick.
   Ticks belong to a worktree, for at most 200 of them and 2000 files each. Vein keeps them in `seen.json` in its own folder, as
   numbers only, without names or text.
+- Click the number of a line to write a note on it, and hold Shift and click to take all lines from there to here. Notes stand below
+  their lines and, with a click on "Notes", in a list at the foot. Each can be changed and deleted. "Send 3 notes to fix login" first
+  shows the whole message, with the file, the lines and what stands there. You can change it, and "Send" sends just that. This works
+  for chats and for Claude Code and Codex in a terminal, but not while the agent asks something; for others there is "Copy".
+- A note says whether it was sent. If the connection was lost on the way, it "may not have arrived", and only "Send again" sends it
+  again. If you change a note that was sent, it goes with the next message. After a refresh a note moves with its line, or says that
+  this line has changed.
+- Notes that were not sent are kept in `notes.json` in Vein's own folder, with the lines that they quote, until you send or delete
+  them. If their agent is removed, a box shows them once more, to copy or to delete, and again at the next start until you delete
+  them. An agent has at most 200 notes.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked

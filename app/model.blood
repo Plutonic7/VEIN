@@ -109,6 +109,7 @@ enum Msg {
     /// Opens the next thread that waits for a person.
     NextBlocked,
     Review(ReviewMsg),
+    Note(NoteMsg),
     Tree(TreeMsg),
     Edge(EdgeMsg),
     Next(NextMsg),
@@ -184,7 +185,7 @@ enum Effect {
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
 /// when `why` it was kept is lost work. `Peek` is the card of an agent, which is in `App.peek`.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek }
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek, Send(SendBox) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -303,6 +304,13 @@ struct App {
     /// The ticks of all worktrees, and the file that they are kept in.
     ticks: Vec<Ticked> = [],
     seen_shelf: Shelf = Shelf {},
+    /// The note that is being written, the last number that one has got, and the file of those that were not sent: what was read from it
+    /// and is not yet with its agents, and the notes of agents that have gone.
+    writing: Option<Writing> = .None,
+    note_ids: u64 = 0,
+    notes_shelf: Shelf = Shelf {},
+    notes_read: Vec<AgentNotes>,
+    left_notes: Vec<LeftNotes>,
     /// The file that the list is to be scrolled to.
     file_to: Option<u64> = .None,
     /// The last control that got the keyboard from the window itself and not from the person.
@@ -446,7 +454,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], taken_off: [], unseen: [], answered: [], drafts: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], taken_off: [], unseen: [], answered: [], drafts: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], notes_read: [], left_notes: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -545,6 +553,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .NextBlocked => a.step_blocked(now_ns)
         .Review(sub) => a.review_msg(sub, now_ns)
+        .Note(sub) => a.note_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub, now_ns)
         .Edge(sub) => a.edge_msg(sub, now_ns)
         .Next(sub) => a.next_msg(sub, now_ns)
@@ -696,7 +705,10 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
+    let notes = a.cut_off_notes()
+    let box = a.dialog is .Send(b) && b.gone.is_empty()
     let (card, unsure) = a.peek_cut_off()
+    if !notes.is_empty() { unsure = "${if unsure.is_empty() { "" } else { "$unsure " }}Your notes to ${named_all(notes.view_of())} may not have arrived." }
     let view = if a.dialog == .None && a.edge_has_keys() { a.edge.tool } else { Option<Tool>.None }
     // While it is known whose it is.
     a.end_review()
@@ -737,7 +749,7 @@ fn App.lost(mut a: App, why: str) {
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
     // The server can be back before the person has stopped typing.
-    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } } else if view is .Some(t) { a.lose_view(t) }
+    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } } else if box { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box with your notes has closed. They are kept." } } else if view is .Some(t) { a.lose_view(t) }
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -793,7 +805,9 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
     let known = [t.id.clone() for t in a.threads]
     a.homes.retain { h => known.contains(h.thread) }
     for s in a.stopping.clone() { a.heard_of_stopping(s.id) }
+    for id in a.reviewed_ids() { if !known.contains(id) { a.leave_notes(id) } }
     a.reviews.retain { id, _ => known.contains(id) }
+    a.settle_notes()
     a.recall(now_ns)
     a.house(now_ns)
     a.forget_folders()
@@ -833,6 +847,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.drafts.retain { d => d.id != id }
             a.peek_lost(id, name, "It was removed.")
             a.keep_typing(typing, id)
+            a.show_left()
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
         "agents.about" => a.know_about(n.decode_params<proto.About>()?, now_ns)
@@ -913,6 +928,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.step_heads(now_ns)
     a.follow_focus(now_ns)
     a.follow(now_ns)
+    a.show_left()
     a.step_asking(now_ns)
     a.step_peek(now_ns)
     if a.find_waits(now_ns) { a.stale = true }

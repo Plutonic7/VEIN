@@ -49,7 +49,9 @@ enum ReviewMsg {
 /// A pull request to open. `what` says what will happen, and `left` what will not be in it.
 @derive(Eq, Show) struct PrForm { id: str, name: str, title: str, body: str, draft: bool, what: str, left: str }
 
-@derive(Copy, Eq, Show) enum LineKind { Hunk, Added, Removed, Same, Note }
+/// The first five are lines of a patch or about it. The others belong to a note of the person: what it says, or, while it is being
+/// written, the line with the caret, the others around that, what stands above them, and the two rows with the buttons.
+@derive(Copy, Eq, Show) enum LineKind { Hunk, Added, Removed, Same, Note, Said, Field, Pad, Head, Foot, Below }
 @derive(Eq, Show) struct Line {
     kind: LineKind,
     text: str,
@@ -57,6 +59,9 @@ enum ReviewMsg {
     n: u64 = 0,
     /// Which line of the patch it is a part of.
     at: u64 = 0,
+    /// The note that it belongs to, and which line of that it is a part of.
+    note: u64 = 0,
+    sub: u64 = 0,
 }
 
 struct Review {
@@ -81,6 +86,9 @@ struct Review {
     problem: str = "",
     /// Whether it waits until git has answered about others.
     waits: bool = false,
+    /// The lines of the patch that are chosen, from where that began to where it has got, and whether the list of notes is shown.
+    mark: Option<(u64, u64)> = .None,
+    lists: bool = false,
 }
 
 fn App.can_commit(a: App, r: Review) -> bool { r.busy.is_empty() && !a.kept(r.id).message.trim().is_empty() && (r.changes is .Some(c) && c.unsaved > c.left_out()) }
@@ -99,7 +107,7 @@ fn App.says_wrong(a: App, r: Review) -> str { let k = a.kept(r.id); if k.problem
 /// The room for the numbers of the lines, in characters.
 fn Review.digits(r: Review) -> u64 {
     let most: u64 = 0
-    for l in r.rows { most = std.num.max(most, l.n) }
+    for l in r.rows { if l.note == 0 { most = std.num.max(most, l.n) } }
     std.num.max("$most".len(), 3)
 }
 
@@ -107,10 +115,13 @@ fn Review.can_push(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some
 
 fn Review.can_open_pr(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some(c) && c.commits > 0 && !c.branch.is_empty() && c.branch != c.into) }
 
+/// How high the foot is: the message and the buttons, and above them what came of the last one, and the notes.
+fn App.foot_h(a: App, r: Review) -> f32 { FOOT_H + (if a.has_result(r) { RESULT_H } else { 0.0 }) + a.notes_h(r) }
+
 /// What the head and the foot leave for the files and the lines.
 priv fn App.middle_rect(a: App) -> ui.Rect {
     let r = a.edge_rect()
-    let foot = if a.review is .Some(c) && a.has_result(c) { FOOT_H + RESULT_H } else { FOOT_H }
+    let foot = if a.review is .Some(c) { a.foot_h(c) } else { FOOT_H }
     let head = if a.review is .Some(c) && c.has_files() { HEAD_H + SEEN_H } else { HEAD_H }
     ui.Rect { y: r.y + head, h: std.num.max<f32>(r.h - head - foot, 0.0), ..r }
 }
@@ -147,7 +158,7 @@ fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
     let kept = a.kept(id)
     match m {
         .Open { .. } => {}
-        .Pick { at } => { a.on_review { mut r => r.file = at; r.rows = []; r.from = 0; r.top = 0; r.rest = 0.0 }; a.lay_out() }
+        .Pick { at } => { a.close_note(); a.on_review { mut r => r.file = at; r.rows = []; r.from = 0; r.top = 0; r.rest = 0.0; r.mark = .None }; a.lay_out() }
         .Message(t) => a.keep(id, Kept { message: t.clone(), ..kept.clone() })
         .Page { down } => {
             let page = std.num.max(a.lines_that_fit(), 2) - 1
@@ -188,12 +199,12 @@ fn App.work_on(a: App, id: str) -> str {
 /// The window talks to this server now. After a lost connection that can be the one from before, with the same threads.
 /// Another one uses their ids again for others, so what was typed for them goes. `id` is empty if it is not known.
 fn App.meet_server(mut a: App, id: str, now_ns: u64) {
-    if id.is_empty() || id != a.server_id { a.reviews.clear(); a.drop_stopping(now_ns) }
+    if id.is_empty() || id != a.server_id { for of in a.reviewed_ids() { a.leave_notes(of) }; a.reviews.clear(); a.drop_stopping(now_ns) }
     a.server_id = id.clone()
 }
 
 /// Closes the review. What belongs to it is kept in case it is opened again.
-fn App.end_review(mut a: App) { a.keep_place(); a.review = .None }
+fn App.end_review(mut a: App) { a.close_note(); a.keep_place(); a.review = .None }
 
 /// Asks git, or waits for the answer that it is giving. While it looks for two others this one waits, and takes the place of one that
 /// waited before: that review is not on screen any more.
@@ -267,6 +278,7 @@ fn App.reviewed(mut a: App, job: Job, move done: Done) -> bool {
         let k = a.kept(id)
         if std.mem.replace(mut a.review, .None) is .Some(r) { r.take(move c, move prints, k); a.review = .Some(move r) }
         a.look_at_ticks()
+        a.place_notes()
         a.lay_out()
         return true
     }
@@ -313,18 +325,22 @@ priv fn first_line(text: str) -> str { text.trim().split("\n")[0].clone() }
 /// was when it was closed.
 priv fn Review.take(mut r: Review, move c: work.Changes, move prints: Vec<u64>, k: Kept) {
     // It has them from the thread that read it.
+    let was = if r.file < r.prints.len() { r.prints[r.file] } else { 0 }
     r.prints = if prints.len() == c.files.len() { move prints } else { [fingerprint(f) for f in c.files] }
     let path = k.path.clone()
     if r.changes is .Some(old) { path = if r.file < old.files.len() { old.files[r.file].path.clone() } else { "" } } else { r.from = k.top }
     let same = c.files.find_index { f => f.path == path }
     if same is .None { r.rows = []; r.from = 0; r.top = 0; r.rest = 0.0 }
     r.file = same ?? 0
+    // The lines that were chosen can be others now.
+    if r.file >= r.prints.len() || r.prints[r.file] != was { r.mark = .None }
     r.changes = .Some(move c)
 }
 
 /// Puts the lines of the file on screen, as wide as there is room for, and the same one first as before.
 fn App.lay_out(mut a: App) {
     let (w, code) = (a.diff_rect().w, a.code)
+    let notes = a.review is .Some(r) && !a.kept(r.id).notes.is_empty()
     a.on_review { mut r =>
         let first = if r.top < r.rows.len() { r.rows[r.top].at } else { r.from }
         r.rows = match r.changes { .Some(c) => if r.file < c.files.len() { lines_of(c.files[r.file]) } else { [] }, .None => [] }
@@ -333,6 +349,7 @@ fn App.lay_out(mut a: App) {
         r.top = r.rows.find_index({ l => l.at >= first }) ?? r.rows.len()
         r.w = w
     }
+    if notes { a.lay_notes() }
     a.keep_in_file()
 }
 
@@ -344,7 +361,7 @@ fn number_width(r: Review, m: ui.terminal.CellMetrics) -> f32 { (r.digits() + 2)
 
 fn App.lines_that_fit(a: App) -> u64 { (a.diff_rect().h / a.code.cell_h).to_u64() }
 
-priv fn App.keep_in_file(mut a: App) {
+fn App.keep_in_file(mut a: App) {
     let fit = a.lines_that_fit()
     a.on_review { mut r =>
         let last = if r.rows.len() > fit { r.rows.len() - fit } else { 0 }
@@ -356,6 +373,7 @@ priv fn App.keep_in_file(mut a: App) {
 /// Scrolls what is under the pointer by `dy` points: a conversation, or the file in a review.
 fn App.wheel(mut a: App, x: f32, y: f32, dy: f32, dx: f32 = 0.0) {
     let _ = a.end_rest()
+    if a.dialog is .Send(_) { a.wheel_box(dy); return }
     if a.on_stop_line(x, y) { return }
     if a.dialog is .Find(_) { a.scroll_find(dy); return }
     if a.on_top(x, y) { a.scroll_tabs(if dx == 0.0 { dy } else { dx }); return }

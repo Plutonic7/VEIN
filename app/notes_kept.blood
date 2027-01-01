@@ -1,0 +1,77 @@
+/// What becomes of notes that were not sent when the window closes, or when their agent goes. They hold lines of code, so they lie in
+/// Vein's folder, in a file of their own.
+namespace app
+
+const NOTES_FILE: str = "notes.json"
+
+/// The notes of an agent that were not sent, as they are in the file. `server` is the one that it belongs to.
+@derive(Eq, Show, std.Json) struct NoteOnDisk { path: str, old: bool, from: u64, to: u64, quoted: Vec<str>, lines: u64, text: str, unsure: bool }
+@derive(Eq, Show, std.Json) struct AgentNotes { server: str, id: str, name: str, notes: Vec<NoteOnDisk> }
+@derive(Eq, Show, std.Json) struct NotesFile { version: u64 = KEPT_VERSION, agents: Vec<AgentNotes> }
+
+/// Notes whose agent has gone, until the person has done with them.
+@derive(Eq, Show) struct LeftNotes { n: u64, notes: AgentNotes, shown: bool = false }
+
+/// What of the notes of `id` is written into the file.
+priv fn App.on_disk_of(a: App, id: str, k: Kept) -> AgentNotes {
+    AgentNotes { server: a.server_id.clone(), id: id.clone(), name: k.name.clone(), notes: [NoteOnDisk { path: n.path.clone(), old: n.old, from: n.from, to: n.to, quoted: n.quoted.clone(), lines: n.lines, text: n.text.clone(), unsure: n.state != .Written } for n in k.notes if n.state != .Sent && !n.is_blank()] }
+}
+
+/// Agent `id` has gone. Its notes that were not sent go to nobody else, and are shown once more.
+fn App.leave_notes(mut a: App, id: str) {
+    if a.writing is .Some(w) && w.id == id { a.writing = .None }
+    if a.dialog is .Send(b) && b.gone.is_empty() && b.id == id { a.dialog = .None }
+    let k = a.kept(id)
+    if k.notes.is_empty() { return }
+    let left = a.on_disk_of(id, k)
+    a.notes_shelf.changed = true
+    if !left.notes.is_empty() { a.put_aside(left) }
+}
+
+priv fn App.put_aside(mut a: App, notes: AgentNotes) { a.note_ids += 1; a.left_notes.push(LeftNotes { n: a.note_ids, notes: notes.clone() }) }
+
+priv fn NoteOnDisk.back(n: NoteOnDisk, id: u64) -> Note { Note { id, path: n.path.clone(), old: n.old, from: n.from, to: n.to, quoted: n.quoted.clone(), lines: n.lines, text: n.text.clone(), state: if n.unsure { .Unsure } else { .Written }, at: n.from } }
+
+/// Shows the next notes whose agent has gone, if nothing else is open.
+fn App.show_left(mut a: App) {
+    if a.dialog != .None || a.types_name() || !a.later.is_empty() { return }
+    let .Some(i) = a.left_notes.find_index({ l => !l.shown }) else { return }
+    a.left_notes[i].shown = true
+    let l = a.left_notes[i].clone()
+    let n = l.notes.notes.len()
+    let unsure = l.notes.notes.any({ o => o.unsure })
+    let what = if unsure { if n == 1 { "This note may not have arrived." } else { "Some of these notes may not have arrived." } } else if n == 1 { "This note was not sent." } else { "These notes were not sent." }
+    let text = message_of([o.back(0) for o in l.notes.notes].view_of())
+    a.set_box(SendBox { id: "", name: l.notes.name.clone(), ids: [], made: text, pad: pad_of(text), gone: "${l.notes.name} is not there any more. $what", of: l.n })
+}
+
+/// The file of notes was read.
+fn App.take_notes(mut a: App, f: OnDisk<NotesFile>) {
+    a.notes_shelf.read = true
+    match f { .Nothing => {}, .Foreign => a.notes_shelf.foreign = true, .There(s) => a.notes_read = s.agents.clone() }
+    a.settle_notes()
+    a.stale = true
+}
+
+/// Gives the notes from the file to their agents, once the window knows which ones there are. Another server has others with the same ids.
+fn App.settle_notes(mut a: App) {
+    if a.link != .Live || a.notes_read.is_empty() { return }
+    for g in std.mem.replace(mut a.notes_read, []) {
+        if a.server_id.is_empty() || g.server != a.server_id || a.thread(g.id) is .None { a.put_aside(g); continue }
+        let all = a.kept(g.id).notes
+        for n in g.notes { a.note_ids += 1; all.push(n.back(a.note_ids)) }
+        a.set_notes(g.id, all)
+    }
+    a.place_notes()
+    a.lay_notes()
+}
+
+/// What to write into that file now, if anything: all that was not sent, whoever it belongs to.
+fn App.notes_to_keep(mut a: App, now_ns: u64) -> Option<NotesFile> {
+    if !a.notes_shelf.begins(now_ns) { return .None }
+    let out: Vec<AgentNotes> = []
+    a.reviews.for_each { id, k => if !k.notes.is_empty() { let n = a.on_disk_of(id, k); if !n.notes.is_empty() { out.push(n) } } }
+    for g in a.notes_read { out.push(g.clone()) }
+    for l in a.left_notes { out.push(l.notes.clone()) }
+    .Some(NotesFile { agents: out })
+}

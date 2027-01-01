@@ -1,0 +1,179 @@
+/// Draws the notes of a review: the field below a line, what stands at the foot, and the box with the message before it goes.
+namespace app
+
+/// The row at the foot with the notes, one of them in the list above that, and how much of the height that has at most.
+priv const NOTES_H: f32 = 36.0
+priv const NOTE_H: f32 = 30.0
+priv const LIST_SHARE: f32 = 0.4
+/// More notes than this are only counted. The scene has room for so many controls.
+priv const MOST_LISTED: u64 = 50
+priv const NOTE_BG: u32 = 0x35222c
+
+/// The line of a note that has the caret.
+fn note_field() -> ui.Id { view_part("middle").child("lines").child("pad").child("field") }
+/// What belongs to the notes at the foot of a review.
+fn notes_part(key: str) -> ui.Id { view_part("foot").child("notes").child(key) }
+/// A part of the box with the message, and the line there that has the caret.
+fn send_part(key: str) -> ui.Id { ui.key("all").child("notes").child("center").child("middle").child("panel").child(key) }
+fn send_field() -> ui.Id { send_part("text").child("pad").child("field") }
+
+/// The text whose line has the keyboard, if that is one of several lines.
+priv fn App.pad_at(a: App, at: ui.Id) -> Option<Pad> {
+    if at == note_field() { return if a.writing is .Some(t) { .Some(t.pad.clone()) } else { .None } }
+    if at == send_field() && a.dialog is .Send(b) { .Some(b.pad.clone()) } else { .None }
+}
+
+/// Whether the field on screen still has the line from before the last key. The next letter would be for that one, and lost.
+fn App.is_pad_behind(a: App, w: ui.Scene<Msg>) -> bool { a.pad_at(w.focused()) is .Some(p) && w.field_route(w.focused()) is .Some(r) && r.text_rev < p.since }
+
+/// The library moves the caret in a field by itself, and tells of that only with the next letter. The keys that part and join lines have to
+/// know it before.
+fn App.know_caret(mut a: App, w: ui.Scene<Msg>) {
+    let at = w.focused()
+    let .Some(pad) = a.pad_at(at) else { return }
+    let .Some(c) = w.eph.caret else { return }
+    // After a letter that is not drawn yet the text knows better where the caret is.
+    if c.field != at || !(w.field_route(at) is .Some(r) && r.text_rev == pad.line.rev) { return }
+    let caret = c.at.to_u64()
+    pad.line.select(if w.eph.selection is .Some(s) && s.field == at { s.anchor.to_u64() } else { caret }, caret)
+    if at == note_field() { if a.writing is .Some(t) { a.writing = .Some(Writing { id: t.id.clone(), note: t.note, pad }) } }
+    else if a.dialog is .Send(b) { a.dialog = .Send(SendBox { pad, ..b.clone() }) }
+}
+
+/// How high the notes at the foot are: nothing without any, else their row, and the list if it is shown.
+fn App.notes_h(a: App, r: Review) -> f32 {
+    let n = a.kept(r.id).notes.len()
+    if n == 0 { 0.0 } else if r.lists { NOTES_H + a.list_h(n) } else { NOTES_H }
+}
+
+priv fn App.list_h(a: App, n: u64) -> f32 { std.num.min<f32>(std.num.min(n, MOST_LISTED + 1).to_f32() * NOTE_H + 8.0, ((a.edge_rect().h - HEAD_H) * LIST_SHARE).floor()) }
+
+priv fn NoteState.words(s: NoteState) -> (str, u32) { match s { .Written => ("not sent", AMBER), .Sending => ("on its way", GREY), .Sent => ("sent", GREEN), .Unsure => ("may not have arrived", RED) } }
+
+/// The line of a text that has the caret, as the row "pad" of what it stands in. Its keys are those of a text of several lines.
+priv fn draw_pad_line(a: App, p: Pad, label: str, before: f32, mut v: ui.View<Msg>) {
+    // Without room of its own around it the text stands under that of the lines above, and is not cut off.
+    let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), color: .Some(color(TEXT)), pad: ui.Insets.xy(0.0, 0.0) })
+    v.row("pad", ui.Box { w: .Fill, h: .Fixed { pt: a.code.cell_h }, pad: ui.Insets { left: LINE_PAD, right: LINE_PAD }, style: v.style(ui.Style { bg: .Some(color(if before > 0.0 { NOTE_BG } else { MAIN_BG })), clip_children: true }) }) { mut v =>
+        v.spacer("before", .Fixed { pt: before }, .Fixed { pt: 1.0 })
+        v.text_field("field", label, p.line, ui.FieldSpec { h: .Fixed { pt: a.code.cell_h }, font: .Some(ui.Font.sized(FONT_PT, MONO)), style: look }) { move c => Msg.Note(.Pad(.Typed(Typed { change: move c }))) }
+        v.on_key(.Enter, ui.Mods {}, Msg.Note(.Pad(.Enter)))
+        v.on_key(.Enter, ui.Mods { shift: true }, Msg.Note(.Pad(.Enter)))
+        v.on_key(.Enter, ui.Mods { cmd: true }, Msg.Note(.Keep))
+        v.on_key(.Escape, ui.Mods {}, Msg.Note(.Keep))
+        v.on_key(.Up, ui.Mods {}, Msg.Note(.Pad(.Step { up: true })))
+        v.on_key(.Down, ui.Mods {}, Msg.Note(.Pad(.Step { up: false })))
+        v.on_key(.Backspace, ui.Mods {}, Msg.Note(.Pad(.Back)))
+        v.on_key(.Delete, ui.Mods {}, Msg.Note(.Pad(.Forward)))
+    }
+}
+
+priv fn draw_state(n: Note, mut v: ui.View<Msg>) { let (word, ink) = n.state.words(); v.text("state", word, words(mut v, 12.0, ink)) }
+
+/// Row `i` of the lines, which belongs to a note. It is the first one on screen if `top`. The numbers of the lines take `numbers` points.
+fn draw_note_row(a: App, r: Review, i: u64, top: bool, numbers: f32, mut v: ui.View<Msg>) {
+    let (l, high) = (r.rows[i].clone(), a.code.cell_h)
+    let all = a.kept(r.id).notes
+    let .Some(at) = all.find_index({ n => n.id == l.note }) else { return }
+    let n = all[at]
+    if l.kind == .Field { if a.writing is .Some(w) { draw_pad_line(a, w.pad, a.note_head(n), numbers, mut v) }; return }
+    // The row with the buttons takes this one too.
+    if l.kind == .Below && !top { return }
+    let back = v.style(ui.Style { bg: .Some(color(NOTE_BG)), clip_children: true })
+    v.row("l$i", ui.Box { style: back, w: .Fill, h: .Fixed { pt: if l.kind == .Foot { 2.0 * high } else { high } }, pad: ui.Insets.xy(LINE_PAD, 0.0), gap: if l.kind == .Foot { 8.0 } else { 0.0 }, align: if l.kind == .Foot { .Center } else { .Start } }) { mut v =>
+        v.spacer("before", .Fixed { pt: if l.kind == .Foot { numbers - 8.0 } else { numbers } }, .Fixed { pt: 1.0 })
+        match l.kind {
+            .Head => {
+                v.text_box("head", l.text, .Fill, .Fill, written(mut v, 12.0, SANS, if n.lost { AMBER } else { a.grey() }))
+                draw_state(n, mut v)
+            }
+            .Foot => {
+                button(mut v, "keep", "Done", .Quiet, true, Msg.Note(.Keep))
+                button(mut v, "delete", "Delete", .Quiet, true, Msg.Note(.Remove { id: n.id }))
+                if a.edge_rect().w >= 400.0 { v.text("keys", "Ctrl+Enter", words(mut v, 12.0, a.dim())) }
+            }
+            .Below => {}
+            _ => {
+                v.text_box("text", l.text, .Fill, .Fill, written(mut v, FONT_PT, MONO, if n.state == .Sent { a.grey() } else { TEXT }))
+                if i == 0 || r.rows[i - 1].note != l.note { draw_state(n, mut v) }
+            }
+        }
+    }
+}
+
+/// The notes at the foot: how many there are, and the way to the message.
+fn draw_notes(a: App, r: Review, mut v: ui.View<Msg>) {
+    let all = a.kept(r.id).notes
+    if all.is_empty() { return }
+    v.col("notes", ui.Box { h: .Fixed { pt: a.notes_h(r) }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if r.lists { v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: a.list_h(all.len()) }, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => draw_noted(a, all, mut v) } }
+        v.row("row", ui.Box { h: .Fixed { pt: NOTES_H }, gap: 8.0, align: .Center, pad: ui.Insets { left: 6.0, right: 12.0, top: 4.0 } }) { mut v =>
+            let n = all.count { o => o.state == .Written && !o.is_blank() }
+            button(mut v, "list", "Notes ${all.len()} ${if r.lists { "▾" } else { "▴" }}", .Quiet, true, Msg.Note(.List))
+            v.describe_label("${counted(all.len(), "note")}, ${if r.lists { "hide" } else { "show" }} the list")
+            let unsure = all.count { o => o.state == .Unsure }
+            if unsure > 0 { v.text("unsure", "$unsure may not have arrived", words(mut v, 12.0, RED)) }
+            if a.notes_shelf.foreign { v.text("lost", "not kept", words(mut v, 12.0, AMBER)) }
+            v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+            let only_copy = !a.takes_no_text(r.id).is_empty()
+            let font = ui.Font.sized(13.0, SANS_MEDIUM)
+            let first = if n == 0 { "No note to send" } else if only_copy { "Show ${counted(n, "note")} for " } else { "Send ${counted(n, "note")} to " }
+            let room = a.edge_rect().w - 150.0 - (if unsure > 0 { 160.0 } else { 0.0 }) - v.measure_text(first, font)
+            button(mut v, "send", if n == 0 { first } else { "$first${shortened(mut v, one_line(a.name_of(r.id)), font, std.num.max<f32>(room, 30.0), false)}" }, .Plain, n > 0, Msg.Note(.Ask { only: 0 }))
+        }
+    }
+}
+
+/// Those that were not sent come first.
+priv fn draw_noted(a: App, all: Vec<Note>, mut v: ui.View<Msg>) {
+    let order = [n.clone() for n in all if n.state != .Sent]
+    for n in all { if n.state == .Sent { order.push(n.clone()) } }
+    for i in 0..std.num.min(order.len(), MOST_LISTED) {
+        let n = order[i]
+        let (word, ink) = n.state.words()
+        let free = n.state != .Sending
+        v.stack("n$i", ui.Box { h: .Fixed { pt: NOTE_H } }) { mut v =>
+            let back = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(HEAD_BG)), radius: 4.0, focus_for: v.scope_id().child("open") })
+            v.button_box("open", "", .Fill, .Fill, back, Msg.Note(.Open { id: n.id }))
+            v.describe_label("${n.path}, ${n.place()}, $word${if n.lost { ", these lines have changed" } else { "" }}: ${one_line(n.text)}")
+            v.row("face", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                v.text("where", "${last_part(n.path)}:${n.from}${if n.to != n.from { "–${n.to}" } else { "" }}", written(mut v, 12.0, MONO, a.grey()))
+                v.text_box("text", n.text.trim().split("\n")[0], .Fill, .Fixed { pt: 18.0 }, v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(color(TEXT)), clip_children: true }))
+                if n.lost { v.text("lost", "changed", words(mut v, 12.0, AMBER)) }
+                v.text("state", word, words(mut v, 12.0, ink))
+                if n.state == .Unsure { button(mut v, "again", "Send again", .Quiet, true, Msg.Note(.Ask { only: n.id })) }
+                icon_button(mut v, "delete", "Delete this note", SIGN_CLOSE, free, Msg.Note(.Remove { id: n.id }))
+            }
+        }
+    }
+    if order.len() > MOST_LISTED { v.text_box("more", "And ${order.len() - MOST_LISTED} more.", .Fill, .Hug, words(mut v, 12.0, a.grey())) }
+}
+
+/// The box with the message before it goes, all of it as it will arrive, or with notes whose agent has gone.
+fn draw_send(a: App, b: SendBox, mut v: ui.View<Msg>) {
+    let gone = !b.gone.is_empty()
+    let (text, why) = (b.pad.text(), if gone { "" } else { a.holds_notes(b.id) })
+    dialog(mut v, "notes", if gone { "Notes for ${b.name}" } else { "To ${b.name}" }, a.box_w()) { mut v =>
+        v.text_box("about", if gone { b.gone.clone() } else { "This is the whole message. Press a line to change it." }, .Fill, .Hug, words(mut v, 13.0, if gone { TEXT } else { a.grey() }))
+        let fit = a.box_rows(b)
+        v.col("text", ui.Box { w: .Fill, h: .Fixed { pt: fit.to_f32() * a.code.cell_h }, style: v.style(ui.Style { bg: .Some(color(MAIN_BG)), radius: 3.0, clip_children: true }) }) { mut v =>
+            for i in b.top..std.num.min(b.rows.len(), b.top + fit) {
+                let l = b.rows[i]
+                if l.kind == .Field { draw_pad_line(a, b.pad, "Message, line ${l.sub + 1}", 0.0, mut v); continue }
+                v.row("l${i - b.top}", ui.Box { w: .Fill, h: .Fixed { pt: a.code.cell_h }, pad: ui.Insets.xy(LINE_PAD, 0.0) }) { mut v => v.text_box("text", l.text, .Fill, .Fill, written(mut v, FONT_PT, MONO, TEXT)) }
+            }
+        }
+        if b.rows.len() > fit { v.text("part", "Rows ${b.top + 1}–${std.num.min(b.rows.len(), b.top + fit)} of ${b.rows.len()}", words(mut v, 12.0, a.grey())) }
+        if b.left > 0 { v.text_box("left", "${counted(b.left, "more note")} ${if b.left == 1 { "is" } else { "are" }} not in this message and ${if b.left == 1 { "stays" } else { "stay" }} here.", .Fill, .Hug, words(mut v, 13.0, AMBER)) }
+        let wrong = if b.problem.is_empty() { why } else { b.problem.clone() }
+        if !wrong.is_empty() { v.text_box("why", wrong, .Fill, .Hug, words(mut v, 13.0, AMBER)) }
+        v.row("buttons", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
+            if !gone && a.takes_no_text(b.id).is_empty() { sign_button(mut v, "send", Sign { label: "Send", sign: SIGN_SEND, kind: .Main, on: why.is_empty() && !text.trim().is_empty() }, Msg.Note(.Send)) }
+            button(mut v, "copy", "Copy", .Plain, true, Msg.Note(.Copy))
+            if !b.on && !gone { button(mut v, "change", "Change", .Plain, true, Msg.Note(.Change)) }
+            if !gone && (text != b.made || b.left > 0) { button(mut v, "over", "Start over from the notes", .Plain, true, Msg.Note(.Over)) }
+            if gone { button(mut v, "forget", "Delete", .Danger, true, Msg.Note(.Forget)) }
+            button(mut v, "close", if gone { "Later" } else { "Cancel" }, .Plain, true, Msg.CloseDialog)
+        }
+    }
+}

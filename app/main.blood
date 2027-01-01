@@ -81,7 +81,7 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     w.app.windows = windows_folder()
-    if !w.home.is_empty() { w.ask(.ReadSeen { home: w.home.clone() }) }
+    if !w.home.is_empty() { w.ask(.ReadSeen { home: w.home.clone() }); w.ask(.ReadNotes { home: w.home.clone() }) }
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -308,10 +308,10 @@ priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs,
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
     let about: Option<str> = if q is .Changes { id, .. } { .Some(id.clone()) } else { .None }
-    let keeps = (q is .ReadSeen { .. }) || (q is .KeepSeen { .. })
+    let (ticks, notes) = ((q is .ReadSeen { .. }) || (q is .KeepSeen { .. }), (q is .ReadNotes { .. }) || (q is .KeepNotes { .. }))
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if keeps { w.app.seen_shelf.wrote(.Failed, std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if ticks { w.app.seen_shelf.wrote(.Failed, std.perf.now_ns()); return }; if notes { w.app.notes_shelf.wrote(.Failed, std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -329,6 +329,8 @@ priv fn Win.hear(mut w: Win) {
             .Changes { id, done } => w.app.finished(.Look { id: id.clone() }, move done, std.perf.now_ns())
             .SeenRead(f) => w.app.take_seen(f)
             .SeenKept(how) => w.app.seen_shelf.wrote(how, std.perf.now_ns())
+            .NotesRead(f) => w.app.take_notes(f)
+            .NotesKept(how) => w.app.notes_shelf.wrote(how, std.perf.now_ns())
         }
         w.dirty = true
     }
@@ -338,13 +340,15 @@ priv fn Win.hear(mut w: Win) {
 priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Fs, Win32 } {
     if w.home.is_empty() { return }
     if w.app.seen_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepSeen { home: w.home.clone(), what: move what }) }
+    if w.app.notes_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepNotes { home: w.home.clone(), what: move what }) }
 }
 
 /// The same when the window has closed, for what has not been written by then. A disk that does not answer is not waited for.
 priv fn Win.keep_last(mut w: Win) needs { std.sys.Fs, std.sys.Clock } {
     let until = std.perf.now_ns() + LAST_WORDS_NS
-    while w.app.seen_shelf.busy && std.perf.now_ns() < until { w.hear(); std.sys.Clock.sleep(std.time.millis(5)) }
+    while (w.app.seen_shelf.busy || w.app.notes_shelf.busy) && std.perf.now_ns() < until { w.hear(); std.sys.Clock.sleep(std.time.millis(5)) }
     if w.app.seen_to_keep(18446744073709551615) is .Some(what) { let _ = write_kept(w.home, SEEN_FILE, what) }
+    if w.app.notes_to_keep(18446744073709551615) is .Some(what) { let _ = write_kept(w.home, NOTES_FILE, what) }
 }
 
 /// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
@@ -540,6 +544,15 @@ priv fn Win.ready_peek(mut w: Win) needs { ui.WindowHost } {
     w.dirty = true
 }
 
+/// The same for the field of a note, which can have been scrolled out of sight since the last key.
+priv fn Win.ready_note(mut w: Win) needs { ui.WindowHost } {
+    if w.app.key_target() != .Some(note_field()) || !(w.scene.rect_of(w.scene.focused()) is .None) { return }
+    w.app.bring_note()
+    w.draw_frame()
+    if w.scene.rect_of(note_field()) is .Some(_) { w.scene.input_with(mut w.app, .Focus { id: note_field() }, draw, on_msg) }
+    w.dirty = true
+}
+
 /// The same for the field with the name of an agent. That is selected, so that the first letter takes its place.
 priv fn Win.ready_name(mut w: Win) needs { ui.WindowHost } {
     if !w.app.select_name { return }
@@ -652,6 +665,7 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
         }
     }
     if target is .Pane { at } { w.to_pane(ev, at, now_ns) }
+    if ev.kind == ui.engine.EV_DOWN && target == .Controls && (ui.engine.button_from_mods(ev.mods) is .Left) && w.app.press_line(w.x, w.y, ui.terminal.mods_from_host(ev.mods).shift, w.scene.rect_of(send_part("text"))) { w.dirty = true }
     w.app.point_at_rows(w.scene, w.x, w.y)
     w.app.point_at_spaces(w.scene, w.x, w.y)
     w.app.point_at_turns(w.scene, w.x, w.y)
@@ -673,7 +687,8 @@ priv fn Win.show_cursor(mut w: Win) needs { ui.WindowHost } {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
         .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
         .Edge => .ResizeEW
-        .Controls | .Board => .Default
+        .Controls => if w.app.on_number(w.x, w.y) { .Pointer } else { .Default }
+        .Board => .Default
     } }
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
 }
@@ -724,9 +739,10 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     // A key can only lead to a cross that has been drawn.
-    if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
+    if (ev.kind == ui.engine.EV_KEY && w.app.end_rest()) || w.app.is_pad_behind(w.scene) { w.draw_frame() }
     w.ready_find()
     w.ready_peek()
+    w.ready_note()
     w.ready_name()
     w.end_step()
     w.app.leave_from(w.scene.focused())
@@ -742,6 +758,15 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
             let text = w.sh.clipboard_read() ?? ""
             if text.contains("\n") {
                 w.app.update(.Peek(.To { id: p.id.clone(), act: .Paste(text) }), now_ns)
+                w.dirty = true
+                return
+            }
+        }
+        if (w.scene.focused() == note_field() || w.scene.focused() == send_field()) && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
+            let text = w.sh.clipboard_read() ?? ""
+            if text.contains("\n") {
+                w.app.know_caret(w.scene)
+                w.app.update(.Note(.Pad(.Paste(text))), now_ns)
                 w.dirty = true
                 return
             }
@@ -770,6 +795,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
 priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
     w.app.box.at = w.scene.focused()
     w.app.watch_name(w.scene.focused())
+    w.app.know_caret(w.scene)
     if w.sh.event_input(ev, w.x, w.y) is .Some(inp) { w.scene.input_with(mut w.app, inp, draw, on_msg) }
     w.app.watch_name(w.scene.focused())
     w.dirty = true
