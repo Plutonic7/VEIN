@@ -27,8 +27,8 @@ nobody.
 | close one of yours | `vein kill t3`, then `vein rm t3` |
 
 `run` prints the new id. Without a task, give it one with `ask` or `send`. A task given with `run` is sent once the agent is
-ready, which is when it shows its empty field, and waits if it asks something first; `vein ls` says so. Do not send it again,
-unless `run` says that the agent is one whose task you have to send yourself, such as Aider. `--task-file FILE` takes a long one.
+ready, which is when it shows its empty field, and waits if it asks something first; `vein ls` says so. Do not send it again.
+Start Aider without a task and send it one: Vein cannot tell when Aider is ready. `--task-file FILE` takes a long one.
 Use `--as` only with a name that your user has given you. `--worktree` gives it a copy of the git
 repository on a branch of its own, from the last commit. Without it, the agent edits the very files that you and your
 user have open. `vein help COMMAND` says more.
