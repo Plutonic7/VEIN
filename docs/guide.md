@@ -809,7 +809,8 @@ message, and the second one can answer it.
 In a terminal Vein surely knows only questions of Claude Code and Codex, and not all of them. Codex is shown as one that needs
 you also when it asks whether to trust the folder, how to sign in, which model to take or in which folder to go on. In any other
 menu of these two, a text is refused too, although no sign shows it: when the line with the pointer has a number, or when keys
-such as `enter select · esc back` stand below it. What they have said above their field never matters. So a draft in that field
+such as `enter select · esc back` stand below it. Nor does one go into a field that is for something else, such as the API key or the
+code with which they sign in. What they have said above their field never matters. So a draft in that field
 that begins with `1.` makes Vein refuse a text as well.
 
 Antigravity, Grok Build, Cursor, OpenCode,
