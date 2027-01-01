@@ -18,7 +18,7 @@ priv fn renamed(id: str, name: str) -> jsonrpc.Notification { note("thread.chang
 
 priv fn in_row(id: str) -> ui.Id { side_id().child("rows").child(id).child("row").child("face").child("title").child("field") }
 
-test "an agent is renamed in its row, and only Enter takes the name" {
+test "an agent is renamed in its row, and only Escape leaves the name as it was" {
     let a = can_name()
     starts_naming(mut a, "t2")
     assert name_typed(a) == "t2 name-t2" && a.dialog == .None && a.typing_in() is .None && a.key_target() == .Some(in_row("t2")) && a.select_name
@@ -28,12 +28,12 @@ test "an agent is renamed in its row, and only Enter takes the name" {
     assert done(mut a) == ["rename t2 fix login"] && a.naming is .None && a.threads[1].name == "name-t2" && a.typing_in() is .Some(_)
     a.receive(renamed("t2", "fix login"), S)
     assert row_named(a, "t2").title == "fix login"
-    // Escape, and whatever else is done, leaves it as it was.
-    for m in [Msg.LeaveAgentName, .ShowTab { at: 0 }, .Fold { id: "t3" }, .CloseDialog, .Rename { at: 0 }] {
+    // Whatever else is done takes it too, as the name of a tab.
+    for m in [Msg.LeaveAgentName, .ShowTab { at: 0 }, .Fold { id: "t3" }, .Rename { at: 0 }] {
         starts_naming(mut a, "t2")
         a.update(.AgentName("other"), S)
         a.update(m.clone(), S)
-        assert a.naming is .None && !done(mut a).any({ d => d.starts_with("rename") }) && a.select_name == (m is .Rename { .. })
+        assert a.naming is .None && done(mut a).contains("rename t2 other") == (m != .LeaveAgentName) && a.select_name == (m is .Rename { .. })
     }
     a.update(.LeaveName, S)
     starts_naming(mut a, "t2")
@@ -41,12 +41,14 @@ test "an agent is renamed in its row, and only Enter takes the name" {
     a.shortcut(.Copy, S)
     a.shortcut(.Paste, S)
     assert a.naming is .Some(_) && done(mut a).is_empty()
-    a.shortcut(.NextTab, S)
-    assert a.naming is .None
-    starts_naming(mut a, "t2")
-    a.shortcut(.Find, S)
-    assert a.naming is .None && (a.dialog is .Find(_))
-    a.update(.CloseDialog, S)
+    for s in [Shortcut.NextTab, .Find] {
+        a.update(.AgentName("by $s"), S)
+        a.shortcut(s, S)
+        assert a.naming is .None && done(mut a) == ["rename t2 by $s"] && (a.dialog is .Find(_)) == (s == .Find)
+        a.update(.CloseDialog, S)
+        starts_naming(mut a, "t2")
+    }
+    a.update(.LeaveAgentName, S)
     // The same name is no new one, and an empty one is for the server, which knows the usual one.
     starts_naming(mut a, "t2")
     a.update(.TakeAgentName, S)
@@ -57,7 +59,7 @@ test "an agent is renamed in its row, and only Enter takes the name" {
     assert done(mut a) == ["rename t2 "]
 }
 
-test "a press in the field goes on with the name, and one elsewhere leaves it" {
+test "a press in the field goes on with the name, and one elsewhere takes it" {
     let a = can_name()
     starts_naming(mut a, "t2")
     a.update(.AgentName("other"), S)
@@ -67,7 +69,91 @@ test "a press in the field goes on with the name, and one elsewhere leaves it" {
     a.press_beside_name(w, r.x + 5.0, r.y + 5.0)
     assert name_typed(a) == "t2 other"
     a.press_beside_name(w, 800.0, 400.0)
-    assert a.naming is .None && done(mut a).is_empty() && a.threads[1].name == "name-t2"
+    assert a.naming is .None && done(mut a) == ["rename t2 other"]
+}
+
+test "a name that somebody else gave meanwhile stays, if nothing was typed" {
+    let a = can_name()
+    starts_naming(mut a, "t2")
+    a.receive(renamed("t2", "by another window"), S)
+    a.press_beside_name(row_scene(mut a).0, 800.0, 400.0)
+    assert a.naming is .None && done(mut a).is_empty() && a.threads[1].name == "by another window"
+    // What was typed counts, also if it is the name that it has now.
+    starts_naming(mut a, "t2")
+    a.update(.AgentName("mine"), S)
+    a.receive(renamed("t2", "faster"), S)
+    a.update(.TakeAgentName, S)
+    assert done(mut a) == ["rename t2 mine"]
+}
+
+/// Draws the window, and presses keys as somebody does who still types.
+priv fn types_on(mut a: App) {
+    let (w, sh) = row_scene(mut a)
+    for _ in 0..2 {
+        if a.key_target() is .Some(id) { w.input_with(mut a, .Focus { id }, draw, on) } else if a.next_focus(.None, w.focused(), false) is .Some(id) { w.input_with(mut a, .Focus { id }, draw, on) }
+        w.input_with(mut a, .Commit { text: "x " }, draw, on)
+        for key in [ui.KeyIn.Char(' '), .Enter, .Backspace] { w.input_with(mut a, .Key { key, mods: ui.Mods {} }, draw, on) }
+        row_again(mut a, mut w, mut sh)
+    }
+}
+
+test "if the agent goes while its name is typed, no other one gets the rest of it" {
+    for box in [false, true] {
+        let a = can_name()
+        if box { a.spaces.push(Space { folder: "C:\\other", tabs: [] }); a.homes[1].folder = "C:\\other" }
+        starts_naming(mut a, "t2")
+        a.update(.AgentName("mi"), S)
+        assert (a.dialog == .Naming) == box
+        a.effects.clear()
+        a.receive(note("thread.removed", "{\"id\":\"t2\"}"), S)
+        assert a.naming is .None && a.typing_in() is .None && a.message_field() is .None
+        assert (a.dialog is .Notice { why }) && why == "The agent name-t2 is gone, so it was not renamed."
+        types_on(mut a)
+        a.update(.TakeAgentName, S)
+        assert (a.dialog is .Notice { .. }) && a.typing_in() is .None && !done(mut a).any({ d => d.starts_with("rename") || d.starts_with("input") })
+        // Only once that is read, the terminal has the keyboard again.
+        a.update(.CloseDialog, S)
+        assert a.typing_in() is .Some(_)
+    }
+    // The same if all of them go, and come back with the connection.
+    let c = can_name()
+    starts_naming(mut c, "t2")
+    c.lost("gone")
+    assert c.naming is .None && (c.dialog is .Notice { why }) && why == "The connection to Vein's server was lost, so name-t2 was not renamed."
+    let d = can_name()
+    d.lost("gone")
+    assert d.dialog == .None
+}
+
+test "if a tab goes while its name is typed, no agent gets the rest of it" {
+    let a = can_name()
+    a.update(.Open { id: "t2" }, S)
+    a.update(.Rename { at: 1 }, S)
+    a.update(.TabName("Mi"), S)
+    // Another tab before it is no reason.
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+    assert a.renaming == .Some((0, "Mi")) && a.dialog == .None
+    a.update(.Open { id: "t3" }, S)
+    a.update(.Rename { at: 0 }, S)
+    a.update(.LeaveName, S)
+    a.update(.Rename { at: 1 }, S)
+    a.receive(note("thread.removed", "{\"id\":\"t3\"}"), S)
+    assert a.renaming is .None && a.typing_in() is .None && (a.dialog is .Notice { why }) && why == "The tab is gone, so it was not renamed."
+    types_on(mut a)
+    assert (a.dialog is .Notice { .. }) && row_names(a) == ["Mi"]
+}
+
+test "a dialog that waits comes only once the name is done" {
+    for tab in [false, true] {
+        let a = can_name()
+        if tab { a.update(.Rename { at: 0 }, S) } else { starts_naming(mut a, "t2") }
+        a.later.push(.Notice { why: "git failed" })
+        a.tick(S)
+        assert a.dialog == .None && (if tab { a.renaming is .Some(_) } else { a.naming is .Some(_) })
+        a.update(if tab { Msg.LeaveName } else { .LeaveAgentName }, S)
+        a.tick(S)
+        assert a.dialog is .Notice { .. }
+    }
 }
 
 test "what is typed goes into the field and to no terminal" {
@@ -98,13 +184,14 @@ test "what is typed goes into the field and to no terminal" {
     assert name_typed(a) == "t1 Login${"x".repeat(74)}z"
     w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods {} }, draw, on)
     assert done(mut a) == ["rename t1 Login${"x".repeat(74)}z"] && a.naming is .None
-    // The Tab key leaves the field, and so the name.
+    // The Tab key leaves the field, and that takes the name.
     starts_naming(mut a, "t1")
+    a.update(.AgentName("tab"), S)
     row_again(mut a, mut w, mut sh)
     w.input_with(mut a, .Focus { id: in_row("t1") }, draw, on)
     a.watch_name(w.focused())
     a.watch_name(tab_button(0))
-    assert a.naming is .None && done(mut a).is_empty()
+    assert a.naming is .None && done(mut a) == ["rename t1 tab"]
 }
 
 test "the window makes a name fit by the rules of the server" {
@@ -174,14 +261,8 @@ test "a name goes to its own agent whatever comes and goes, and its field goes w
         assert done(mut a) == ["rename t2 mine"]
         b.effects.clear()
         b.receive(note("thread.removed", "{\"id\":\"t2\"}"), S)
-        assert b.naming is .None && b.dialog == .None
         b.update(.TakeAgentName, S)
-        assert !done(mut b).any({ d => d.starts_with("rename") })
-        // The connection takes everything with it.
-        let c = can_name()
-        starts_naming(mut c, "t2")
-        c.lost("gone")
-        assert c.naming is .None && c.dialog == .None
+        assert b.naming is .None && !done(mut b).any({ d => d.starts_with("rename") })
     }
 }
 

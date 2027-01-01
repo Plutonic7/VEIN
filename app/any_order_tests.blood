@@ -79,7 +79,10 @@ priv fn has_message(a: App, id: str) -> bool {
 priv fn wrong_in(mut a: App) -> str {
     for e in done(mut a) { if e.starts_with("kill") || e.starts_with("remove") { return "an agent was ended: $e" } }
     for t in a.threads {
-        if a.space_of(t.id) is .None { return "${t.id} is in no space" }
+        if a.space_of(t.id) is .None {
+            if a.asked.any({ q => q.0 == folder_key(t.cwd) }) { continue }
+            return "${t.id} is in no space"
+        }
         if a.homes.count({ h => h.thread == t.id }) != 1 { return "${t.id} is in several spaces" }
     }
     let used: Vec<str> = []
@@ -324,13 +327,44 @@ priv fn others_and_back(mut a: App, mut seed: u64, now_ns: u64) -> str {
     "others $others"
 }
 
+/// What is wrong with where the spaces stand after a moment has passed, or nothing. `was` is how they stood before that.
+priv fn wrong_order(was: App, a: App) -> str {
+    let there = [s.folder.clone() for s in was.spaces]
+    let now = [s.folder.clone() for s in a.spaces]
+    // Someone who was opened is shown once it is known where they belong.
+    if was.to_open is .None && (was.chosen is .Some(at)) && (a.chosen is .Some(to)) && now[to] != there[at] { return "${there[at]} was shown, and ${now[to]} is" }
+    for i in 0..there.len() {
+        // Only new ones move, and none does under the pointer.
+        if now[i] != there[i] && (!was.is_fresh(i) || !a.is_fresh(i) || a.over_spaces) { return "$there became $now" }
+    }
+    if a.over_spaces { return "" }
+    let last: u64 = 0
+    for at in 0..a.spaces.len() {
+        for f in a.fresh { if folder_key(f.folder) == folder_key(a.spaces[at].folder) {
+            let n = a.thread(f.first) ?? 0
+            if n < last { return "$now is not the order of the agents" }
+            last = n
+        } }
+    }
+    ""
+}
+
+/// One of a few projects that git has to be asked about, or a folder in it.
+priv fn for_git(n: u64, below: u64) -> str { "C:\\more\\p${n % 6}${if below == 0 { "\\sub" } else { "" }}" }
+
+/// Git tells about such a folder: it is in its project, or in no repository.
+priv fn git_tells(mut a: App, at: str, found: bool, now_ns: u64) {
+    let top = if at.ends_with("\\sub") { at[0..at.len() - 4].clone() } else { at.clone() }
+    a.finished(.Where { cwd: at.clone() }, if found { done_with(0, "$top/.git\n$top\n", "") } else { done_with(128, "", "no") }, now_ns)
+}
+
 /// Does one thing that a person, an agent or the server can do, and says which.
 priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
     let two = dice(mut seed, 2)
-    match dice(mut seed, 42) {
+    match dice(mut seed, 46) {
         0 | 1 => { a.update(.Open { id: id.clone() }, now_ns); "open $id" }
         2 | 3 | 33 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
         4 | 38 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
@@ -404,6 +438,22 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
             if tab < a.spaces[a.chosen ?? 0].tabs.len() { a.update(.Rename { at: tab }, now_ns); a.update(.TabName("T${now_ns / S}"), now_ns); a.update(.TakeName, now_ns) }
             "name $tab"
         }
+        // Two agents in folders that git has to be asked about, of which it often tells about the second one first, and
+        // about the other one later or never.
+        42 => {
+            let n = now_ns / S
+            let at: Vec<str> = [for_git(tab, two), for_git(tab + 1 + pane, dice(mut seed, 2))]
+            for i in 0..2 { a.receive(note("thread.changed", std.json.encode(works_in("n${n + i * 100}", at[i]))), now_ns) }
+            if pane > 0 { git_tells(mut a, at[1], tab > 0, now_ns) }
+            "start n$n and n${n + 100} in $at"
+        }
+        43 | 44 => {
+            if a.asked.is_empty() { return "" }
+            let at = a.asked[dice(mut seed, a.asked.len())].0.clone()
+            git_tells(mut a, at, pane > 0, now_ns)
+            "git tells of $at"
+        }
+        45 => { a.over_spaces = two == 0; "the pointer is ${if two == 0 { "over" } else { "not over" }} the spaces" }
         _ => {
             if two == 0 { a.resized([660.0f32, 850.0, 1240.0, 1900.0, 2600.0][tab], [300.0f32, 700.0, 1100.0][pane % 3], now_ns); return "resize $tab $pane" }
             a.update(.Alone { at: pane }, now_ns)
@@ -477,11 +527,30 @@ priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
         a.resized(w, h, last)
         return said
     }
+    if n == 29 { return no_room(mut a, now_ns) }
     ""
 }
 
-/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or something else ends that. Only with Enter
-/// and only while the agent is there, the server hears of it, and only of this agent. It gives the name then.
+/// Closes a tab with two agents, and wants it back in a window that has room for one of them. The window is as large as before then.
+priv fn no_room(mut a: App, now_ns: u64) -> str {
+    let .Some(space) = a.chosen else { return "" }
+    let ids = [id.clone() for id in a.agents_in(space) if a.pane_of(id) is .None]
+    if a.dialog != .None || ids.len() < 2 { return "" }
+    let (w, h) = (a.w, a.h)
+    a.resized(1900.0, 1100.0, now_ns)
+    a.update(.OpenInTab { id: ids[0].clone() }, now_ns)
+    a.update(.OpenBeside { id: ids[1].clone() }, now_ns)
+    a.update(.CloseTab { at: a.shown_tab() ?? 0 }, now_ns)
+    a.resized(SIDE_W + 1.5 * MIN_PANE_W, 1.5 * MIN_PANE_H, now_ns)
+    a.shortcut(.BringBack, now_ns)
+    let said = told_now(a)
+    a.resized(w, h, now_ns)
+    if said.starts_with("No room for ") { "no room" } else { "" }
+}
+
+/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or Escape ends that, or a press elsewhere, which
+/// takes the name too. Only while the agent is there, the server hears of it, and only of this agent. It gives the name then. If the
+/// agent goes, a box says so, and until that is closed no terminal has the keyboard.
 priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns: u64) -> str {
     let story = "name $id"
     let was = a.effects.len()
@@ -491,16 +560,18 @@ priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns:
         for _ in 0..dice(mut seed, 3) { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},"); a.tick(now_ns); f.forget_over(a) }
         // The same id can come again, but it is another agent then.
         gone = gone || a.naming is .None
-        if gone != (a.naming is .None) { return "$story WRONG: a name is typed again" }
+        if gone != (a.naming is .None) || gone != (a.dialog is .Notice { .. }) { return "$story WRONG: a name is typed again, or nothing says that the agent has gone" }
         if !gone && a.thread(id) is .None { return "$story WRONG: there is a field for nobody" }
-        if !gone && ((a.typing_in() is .Some(_)) || a.key_target() is .None) { return "$story WRONG: a terminal gets what is typed" }
+        if (a.typing_in() is .Some(_)) || gone != (a.key_target() is .None) || !gone && a.key_target() == a.message_field() { return "$story WRONG: a terminal gets what is typed" }
         if !gone && (a.dialog == .Naming) == a.is_named_in_row(id) { return "$story WRONG: there are two fields, or none" }
         if !gone && a.dialog == .None && !a.rows().any({ r => r.id == id }) { return "$story WRONG: the field has no row" }
         if step == 1 { a.update(.AgentName(name.clone()), now_ns) }
     }
     let takes = dice(mut seed, 4) > 0
     let old = if a.thread(id) is .Some(at) { a.threads[at].name.clone() } else { "" }
-    a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns)
+    if takes && dice(mut seed, 3) == 0 && !gone && a.dialog == .None { a.press_beside_agent(ui.Scene.open<Msg>(16, 10.0, 10.0), 5.0, 5.0) } else { a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns) }
+    if gone != (a.dialog is .Notice { .. }) || gone && (a.typing_in() is .Some(_)) { return "$story WRONG: Enter has closed the box, or there is one for nothing" }
+    if gone { a.update(.CloseDialog, now_ns) }
     let told: Vec<str> = []
     for i in was..a.effects.len() { if a.effects[i] is .Rename { id: who, name: text } { told.push("$who $text") } }
     a.effects.retain { e => !(e is .Rename { .. }) }
@@ -643,8 +714,12 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (none, many, subs): (u64, u64, u64) = (0, 0, 0)
     // Agents that wait in a closed folder, those that ask or have failed there, and rows of folders.
     let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
+    // How often a new space took a place before another one.
+    let swaps: u64 = 0
     // What was put away, and steps with somebody in the line who asks something or has failed.
     let (cleared, both): (u64, u64) = (0, 0)
+    // Tabs for which there was no room.
+    let refusals: u64 = 0
     // New names, and names that were left as they were because the person or the agent went.
     let (given, left): (u64, u64) = (0, 0)
     // What came back, and how often an agent was elsewhere by then.
@@ -657,13 +732,13 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (saves, hurries, together): (u64, u64, u64) = (0, 0, 0)
     // Steps with somebody whose time is over while "Undo" is held down, lost connections, and gaps with somebody in the line.
     let (straddles, breaks, gaps): (u64, u64, u64) = (0, 0, 0)
-    for first in 0..300 {
+    for first in 0..340 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
         let story = "$first:"
         let promise = Promise { who: [], space: "", until_ns: 0 }
         let fates = Fates { until: [], due: [], sent: [] }
-        let luck: u64 = first * 6121 + 1_000_006
+        let luck: u64 = first * 6121 + 3
         let now_ns = S
         for _ in 0..60 {
             now_ns += S
@@ -687,7 +762,10 @@ test "anything in any order leaves every agent in one space, below one folder an
                 1 => { now_ns += (2 + dice(mut luck, 300)) * S; story.push(" a gap,"); if !fates.until.is_empty() { gaps += 1 } }
                 _ => {}
             }
+            let before = a.clone()
             if unfair.is_empty() { unfair = wrong_fate(mut a, mut fates, now_ns) }
+            if folders_of(a)[0..before.spaces.len()] != folders_of(before) { swaps += 1 }
+            if unfair.is_empty() { unfair = wrong_order(before, a) }
             if unfair.is_empty() { unfair = wrong_at_close(a, fates) }
             if unfair.is_empty() { unfair = if chosen.contains("WRONG") { chosen } else { wrong_words(a) } }
             assert (if unfair.is_empty() { "" } else { "$unfair $story" }) == ""
@@ -708,7 +786,8 @@ test "anything in any order leaves every agent in one space, below one folder an
             let broken = broken_promise(a, promise)
             assert (if broken.is_empty() { "" } else { "$broken $story" }) == ""
 
-            if told_now(a).contains("No room for ") && did.starts_with("back") { promise = promised(a) }
+            if chosen == "no room" { refusals += 1 }
+            if told_now(a).contains("No room for ") && (did.starts_with("back") || chosen == "no room") { promise = promised(a) }
             for t in a.threads {
                 if !state_of(t).stands_out() || a.space_of(t.id) != a.chosen || !a.shut.contains(folder_key(a.checkout_of(t.id))) { continue }
                 if t.status == .Blocked { seen += 1 } else { told += 1 }
@@ -720,9 +799,10 @@ test "anything in any order leaves every agent in one space, below one folder an
         }
     }
     assert (if none > 100 && many > 1000 && subs > 1000 && seen > 400 && folders > 10000 { "" } else { "$none $many $subs $seen $folders" }) == ""
+    assert (if swaps > 50 { "" } else { "$swaps" }) == ""
     assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
     assert (if given > 400 && left > 150 { "" } else { "$given $left" }) == ""
-    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 25 { "" } else { "$backs $places $doubles $promises" }) == ""
+    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 300 && refusals > 100 { "" } else { "$backs $places $doubles $promises $refusals" }) == ""
     assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
 }
 
@@ -757,7 +837,7 @@ test "the other tabs come back together in any order of things" {
 test "what is closed and brought back at once is as it was, in any order of things" {
     // Windows with a pane that is shown alone, with an empty one, and with a "Go there" place.
     let (alone, empties, held): (u64, u64, u64) = (0, 0, 0)
-    for first in 0..45 {
+    for first in 0..60 {
         let seed: u64 = first * 7919 + 500009
         let other: u64 = first * 104729 + 7
         let a = busy_projects()
@@ -952,4 +1032,43 @@ test "a menu that stays open while anything happens is for what it was opened fo
     assert (if starts > 300 && second > 30 && renames > 100 { "" } else { "$starts $second $renames" }) == ""
     // All of this has to have happened often, or the test looks at nothing.
     assert (if opened > 4000 && stayed > 4000 && went > 100 && faded > 100 && chosen > 3000 { "" } else { "$opened $stayed $went $faded $chosen" }) == ""
+}
+
+test "the spaces stand in the order of the agents, whenever git answers" {
+    let moved: u64 = 0
+    for first in 0..2000 {
+        let seed: u64 = first * 7919 + 1
+        let a = App.new(1240.0, 700.0)
+        a.home = "C:\\home"
+        // Some of the five projects had a space before.
+        let right: Vec<str> = []
+        for n in 0..5 { if dice(mut seed, 4) == 0 { right.push("C:\\p$n") } }
+        a.spaces = [space(f) for f in right]
+        let cwds: Vec<str> = []
+        for n in 0..dice(mut seed, 7) + 1 {
+            let project = "C:\\p${dice(mut seed, 5)}"
+            cwds.push(if dice(mut seed, 3) == 0 { "$project\\sub" } else { project.clone() })
+            if !right.contains(project) { right.push(project) }
+        }
+        a.set_threads([works_in("t$n", cwds[n]) for n in 0..cwds.len()], 0)
+        let answers: Vec<str> = []
+        let now: u64 = 0
+        while !a.asked.is_empty() {
+            let cwd = a.asked[dice(mut seed, a.asked.len())].0.clone()
+            now += dice(mut seed, 300) * 1_000_000
+            // The top of a project is its space also when git never says so.
+            let silent = dice(mut seed, 8) == 0 && a.asked.all({ q => !q.0.ends_with("sub") })
+            if silent { now += 2 * S; a.tick(now); break }
+            answers.push(cwd.clone())
+            a.over_spaces = dice(mut seed, 4) == 0
+            git_tells(mut a, cwd, true, now)
+            let was = [folder_key(f) for f in folders_of(a)]
+            a.tick(now)
+            if was != [folder_key(f) for f in folders_of(a)] { moved += 1 }
+        }
+        a.over_spaces = false
+        a.tick(now)
+        assert ("$first $answers", [folder_key(f) for f in folders_of(a)]) == ("$first $answers", [folder_key(f) for f in right])
+    }
+    assert moved > 500
 }

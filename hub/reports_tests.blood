@@ -53,13 +53,10 @@ test "clear removes the record and all below it, and without an id everything" {
 
 test "a prompt and the end of the program remove what works or waits" {
     let all: Vec<str> = ["state=working", "id=a:state=blocked", "id=b:state=done", "id=c:state=error", "id=d:state=idle"]
-    let prompt = heard(all)
-    prompt.at_prompt()
-    let over = heard(all)
-    over.over()
-    assert records(prompt) == "b=Done c=Failed d=Idle" && records(over) == records(prompt)
+    let r = heard(all)
+    r.over()
+    assert records(r) == "b=Done c=Failed d=Idle"
     let done = heard(["state=done"])
-    done.at_prompt()
     done.over()
     assert records(done) == "Done"
 }
@@ -403,4 +400,166 @@ test "a real program is heard, and with its end it works no more" {
         assert ask(mut h, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"enter\"]}", std.perf.now_ns()).contains("null")
         assert step_until(mut h, "thread.list", "t1", "Exited") && records(h.threads[0].reports) == "a=Done"
     }
+}
+
+/// A message or a line of a person is entered in `t`.
+priv fn enters(mut t: Thread, message: bool, ms: u64) {
+    if message { t.info.status = .Working; t.sent_ns = ms * MS }
+    t.has_typed([13], message, ms * MS)
+}
+
+/// The states other than `want` that `t` is in from `from_ms` to `to_ms` while it prints something every `every_ms`.
+priv fn others_while(mut t: Thread, want: str, from_ms: u64, to_ms: u64, every_ms: u64) -> Vec<str> needs { pty.PtySys, std.os.Libc } {
+    let out: Vec<str> = []
+    let ms = from_ms
+    while ms < to_ms {
+        if (ms - from_ms) % every_ms == 0 { t.print(std.bytes.of_str("line $ms\r\n"), ms * MS) }
+        refresh(mut t, ms * MS)
+        let is = "${t.info.status} ${t.shown(0).detail}".replace("Status.", "").replace("Detail.", "")
+        if is != want { out.push("${ms - from_ms}: $is") }
+        ms += 100
+    }
+    out
+}
+
+test "in a shell, what a program said that has left is not taken for what comes after it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        for s in ["idle", "done", "error"] {
+            let t = silent("cmd")?
+            defer Thread.close(move t)
+            assert status_after(mut t, "built${osc("state=$s")}\r\nC:\\>", 5000, 3000) == .Idle
+            assert (t.shown(0).detail == .Failed) == (s == "error")
+            // A message starts something that does not report.
+            enters(mut t, true, 10000)
+            assert std.text.join(others_while(mut t, "Working Plain", 10200, 30000, 200), ", ") == ""
+            refresh(mut t, 32000 * MS)
+            assert t.info.status == .Idle && t.shown(0).detail == .Plain
+            // So does a line that a person enters, of which that is known a little later.
+            assert status_after(mut t, osc("state=$s"), 40000, 3000) == .Idle
+            enters(mut t, false, 50000)
+            assert others_while(mut t, "Working Plain", 55000, 70000, 200).is_empty()
+        }
+    }
+}
+
+test "in a shell, a program that reports only when something changes stays idle for as long as it is there" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        for s in ["idle", "done", "error"] {
+            let want = if s == "error" { "Idle Failed" } else { "Idle Plain" }
+            // A person writes a line and has not entered it yet.
+            let t = silent("cmd")?
+            defer Thread.close(move t)
+            assert status_after(mut t, "ready${osc("state=$s")}", 5000, 3000) == .Idle
+            for i in 0..20 {
+                t.has_typed([97], false, (10000 + i * 1000) * MS)
+                assert others_while(mut t, want, 10000 + i * 1000, 11000 + i * 1000, 500).is_empty()
+            }
+            // One that fills the screen, and one that shows a clock. An empty line and a message change nothing in them, but
+            // the first one draws again and again after a key too.
+            for is_full in [true, false] {
+                let c = silent("cmd")?
+                defer Thread.close(move c)
+                assert status_after(mut c, "${if is_full { "\x1b[?1049h" } else { "" }}ready${osc("state=$s")}", 5000) == .Idle
+                if !is_full { assert others_while(mut c, want, 6000, 10000, 1000).is_empty() }
+                enters(mut c, false, 10000)
+                assert others_while(mut c, want, 10000, 20000, 1000).is_empty()
+                enters(mut c, true, 20000)
+                assert others_while(mut c, want, 21500, 30000, 1000).is_empty()
+            }
+        }
+    }
+}
+
+test "a message to a shell is answered once what it has started is over" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for s in ["idle", "done", "error"] {
+            let dir = std.test.TempDir.with_prefix("vein-left")?
+            defer std.test.TempDir.close_quiet(move dir)
+            std.sys.write_text(dir.join("said.txt")?, "${osc("state=$s")}ready\r\n")?
+            let h = Hub.new("s", "0.1.0")
+            defer Hub.close(move h)
+            start_claude(mut h, dir, "@type \"%~dp0said.txt\"\r\n@ping -n 60 127.0.0.1 >nul\r\n")?
+            assert step_until(mut h, "thread.read", "t1", "ready") && h.threads[0].reports.state() is .Some(_)
+            h.threads[0].info.agent = "cmd"
+            let now = std.perf.now_ns() + 5000 * MS
+            let _ = h.step(now)
+            assert h.threads[0].info.status == .Idle
+            assert ask(mut h, "thread.send", "{\"id\":\"t1\",\"text\":\"build\"}", now).contains("null")
+            assert ask(mut h, "thread.wait", "{\"id\":\"t1\",\"until\":[\"Idle\"]}", now) == "later"
+            for i in 1..60 {
+                let at = now + i * 200 * MS
+                h.threads[0].print(std.bytes.of_str("line $i\r\n"), at)
+                let _ = h.step(at)
+                assert h.due(at).is_empty()
+            }
+            let _ = h.step(now + 14000 * MS)
+            let due = h.due(now + 14000 * MS)
+            assert due.len() == 1 && !due[0].1.contains("ailed")
+        }
+    }
+}
+
+test "what a program that is no known agent runs in the background is shown" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        for agent in ["cmd", "build"] {
+            let t = silent(agent)?
+            defer Thread.close(move t)
+            assert status_after(mut t, "ready${osc("state=working")}${osc("id=b1:state=working")}", 5000, 3000) == .Working
+            assert status_after(mut t, osc("state=idle"), 9000, 3000) == .Idle && t.shown(0).detail == .Background
+            // It works again beside it.
+            assert status_after(mut t, osc("state=working"), 13000, 3000) == .Working && t.shown(0).detail == .Plain
+            assert status_after(mut t, osc("state=done"), 17000, 3000) == .Idle && t.shown(0).detail == .Background
+            assert status_after(mut t, osc("id=b1:state=done"), 21000, 3000) == .Idle && t.shown(0).detail == .Plain
+        }
+        // With the program goes what it ran.
+        let t = silent("cmd")?
+        defer Thread.close(move t)
+        assert status_after(mut t, "ready${osc("state=idle")}${osc("id=b1:state=working")}", 5000, 3000) == .Idle && t.shown(0).detail == .Background
+        enters(mut t, true, 10000)
+        refresh(mut t, 14000 * MS)
+        assert t.info.status == .Idle && t.shown(0).detail == .Plain
+    }
+}
+
+/// Whether `rounds` programs that run in a shell one after the other are shown as they are. Each is started by a message or
+/// by a person, and tells what it does, or is silent about it, or leaves in the middle. Prints what was wrong.
+priv fn all_seen(move seed: u64, rounds: u64) -> bool
+needs { std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let t = silent("cmd")?
+    defer Thread.close(move t)
+    let ms: u64 = 5000
+    let log = ""
+    for round in 0..rounds {
+        let message = dice(mut seed, 2) == 0
+        let reports = dice(mut seed, 3) > 0
+        let last = ["idle", "done", "error", ""][dice(mut seed, 4)]
+        let long_ms = 500 + dice(mut seed, 100) * 100
+        let every = 100 + dice(mut seed, 10) * 100
+        log = "round $round: message $message, reports $reports, last '$last', $long_ms ms, prints every $every"
+        // A person types it first.
+        if !message { for i in 0..dice(mut seed, 8) { t.has_typed([97], false, ms * MS); t.print(std.bytes.of_str("a"), ms * MS); ms += 200 } }
+        enters(mut t, message, ms)
+        let from = ms
+        if reports { ms += 100; t.print(std.bytes.of_str(osc("state=working")), ms * MS) }
+        while ms < from + long_ms {
+            if (ms - from) % every == 0 { t.print(std.bytes.of_str("line\r\n"), ms * MS) }
+            refresh(mut t, ms * MS)
+            if (message || reports || ms >= from + GONE_DEAF_MS) && ms > from + every && t.info.status != .Working { std.sys.Stdio.eprintln("$log\n${ms - from}: ${t.info.status}"); return false }
+            ms += 100
+        }
+        let left = reports && last.is_empty()
+        if reports && !left { t.print(std.bytes.of_str(osc("state=$last")), ms * MS) }
+        t.print(std.bytes.of_str("C:\\>"), ms * MS)
+        // Of one that has left while it worked, that is known only after a minute.
+        ms += if left { GONE_QUIET_MS } else { 5000 }
+        refresh(mut t, ms * MS)
+        let want: proto.Detail = if reports && last == "error" { .Failed } else { .Plain }
+        if t.info.status != .Idle || t.shown(0).detail != want { std.sys.Stdio.eprintln("$log\nafter it: ${t.info.status} ${t.shown(0).detail}"); return false }
+        ms += dice(mut seed, 100) * 100
+    }
+    true
+}
+
+test "in a shell, programs that report and leave, and others after them, are shown as they are" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } { for seed in 1..21 { assert all_seen(seed, 100)? } }
 }

@@ -3,20 +3,28 @@
 namespace app
 
 /// Which agents the field shows. `All` also shows actions, unless it is only for agents.
-@derive(Copy, Eq, Show) enum Narrow { All, NeedsYou, Working, Idle }
+@derive(Copy, Eq, Show) enum Narrow { All, NeedsYou, Asks, Failed, Working, Background, Idle }
 
-fn Narrow.word(n: Narrow) -> str { match n { .All => "All", .NeedsYou => "Needs you", .Working => "Working", .Idle => "Idle" } }
+/// In the order in which Tab goes through them.
+priv const NARROWS: [Narrow; 7] = [.All, .NeedsYou, .Asks, .Failed, .Working, .Background, .Idle]
 
-priv fn Narrow.next(n: Narrow, back: bool) -> Narrow {
-    match n {
-        .All => if back { .Idle } else { .NeedsYou }
-        .NeedsYou => if back { .All } else { .Working }
-        .Working => if back { .NeedsYou } else { .Idle }
-        .Idle => if back { .Working } else { .All }
+fn Narrow.word(n: Narrow) -> str {
+    match n { .All => "All", .NeedsYou => "Needs you", .Asks => "Asks you", .Failed => "Failed", .Working => "Working", .Background => "In the background", .Idle => "Idle" }
+}
+
+/// What comes after `n`, or before it. Those that are rare are left out while no agent is like that.
+priv fn App.next_narrow(a: App, n: Narrow, back: bool) -> Narrow {
+    let at = NARROWS.find_index({ x => x == n }) ?? 0
+    loop {
+        at = (at + if back { NARROWS.len - 1 } else { 1 }) % NARROWS.len
+        let to = NARROWS[at]
+        if (to != .Asks && to != .Failed && to != .Background) || a.threads.any({ t => to.has(state_of(t)) }) { return to }
     }
 }
 
-priv fn Narrow.has(n: Narrow, s: proto.Status) -> bool { match n { .All => true, .NeedsYou => s == .Blocked, .Working => s == .Working, .Idle => s == .Idle } }
+priv fn Narrow.has(n: Narrow, s: State) -> bool {
+    match n { .All => true, .NeedsYou => s == .NeedsYou, .Asks => s == .Asks, .Failed => s == .Failed || s == .Broken, .Working => s == .Working, .Background => s == .Background, .Idle => s == .Idle }
+}
 
 /// The field while it is open. `at` is the key of the chosen line.
 @derive(Eq, Show)
@@ -260,7 +268,7 @@ priv fn App.find_agents(a: App, f: Find, mut out: Vec<Finding>) {
     if !none { for k in a.abouts { tasks.insert(k.about.id.clone(), k.about.task[0..k.about.task.find("\n") ?? k.about.task.len()].clone()) } }
     if !none { for p in a.plans { for t in p.tasks { if !t.by.is_empty() { tasks.insert(t.by.clone(), "${t.title}\n${tasks.get_cloned(t.by) ?? ""}") } } } }
     for t in a.threads {
-        if !f.narrow.has(t.status) || (few && t.status != .Blocked) { continue }
+        if !f.narrow.has(state_of(t)) || (few && t.status != .Blocked) { continue }
         let at = homes.get_cloned(t.id)
         let home = match at { .Some(i) => a.spaces[i].folder.clone(), .None => "" }
         // Most agents work in the folder of their space, for which nothing has to be looked up.
@@ -295,7 +303,7 @@ fn App.toggle_find(mut a: App, agents: bool) {
     }
     if a.dialog != .None { return }
     a.take_name()
-    a.leave_agent_name()
+    a.take_agent_name()
     a.goes_back = false
     a.hold_back()
     a.look_for(Find { agents, from: a.focus_place() })
@@ -345,7 +353,7 @@ fn App.find_msg(mut a: App, m: FindMsg, now_ns: u64) {
     let f = old.clone()
     match m {
         .Type(text) => if text != f.typed { a.look_for(Find { typed: text.clone(), went: false, ..f }) }
-        .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: f.narrow.next(back), went: a.has_lost(f), ..f }) }
+        .Narrow { back } => if f.narrows(a.found().view_of()) { a.look_for(Find { narrow: a.next_narrow(f.narrow, back), went: a.has_lost(f), ..f }) }
         .Move { down } => {
             let now = a.found()
             // `finds` goes on having the lines of `f`, for the wheel.
@@ -504,10 +512,13 @@ fn App.find_told(a: App, n: u64) -> str {
         return match f.narrow {
             .All => if f.agents { counted(n, "agent") } else if typed { "$n found" } else { "Needs you, and used last" }
             .NeedsYou => "${counted(n, "agent")} that ${if n == 1 { "needs" } else { "need" }} you"
+            .Asks => "${counted(n, "agent")} that ${if n == 1 { "asks" } else { "ask" }} you something"
+            .Failed => "${counted(n, "agent")} that ${if n == 1 { "has" } else { "have" }} failed"
             .Working => counted(n, "working agent")
+            .Background => "${counted(n, "agent")} busy in the background"
             .Idle => counted(n, "idle agent")
         }
     }
     if typed { return "Nothing found" }
-    match f.narrow { .NeedsYou => "Nobody needs you", .Working => "Nobody is working", .Idle => "Nobody is idle", .All => if f.agents { "No agents yet" } else { "Type a few letters of an action or an agent" } }
+    match f.narrow { .NeedsYou => "Nobody needs you", .Asks => "Nobody asks you anything", .Failed => "Nobody has failed", .Working => "Nobody is working", .Background => "Nobody is busy in the background", .Idle => "Nobody is idle", .All => if f.agents { "No agents yet" } else { "Type a few letters of an action or an agent" } }
 }

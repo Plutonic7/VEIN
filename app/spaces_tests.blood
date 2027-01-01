@@ -162,6 +162,156 @@ test "two folders of a new repository make one space, whichever answer is first"
     }
 }
 
+test "spaces stand in the order of their agents, whichever answer of git is first" {
+    let folders: Vec<str> = ["C:\\code\\shop", "C:\\code\\blog", "C:\\code\\notes"]
+    for order in [[0u64, 1, 2], [0u64, 2, 1], [2u64, 1, 0]] {
+        let a = knows([works_in("t1", folders[0]), works_in("t2", folders[1]), works_in("t3", folders[2])])
+        // The last one is in no repository.
+        for i in order { git_says(mut a, folders[i], if i == 2 { "" } else { folders[i].replace("\\", "/") }, folders[i].replace("\\", "/")) }
+        a.tick(0)
+        assert folders_of(a) == folders
+    }
+}
+
+/// The folders of the spaces, as they stand.
+priv fn folders_of(a: App) -> Vec<str> { [s.folder.clone() for s in a.spaces] }
+
+/// Git says at `now_ns` that each of these folders is a repository, and the window goes on.
+priv fn git_finds(mut a: App, folders: [str], now_ns: u64) {
+    for f in folders { a.finished(.Where { cwd: f.clone() }, Done { code: 0, out: "$f/.git\n$f\n", problem: "" }, now_ns); a.tick(now_ns) }
+}
+
+priv const SHOP: str = "C:\\code\\shop"
+priv const BLOG: str = "C:\\code\\blog"
+priv const NOTES: str = "C:\\code\\notes"
+priv const OLD: str = "C:\\code\\old"
+
+test "git that is slow or never answers holds back no other space, and its own takes its place" {
+    for late in [S, 3 * S] {
+        let a = knows([works_in("t1", SHOP), works_in("t2", BLOG), works_in("t3", NOTES)])
+        git_finds(mut a, [NOTES], 1)
+        assert folders_of(a) == [NOTES]
+        git_finds(mut a, [BLOG], 2)
+        assert folders_of(a) == [BLOG, NOTES]
+        if late == S { git_finds(mut a, [SHOP], late) } else { a.tick(late) }
+        assert folders_of(a) == [SHOP, BLOG, NOTES] && housed(a) == ["t1 $SHOP", "t2 $BLOG", "t3 $NOTES"]
+    }
+    // An agent whose repository is known without git does not wait for the others, and still comes after them.
+    let a = knows([works_in("t1", SHOP), in_tree("t2", "C:\\trees\\b")])
+    a.tick(0)
+    assert folders_of(a) == [APP]
+    git_finds(mut a, [SHOP], 1)
+    assert folders_of(a) == [SHOP, APP]
+}
+
+test "a space counts with the first of its agents, also when git tells of that one last" {
+    let a = knows([works_in("t1", "$SHOP\\sub"), works_in("t2", BLOG), works_in("t3", SHOP)])
+    git_finds(mut a, [SHOP, BLOG], 1)
+    assert folders_of(a) == [BLOG, SHOP]
+    a.finished(.Where { cwd: "$SHOP\\sub" }, Done { code: 0, out: "$SHOP/.git\n$SHOP\n", problem: "" }, 2)
+    a.tick(2)
+    assert folders_of(a) == [SHOP, BLOG]
+}
+
+test "a space that was there before, or that the person made, keeps its place" {
+    let a = knows([works_in("t1", SHOP), works_in("t2", BLOG), works_in("t3", NOTES), works_in("t4", OLD)])
+    a.spaces = [space(NOTES)]
+    git_finds(mut a, [BLOG], 1)
+    // The person adds one while git is still being asked.
+    a.update(.AddSpace, 2)
+    a.picked(.Some("C:\\mine"), 2)
+    git_finds(mut a, ["C:\\mine", OLD, NOTES, SHOP], 3)
+    assert folders_of(a) == [NOTES, SHOP, "C:\\mine", BLOG, OLD]
+}
+
+test "a new space never goes between those that have been there for a while" {
+    let a = knows([works_in("t1", SHOP), works_in("t2", BLOG)])
+    git_finds(mut a, [BLOG], 0)
+    // The computer was asleep.
+    git_finds(mut a, [SHOP], FRESH_NS)
+    assert folders_of(a) == [BLOG, SHOP] && a.fresh.len() == 1
+    // Two that come later are only put in order between themselves.
+    for t in [works_in("t3", NOTES), works_in("t4", OLD)] { a.receive(note("thread.changed", std.json.encode(t)), 3 * FRESH_NS) }
+    git_finds(mut a, [OLD, NOTES], 3 * FRESH_NS + 1)
+    assert folders_of(a) == [BLOG, SHOP, NOTES, OLD]
+}
+
+/// Two projects, and two agents that were just started in others, of which git has told only about the last. That one is shown.
+priv fn with_late_space() -> App {
+    let a = two_projects()
+    a.server_id = "s1"
+    a.receive(note("thread.changed", std.json.encode(works_in("t4", SHOP))), S)
+    a.ran(.Ok(works_in("t5", BLOG)), S)
+    git_finds(mut a, [BLOG], S)
+    a.update(.OpenBeside { id: "t5" }, S)
+    a
+}
+
+test "the space that is shown, its focus and the keys stay the same when another one comes before it" {
+    let a = with_late_space()
+    assert folders_of(a) == [APP, WEB, BLOG] && a.chosen == .Some(2) && open_ids(a) == ["t5"]
+    let _ = a.to_save()
+    git_finds(mut a, [SHOP], 2 * S)
+    assert folders_of(a) == [APP, WEB, SHOP, BLOG]
+    assert a.chosen == .Some(3) && open_ids(a) == ["t5"] && a.focus == 0 && a.shown_tab() == .Some(0)
+    // It is kept like this, and comes back like this.
+    let .Some(kept) = a.to_save() else { assert false; return }
+    assert [s.folder.clone() for s in kept.spaces] == folders_of(a) && kept.chosen == BLOG && kept.spaces[3].tabs.len() == 1 && kept.spaces[2].tabs.is_empty()
+    let b = App.new(1240.0, 700.0)
+    b.server_id = "s1"
+    b.saved = .Some(kept)
+    b.set_threads(a.threads.clone(), S)
+    git_finds(mut b, [BLOG, SHOP, WEB, APP], S)
+    assert folders_of(b) == folders_of(a) && b.chosen == .Some(3) && open_ids(b) == ["t5"]
+    // From here the keys go to the one before it and to the first.
+    let c = a.clone()
+    c.step_space(true, 2 * S)
+    assert c.chosen == .Some(2) && open_ids(c) == ["t4"]
+    a.step_space(false, 2 * S)
+    assert a.chosen == .Some(0) && open_ids(a) == ["t1", "t2"]
+}
+
+test "what an older window kept has its place, also when an agent was heard of before the list came" {
+    let a = App.new(1240.0, 700.0)
+    a.home = "C:\\home"
+    a.saved = .Some(Saved { spaces: [space(NOTES), space(BLOG)], homes: [], unfolded: [], shut: [] })
+    let all: Vec<proto.ThreadInfo> = [works_in("t1", SHOP), works_in("t2", BLOG), works_in("t3", NOTES)]
+    a.receive(note("thread.changed", std.json.encode(all[1])), 0)
+    git_finds(mut a, [BLOG], 0)
+    a.set_threads(all, 0)
+    git_finds(mut a, [NOTES, SHOP], 0)
+    assert folders_of(a) == [NOTES, BLOG, SHOP]
+}
+
+test "no space moves under the pointer or while a menu names it" {
+    let a = with_late_space()
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    let row = rect_of(w, ui.key("all").child("window").child("side").child("spaces").child(BLOG))
+    assert row.h > 0.0
+    let b = a.clone()
+    a.point_at_spaces(w, row.x + 20.0, row.y + 10.0)
+    git_finds(mut a, [SHOP], 2 * S)
+    // It is shown at once, but below the others.
+    assert folders_of(a) == [APP, WEB, BLOG, SHOP] && a.chosen == .Some(2)
+    redraw_all(mut a, mut w, mut sh)
+    assert rect_of(w, ui.key("all").child("window").child("side").child("spaces").child(BLOG)) == row
+    // It was kept like that already when the pointer leaves the window.
+    let _ = a.to_save()
+    a.point_at_spaces(w, -5.0, row.y)
+    a.tick(3 * S)
+    assert folders_of(a) == [APP, WEB, SHOP, BLOG] && a.chosen == .Some(3) && open_ids(a) == ["t5"]
+    assert a.to_save() is .Some(kept) && [s.folder.clone() for s in kept.spaces] == folders_of(a)
+
+    b.update(.MoveMenu { id: "t5" }, S)
+    git_finds(mut b, [SHOP], 2 * S)
+    assert b.has_menu() && folders_of(b) == [APP, WEB, BLOG, SHOP]
+    b.update(.CloseDialog, 2 * S)
+    b.tick(2 * S)
+    assert folders_of(b) == [APP, WEB, SHOP, BLOG]
+}
+
 test "without a server the spaces are still known, but not who is in them" {
     let a = knows([works_in("t1", "C:\\code\\app")])
     git_says(mut a, "C:\\code\\app", "C:/code/app", "C:/code/app")
@@ -250,6 +400,27 @@ test "a space that is shown for the first time opens who most needs a person" {
     a.set_threads([works_in("t1", APP), works_in("t3", WEB), proto.ThreadInfo { status: .Blocked, ..works_in("t4", WEB) }, works_in("t5", WEB)], S)
     a.update(.Space { at: 1 }, S)
     assert open_ids(a) == ["t4"]
+}
+
+/// Which agent space "web" opens for the first time if those in it are like `all`, which are statuses with details.
+priv fn first_opened(all: Vec<(proto.Status, proto.Detail)>) -> Vec<str> {
+    let a = two_projects()
+    let threads: Vec<proto.ThreadInfo> = [works_in("t1", APP)]
+    for i in 0..all.len() { threads.push(proto.ThreadInfo { status: all[i].0, detail: all[i].1, ..works_in("t${i + 3}", WEB) }) }
+    a.set_threads(threads, S)
+    a.update(.Space { at: 1 }, S)
+    open_ids(a)
+}
+
+test "a space that says that an agent needs you, asks or has failed opens that one first" {
+    let (works, needs, asks, failed, broken): ((proto.Status, proto.Detail), (proto.Status, proto.Detail), (proto.Status, proto.Detail), (proto.Status, proto.Detail), (proto.Status, proto.Detail)) = ((.Working, .Plain), (.Blocked, .Plain), (.Idle, .Asks), (.Idle, .Failed), (.Exited, .Failed))
+    for one in [needs, asks, failed, broken] { assert first_opened([works, one, works]) == ["t4"] }
+    // The sign of the space is that of the one that matters most, and of two the first counts.
+    assert first_opened([broken, asks, needs, needs]) == ["t5"]
+    assert first_opened([failed, asks, asks, works]) == ["t4"]
+    assert first_opened([works, failed, broken, works]) == ["t4"]
+    // Else it is the last that has not ended, as ever.
+    assert first_opened([works, (.Idle, .Background), (.Idle, .Plain), (.Exited, .Plain)]) == ["t5"]
 }
 
 test "a space in which everything was closed stays that way" {
@@ -434,4 +605,14 @@ test "a menu goes with its pane when a new agent takes that place" {
         git_says(mut a, "C:\\code\\app\\src", repo, repo)
         assert a.pane_of("t4") is .Some(_) && a.pane_of("t2") is .None && a.dialog == .None
     }
+}
+
+test "a space that only tells of something new opens who has finished it" {
+    let a = two_projects()
+    a.set_threads([works_in("t1", APP), works_in("t3", WEB), proto.ThreadInfo { status: .Idle, ..works_in("t4", WEB) }, works_in("t5", WEB)], S)
+    let b = a.clone()
+    a.unseen.push("t4")
+    a.update(.Space { at: 1 }, S)
+    b.update(.Space { at: 1 }, S)
+    assert open_ids(a) == ["t4"] && open_ids(b) == ["t5"]
 }

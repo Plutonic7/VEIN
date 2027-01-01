@@ -1,11 +1,11 @@
 # Runs one of the scripts that open Vein's window on a desktop of its own, which nobody sees: the window never comes in
-# front of what the user does, and what they type never gets into the test. Prints what the script prints, and ends with
-# its exit code.
+# front of what the user does, and what they type never gets into the test. Passes on each line that the script prints as
+# it comes, also through a pipe or into a variable, and ends with its exit code.
 #
 # When the script has ended, takes longer than -Minutes, or this one is stopped, everything that it started ends too.
 #
 #   scripts\on-own-desktop.ps1 scripts\window-smoke.ps1 -Vein vein.exe -App vein-app.exe
-param([Parameter(Mandatory)][string]$Script, [int]$Minutes = 10, [Parameter(ValueFromRemainingArguments)][string[]]$Rest)
+param([Parameter(Mandatory, Position = 0)][string]$Script, [int]$Minutes = 10, [Parameter(ValueFromRemainingArguments)][string[]]$Rest)
 $ErrorActionPreference = 'Stop'
 $Script = (Resolve-Path $Script).ProviderPath
 Add-Type -Namespace VeinDesktop -Name Win -MemberDefinition @'
@@ -30,9 +30,16 @@ Add-Type -Namespace VeinDesktop -Name Win -MemberDefinition @'
 [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out int code);
 [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
 
-// Runs a command line in folder `dir` on the new desktop `name`, for at most so many minutes, and gives its exit code.
-public static int Run(string name, string line, string dir, int minutes) {
+// The exit code of the last one that has run.
+public static int Code;
+
+// Runs a command line in folder `dir` on the new desktop `name`, for at most so many minutes, and gives the lines that it
+// prints.
+public static System.Collections.Generic.IEnumerable<string> Run(string name, string line, string dir, int minutes) {
     IntPtr desktop = IntPtr.Zero, job = IntPtr.Zero;
+    System.Threading.Thread waits = null;
+    bool ended = false; int code = 1;
+    Code = 1;
     var pipe = new System.IO.Pipes.AnonymousPipeServerStream(System.IO.Pipes.PipeDirection.In, System.IO.HandleInheritability.Inheritable);
     try {
         desktop = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
@@ -44,32 +51,35 @@ public static int Run(string name, string line, string dir, int minutes) {
         IntPtr output = pipe.ClientSafePipeHandle.DangerousGetHandle();
         // STARTF_USESTDHANDLES
         var how = new Startup { Desktop = "winsta0\\" + name, Flags = 0x100, Output = output, Error = output }; how.Size = Marshal.SizeOf(how);
-        Started started; int code;
+        Started started;
         // CREATE_NO_WINDOW and CREATE_SUSPENDED, so that nothing is started before it is in the job
         if (!CreateProcessW(null, new System.Text.StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x08000004, IntPtr.Zero, dir, ref how, out started)) throw new System.ComponentModel.Win32Exception();
         pipe.DisposeLocalCopyOfClientHandle();
         if (!AssignProcessToJobObject(job, started.Process)) { var e = new System.ComponentModel.Win32Exception(); TerminateProcess(started.Process, 1); throw e; }
-        var prints = new System.Threading.Thread(() => {
-            // A new console writes in the code page that Windows has for them.
-            var reader = new System.IO.StreamReader(pipe, System.Text.Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage)); string row;
-            while ((row = reader.ReadLine()) != null) Console.WriteLine(row);
+        waits = new System.Threading.Thread(() => {
+            ended = WaitForSingleObject(started.Process, (uint)minutes * 60000) == 0;
+            GetExitCodeProcess(started.Process, out code);
+            CloseHandle(started.Thread); CloseHandle(started.Process);
+            // What still runs holds the pipe open.
+            Close(ref job);
         });
-        prints.Start();
+        waits.Start();
         ResumeThread(started.Thread);
-        bool ended = WaitForSingleObject(started.Process, (uint)minutes * 60000) == 0;
-        GetExitCodeProcess(started.Process, out code);
-        CloseHandle(started.Thread); CloseHandle(started.Process);
-        // What still runs holds the pipe open.
-        CloseHandle(job); job = IntPtr.Zero;
-        prints.Join();
-        if (!ended) { Console.WriteLine("FAILED: stopped after " + minutes + " minutes"); return 1; }
-        return code;
+        // A new console writes in the code page that Windows has for them.
+        var reader = new System.IO.StreamReader(pipe, System.Text.Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage)); string row;
+        while ((row = reader.ReadLine()) != null) yield return row;
+        waits.Join();
+        if (!ended) yield return "FAILED: stopped after " + minutes + " minutes"; else Code = code;
     } finally {
-        if (job != IntPtr.Zero) CloseHandle(job);
+        // Also when nobody wants the next line.
+        Close(ref job);
+        if (waits != null) waits.Join();
         if (desktop != IntPtr.Zero) CloseDesktop(desktop);
         pipe.Dispose();
     }
 }
+static void Close(ref IntPtr handle) { IntPtr old = System.Threading.Interlocked.Exchange(ref handle, IntPtr.Zero); if (old != IntPtr.Zero) CloseHandle(old); }
 '@
 $words = @($Script) + $Rest | Where-Object { $_ } | ForEach-Object { "`"$_`"" }
-exit [VeinDesktop.Win]::Run("vein-$PID", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $words", $PWD.ProviderPath, $Minutes)
+[VeinDesktop.Win]::Run("vein-$PID", "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $words", $PWD.ProviderPath, $Minutes)
+exit [VeinDesktop.Win]::Code

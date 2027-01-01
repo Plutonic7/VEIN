@@ -28,6 +28,11 @@ language that is still in pre-alpha.
    blood build app.main -o vein-app.exe
    ```
 
+To go to a new version, let your agents finish and close the windows. Then stop the server with `vein server stop`,
+which refuses while a thread still runs (`--force` ends them all), replace both programs, and start `vein-app.exe`
+again. As long as the old server runs, new windows work with it, but what it does not know is missing: whether an agent
+asks you something, has failed or is busy in the background, "Put away", "Rename", and `vein events`.
+
 For worktrees you also need [git](https://git-scm.com), and for pull requests the
 [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
 
@@ -49,14 +54,14 @@ A red star means that something has happened in it since you last looked. At the
 name is white if the agent is open in a tab. Rest the pointer on it to read its whole name if that is cut, its folder,
 whether it is a terminal or a chat, and how it is going and why, such as "Asks you something: Shall I delete the old
 tests?". Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what is
-shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
+shown. Closing the window leaves the threads running; "Stop thread…" in the menu of an agent or a pane ends one.
 
-A thread that you stop goes on for 6 seconds, with a red stop sign, a square in a circle, in place of its own. Its words
-still say if it needs you, asks you something or has failed. Until then you can use it as before, and "Undo" in the line at
-the bottom keeps it running, as does "Undo stopping" in its menu or in the field that finds things. "Stop now" does not
-wait. If you close the window in these seconds, the thread is stopped at once, unless you hold down "Undo" at that moment.
-If the window crashes, the thread runs on. If the window loses its server, the thread runs on too, and is stopped only if
-the same server answers again while the window is open.
+"Stop thread…" asks first. The thread then goes on for 6 seconds, with a red stop sign, a square in a circle, in place
+of its own. Its words still say if it needs you, asks you something or has failed. Until then you can use it as before,
+and "Undo" in the line at the bottom keeps it running, as does "Undo stopping" in its menu or in the field that finds
+things. "Stop now" does not wait. If you close the window in these seconds, the thread is stopped at once, unless you
+hold down "Undo" at that moment. If the window crashes, the thread runs on. If the window loses its server, the thread
+runs on too, and is stopped only if the same server answers again while the window is open.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
@@ -92,7 +97,7 @@ name, and Escape leaves the old one. Without a name it is called by its agents a
 
 To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
 finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
-Enter takes the name. Escape or a press elsewhere leaves the old one. A name is one line of at most 80 characters, and
+Enter or a press elsewhere takes the name, and Escape leaves the old one. It is one line of at most 80 characters, and
 without one the agent is called by its program. All windows and `vein ls` have the new name. For `vein` and for other
 agents nothing changes, because they know an agent by its id, such as `t2`. A server older than 0.18.0 cannot rename,
 and then "Rename" is not there.
@@ -156,6 +161,16 @@ come back once the window is larger. Empty panes are not remembered, and one tha
 The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
 restarted; the size of the window itself does not.
 
+| Right click on | What the menu offers |
+| --- | --- |
+| An agent, in the list or in the tree | Open it here, in a new tab or beside the others. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
+| A tab | Rename the tab, split, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
+| The header of a pane, or its "…" | All that you can do with the pane and its agent, with the keys for it |
+| A folder | A new thread there, and what opens or copies the folder |
+| A space | What opens or copies the folder, and taking the space off the list |
+| The free part of the row of tabs | A new tab, and bringing back what was closed |
+| The text in a terminal | Copy, paste, and open or copy the link under the pointer |
+
 | Keys | What they do |
 | --- | --- |
 | Ctrl+Shift+P | Find an action, a setting or an agent |
@@ -185,12 +200,12 @@ in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it.
 message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
 Page Down scroll.
 
-Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings, and
-the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
+Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings,
+and the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
 Ctrl+Shift+A finds agents only. You can also type their space, folder, branch or kind, or what they work on. Up and down
-choose, Enter does it, and Escape takes you back to where you were. With Tab you see only the agents that need you, that work
-or that are idle. What cannot be done now is at the end and says why. Before you type, the field shows who needs you and what
-you chose there last.
+choose, Enter does it, and Escape takes you back to where you were. While agents are found, Tab shows only those that
+need you, then those that ask you something, have failed, work, are busy in the background or are idle. What cannot be
+done now is at the end and says why. Before you type, the field shows who needs you and what you chose there last.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
 of the text in terminals, brighter grey text, what new threads start with, and the editor. Click a size to type a
@@ -283,6 +298,9 @@ does, for what you say yes to.
   tells either that the agent has failed, asks you something or is busy in the background.
   The same goes for threads from before this version, and where an administrator has forbidden hooks
   none appear either.
+- The hooks need Claude Code 2.1.139 or later, the first that starts a hook with arguments. One before 2.1.78 does not
+  know the hook for errors and ignores the whole file because of it, so nothing at all is told there. `claude --version`
+  says which one you have.
 - Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
   web pages, because it does not announce itself.
 - Agents that talk through files or other programs have no line.
@@ -637,6 +655,7 @@ blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\spaces-smoke.ps1    # needs both programs and git
+powershell -ExecutionPolicy Bypass -File scripts\find-smoke.ps1      # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe

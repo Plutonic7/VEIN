@@ -9,6 +9,8 @@ priv const MOST_RECORDS: u64 = 64
 /// anything for so long after a key.
 priv const GONE_QUIET_MS: u64 = 60000
 priv const GONE_DEAF_MS: u64 = 5000
+/// What a program prints so long after it has said that it rests, it prints although it rests, such as a clock.
+priv const LIVELY_MS: u64 = 2000
 /// How many characters of a message are shown.
 priv const WHY_CHARS: u64 = 200
 
@@ -46,27 +48,51 @@ fn Reports.take(mut r: Reports, state: vt.ProgramState, fields: [vt.KittyKv], no
     r.all.push(Record { id, state, msg: field(fields, "msg"), changed_ns: now_ns })
 }
 
-/// To be called when a shell shows a new prompt: what ran in it is over.
-fn Reports.at_prompt(mut r: Reports) { r.all.retain { x => !(x.state is .Working) && !(x.state is .Waiting) } }
+/// To be called when a shell shows a new prompt, or the program of the terminal has ended: what ran in it is over.
+fn Reports.over(mut r: Reports) { r.all.retain { x => !(x.state is .Working) && !(x.state is .Waiting) } }
 
-/// To be called when the program that said something about itself is most likely gone.
-fn Reports.drop_root(mut r: Reports) { r.all.retain { x => !x.id.is_empty() } }
-
-/// To be called when the program of the terminal has ended.
-fn Reports.over(mut r: Reports) { r.at_prompt() }
+/// To be called when the program that said something about itself is most likely gone. Nothing works beside it then.
+fn Reports.drop_root(mut r: Reports) { r.over(); r.all.retain { x => !x.id.is_empty() } }
 
 /// To be called when the terminal was reset.
 fn Reports.reset(mut r: Reports) { r.all.clear(); r.away = false }
+
+/// What was typed into a terminal since its program has reported anything: when the first key and the first Enter came,
+/// and whether that was a message. `full` is whether the program filled the screen when it reported, and `lively` whether
+/// it still printed something by itself before the first key, long after it had reported.
+@derive(Copy) struct Typed { key_ns: Option<u64> = .None, enter_ns: Option<u64> = .None, message: bool = false, full: bool = false, lively: bool = false }
+
+/// To be called when `bytes` have been typed, to which the program of `t` can react with a report.
+fn Thread.expects_report(mut t: Thread, bytes: [u8], message: bool, now_ns: u64) {
+    if t.typed.key_ns is .None {
+        t.typed.key_ns = .Some(now_ns)
+        t.typed.lively = ms_between(t.reports.since_ns, t.last_output_ns) >= LIVELY_MS && ms_between(t.last_output_ns, now_ns) < LIVELY_MS
+    }
+    // The second is how a program can ask the terminal to tell of Enter.
+    let text = std.text.from_utf8_lossy(bytes)
+    let enters = text.contains("\r") || text.contains("\x1b[13")
+    if enters && t.typed.enter_ns is .None { t.typed.enter_ns = .Some(now_ns) }
+    t.typed.message = t.typed.message || message
+}
 
 /// Drops what the program in a shell says of itself if that is most likely gone. The screen decides then, as it does
 /// for a program that reports nothing.
 fn Thread.let_go(mut t: Thread, now_ns: u64) {
     let .Some(state) = t.reports.state() else { return }
+    if is_known(t.info.agent) { return }
     let works = state is .Working
-    if is_known(t.info.agent) || !(works || state is .Waiting) { return }
-    let deaf = t.typed_ns is .Some(at) && ms_between(at, now_ns) >= GONE_DEAF_MS
-    if deaf || (works && ms_between(t.last_output_ns, now_ns) >= GONE_QUIET_MS) { t.reports.drop_root() }
+    let is_gone = if works || state is .Waiting {
+        is_deaf(t.typed.key_ns, now_ns) || (works && ms_between(t.last_output_ns, now_ns) >= GONE_QUIET_MS)
+    } else {
+        // One that rests says nothing for as long as nothing changes, and a key alone starts nothing. What a message starts
+        // must not look as if it was over already.
+        let is_there = t.typed.lively || (t.typed.full && t.term.is_alt_screen())
+        !is_there && (t.typed.message || is_deaf(t.typed.enter_ns, now_ns))
+    }
+    if is_gone { t.reports.drop_root() }
 }
+
+priv fn is_deaf(from_ns: Option<u64>, now_ns: u64) -> bool { from_ns is .Some(at) && ms_between(at, now_ns) >= GONE_DEAF_MS }
 
 /// What the program says it does, if it says so.
 fn Reports.state(r: Reports) -> Option<vt.ProgramState> { if r.all.find_index({ x => x.id.is_empty() }) is .Some(at) { .Some(r.all[at].state) } else { .None } }

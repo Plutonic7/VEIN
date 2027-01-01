@@ -70,7 +70,8 @@ behind it does not change its size.
   letters fit no agent's name; else Enter does nothing with it until an arrow or the pointer has chosen it.
 - **Without letters** the field shows the agents that need the person and then the last five actions. Agents only: all of them, in the order of urgency
   needs you, asks you something, failed, done and not looked at yet, working, busy in the background, idle, ended.
-- **Narrowing.** Tab goes through All, Needs you, Working and Idle, when agents are shown. The word stands in the field.
+- **Narrowing.** Tab goes through All, Needs you, Asks you, Failed, Working, In the background and Idle, when agents are shown. Asks you,
+  Failed and In the background are left out while no agent is like that. The word stands in the field.
 - **Keys.** Up and down choose, Enter does it, Escape closes and gives the keyboard back to where it was. The pointer works too. A key held
   down from before does nothing.
 - An agent's line keeps the thread's id. If the thread ends or goes while the field is open, its line changes or goes, and the choice stays on
