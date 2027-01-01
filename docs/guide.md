@@ -748,9 +748,11 @@ work on one repository without touching each other's files or yours.
 - A note says whether it was sent. If the connection was lost on the way, it "may not have arrived", and only "Send again" sends it
   again. If you change a note that was sent, it goes with the next message. After a refresh a note moves with its line, or says that
   this line has changed.
-- Notes that were not sent are kept in `notes.json` in Vein's own folder, with the lines that they quote, until you send or delete
-  them. If their agent is removed, a box shows them once more, to copy or to delete, and again at the next start until you delete
-  them. An agent has at most 200 notes.
+- Notes that were not sent are kept in `%LOCALAPPDATA%\vein\notes.json`. They quote lines of your code, so the file holds code. It is on
+  this computer only, in plain text. A note leaves the file when it was sent or you delete it, and there is no time limit before
+  that; one that "may not have arrived" stays too. Sent notes stay in the list until you close the window. If the agent of a note is
+  removed, a box shows the note once more, to copy or to delete, and again at the next start until you delete it. An agent has at
+  most 200 notes.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
