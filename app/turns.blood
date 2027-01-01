@@ -1,0 +1,211 @@
+/// "By turn", the other arrangement of the agent tree: all agents by whose turn it is, the person's or their own.
+namespace app
+
+/// `Finished` has done something that nobody has looked at since.
+@derive(Copy, Eq, Show) enum WhoseTurn { You, Finished, Working, Idle }
+
+priv const TURNS: [WhoseTurn; 4] = [.You, .Finished, .Working, .Idle]
+
+fn WhoseTurn.title(t: WhoseTurn) -> str { match t { .You => "Needs you", .Finished => "Finished", .Working => "Working", .Idle => "Idle" } }
+
+/// How long a row stays where it is while the person is busy in the list.
+priv const HOLD_NS: u64 = 5_000_000_000
+
+/// What the list shows, and what the person does there.
+struct Turned {
+    /// The groups as they were when they were last put in order.
+    shown: Option<Vec<(WhoseTurn, Vec<str>)>> = .None,
+    /// Since when a row belongs elsewhere.
+    since_ns: Option<u64> = .None,
+    /// Whether the pointer is over the list, and the agent whose row it is on.
+    over: bool = false,
+    on: str = "",
+    /// The row that has to come into sight.
+    bring: str = "",
+}
+
+/// The tree as it is, or as it was when it was closed.
+fn App.tree_view(a: App) -> TreeView { if a.tree is .Some(t) { t.clone() } else { a.tree_kept.clone() } }
+
+/// Whether the open tree is arranged like this.
+fn App.is_by_turn(a: App) -> bool { a.tree is .Some(t) && t.by_turn }
+
+/// The threads that the list is about, or nothing if it is about all of them. That is so with the switch for it, for those
+/// of the space that is shown.
+priv fn App.only_here(a: App) -> Option<Set<str>> {
+    if !(a.tree is .Some(t) && t.here) { return .None }
+    let .Some(at) = a.chosen else { return .None }
+    let key = folder_key(a.spaces[at].folder)
+    let out: Set<str> = Set.new()
+    // Most of them have their home in one of a few folders.
+    let known: Map<str, bool> = Map.new()
+    for h in a.homes {
+        let own = known.lookup(h.folder) ?? folder_key(h.folder) == key
+        known.insert(h.folder.clone(), own)
+        if own { let _ = out.insert(h.thread.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn App.is_among(a: App, here: Option<Set<str>>, id: str) -> bool {
+    let .Some(own) = here else { return true }
+    a.thread_above(id) is .Some(at) && own.contains(a.threads[at].id)
+}
+
+/// Who belongs into a group, or behind the line for those that have ended, which is `.None`. Each is there with the time since
+/// when it does what it does, which is not always known.
+priv fn App.sorted_by_turn(a: App) -> Vec<(Option<WhoseTurn>, str, u64)> {
+    let out: Vec<(Option<WhoseTurn>, str, u64)> = []
+    let here = a.only_here()
+    let since: Map<str, u64> = Map.new()
+    for k in a.abouts { since.insert(k.about.id.clone(), k.since_ns) }
+    let waits: Set<str> = Set.new()
+    for n in a.who_waits() { let _ = waits.insert(n.id.clone()) }
+    for t in a.threads {
+        if !a.is_among(here, t.id) { continue }
+        let s = state_of(t)
+        let turn: Option<WhoseTurn> = if waits.contains(t.id) || s.stands_out() { .Some(.You) } else {
+            match s { .Working | .Background => .Some(.Working), .Ended => .None, _ => .Some(if a.unseen.contains(t.id) || a.answered.contains(t.id) { WhoseTurn.Finished } else { WhoseTurn.Idle }) }
+        }
+        out.push((turn, t.id.clone(), since.lookup(t.id) ?? std.u64.MAX))
+    }
+    for g in a.guests {
+        if !a.is_among(here, g.guest.id) { continue }
+        let turn: Option<WhoseTurn> = if waits.contains(g.guest.id) { .Some(.You) } else if g.guest.status == .Exited { .None } else if g.guest.status == .Working && !a.is_unheard(g) { .Some(.Working) } else { .Some(.Idle) }
+        out.push((turn, g.guest.id.clone(), since.lookup(g.guest.id) ?? std.u64.MAX))
+    }
+    // Who waits longest comes first, and elsewhere who has just begun. Nobody knows how long the last ones do.
+    out.sort_by { x, y => if x.2 == std.u64.MAX || y.2 == std.u64.MAX || (x.0 == .Some(.You) && y.0 == .Some(.You)) { x.2.cmp(y.2) } else { y.2.cmp(x.2) } }
+    out
+}
+
+/// The groups with their agents, without those that have nobody.
+fn App.turns(a: App) -> Vec<(WhoseTurn, Vec<str>)> {
+    let all = a.sorted_by_turn()
+    let out: Vec<(WhoseTurn, Vec<str>)> = []
+    for t in TURNS {
+        let ids = [e.1.clone() for e in all if e.0 == .Some(t)]
+        if !ids.is_empty() { out.push((t, ids)) }
+    }
+    out
+}
+
+/// The groups as the list shows them now.
+fn App.shown_turns(a: App) -> Vec<(WhoseTurn, Vec<str>)> { if !a.is_by_turn() { [] } else if a.turned.shown is .Some(all) { all.clone() } else { a.turns() } }
+
+/// Those that have ended, the last one first. One that still has its row in a group is not among them.
+fn App.turn_ended(a: App) -> Vec<str> {
+    let shown = a.shown_turns()
+    [e.1.clone() for e in a.sorted_by_turn() if (e.0 is .None) && !shown.any({ g => g.1.contains(e.1) })]
+}
+
+/// The agents that have a row, from the top.
+fn App.turn_ids(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in a.shown_turns() { for id in g.1 { if a.is_agent(id) { out.push(id.clone()) } } }
+    if a.tree is .Some(t) && t.ended { for id in a.turn_ended() { out.push(id.clone()) } }
+    out
+}
+
+fn App.is_in_turns(a: App, id: str) -> bool { a.turn_ids().contains(id) }
+
+/// The row that gets the keyboard: that of `id`, or else the first one.
+fn App.turn_first(a: App, id: str) -> Option<str> {
+    let all = a.turn_ids()
+    if all.contains(id) { .Some(id.clone()) } else { all.get_cloned(0) }
+}
+
+/// Puts the rows where they belong. While the pointer is over the list or a row has the keyboard, they wait until the first
+/// of them has belonged elsewhere for a while, and then all of them go at once.
+fn App.step_turns(mut a: App, now_ns: u64) {
+    if !a.is_by_turn() || a.review is .Some(_) { if a.turned.shown is .Some(_) { a.turned = Turned {} }; return }
+    let want = a.turns()
+    if a.turned.shown == .Some(want.clone()) { a.turned.since_ns = .None; return }
+    let busy = (a.turned.shown is .Some(_)) && (a.turned.over || (a.tree_has_keys() && !a.boxed(a.key_at).is_empty()))
+    if busy {
+        let .Some(since) = a.turned.since_ns else { a.turned.since_ns = .Some(now_ns); return }
+        if now_ns < since + HOLD_NS { return }
+    }
+    a.turned.shown = .Some(want)
+    a.turned.since_ns = .None
+    a.stale = true
+}
+
+/// What the switches and the keys of this arrangement do.
+fn App.turn_msg(mut a: App, m: TreeMsg) {
+    let .Some(old) = a.tree else { return }
+    let t = old.clone()
+    match m {
+        .ByTurn { on } => { if t.by_turn == on { return }; t.by_turn = on; t.about = ""; if t.side != .Asks { t.side = .Nothing }; a.moved = true }
+        .Here { on } => { if t.here == on { return }; t.here = on; a.moved = true }
+        .Ended => t.ended = !t.ended
+        .Step { from, back } => {
+            let all = a.turn_ids()
+            if all.is_empty() { return }
+            let to: u64 = match all.find_index({ id => id == from }) { .Some(at) => if back { at - std.num.min(at, 1) } else { std.num.min(at + 1, all.len() - 1) }, .None => 0 }
+            t.first = all[to].clone()
+            t.keys = true
+            a.turned.bring = all[to].clone()
+        }
+        _ => return
+    }
+    a.tree = .Some(move t)
+    // What a person asks for does not wait for the rows.
+    if !(m is .Step { .. }) { a.turned = Turned { over: a.turned.over } }
+    a.stale = true
+}
+
+/// Brings the row of agent `id` into sight, which gets the keyboard, and everything that hides it there.
+fn App.show_by_turn(mut a: App, id: str) {
+    if !a.is_in_turns(id) && a.tree is .Some(t) && t.here { a.turn_msg(.Here { on: false }) }
+    if !a.is_in_turns(id) { a.turned = Turned { over: a.turned.over } }
+    if a.tree is .Some(t) { a.tree = .Some(TreeView { side: .Nothing, keys: true, first: id.clone(), about: id.clone(), follows: a.focused_agent(), ..t.clone() }) }
+    a.turned.bring = id.clone()
+    a.stale = true
+}
+
+/// What the row of an agent says. `place` is all of where it is, and `line` what it asks, why it has failed, how its answer ends,
+/// or what it works on.
+struct TurnRow { id: str, name: str, state: State, at: Place, place: str, line: str, news: bool, stops: bool, guest: bool }
+
+fn App.turn_row(a: App, id: str) -> TurnRow { a.turn_row_among(id, a.made_trees()) }
+
+/// The same for many rows, for which `made_trees` was called once.
+fn App.turn_row_among(a: App, id: str, made: Vec<MadeTree>) -> TurnRow {
+    let at = a.place_among(id, made)
+    let guest = a.guest(id) is .Some(_)
+    let (state, why): (State, str) = if a.guest(id) is .Some(g) { (if a.is_unheard(a.guests[g]) { .Idle } else { plain_state(a.guests[g].guest.status) }, "") } else { a.state_at(id) ?? (.Ended, "") }
+    TurnRow { id: id.clone(), name: one_line(a.name_of(id)), state, place: at.line { _ => true }, at, line: a.turn_line(id, state, why), news: a.unseen.contains(id) || a.answered.contains(id), stops: a.is_stopping(id), guest }
+}
+
+priv fn App.turn_line(a: App, id: str, state: State, why: str) -> str {
+    if a.waits(id) {
+        let ask: Option<proto.Ask> = match a.ask_of(id) { .Some(at) => a.asks[at].ask.clone(), .None => .None }
+        return a.asked_line(Need { id: id.clone(), ask, since_ns: 0, guest: a.guest(id) is .Some(_) })
+    }
+    if a.guest(id) is .Some(g) && a.is_unheard(a.guests[g]) { return "Nobody has heard of it for a while." }
+    if state.stands_out() && !why.is_empty() { return in_a_line(why) }
+    if state == .Idle || state == .Ended { return match a.about(id) { .Some(k) => last_sentence(a.abouts[k].about.result), .None => "" } }
+    let kind: MemberKind = if a.thread(id) is .Some(at) { .Thread { at } } else if a.guest(id) is .Some(at) { .Guest { at } } else { return "" }
+    a.said_by(Member { id: id.clone(), kind, parent: .None, depth: 0, inside: .None }).line
+}
+
+/// What a screen reader says of the row.
+fn TurnRow.said(r: TurnRow) -> str {
+    let words = "${r.name}, ${r.state.words()}${if r.stops { ", $STOPS_SAID" } else { "" }}${if r.news { ", new" } else { "" }}"
+    "$words. ${r.place}${if r.line.is_empty() { "" } else { ". ${r.line}" }}"
+}
+
+/// The last sentence of `text` that is whole. The server keeps only the start of a long answer, which ends with dots then.
+fn last_sentence(text: str) -> str {
+    let all = in_a_line(text, text.len() + 1)
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..all.len() {
+        if i + 1 < all.len() && all.byte(i + 1) == ' ' && (all.byte(i) == '.' || all.byte(i) == '!' || all.byte(i) == '?') { out.push(all[from..i + 1].clone()); from = i + 2 }
+    }
+    if from < all.len() { out.push(all[from..all.len()].clone()) }
+    if out.is_empty() { return "" }
+    let last = out.len() - 1
+    if last > 0 && out[last].ends_with("…") { out[last - 1].clone() } else { out[last].clone() }
+}

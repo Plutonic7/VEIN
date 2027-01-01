@@ -1,0 +1,245 @@
+namespace app
+
+/// Nine threads in every state there is, at 1000 seconds, each with the minutes since when it does what it does.
+priv fn all_states() -> App {
+    let a = App.new(1240.0, 700.0)
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }, Space { folder: "C:\\other", tabs: [] }]
+    for n in 1..10 { a.roots.push(("c:\\code\\t$n", .Some(Root { repo: "C:\\code", top: "C:\\code" }))) }
+    a.link = .Live
+    let states: Vec<(proto.Status, proto.Detail, u64)> = [
+        (.Blocked, .Plain, 2), (.Idle, .Asks, 7), (.Idle, .Failed, 4), (.Exited, .Failed, 9)
+        (.Working, .Plain, 5), (.Idle, .Background, 1), (.Idle, .Plain, 3), (.Idle, .Plain, 6), (.Exited, .Plain, 8)
+    ]
+    for i in 0..states.len() {
+        let id = "t${i + 1}"
+        a.threads.push(proto.ThreadInfo { detail: states[i].1, ..info(id, states[i].0) })
+        a.homes.push(Home { thread: id.clone(), folder: if i % 2 == 0 { "C:\\code" } else { "C:\\other" } })
+        a.know_about(proto.About { id, since_ms: states[i].2 * 60_000 }, 1000 * SECOND)
+    }
+    a.now_ns = 1000 * SECOND
+    a
+}
+
+/// The groups in short: "You t4 t2, Idle t7".
+priv fn turns_said(all: Vec<(WhoseTurn, Vec<str>)>) -> str { std.text.join([for_group(g.0, g.1) for g in all], ", ") }
+priv fn for_group(t: WhoseTurn, ids: Vec<str>) -> str { "$t ${std.text.join(ids, " ")}".replace("WhoseTurn.", "") }
+
+/// By turn is open, and has been looked at.
+priv fn opened_by_turn(mut a: App, now_ns: u64) {
+    a.update(.Tree(.Toggle), now_ns)
+    a.update(.Tree(.ByTurn { on: true }), now_ns)
+    a.tick(now_ns)
+}
+
+test "each agent is in the group of whose turn it is" {
+    let a = all_states()
+    // Whoever waits longest is the first, and elsewhere who began last.
+    assert turns_said(a.turns()) == "You t4 t2 t3 t1, Working t6 t5, Idle t7 t8" && a.turn_ended() == ["t9"]
+    // Finished is what nobody has looked at since.
+    a.unseen = ["t8"]
+    a.answered = ["t7", "t8"]
+    assert turns_said(a.turns()) == "You t4 t2 t3 t1, Finished t7 t8, Working t6 t5"
+    a.answered = ["t7"]
+    assert turns_said(a.turns()) == "You t4 t2 t3 t1, Finished t7 t8, Working t6 t5"
+    a.unseen = ["t1", "t5", "t6", "t9"]
+    a.answered.clear()
+    assert turns_said(a.turns()) == "You t4 t2 t3 t1, Working t6 t5, Idle t7 t8"
+    // One that was put away is as idle or ended as any other.
+    a.unseen.clear()
+    for i in [1u64, 2] { is_now(mut a, i, .Idle, .Plain, "") }
+    is_now(mut a, 3, .Exited, .Plain, "")
+    assert turns_said(a.turns()) == "You t1, Working t6 t5, Idle t7 t3 t8 t2" && a.turn_ended() == ["t9", "t4"]
+}
+
+test "guests are there, and subagents are not" {
+    let a = all_states()
+    a.subs = [sub("t5/a1", "t5")]
+    a.know_guest(visitor("one", .Blocked, "t5"), a.now_ns)
+    a.know_guest(visitor("two", .Working, "t6"), a.now_ns)
+    a.know_guest(visitor("off", .Exited), a.now_ns)
+    a.know_guest(visitor("lost", .Blocked, "", 900_000), a.now_ns)
+    // Nobody knows since when the first two do that, and for how long the last one has done nothing.
+    assert turns_said(a.turns()) == "You t4 t2 t3 t1 x:one, Working t6 t5 x:two, Idle t7 t8 x:lost" && a.turn_ended() == ["t9", "x:off"]
+}
+
+test "this space has only its own agents and the guests that they started" {
+    let a = all_states()
+    a.know_guest(visitor("one", .Blocked, "t5"), a.now_ns)
+    a.know_guest(visitor("two", .Working, "t6"), a.now_ns)
+    a.know_guest(visitor("own", .Working), a.now_ns)
+    a.chosen = .Some(0)
+    opened_by_turn(mut a, a.now_ns)
+    a.update(.Tree(.Here { on: true }), a.now_ns)
+    assert turns_said(a.turns()) == "You t3 t1 x:one, Working t5, Idle t7" && a.turn_ended() == ["t9"]
+    a.chosen = .Some(1)
+    assert turns_said(a.turns()) == "You t4 t2, Working t6 x:two, Idle t8" && a.turn_ended().is_empty()
+    a.update(.Tree(.Here { on: false }), a.now_ns)
+    assert turns_said(a.turns()).contains("x:own")
+}
+
+test "a row under the pointer stays for five seconds, and then all go where they belong" {
+    let a = all_states()
+    let t = 1000 * SECOND
+    opened_by_turn(mut a, t)
+    let first = turns_said(a.shown_turns())
+    a.turned.over = true
+    is_now(mut a, 4, .Blocked, .Plain, "")
+    a.know_about(proto.About { id: "t5", since_ms: 0 }, t + SECOND)
+    a.tick(t + SECOND)
+    assert turns_said(a.shown_turns()) == first && turns_said(a.turns()) != first
+    // Its sign and its words do not wait.
+    assert a.turn_row("t5").state == .NeedsYou
+    is_now(mut a, 5, .Idle, .Plain, "")
+    a.tick(t + 5 * SECOND)
+    assert turns_said(a.shown_turns()) == first
+    a.stale = false
+    a.tick(t + 6 * SECOND)
+    assert a.shown_turns() == a.turns() && turns_said(a.turns()) == "You t4 t2 t3 t1 t5, Idle t6 t7 t8" && a.stale
+    // Nothing is left over from that for the next one.
+    is_now(mut a, 0, .Working, .Plain, "")
+    a.tick(t + 100 * SECOND)
+    assert a.shown_turns() != a.turns()
+    // Without the pointer there is nobody to wait for.
+    a.turned.over = false
+    a.tick(t + 100 * SECOND + 1)
+    assert a.shown_turns() == a.turns()
+}
+
+test "a row with the keyboard holds the others, and one that has what it had before begins anew" {
+    let a = all_states()
+    let t = 1000 * SECOND
+    opened_by_turn(mut a, t)
+    a.give_tree_keys(true)
+    a.watch_tree(turn_button("t7"), true)
+    let first = a.shown_turns()
+    is_now(mut a, 0, .Working, .Plain, "")
+    a.tick(t + SECOND)
+    assert a.shown_turns() == first
+    is_now(mut a, 0, .Blocked, .Plain, "")
+    a.tick(t + 4 * SECOND)
+    is_now(mut a, 0, .Working, .Plain, "")
+    a.tick(t + 5 * SECOND)
+    a.tick(t + 7 * SECOND)
+    assert a.shown_turns() == first
+    a.tick(t + 10 * SECOND)
+    assert a.shown_turns() != first
+    // The keyboard goes elsewhere.
+    is_now(mut a, 0, .Blocked, .Plain, "")
+    a.give_tree_keys(false)
+    a.tick(t + 11 * SECOND)
+    assert a.shown_turns() == first
+}
+
+test "an agent that is gone leaves its place empty, and a switch does not wait" {
+    let a = all_states()
+    let t = 1000 * SECOND
+    a.chosen = .Some(0)
+    opened_by_turn(mut a, t)
+    a.turned.over = true
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), t)
+    a.tick(t + SECOND)
+    assert turns_said(a.shown_turns()).starts_with("You t4 t2 t3") && !a.is_in_turns("t2") && a.is_in_turns("t3")
+    a.update(.Tree(.Here { on: true }), t + SECOND)
+    a.tick(t + SECOND)
+    assert turns_said(a.shown_turns()) == "You t3 t1, Working t5, Idle t7"
+    a.lost("gone")
+    assert a.shown_turns().is_empty()
+}
+
+test "arrows go through the rows, and tell which one has the keyboard" {
+    let a = all_states()
+    opened_by_turn(mut a, a.now_ns)
+    a.give_tree_keys(true)
+    // That of the focused pane gets it first.
+    assert a.focused_agent() == "t1" && a.tree_key() == .Some(turn_button("t1"))
+    for (from, back, to) in [("t4", false, "t2"), ("t1", false, "t6"), ("t6", true, "t1"), ("t4", true, "t4"), ("t8", false, "t8"), ("gone", false, "t4")] {
+        a.update(.Tree(.Step { from: from.clone(), back }), a.now_ns)
+        assert a.tree_key() == .Some(turn_button(to))
+    }
+    // Those that have ended are only there once they are shown.
+    a.update(.Tree(.Ended), a.now_ns)
+    a.update(.Tree(.Step { from: "t8", back: false }), a.now_ns)
+    assert a.tree_key() == .Some(turn_button("t9"))
+    a.update(.Tree(.ByTurn { on: false }), a.now_ns)
+    assert a.tree_key() == .Some(spot_id("t9").child("open"))
+}
+
+test "a row says what it is about" {
+    let a = all_states()
+    needs_you(mut a, "t1", approve("q1", "rm a"), a.now_ns)
+    is_now(mut a, 1, .Idle, .Asks, "Shall I go on?")
+    is_now(mut a, 2, .Idle, .Failed, "API error")
+    a.know_about(know("t5", "Write the tests"), a.now_ns)
+    a.know_about(know("t7", "Write it", "I changed v1.2 of it. All 12 tests pass.\n\nNothing else is open."), a.now_ns)
+    a.know_about(know("t8", "Look"), a.now_ns)
+    a.know_guest(visitor("one", .Blocked), a.now_ns)
+    for (id, line) in [("t1", "Run rm. rm a"), ("t2", "Shall I go on?"), ("t3", "API error"), ("t5", "Write the tests"), ("t7", "Nothing else is open."), ("t8", ""), ("x:one", "Answer it where it runs.")] { assert a.turn_row(id).line == line }
+    let row = a.turn_row("t1")
+    assert row.name == "name-t1" && row.place.contains("t1 · waits 2 min") && row.said() == "name-t1, needs you. ${row.place}. Run rm. rm a"
+}
+
+test "the last sentence is the last one that is whole" {
+    for (text, last) in [("", ""), ("Done", "Done"), ("One. Two", "Two"), ("One. Two.", "Two."), ("Is it v1.2? Yes, v1.2.", "Yes, v1.2."), ("All is well. And then it…", "All is well."), ("Only one that was cut…", "Only one that was cut…"), ("**Done:** `a.b` works!", "Done: a.b works!")] {
+        assert last_sentence(text) == last
+    }
+}
+
+test "both switches are remembered, also while the tree is closed, and after the connection was lost" {
+    let a = three()
+    a.server_id = "s1"
+    opened_by_turn(mut a, 0)
+    a.update(.Tree(.Here { on: true }), 0)
+    assert a.to_save() is .Some(s) && s.by_turn && s.here && s.tree
+    a.update(.Tree(.Toggle), 0)
+    assert a.to_save() is .Some(s) && s.by_turn && s.here && !s.tree
+    for open in [false, true] {
+        let b = App.new(1240.0, 700.0)
+        b.server_id = "s1"
+        b.saved = Saved.parse("{\"server\":\"s1\",\"tree\":$open,\"by_turn\":true,\"here\":true}")
+        b.set_threads([info("t1", .Working)], 0)
+        if !open { b.update(.Tree(.Toggle), 0) }
+        assert b.tree is .Some(t) && t.by_turn && t.here
+        b.lost("gone")
+        b.set_threads([info("t1", .Working)], 0)
+        if b.tree is .None { b.update(.Tree(.Toggle), 0) }
+        assert b.tree is .Some(t) && t.by_turn && t.here
+    }
+    // An older file, and one in which they make no sense.
+    for text in ["{\"server\":\"s1\",\"tree\":true}", "{\"server\":\"s1\",\"tree\":true,\"by_turn\":7,\"here\":\"x\"}"] {
+        let b = App.new(1240.0, 700.0)
+        b.server_id = "s1"
+        b.saved = Saved.parse(text)
+        b.set_threads([info("t1", .Working)], 0)
+        assert b.tree is .Some(t) && !t.by_turn && !t.here
+    }
+}
+
+test "nothing is drawn anew by turn while nothing changes, and the minutes are" {
+    let a = all_states()
+    opened_by_turn(mut a, a.now_ns)
+    a.tick(1001 * SECOND)
+    a.stale = false
+    for s in 1002..1055 { a.tick(s * SECOND) }
+    assert !a.stale
+    a.tick(1061 * SECOND)
+    assert a.stale
+}
+
+test "a hundred agents are in their groups in less than five milliseconds" {
+    let a = many(100)
+    for i in 0..100 { a.know_about(proto.About { id: "t$i", since_ms: i * 977 % 100_000 }, 1000 * SECOND) }
+    for i in 0..100 { if i % 3 == 0 { a.answered.push("t$i") } }
+    a.chosen = .Some(3)
+    opened_by_turn(mut a, 1000 * SECOND)
+    for here in [false, true] {
+        a.update(.Tree(.Here { on: here }), a.now_ns)
+        let best = std.u64.MAX
+        for _ in 0..20 {
+            let from = std.perf.now_ns()
+            let all = a.turns()
+            best = std.num.min(best, std.perf.now_ns() - from)
+            assert !all.is_empty()
+        }
+        assert (if best < 5_000_000 { "" } else { "${best / 1000} us" }) == ""
+    }
+}

@@ -274,6 +274,20 @@ space.
 `Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
 what is open in the lower part, and then makes the sidebar small.
 
+"By turn" in the head of the sidebar arranges the same agents by whose turn it is, and "Tree" goes back to the boxes:
+
+- "Needs you" has those that need you, ask you something, have failed or have ended with an error, unless you have put
+  that away. Who has waited longest is the first.
+- "Finished" has those that are done and that you have not looked at since, "Working" those that work or are busy in the
+  background, and "Idle" the others. There the last one to begin with that is the first.
+
+Each row says where the agent is and for how long it waits, and in one line what it asks, why it failed, how its last answer
+ends or what it works on. Click it to open the agent, or click it with the right button for its menu. With the keyboard, the
+arrows go from row to row and `Enter` opens the agent. Agents from other tools are there too, but no subagents. The last line,
+such as "3 ended", shows those that have ended. "This space" leaves out the agents of all other spaces. Vein remembers both
+switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
+something has changed, and only their signs and words change at once.
+
 A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has
 a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
 Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
