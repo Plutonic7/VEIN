@@ -17,7 +17,8 @@ priv const MOST_READS: u64 = 256
 /// Text or keys on their way to a program. A message is followed by Enter. A `report` only says where the pointer
 /// is and the like, and answers nothing. Of a message `text` is what it says, `teller` is who hears what has become of it,
 /// and with `force` it does not matter if the program only may be asking something. `is_task` is whether it is the first task.
-struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false, text: str = "", force: bool = false, teller: Option<Teller> = .None, is_task: bool = false }
+/// `early_ns` is when it came, if it waits for the first picture of the agent, see ready.blood.
+struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false, text: str = "", force: bool = false, teller: Option<Teller> = .None, is_task: bool = false, early_ns: Option<u64> = .None }
 
 /// The request that is answered once Enter is pressed after its message, or cannot be.
 struct Teller { conn: u64, request: jsonrpc.Id }
@@ -35,17 +36,24 @@ fn Thread.type_in(mut t: Thread, move input: Input, now_ns: u64) needs { pty.Pty
     t.replying = t.replying || (input.message && t.info.subagents)
     t.reply = .None
     if input.message { t.words = .None; t.turn.was_sent(now_ns) }
-    t.queue.push(move input)
+    t.line_up(move input)
     t.sent_ns = now_ns
     t.info.status = .Working
     t.advance(now_ns)?
+}
+
+/// Puts `input` behind what waits. Keys go before a message that waits for the first picture, because the person may have to do
+/// something before there is a field.
+priv fn Thread.line_up(mut t: Thread, move input: Input) {
+    let at = if input.message { t.queue.len() } else { t.queue.find_index({ i => i.early_ns is .Some(_) }) ?? t.queue.len() }
+    t.queue.insert(at, move input) ?? ()
 }
 
 /// Types what a person types in a window. It waits its turn like everything else, but says nothing
 /// about the status, because the screen will.
 fn Thread.pass(mut t: Thread, move bytes: std.bytes.Bytes, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     let report = is_report(bytes.view_of())
-    t.queue.push(Input { bytes: move bytes, message: false, report })
+    t.line_up(Input { bytes: move bytes, message: false, report })
     t.advance(now_ns)?
 }
 
@@ -83,6 +91,12 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
     let room = WRITE_STEP
     while !t.queue.is_empty() {
         if t.queue[0].message && t.typing is .None {
+            if t.queue[0].early_ns is .Some(from) {
+                if !t.catch_up(now_ns) { return }
+                if !t.meets_field(from, now_ns) { return }
+                // None may be left.
+                continue
+            }
             // The last one may have made it ask something, which takes it a moment.
             if !is_known(t.info.agent) && t.settles(now_ns) && t.sent is .Some(s) && (!s.seen || now_ns < t.last_output_ns + QUIET_NS) { return }
             if !t.catch_up(now_ns) { return }
@@ -160,7 +174,7 @@ fn Thread.give_up(mut t: Thread, why: jsonrpc.RpcError) {
     t.drop_queue(why)
 }
 
-priv fn Thread.drop_queue(mut t: Thread, why: jsonrpc.RpcError) {
+fn Thread.drop_queue(mut t: Thread, why: jsonrpc.RpcError) {
     for i in 0..t.queue.len() { if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) } }
     t.queue.clear()
 }

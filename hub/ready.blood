@@ -1,6 +1,15 @@
 /// Whether an agent can take its first task: it shows its own field, and nothing is in that. A screen that only stands still can
 /// be that of an agent that still starts, or a question that nobody has recorded here.
+///
+/// A message that comes before Claude Code or Codex has drawn anything waits for that field as well. Typed at once, its Enter would
+/// wait in the input of the agent, and answer the question about trust that is drawn after it.
 namespace hub
+
+/// A message waits for the field so long. If something else is drawn and then nothing for `STILL_MS`, it goes, because the look of the
+/// field can change. What only looks like a choice is one if nothing is drawn for `SURE_STILL_MS`.
+priv const PICTURE_MS: u64 = 30_000
+priv const STILL_MS: u64 = 2000
+priv const SURE_STILL_MS: u64 = 500
 
 /// What stands in an empty field, besides what is written more faintly than everything else.
 priv const HINTS_IN_FIELD: [str; 8] = ["ask codex to do anything", "try \"", "type your message", "enter @ to mention", "add a follow-up", "plan, search, build", "ask anything", "describe a task"]
@@ -64,3 +73,43 @@ priv fn said_in(cs: [u32]) -> str { let out = ""; for c in cs { out.push(std.tex
 priv fn is_blank(c: u32) -> bool { c == ' ' || c == 0xa0 }
 /// The side of a frame around the field.
 priv fn is_side(c: u32) -> bool { c == '|' || c == 0x2502 || c == 0x2503 || c == 0x2551 }
+
+/// Whether a message waits for the first picture of `t`.
+fn Thread.has_early(t: Thread) -> bool { t.queue.any({ i => i.early_ns is .Some(_) }) }
+
+/// Whether a message that comes now has to wait for that.
+fn Thread.is_before_picture(t: Thread) -> bool { t.has_early() || (is_known(t.info.agent) && !t.drawn && t.is_blank()) }
+
+priv fn Thread.is_blank(t: Thread) -> bool { t.text(STATUS_LINES).trim().is_empty() }
+
+/// Whether the messages at the front, the first of which came at `from_ns`, need not wait for a picture any more. They are then judged
+/// like any other, or have been refused here because there was none in time. That also decides over a text of several lines.
+fn Thread.meets_field(mut t: Thread, from_ns: u64, now_ns: u64) -> bool {
+    if !t.is_asking() {
+        let (force, still) = (t.queue[0].force, if t.is_blank() { 0 } else { ms_between(t.last_output_ns, now_ns) })
+        let in_time = ms_between(from_ns, now_ns) < PICTURE_MS
+        if !force && t.may_be_asking(now_ns) { if still < SURE_STILL_MS && in_time { return false } } else if !t.shows_empty_field() && still < STILL_MS {
+            if in_time { return false }
+            if !force { t.refuse_early(); return true }
+        }
+    }
+    t.turn.was_sent(now_ns)
+    t.sent_ns = now_ns
+    let i: u64 = 0
+    while i < t.queue.len() {
+        if t.queue[i].early_ns is .None { i += 1; continue }
+        t.queue[i].early_ns = .None
+        // By now the agent can have said that it takes a text of several lines as one.
+        let text = t.queue[i].text.clone()
+        t.queue[i].bytes = t.term.encode_paste(text)
+        if t.queue[i].force || !t.breaks_lines(text) { i += 1; continue }
+        if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, breaks(t.info.id, "send")))) }
+        let _ = t.queue.try_remove(i)
+    }
+    true
+}
+
+priv fn Thread.refuse_early(mut t: Thread) {
+    if t.queue.any({ i => i.is_task }) { t.task_comes_back() }
+    t.drop_queue(jsonrpc.RpcError.new(proto.ERR_BUSY, "${t.info.id} has not shown its field within ${PICTURE_MS / 1000} seconds, so the text was not sent. Look at its screen, and send it again once it is ready"))
+}

@@ -22,6 +22,8 @@ priv const WORDS: [str; 4] = ["allow", "approve", "permission", "trust"]
 /// What agents show below their field or while they work, and what is no choice.
 priv const HINTS: [str; 8] = ["enter to interrupt and send", "enter to interrupt", "enter to queue", "esc to interrupt", "esc to stop", "esc to clear", "enter to send", "press enter to send"]
 const GOES_ON: str = "continuing automatically"
+/// So far behind that, at most, stands what does not belong to a menu there.
+priv const GOES_ON_LEN: u64 = 80
 /// What a program says of the two keys for a choice, in one line.
 priv const TAKES: [str; 4] = ["enter submit", "enter confirm", "enter select", "enter toggle"]
 priv const LEAVES: [str; 4] = ["esc dismiss", "esc skip", "esc cancel", "⇆ select"]
@@ -53,10 +55,15 @@ fn may_ask_since(agent: str, before: [str], lines: [str], text: str, cursor: u64
 /// The same for Claude Code and Codex. Their last line with a pointer is either the field or the one that is chosen in a menu, and
 /// a menu takes the place of the field. So nothing above it counts, which is the answer or what Codex lets one type on at. Below it
 /// a menu names its keys, and the field does not. What was there `before` has been judged already, and `text` is what was typed or sent.
-priv fn may_choose_known(agent: str, before: [str], lines: [str], text: str, cursor: u64) -> bool {
+priv fn may_choose_known(agent: str, was: [str], shown: [str], text: str, cursor: u64) -> bool {
     let is_command = text.trim().starts_with("/")
+    let as_shown = [row_of(shown[i], i) for i in 0..shown.len]
+    let own = own_rows(as_shown.view_of(), text)
+    let (old, all) = (without_broken_hints(was), without_broken_hints(shown))
+    // What the text says stays as it is.
+    for i in 0..shown.len { if own[i] { all[i] = shown[i].clone() } }
+    let (before, lines) = (old.view_of(), all.view_of())
     let rows = [row_of(lines[i], i) for i in 0..lines.len]
-    let own = own_rows(rows.view_of(), text)
     let at: Option<u64> = .None
     for i in 0..rows.len() { if rows[i].sign == .Pointer { at = .Some(i) } }
     let is_new = [!own[i] && !before.any({ b => b == lines[i] }) for i in 0..rows.len()]
@@ -107,10 +114,13 @@ priv fn names_keys(said: str, next: str) -> bool {
     let all = std.text.ascii_lower_str(said)
     let low = without_hints(all)
     if ["press enter to ", "enter continue", "enter/esc ", "reverse-i-search"].any({ s => low.starts_with(s) }) || low.contains("space to toggle") { return true }
-    let parts = [p.trim().clone() for p in without_hints("$all ${std.text.ascii_lower_str(next)}").replace(" | ", " · ").replace("  ", " · ").split(" · ") if !p.trim().is_empty()]
-    let of_line = low.contains(" · ") || low.contains(" | ") || low.contains("  ")
-    of_line && parts.len() >= 2 && parts.any({ p => p == "enter" || ["enter ", "press enter ", "esc back", "esc cancel", "esc close", "esc quit", "esc skip"].any({ s => p.starts_with(s) }) })
+    let both = "$all ${std.text.ascii_lower_str(next)}"
+    let of_line = all.contains(" · ") || all.contains(" | ") || all.contains("  ")
+    // A key that is called like a hint is one of a menu beside another one.
+    of_line && parts_of(both).len() >= 2 && parts_of(without_hints(both)).any({ p => p == "enter" || ["enter ", "press enter ", "esc back", "esc cancel", "esc close", "esc quit", "esc skip"].any({ s => p.starts_with(s) }) })
 }
+
+priv fn parts_of(low: str) -> Vec<str> { [p.trim().clone() for p in low.replace(" | ", " · ").replace("  ", " · ").split(" · ") if !p.trim().is_empty()] }
 
 /// Whether the end of the screen `lines` may be a choice, so that a text or the Enter after it would pick something.
 /// `cursor` is the line with the cursor, or the last one if that is hidden.
@@ -286,9 +296,56 @@ priv fn is_field(rows: [Row], at: u64, cursor: u64) -> bool {
 priv fn without_hints(low: str) -> str {
     let left = low.clone()
     for h in HINTS { left = left.replace(h, "") }
-    // Claude Code waits for the end of a usage limit, and a text can be sent all the same. A narrow window parts the last words.
-    if left.contains(GOES_ON) { left = left.replace("esc to cancel", "").replace("esc to", "") }
+    // Claude Code waits for the end of a usage limit, and a text can be sent all the same.
+    if left.contains(GOES_ON) { left = left.replace("esc to cancel", "") }
     left
+}
+
+/// `lines` without the hints that begin in one line and end in the next one, as a narrow window shows them. A sign stands for each half,
+/// so that what is beside it stays one part of several.
+fn without_broken_hints(lines: [str]) -> Vec<str> {
+    let out = [l.clone() for l in lines]
+    let from: u64 = 0
+    while from < lines.len {
+        // The lines up to an empty one as one text, and where each byte of it stands.
+        let (low, places, to) = ("", Vec<(u64, u64)>.new(), from)
+        while to < lines.len && !lines[to].trim().is_empty() {
+            let said = lines[to].trim()
+            let col = lines[to].find(said) ?? 0
+            for i in 0..said.len() { places.push((to, col + i)) }
+            places.push((to, lines[to].len()))
+            low.push("${std.text.ascii_lower_str(said)} ")
+            to += 1
+        }
+        for h in HINTS { for at in all_in(low, h) { if places[at].0 != places[at + h.len() - 1].0 { cut(mut out, places.view_of()[at..at + h.len()]) } } }
+        for at in all_in(low, GOES_ON) {
+            for end in all_in(low, "esc to cancel") {
+                if end > at && end < at + GOES_ON_LEN && low[at..end].trim().ends_with("·") && places[at].0 != places[end + 12].0 { cut(mut out, places.view_of()[end..end + 13]); break }
+            }
+        }
+        from = std.num.max(to, from + 1)
+    }
+    out
+}
+
+/// Puts a sign and blanks for the letters at `places`, each a line and a byte of it.
+priv fn cut(mut lines: Vec<str>, places: [(u64, u64)]) {
+    for i in 0..places.len {
+        let (row, at) = places[i]
+        // The end of a line.
+        if at >= lines[row].len() { continue }
+        let sign = if i == 0 || places[i - 1].0 != row { "~" } else { " " }
+        lines[row] = "${lines[row][0..at]}$sign${lines[row][at + 1..lines[row].len()]}"
+    }
+}
+
+/// Where `part` begins in `text`, each time.
+priv fn all_in(text: str, part: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    loop {
+        match try text[from..text.len()].find(part) { .Ok(at) => { out.push(from + at); from += at + part.len() }, .Err(_) => return out }
+    }
 }
 
 /// Whether one of `words` begins in `said`. What is only a hint does not count, nor do brackets, as in "(Y)es/(N)o".
