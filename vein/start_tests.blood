@@ -15,36 +15,39 @@ priv fn project_in(dir: str) -> str needs { Needs } fails { std.sys.IoError } {
     repo
 }
 
-/// Takes one connection, says hello and ends it when something is asked. Then it says hello to `more` others.
-priv fn breaks_off(l: std.os.Fd, more: u64) needs { std.sys.Net } fails { std.sys.IoError } {
-    for n in 0..more + 1 {
-        let c = std.sys.Net.accept(l)?
-        defer std.sys.Net.close_quiet(move c)
-        let got = ""
-        while got.split("\n").len() < (if n == 0 { 3 } else { 2 }) {
-            let buf = std.bytes.Bytes.new()
-            if std.sys.Net.recv(c, mut buf)? == 0 { break }
-            let hello = got.is_empty()
-            got.push(std.text.from_utf8_lossy(buf.view_of()))
-            if hello { std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"$VERSION\",\"pid\":7}}\n"))? }
-        }
+/// Takes one connection, says hello as the process `pid` and ends it when something is asked. Then it answers nobody any more.
+priv fn breaks_off(l: std.os.Fd, pid: u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(l)?
+    defer std.sys.Net.close_quiet(move c)
+    let got = ""
+    while got.split("\n").len() < 3 {
+        let buf = std.bytes.Bytes.new()
+        if std.sys.Net.recv(c, mut buf)? == 0 { break }
+        let hello = got.is_empty()
+        got.push(std.text.from_utf8_lossy(buf.view_of()))
+        if hello { std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"$VERSION\",\"pid\":$pid}}\n"))? }
     }
 }
 
+/// The id of a process that has ended.
+priv fn ended_id() -> u32 needs { Needs } fails { std.sys.IoError } {
+    let p = std.sys.command("powershell")
+    p.args = ["-NoProfile", "-Command", "$$PID"]
+    (std.num.parse_u64(std.sys.Process.run_status(p)?.stdout.trim()) ?? 0).to_u32()
+}
+
 /// Starts an agent in a worktree of its own at a server that ends the connection. Gives the worktree, or why not.
-priv fn lost_start(repo: str, home: str, still_there: bool) -> str needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
+priv fn lost_start(repo: str, home: str) -> str needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
     let (made, folder) = made_for(repo, work.NewTree { name: "x", base: "", home: home.clone() })?
     if !std.sys.Fs.exists("$folder\\.env")? { return "no copy" }
     let c = proto.Client.connect(home)?
     defer proto.Client.close(move c)
-    // The server goes with its file.
-    if !still_there { std.sys.Fs.remove("$home\\server.json")? }
     let p = proto.RunParams { program: "cmd.exe", args: [], cwd: folder.clone() }
-    try { start_in(mut c, home, "thread.run", p, .Some(made))?; "started" } catch { proto.ClientError.Broken { .. } => folder.clone(), _ => ? }
+    try { start_in(mut c, "thread.run", p, .Some(made))?; "started" } catch { proto.ClientError.Broken { .. } => folder.clone(), _ => ? }
 }
 
 test "a start that breaks off takes its worktree back, unless the agent can be in it" {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys, ProcessSys } {
         for still_there in [false, true] {
             let tmp = std.test.TempDir.with_prefix("vein-start")?
             defer std.test.TempDir.close_quiet(move tmp)
@@ -53,11 +56,13 @@ test "a start that breaks off takes its worktree back, unless the agent can be i
             let repo = project_in(tmp.path())?
             let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
             defer std.sys.Net.close_quiet(move l)
-            proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: VERSION }.save(home)?
+            // One that lives and is too slow to answer once more has its agents, whatever its file says.
+            let pid = if still_there { std.sys.Process.pid() } else { ended_id()? }
+            proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid, version: VERSION }.save(home)?
             provide { std.sys.Stdio.Capture } {
                 scope {
-                    let server = fork { breaks_off(l, if still_there { 1 } else { 0 })? }
-                    let got: Option<str> = try lost_start(repo, home, still_there)
+                    let server = fork { breaks_off(l, pid)? }
+                    let got: Option<str> = try lost_start(repo, home)
                     let _ = std.tasks.Task.join(move server)
                     let said = std.sys.Stdio.Capture.stderr_text()?
                     let folder = "$home\\worktrees\\shop\\x"
@@ -71,7 +76,7 @@ test "a start that breaks off takes its worktree back, unless the agent can be i
 }
 
 test "a worktree that cannot be taken back is named, and the copies in it go" {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, work.WorkSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, work.WorkSys, ProcessSys } {
         let tmp = std.test.TempDir.with_prefix("vein-start")?
         defer std.test.TempDir.close_quiet(move tmp)
         let repo = project_in(tmp.path())?

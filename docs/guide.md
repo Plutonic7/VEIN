@@ -264,7 +264,9 @@ each space.
 "Save as preset…" in the form makes one of what the form shows, without the folder and the name of the agent. "Edit
 presets…" in the settings is where you change, order and delete them. They are in `presets.json`, in the same folder as
 Vein's other files. Nothing in a project can add or change one, and a program is a name that Windows finds or a whole path.
-If Vein cannot read all of that file, it says so and does not write to it until you have mended or deleted it.
+If Vein cannot read all of that file, it says so and does not write to it until you have mended or deleted it. If a newer
+Vein has written something there that this one does not know, you can start all of them, but not change them here. And if
+another window or an editor has changed a preset since you opened it, saving is refused and what you typed stays.
 
 A variable is a line such as `MODE=test`. Do not put keys there, because every program that you run can read the file. Save
 a key as a Windows variable and write its name:

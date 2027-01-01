@@ -25,13 +25,14 @@ priv fn kept(mut a: App) {
     let all = a.presets.clone()
     let r: std.Result<proto.AgentPresets, str> = match what {
         .Put { p, was } => {
-            let why = all.fault_of(p, was)
+            let name = if was is .Some(w) { w.name.clone() } else { "" }
+            let why = all.fault_of(p, name)
             if why.is_empty() {
-                match all.all.find_index({ x => x.name == was }) { .Some(i) => all.all[i] = p.clone(), .None => all.all.push(p.clone()) }
+                match all.all.find_index({ x => x.name == name }) { .Some(i) => all.all[i] = p.clone(), .None => all.all.push(p.clone()) }
                 .Ok(all)
             } else { .Err(why) }
         }
-        .Drop { name } => { all.all.retain { x => x.name != name }; .Ok(all) }
+        .Drop { was } => { all.all.retain { x => x.name != was.name }; .Ok(all) }
         .Move { .. } => { all.all.swap(0, 1); .Ok(all) }
     }
     a.presets_kept(what, r)
@@ -42,7 +43,7 @@ test "the form shows all that a preset starts, and starts just that" {
     a.update(.NewThread, S)
     tell(mut a, .Choose { name: "Reviewer" })
     let f = form(a)
-    assert f.shown_command() == "claude --model \"my opus\"" && f.shown_vars() == "API_KEY from MY_KEY, MODE" && f.to_start() == "Start Reviewer" && f.chat
+    assert f.shown_command() == "claude --model \"my opus\"" && f.shown_vars() == "API_KEY from MY_KEY, MODE (fixed value)" && f.to_start() == "Start Reviewer" && f.chat
     // The file can have changed by now, and the form has not.
     a.presets = proto.AgentPresets { all: [proto.AgentPreset { name: "Reviewer", program: "codex" }] }
     a.update(.Create, S)
@@ -180,19 +181,62 @@ test "presets are deleted only when asked twice, and change their places" {
     let a = with_presets()
     tell(mut a, .Open)
     tell(mut a, .Drop { name: "tests" })
-    assert a.preset_work() is .None && presets_open(a).drop == "tests"
-    tell(mut a, .Drop { name: "Reviewer" })
-    assert a.preset_work() is .None && presets_open(a).drop == "Reviewer"
-    tell(mut a, .Drop { name: "Reviewer" })
-    assert a.preset_work() is .None && presets_open(a).drop == "Reviewer"
+    assert a.preset_work() is .None && presets_open(a).drop is .Some(p) && p.name == "tests"
+    for _ in 0..2 {
+        tell(mut a, .Drop { name: "Reviewer" })
+        assert a.preset_work() is .None && presets_open(a).drop == .Some(reviewer())
+    }
     a.update(.Presets(.Drop { name: "Reviewer" }), 2 * S)
-    assert a.preset_work() == .Some(.Drop { name: "Reviewer" })
+    assert a.preset_work() == .Some(.Drop { was: reviewer() })
     let b = with_presets()
     tell(mut b, .Open)
     tell(mut b, .Move { name: "tests", up: true })
     assert b.preset_work() == .Some(.Move { name: "tests", up: true })
     b.presets_kept(.Move { name: "tests", up: true }, .Err("C:\\v\\presets.json cannot be written"))
     assert presets_open(b).problem.contains("cannot be written")
+}
+
+test "a preset that has changed since the sheet opened is not written over, and what was typed stays" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        assert proto.AgentPresets.change(home, .Put { p: reviewer(), was: .None }) is .Ok(_)
+        // Two windows, and both have read the file.
+        let (one, two) = (three(), three())
+        one.presets = proto.AgentPresets.load(home)
+        two.presets = proto.AgentPresets.load(home)
+        tell(mut one, .Open)
+        tell(mut one, .Edit { name: "Reviewer" })
+        tell(mut two, .Open)
+        tell(mut two, .Edit { name: "Reviewer" })
+        tell(mut one, .Command("claude --model sonnet"))
+        tell(mut one, .Save)
+        let .Some(first) = one.preset_work() else { assert false; return }
+        one.presets_kept(first, proto.AgentPresets.change(home, first))
+        assert presets_open(one).sheet is .None && one.presets.all[0].args == ["--model", "sonnet"]
+        tell(mut two, .Command("claude --verbose"))
+        tell(mut two, .Save)
+        let .Some(second) = two.preset_work() else { assert false; return }
+        two.presets_kept(second, proto.AgentPresets.change(home, second))
+        assert presets_open(two).problem.starts_with("Reviewer is another one by now") && sheet_of(two).command == "claude --verbose"
+        assert proto.AgentPresets.load(home) == one.presets
+        // The same for one that is asked about while it becomes another.
+        let three = with_presets()
+        tell(mut three, .Open)
+        tell(mut three, .Drop { name: "Reviewer" })
+        three.presets = one.presets.clone()
+        three.update(.Presets(.Drop { name: "Reviewer" }), 9 * S)
+        assert three.preset_work() is .None && presets_open(three).drop == .Some(one.presets.all[0].clone())
+    }
+}
+
+test "a file of a newer Vein can be started from, and nothing in it changed" {
+    let a = with_presets()
+    a.presets.locked = "C:\\v\\presets.json has something that this Vein does not know"
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "Reviewer" })
+    assert form(a).preset == .Some(reviewer())
 }
 
 test "no text of the window has a value of a preset" {

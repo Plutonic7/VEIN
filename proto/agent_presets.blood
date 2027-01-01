@@ -5,6 +5,10 @@ namespace proto
 
 priv const PRESETS_FILE: str = "presets.json"
 priv const MAX_PRESETS: u64 = 30
+/// How often a change is made again because the file has become another one meanwhile.
+priv const MOST_TRIES: u64 = 5
+/// All that Vein writes of a preset.
+priv const PRESET_FIELDS: [str; 6] = ["name", "program", "args", "chat", "own_tree", "vars"]
 pub const MAX_PRESET_NAME: u64 = 40
 pub const MAX_VARS: u64 = 32
 /// Windows takes no longer command, and the program needs room in it too.
@@ -33,71 +37,115 @@ pub struct AgentPreset {
     pub vars: Vec<Var> = [],
 }
 
-/// Those of a data folder, in the order of the person. `problem` says what of the file could not be read.
-@derive(Eq, Show) pub struct AgentPresets { pub all: Vec<AgentPreset>, pub problem: str = "" }
+/// Those of a data folder, in the order of the person. `problem` says what of the file could not be read, and `locked` why
+/// Vein would lose something if it wrote the file, although it can use all of it.
+@derive(Eq, Show) pub struct AgentPresets { pub all: Vec<AgentPreset>, pub problem: str = "", pub locked: str = "" }
 
-/// What a person does with them. `was` is the name of the one that `p` takes the place of, or empty if it is new.
-@derive(Eq, Show) pub enum PresetChange { Put { p: AgentPreset, was: str }, Move { name: str, up: bool }, Drop { name: str } }
+/// What a person does with them. `was` is the one that they saw and that `p` takes the place of, or nothing if `p` is new.
+@derive(Eq, Show) pub enum PresetChange { Put { p: AgentPreset, was: Option<AgentPreset> }, Move { name: str, up: bool }, Drop { was: AgentPreset } }
 
 priv fn presets_path(home: str) -> str { std.path.join_in(std.path.host_flavor(), home, PRESETS_FILE) }
 
 /// The presets of the data folder `home`. What cannot be used of the file is left out and said.
 pub fn AgentPresets.load(home: str) -> AgentPresets needs { std.sys.Fs } {
     let path = presets_path(home)
-    try { AgentPresets.parse(std.sys.Fs.read_text(path)?, path) } catch {
-        std.sys.IoError { kind: .NotFound, .. } => AgentPresets { all: [] },
-        std.sys.IoError { .. } | std.Malformed { .. } => AgentPresets { all: [], problem: "$path cannot be read" },
+    match presets_text(path) { .Some(text) => AgentPresets.parse(text, path), .None => AgentPresets { all: [], problem: "$path cannot be read" } }
+}
+
+/// What the file `path` says, which is nothing if it is not there, or `.None` if it cannot be read.
+priv fn presets_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { kind: .NotFound, .. } => .Some(""), std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// The names of the fields of the object at `c`, or `.None` if it has one of them twice: nobody could say which counts.
+priv fn names_in(c: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    let at = c
+    let out: Vec<str> = []
+    while at.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        if out.contains(name) { return .None }
+        out.push(name)
     }
+    .Some(out)
+}
+
+/// Whether the preset at `c` has only fields that this Vein writes again, or `.None` if one of them is there twice.
+priv fn knows_all(c: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    let .Some(names) = names_in(c)? else { return .None }
+    let known = names.all({ n => PRESET_FIELDS.to_vec().contains(n) })
+    if c.get_field("vars")? is .Some(list) {
+        let rest = list
+        while rest.next_elem()? is .Some(v) {
+            let .Some(own) = names_in(v)? else { return .None }
+            if !own.all({ n => n == "name" || n == "value" }) { known = false }
+        }
+    }
+    .Some(known)
 }
 
 /// The presets in `text`, which is what the file `path` says. A problem names no more than the place, because what
 /// stands there can be a value.
 fn AgentPresets.parse(text: str, path: str) -> AgentPresets {
     let out: Vec<AgentPreset> = []
-    let (n, bad, first) = (0u64, 0u64, "")
+    let (n, bad, first, newer) = (0u64, 0u64, "", false)
     try {
         let bare = std.text.strip_prefix(text, "\u{feff}") ?? text.clone()
+        if bare.trim().is_empty() { return AgentPresets { all: [] } }
         let all = std.json.Cursor.new(std.bytes.of_str(bare))
-        // A file that ends too early is not read in part.
+        // A file that ends too early or goes on behind its end is not read in part.
         let whole = all
         whole.skip_value()?
-        if all.opt_field("presets")? is .Some(list) {
-            let rest = list
-            while rest.next_elem()? is .Some(c) {
-                n += 1
-                let why = match move try c.decode<AgentPreset>() {
-                    .Ok(p) => {
-                        let why = AgentPresets { all: out.clone() }.fault_of(p, "")
-                        if why.is_empty() { out.push(move p) }
-                        why
-                    }
-                    .Err(_) => "it is not written as a preset"
+        let names = names_in(all)? ?? []
+        if !whole.at_end() || !names.contains("presets") { return AgentPresets { all: [], problem: "$path is not written as presets" } }
+        newer = names.len() > 1
+        let rest = all.field("presets")?
+        while rest.next_elem()? is .Some(c) {
+            n += 1
+            let why = match (try knows_all(c), move try c.decode<AgentPreset>()) {
+                (.Ok(.Some(known)), .Ok(p)) => {
+                    if !known { newer = true }
+                    let why = AgentPresets { all: out.clone() }.fault_of(p, "")
+                    if why.is_empty() { out.push(move p) }
+                    why
                 }
-                if why.is_empty() { continue }
-                if bad == 0 { first = "number $n: $why" }
-                bad += 1
+                _ => "it is not written as a preset"
             }
-        } else if all.kind()? != .Object { return AgentPresets { all: [], problem: "$path is not written as presets" } }
+            if why.is_empty() { continue }
+            if bad == 0 { first = "number $n: $why" }
+            bad += 1
+        }
     } catch { std.json.Bad { .. } => return AgentPresets { all: [], problem: "$path is not written as presets" } }
     let problem = if bad == 0 { "" } else if bad == 1 { "One of the presets in $path cannot be used, $first" } else { "$bad of the presets in $path cannot be used; the first is $first" }
-    AgentPresets { all: out, problem }
+    let locked = if newer { "$path has something that this Vein does not know. It was made by a newer Vein or has a typing mistake, so nothing is written to it" } else { "" }
+    AgentPresets { all: out, problem, locked }
 }
 
 /// Reads the presets of `home` again, does `what` with them and writes them, because another window can have changed
-/// them. A file that has a problem stays as it is: what could not be read of it would be lost.
+/// them. A file that has a problem or is of a newer Vein stays as it is: what could not be read of it would be lost.
 pub fn AgentPresets.change(home: str, what: PresetChange) -> std.Result<AgentPresets, str> needs { std.sys.Fs } {
-    let old = AgentPresets.load(home)
-    if !old.problem.is_empty() { return .Err(old.problem) }
-    match old.changed(what) {
-        .Ok(new) => if (try new.write(home)) is .Ok(_) { .Ok(new.clone()) } else { .Err("${presets_path(home)} cannot be written") }
-        .Err(why) => .Err(why.clone())
+    let path = presets_path(home)
+    for _ in 0..MOST_TRIES {
+        let .Some(text) = presets_text(path) else { return .Err("$path cannot be read") }
+        let old = AgentPresets.parse(text, path)
+        if !old.problem.is_empty() { return .Err(old.problem) }
+        if !old.locked.is_empty() { return .Err(old.locked) }
+        let new = match old.changed(what) { .Ok(a) => a.clone(), .Err(why) => return .Err(why.clone()) }
+        match try new.take_place(home, text) {
+            .Ok(done) => if done { return .Ok(new) }
+            .Err(_) => return .Err("$path cannot be written")
+        }
     }
+    .Err("$path is being changed by something else all the time; try again")
 }
 
-priv fn AgentPresets.write(a: AgentPresets, home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Writes the presets to the file of `home` if that still says `was`, and tells whether it did.
+fn AgentPresets.take_place(a: AgentPresets, home: str, was: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.json.encode(Written { presets: a.all.clone() })
+    let bytes = std.bytes.of_str(std.json.format_pretty(text) ?? text)
     std.sys.Fs.make_dir_all(home)?
-    std.sys.Fs.write_atomic(presets_path(home), std.bytes.of_str(std.json.format_pretty(text) ?? text))?
+    if presets_text(presets_path(home)) != .Some(was.clone()) { return false }
+    std.sys.Fs.write_atomic(presets_path(home), bytes)?
+    true
 }
 
 @derive(std.Json) priv struct Written { presets: Vec<AgentPreset> }
@@ -106,9 +154,10 @@ fn AgentPresets.changed(a: AgentPresets, what: PresetChange) -> std.Result<Agent
     let all = a.all.clone()
     match what {
         .Put { p, was } => {
-            let why = a.fault_of(p, was)
+            let (why, name) = match was { .Some(w) => (a.not_as(w), w.name.clone()), .None => ("", "") }
+            if why.is_empty() { why = a.fault_of(p, name) }
             if !why.is_empty() { return .Err(why) }
-            match a.place_of(was) {
+            match a.place_of(name) {
                 .Some(i) => all[i] = p.clone()
                 .None => {
                     if all.len() >= MAX_PRESETS { return .Err("there are $MAX_PRESETS presets already, and no more fit") }
@@ -120,8 +169,10 @@ fn AgentPresets.changed(a: AgentPresets, what: PresetChange) -> std.Result<Agent
             let .Some(i) = a.place_of(name) else { return .Err("there is no preset called $name") }
             if if up { i > 0 } else { i + 1 < all.len() } { all.swap(i, if up { i - 1 } else { i + 1 }) }
         }
-        .Drop { name } => {
-            let .Some(i) = a.place_of(name) else { return .Err("there is no preset called $name") }
+        .Drop { was } => {
+            let why = a.not_as(was)
+            if !why.is_empty() { return .Err(why) }
+            let .Some(i) = a.place_of(was.name) else { return .Ok(AgentPresets { all }) }
             let _ = all.try_remove(i)
         }
     }
@@ -135,6 +186,12 @@ priv fn AgentPresets.place_of(a: AgentPresets, name: str) -> Option<u64> {
     if name.is_empty() { .None } else { a.all.find_index({ p => name_key(p.name) == name_key(name) }) }
 }
 
+/// Why `was`, which the person has seen, cannot be changed, or empty if it is still there as it was.
+priv fn AgentPresets.not_as(a: AgentPresets, was: AgentPreset) -> str {
+    let .Some(i) = a.place_of(was.name) else { return "${was.name} is not there any more, so nothing was written. Another window or an editor has taken it away" }
+    if a.all[i] == was { "" } else { "${was.name} is another one by now, so nothing was written. Another window or an editor has changed it: go back and open it again to see how it is now" }
+}
+
 /// The preset called `name`, however that is written.
 pub fn AgentPresets.named(a: AgentPresets, name: str) -> Option<AgentPreset> { if a.place_of(name) is .Some(i) { .Some(a.all[i].clone()) } else { .None } }
 
@@ -145,6 +202,10 @@ pub fn AgentPresets.fault_of(a: AgentPresets, p: AgentPreset, was: str) -> str {
     if a.place_of(p.name) is .Some(i) && a.place_of(was) != .Some(i) { return "there is a preset called ${a.all[i].name} already" }
     ""
 }
+
+/// `vein run` would take a program that begins with a dash for an option of its own.
+pub fn is_option(program: str) -> bool { program.starts_with("-") }
+pub const OPTION_SAID: str = "the program begins with -, as only an option does"
 
 priv fn has_control(text: str) -> bool { std.bytes.of_str(text).any({ b => b < 32 || b == 127 }) }
 
@@ -161,6 +222,7 @@ pub fn AgentPreset.fault(p: AgentPreset) -> str {
     if !seen { return "the name has a character that cannot be seen" }
     if in_a_line(p.name, MAX_PRESET_NAME) != p.name { return "the name has spaces that cannot be seen" }
     if p.program.is_empty() { return "a preset needs a program" }
+    if is_option(p.program) { return OPTION_SAID }
     if has_control(p.program) || p.program.contains("\"") { return "the program has a quote or a character that cannot be seen" }
     let whole = p.program.starts_with("\\\\") || p.program.starts_with("//") || (p.program.len() > 2 && p.program.byte(1) == ':' && (p.program.byte(2) == '\\' || p.program.byte(2) == '/'))
     if !whole && (p.program.contains("\\") || p.program.contains("/") || p.program.contains(":")) { return "the program has to be a name or a whole path, because it would be another one in each folder" }
