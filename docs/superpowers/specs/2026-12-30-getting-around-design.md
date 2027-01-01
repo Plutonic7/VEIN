@@ -143,8 +143,10 @@ keyboard.
 Ctrl+Shift+E goes through the arrangements that fit: columns, grid, and one large with the rest in a column beside it, which begins with the focused
 pane. A line says which one it is, and "Undo" stands beside it.
 
-- An outline is shown first, for as long as Ctrl and Shift are held; letting go takes it, and Escape leaves everything as it is. So the
-  terminals get a new size once and not at every step.
+- An outline is shown first, for as long as Ctrl and Shift are held, and letting go takes it. So the terminals get a new size once and not
+  at every step. The last step is "As it is now", with the outline of the arrangement that is there: letting go there changes nothing, and
+  the next E begins again with the first one. Escape is not the way out, because Ctrl+Shift+Esc opens the Task Manager. Another key, a click
+  and losing the front also end it and leave everything as it is.
 - From the menu and the field, each arrangement is an entry of its own and is taken at once.
 - One that would make a pane smaller than the smallest size is left out. If none fits, the line says why.
 - The order of the panes stays: from left to right, then down.

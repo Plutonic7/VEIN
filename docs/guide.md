@@ -136,7 +136,8 @@ field that finds things, splits the largest pane along its longer side.
 
 Ctrl+Shift+E arranges the panes of a tab: in columns, in a grid, or with the pane that has the keyboard large at the left and
 the others in a column beside it. Hold Ctrl and Shift, and each press of E shows the outline of the next one. Let go to take it.
-Any other key leaves everything as it is, and so does going to another window. The order of the panes stays, from the left to the
+The last step is "As it is now": let go there, and nothing changes. The next press begins again with the first one. Another key, a
+click or going to another window also ends it and leaves everything as it is. The order of the panes stays, from the left to the
 right and then down, and every program gets its new size only once. An arrangement in which a pane would be too small is left
 out. The same menu and the field have each arrangement by itself. "Undo" in the line that appears then, or Ctrl+Shift+U, brings
 the old places and sizes back.
@@ -175,7 +176,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
-| Ctrl+Shift+E | Arrange the panes: once more goes to the next arrangement, and letting go takes it |
+| Ctrl+Shift+E | Arrange the panes: once more goes to the next arrangement and at the end to the one that is there, and letting go takes it |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
