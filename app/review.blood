@@ -19,6 +19,9 @@ const MOST_FILES: u64 = 200
 priv const ONE_LINE: u64 = 90
 /// For how many agents git is asked at the same time what has changed.
 priv const MOST_LOOKS: u64 = 2
+/// The row above the files that says how many were seen, and the box for that at a file.
+const SEEN_H: f32 = 30.0
+const TICK_W: f32 = 34.0
 /// Left and right of the lines.
 const LINE_PAD: f32 = 10.0
 
@@ -34,6 +37,10 @@ enum ReviewMsg {
     AskPr,
     /// Opens the link to the pull request.
     Link,
+    /// Marks the file at `at` as seen, or takes that back.
+    Tick { at: u64 },
+    /// Goes to the next file that has not been seen.
+    NextUnseen,
 }
 
 /// What is typed in the dialog for a pull request.
@@ -56,6 +63,9 @@ struct Review {
     id: str,
     /// `.None` until the first answer.
     changes: Option<work.Changes> = .None,
+    /// The fingerprint of each file, and whether it was seen.
+    prints: Vec<u64> = [],
+    seen: Vec<Viewed> = [],
     /// The file on screen, its lines as wide as fit, and the first one that shows.
     file: u64 = 0,
     rows: Vec<Line> = [],
@@ -74,6 +84,8 @@ struct Review {
 }
 
 fn App.can_commit(a: App, r: Review) -> bool { r.busy.is_empty() && !a.kept(r.id).message.trim().is_empty() && (r.changes is .Some(c) && c.unsaved > c.left_out()) }
+
+fn Review.has_files(r: Review) -> bool { r.changes is .Some(c) && !c.files.is_empty() }
 
 /// How many files a commit takes.
 fn Review.to_commit(r: Review) -> u64 { match r.changes { .Some(c) => c.unsaved - std.num.min(c.unsaved, c.left_out()), .None => 0 } }
@@ -99,7 +111,8 @@ fn Review.can_open_pr(r: Review) -> bool { r.busy.is_empty() && (r.changes is .S
 priv fn App.middle_rect(a: App) -> ui.Rect {
     let r = a.edge_rect()
     let foot = if a.review is .Some(c) && a.has_result(c) { FOOT_H + RESULT_H } else { FOOT_H }
-    ui.Rect { y: r.y + HEAD_H, h: std.num.max<f32>(r.h - HEAD_H - foot, 0.0), ..r }
+    let head = if a.review is .Some(c) && c.has_files() { HEAD_H + SEEN_H } else { HEAD_H }
+    ui.Rect { y: r.y + head, h: std.num.max<f32>(r.h - head - foot, 0.0), ..r }
 }
 
 /// Whether the files stand beside the lines and not above them.
@@ -120,7 +133,7 @@ fn App.diff_rect(a: App) -> ui.Rect {
 }
 
 /// Changes the review that is open. It can have a lot in it, so there is no copy of it.
-priv fn App.on_review(mut a: App, change: |mut Review| -> ()) {
+fn App.on_review(mut a: App, change: |mut Review| -> ()) {
     if std.mem.replace(mut a.review, .None) is .Some(r) {
         change(mut r)
         a.review = .Some(move r)
@@ -149,6 +162,8 @@ fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
         }
         .Push => if a.review is .Some(r) && r.can_push() { a.act(id, .Push { id: id.clone() }, ["push", id.clone()]) }
         .AskPr => if a.review is .Some(r) && r.can_open_pr() { a.dialog = .Pr(a.pr_form(r)) }
+        .Tick { at } => a.tick_file(at)
+        .NextUnseen => if a.next_unseen() is .Some(at) { a.review_msg(.Pick { at }, now_ns); a.file_to = .Some(at) }
         .Link => if web_link(.Url(kept.link.clone())) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
     }
     // The foot may have become lower.
@@ -247,10 +262,11 @@ fn App.reviewed(mut a: App, job: Job, move done: Done) -> bool {
         a.say_busy(id)
         if was_old { a.look(); return true }
         if done.code != 0 { let line = a.tell(failure(done)); a.on_review { mut r => r.problem = line.clone() }; return true }
-        let Done { changes, .. } = move done
+        let Done { changes, prints, .. } = move done
         let .Some(c) = changes else { a.on_review { mut r => r.problem = NO_CHANGES }; return true }
         let k = a.kept(id)
-        if std.mem.replace(mut a.review, .None) is .Some(r) { r.take(move c, k); a.review = .Some(move r) }
+        if std.mem.replace(mut a.review, .None) is .Some(r) { r.take(move c, move prints, k); a.review = .Some(move r) }
+        a.look_at_ticks()
         a.lay_out()
         return true
     }
@@ -295,7 +311,9 @@ priv fn first_line(text: str) -> str { text.trim().split("\n")[0].clone() }
 
 /// Shows new changes, and the same place as before if its file is still among them. At the first answer that is where the review
 /// was when it was closed.
-priv fn Review.take(mut r: Review, move c: work.Changes, k: Kept) {
+priv fn Review.take(mut r: Review, move c: work.Changes, move prints: Vec<u64>, k: Kept) {
+    // It has them from the thread that read it.
+    r.prints = if prints.len() == c.files.len() { move prints } else { [fingerprint(f) for f in c.files] }
     let path = k.path.clone()
     if r.changes is .Some(old) { path = if r.file < old.files.len() { old.files[r.file].path.clone() } else { "" } } else { r.from = k.top }
     let same = c.files.find_index { f => f.path == path }

@@ -1,0 +1,309 @@
+/// Files that were marked as seen in a review: when a tick stays, when it goes, and how ticks are kept.
+namespace app
+
+/// The changes with a third file.
+priv fn three_files() -> work.Changes {
+    let c = two_files()
+    c.files.push(change("sub/c.txt", "@@ -1 +1 @@\n-x\n+y"))
+    c
+}
+
+fn git_shows(mut a: App, id: str, c: work.Changes) { a.finished(.Look { id: id.clone() }, answer(c), a.now_ns) }
+
+/// The changes of `t2` on screen, with three files.
+fn reviews_three() -> App { let a = reviewing(); a.take_seen(.Nothing); git_shows(mut a, "t2", three_files()); a }
+
+/// What each file of the review says: "+" for one with a tick, "!" for one that has changed since, "-" for the others.
+fn ticks(a: App) -> str {
+    let out = ""
+    if a.review is .Some(r) { for s in r.seen { out.push(match s { .Yes => "+", .Changed => "!", .No => "-" }) } }
+    out
+}
+
+fn ticks_file(mut a: App, at: u64) { a.update(.Review(.Tick { at }), a.now_ns) }
+
+test "a fingerprint is that of what was shown, and of git's names where not all of it was" {
+    let f = change("a.txt", "@@ -1 +1 @@\n-old\n+new")
+    assert fingerprint(f) == fingerprint(f) && fingerprint(f) != fingerprint(change("a.txt", "@@ -1 +1 @@\n-old\n+newer"))
+    // The same lines on top of another version of the file.
+    let moved = f.clone()
+    moved.patch = f.patch.replace("index 1..2", "index 7..8")
+    moved.ids = "7..8"
+    assert moved.patch != f.patch && fingerprint(f) == fingerprint(moved)
+    // A line of the file that looks like that one of the header counts.
+    assert fingerprint(change("a.txt", "@@ -1 +1 @@\n index 1..2")) != fingerprint(change("a.txt", "@@ -1 +1 @@\n index 3..4"))
+    // Another name, other rights, and why git leaves it out.
+    for g in [work.FileChange { was: "b.txt", ..f.clone() }, work.FileChange { left_out: "locked", ..f.clone() }, work.FileChange { patch: f.patch.replace("index 1..2 100644", "old mode 100644\nnew mode 100755\nindex 1..2"), ..f.clone() }] { assert fingerprint(g) != fingerprint(f) }
+    // Where one part ends and the next begins counts too.
+    assert fingerprint(work.FileChange { path: "ab", was: "c", ..f.clone() }) != fingerprint(work.FileChange { path: "a", was: "bc", ..f.clone() })
+}
+
+test "a file that is cut or not text has another fingerprint once anything in it is different" {
+    let f = change("a.txt", "@@ -1 +1 @@\n-old\n+new")
+    for binary in [false, true] {
+        let one = work.FileChange { cut: !binary, binary, ids: "1..2", ..f.clone() }
+        assert fingerprint(one) == fingerprint(one) && fingerprint(one) != fingerprint(work.FileChange { ids: "1..3", ..one.clone() })
+    }
+    // Nor is a whole patch the same as its beginning.
+    assert fingerprint(work.FileChange { cut: true, ids: "1..2", ..f.clone() }) != fingerprint(work.FileChange { ids: "1..2", ..f.clone() })
+}
+
+test "a press ticks a file and takes the tick away, and the number of them is told" {
+    let a = reviews_three()
+    assert ticks(a) == "---" && review_of(a).seen_says() == "0 of 3 seen"
+    ticks_file(mut a, 1)
+    ticks_file(mut a, 2)
+    assert ticks(a) == "-++" && review_of(a).seen_says() == "2 of 3 seen"
+    ticks_file(mut a, 2)
+    ticks_file(mut a, 9)
+    assert ticks(a) == "-+-" && review_of(a).seen_says() == "1 of 3 seen" && review_of(a).file == 0
+}
+
+test "a tick stays when git says the same again, and goes when the file changes" {
+    let a = reviews_three()
+    for i in 0..3 { ticks_file(mut a, i) }
+    git_shows(mut a, "t2", three_files())
+    assert ticks(a) == "+++"
+    let c = three_files()
+    c.files[1] = change("sub/b.txt", "@@ -1 +1 @@\n-old\n+newer")
+    git_shows(mut a, "t2", c)
+    assert ticks(a) == "+!+" && review_of(a).seen_says() == "2 of 3 seen"
+    // It is as it was when it was ticked, and then it is ticked as it is now.
+    git_shows(mut a, "t2", three_files())
+    assert ticks(a) == "+++"
+    git_shows(mut a, "t2", c)
+    ticks_file(mut a, 1)
+    assert ticks(a) == "+++"
+    git_shows(mut a, "t2", three_files())
+    assert ticks(a) == "+!+"
+}
+
+test "a file that is renamed has no tick, and one that went and came back has it" {
+    let a = reviews_three()
+    for i in 0..3 { ticks_file(mut a, i) }
+    let c = three_files()
+    c.files[2] = work.FileChange { path: "sub/d.txt", was: "sub/c.txt", ..c.files[2].clone() }
+    let _ = c.files.try_remove(0)
+    git_shows(mut a, "t2", c)
+    assert ticks(a) == "+-"
+    git_shows(mut a, "t2", three_files())
+    assert ticks(a) == "+++"
+}
+
+test "ticks are those of a worktree: another one has its own, and closing and the connection take none" {
+    let a = reviews_three()
+    ticks_file(mut a, 0)
+    a.update(.Review(.Open { id: "t1" }), 0)
+    git_shows(mut a, "t1", three_files())
+    assert ticks(a) == "---"
+    ticks_file(mut a, 2)
+    a.close_edge(0)
+    a.update(.Review(.Open { id: "t2" }), 0)
+    // Before git has answered there is nothing to mark.
+    assert ticks(a) == ""
+    git_shows(mut a, "t2", three_files())
+    assert ticks(a) == "+--"
+    // Another server has another agent in the same worktree.
+    let again = a.threads[1].clone()
+    again.id = "t7"
+    a.lost("gone")
+    a.meet_server("another", 0)
+    a.set_threads([info("t2", .Working), again], 0)
+    a.update(.CloseDialog, 0)
+    for (id, want) in [("t7", "+--"), ("t2", "---")] {
+        a.update(.Review(.Open { id: id.clone() }), 0)
+        git_shows(mut a, id, three_files())
+        assert (id.clone(), ticks(a)) == (id.clone(), want.clone())
+    }
+}
+
+test "ticks go with the last agent of their worktree" {
+    for alone in [true, false] {
+        let a = reviews_three()
+        ticks_file(mut a, 0)
+        if !alone { a.threads[2] = proto.ThreadInfo { id: "t3", ..a.threads[1].clone() } }
+        a.receive(note("thread.removed", "{\"id\":\"t2\"}"), S)
+        assert a.ticks.is_empty() == alone
+    }
+}
+
+test "the next one without a tick comes after the one on screen, and the list goes on from its start" {
+    let a = reviews_three()
+    ticks_file(mut a, 0)
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 1
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 2
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 1
+    // The one on screen is the only one.
+    ticks_file(mut a, 2)
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 1
+    ticks_file(mut a, 1)
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 1
+    // One that has changed since is to be seen again.
+    let c = three_files()
+    c.files[0] = change("a.txt", "@@ -1 +1,2 @@\n one\n+three")
+    git_shows(mut a, "t2", c)
+    a.update(.Review(.NextUnseen), 0)
+    assert review_of(a).file == 0
+}
+
+test "no more than 200 worktrees with 2000 files are kept, and the oldest go" {
+    let a = reviews_three()
+    a.ticks = [Ticked { place: n, files: [Tick { file: n, shown: n }] } for n in 0..200]
+    ticks_file(mut a, 0)
+    assert a.ticks.len() == 200 && a.ticks[0].place == 1 && a.ticks[199].files.len() == 1
+    a.ticks[199].files = [Tick { file: n, shown: n } for n in 0..2000]
+    ticks_file(mut a, 1)
+    assert a.ticks[199].files.len() == 2000 && a.ticks[199].files[0].file == 1 && ticks(a) == "-+-"
+    // The worktree that was ticked last stays longest.
+    let own = a.ticks[199].clone()
+    let _ = a.ticks.try_remove(199)
+    a.ticks.insert(0, own.clone()) ?? ()
+    ticks_file(mut a, 2)
+    assert a.ticks.len() == 200 && a.ticks[199].place == own.place && a.ticks[0].place == 1
+}
+
+test "the file of ticks has nothing but numbers in it, and brings them back" {
+    let a = reviews_three()
+    ticks_file(mut a, 1)
+    let .Some(kept) = a.seen_to_keep(S) else { assert false; return }
+    let text = std.json.encode(kept)
+    for word in ["sub", "b.txt", "fix", "new", "code"] { assert !text.contains(word) }
+    let .Some(read) = strictly<SeenFile>(text) else { assert false; return }
+    let b = reviews_three()
+    // What was ticked before the file was read stays.
+    ticks_file(mut b, 2)
+    b.seen_shelf = Shelf {}
+    b.take_seen(.There(read))
+    assert ticks(b) == "-++"
+    git_shows(mut b, "t2", three_files())
+    assert ticks(b) == "-++"
+}
+
+test "ticks are written once they have changed, one write after the other" {
+    let a = reviews_three()
+    a.take_seen(.Nothing)
+    assert a.seen_to_keep(S) is .None
+    ticks_file(mut a, 0)
+    assert a.seen_to_keep(S) is .Some(_)
+    ticks_file(mut a, 1)
+    assert a.seen_to_keep(9 * S) is .None
+    a.seen_shelf.wrote(.Done, 9 * S)
+    assert a.seen_to_keep(9 * S) is .None
+    assert a.seen_to_keep(10 * S) is .Some(k) && k.places[0].files.len() == 2
+    // One that did not work is tried again, but not at once.
+    a.seen_shelf.wrote(.Failed, 10 * S)
+    assert a.seen_to_keep(11 * S) is .None && (a.seen_to_keep(60 * S) is .Some(_))
+    a.seen_shelf.wrote(.Done, 60 * S)
+    assert a.seen_to_keep(99 * S) is .None
+}
+
+test "nothing is written before the file was read" {
+    let a = reviewing()
+    a.seen_shelf = Shelf {}
+    git_shows(mut a, "t2", three_files())
+    ticks_file(mut a, 0)
+    assert a.seen_to_keep(S) is .None
+    a.take_seen(.Nothing)
+    assert a.seen_to_keep(S) is .Some(_)
+}
+
+test "a file of ticks that is broken, misspelt or from a newer version is not written over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-seen")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), SEEN_FILE)
+        let good = SeenFile { places: [Ticked { place: 1, files: [Tick { file: 2, shown: 18446744073709551615 }] }] }
+        let text = std.json.encode(good)
+        assert read_kept<SeenFile>(dir.path(), SEEN_FILE) == .Nothing && write_kept(dir.path(), SEEN_FILE, good) == .Done
+        assert read_kept<SeenFile>(dir.path(), SEEN_FILE) == .There(good.clone())
+        // The same with other white space is no other file.
+        assert strictly<SeenFile>(std.json.format_pretty(text)?) == .Some(good.clone())
+        for bad in ["", "{", "[]", "{}", text[0..text.len() - 2].clone(), text.replace("\"version\":1", "\"version\":2"), text.replace("places", "place"), text.replace("]}]}", "]}],\"more\":1}"), text.replace("shown", "show"), "$text x"] {
+            std.sys.Fs.write(file, std.bytes.of_str(bad))?
+            assert (bad.clone(), read_kept<SeenFile>(dir.path(), SEEN_FILE)) == (bad.clone(), .Foreign)
+            assert write_kept(dir.path(), SEEN_FILE, good) == .Foreign && std.sys.Fs.read_text(file)? == bad
+            let a = reviews_three()
+            a.seen_shelf = Shelf {}
+            a.take_seen(read_kept<SeenFile>(dir.path(), SEEN_FILE))
+            ticks_file(mut a, 0)
+            assert ticks(a) == "+--" && (a.seen_to_keep(S) is .None) && a.seen_shelf.foreign
+        }
+        std.sys.Fs.write(file, [0xffu8, 0xfe])?
+        assert read_kept<SeenFile>(dir.path(), SEEN_FILE) == .Foreign && write_kept(dir.path(), SEEN_FILE, good) == .Foreign
+        // One that became foreign while the window was open is found when it is to be written.
+        let a = reviews_three()
+        ticks_file(mut a, 0)
+        let _ = a.seen_to_keep(S)
+        a.seen_shelf.wrote(.Foreign, S)
+        ticks_file(mut a, 1)
+        assert a.seen_to_keep(99 * S) is .None && a.seen_shelf.foreign
+    }
+}
+
+priv fn seen_scene(mut a: App) -> ui.Scene<Msg> {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    redraw_all(mut a, mut w, mut sh)
+    w
+}
+
+test "each file has a box to tick, Space does the same, and a screen reader hears of both" {
+    for wide in [VIEW_W, 1000.0] {
+        let a = reviewing()
+        a.resized(2000.0, 900.0, 0)
+        a.edge.width = wide
+        a.tick(0)
+        git_shows(mut a, "t2", three_files())
+        a.press_in_view()
+        ticks_file(mut a, 2)
+        let c = three_files()
+        c.files[2] = change("sub/c.txt", "@@ -1 +1 @@\n-x\n+z")
+        git_shows(mut a, "t2", c)
+        let w = seen_scene(mut a)
+        for i in 0..3 { let r = rect_of(w, file_row(i).child("seen").child("action")); assert r.w >= 24.0 && r.h >= 24.0 && is_within(r, a.files_rect()) }
+        assert is_within(rect_of(w, view_part("seen")), a.edge_rect()) && rect_of(w, view_part("seen")).y + SEEN_H <= a.files_rect().y + 0.5
+        press(mut w, mut a, file_row(0).child("seen").child("action"))
+        assert ticks(a) == "+-!" && review_of(a).file == 0
+        w.input_with(mut a, .Focus { id: file_row(1).child("open") }, draw, on)
+        w.input_with(mut a, .Key { key: .Space }, draw, on)
+        assert ticks(a) == "++!" && review_of(a).file == 0
+        let sh = ui.Window.headless(.Dark)
+        redraw_all(mut a, mut w, mut sh)
+        assert w.a11y.speak(file_row(0).child("open")).contains("a.txt, seen") && w.a11y.speak(file_row(2).child("open")).contains("sub/c.txt, changed since you have seen it")
+        assert w.a11y.speak(file_row(0).child("seen").child("action")).contains("a.txt") && w.a11y.speak(view_part("seen").child("count")).contains("2 of 3 seen")
+        press(mut w, mut a, view_part("seen").child("next"))
+        assert review_of(a).file == 2
+    }
+}
+
+test "N is a key of the review only while the keyboard is there and in no field" {
+    let a = reviews_three()
+    a.give_edge_keys(false)
+    let w = seen_scene(mut a)
+    let sh = ui.Window.headless(.Dark)
+    w.input_with(mut a, .Key { key: .Char('n') }, draw, on)
+    assert review_of(a).file == 0
+    a.press_in_view()
+    redraw_all(mut a, mut w, mut sh)
+    w.input_with(mut a, .Key { key: .Char('n') }, draw, on)
+    assert review_of(a).file == 1 && w.focused() == file_row(1).child("open")
+    w.input_with(mut a, .Focus { id: commit_field() }, draw, on)
+    w.input_with(mut a, .Key { key: .Char('n') }, draw, on)
+    assert review_of(a).file == 1
+}
+
+test "the fingerprints of a change are taken where it is read, and not while it is shown" {
+    let c = two_files()
+    let d = answer(c)
+    assert d.prints == [fingerprint(f) for f in c.files]
+    let a = reviewing()
+    d.prints[1] = 5
+    a.finished(.Look { id: "t2" }, d, 0)
+    ticks_file(mut a, 1)
+    assert a.ticks[0].files[0].shown == 5
+}

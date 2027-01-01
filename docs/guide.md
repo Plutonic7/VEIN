@@ -236,7 +236,8 @@ restarted; the size of the window itself does not.
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to what is open at the right edge |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
 | Shift+F10, or the menu key | The menu of what has the keyboard |
-| Space | On an agent in the list or in the agent tree: look at it and write to it without opening it |
+| Space | On an agent in the list or in the agent tree: look at it and write to it without opening it. On a file in a review: marks it as seen |
+| N | In a review: the next file that you have not seen |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |
@@ -734,6 +735,10 @@ work on one repository without touching each other's files or yours.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder. It opens
   beside the agent, see [The right edge](#the-right-edge).
+- Tick a file once you have seen it, with a click or with Space. Above the files you read how many that are. When the file changes,
+  the tick goes and the file says "changed since"; "Next not seen" or N leads to what is left. You can commit without any tick.
+  Ticks belong to a worktree, for at most 200 of them and 2000 files each. Vein keeps them in `seen.json` in its own folder, as
+  numbers only, without names or text.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked

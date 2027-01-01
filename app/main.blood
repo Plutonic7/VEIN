@@ -81,6 +81,7 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     w.app.windows = windows_folder()
+    if !w.home.is_empty() { w.ask(.ReadSeen { home: w.home.clone() }) }
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -102,6 +103,7 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     }
     w.scene.close()
     w.sh.close()
+    w.keep_last()
     // One that waits for a disk that does not answer ends with the process.
     if w.asked.any({ t => !t.is_finished() }) { std.sys.Process.exit(0) }
     Vec.drain_with(move w.asked) { move t => let _ = std.sys.Thread.join(move t) }
@@ -177,13 +179,15 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
         }
         let ended = jobs.step()
         for l in jobs.sync_lines() { w.app.sync_told(l) }
-        for e in ended {
-            // A lot of changes takes longer to read than the window may stand still.
-            if e.0 is .Look { id } && e.1.code == 0 && w.app.awaits_changes(id) { w.ask(.Changes { id: id.clone(), done: e.1.clone() }); continue }
-            w.app.finished(e.0, e.1.clone(), std.perf.now_ns())
-            if e.0 == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
-        }
         if !events.is_empty() || !ended.is_empty() { w.dirty = true }
+        for e in move ended {
+            // There can be megabytes in it, so nothing of it is copied.
+            let (job, done) = move e
+            // A lot of changes takes longer to read than the window may stand still.
+            if job is .Look { id } && done.code == 0 && w.app.awaits_changes(id) { w.ask(.Changes { id: id.clone(), done: move done }); continue }
+            w.app.finished(job, move done, std.perf.now_ns())
+            if job == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
+        }
         if w.app.link == .Live { w.alert() }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
         if w.app.to_save() is .Some(kept) { kept.save(home) }
@@ -304,9 +308,10 @@ priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs,
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
     let about: Option<str> = if q is .Changes { id, .. } { .Some(id.clone()) } else { .None }
+    let keeps = (q is .ReadSeen { .. }) || (q is .KeepSeen { .. })
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if keeps { w.app.seen_shelf.wrote(.Failed, std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -321,10 +326,25 @@ priv fn Win.hear(mut w: Win) {
             .Files { n, seen } => w.app.files_seen(n, seen.view_of(), std.perf.now_ns())
             .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
             .Program { program, problem } => w.app.program_said(program, problem)
-            .Changes { id, done } => w.app.finished(.Look { id: id.clone() }, done.clone(), std.perf.now_ns())
+            .Changes { id, done } => w.app.finished(.Look { id: id.clone() }, move done, std.perf.now_ns())
+            .SeenRead(f) => w.app.take_seen(f)
+            .SeenKept(how) => w.app.seen_shelf.wrote(how, std.perf.now_ns())
         }
         w.dirty = true
     }
+}
+
+/// Writes what has changed of what is kept for the next time, beside the window.
+priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+    if w.home.is_empty() { return }
+    if w.app.seen_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepSeen { home: w.home.clone(), what: move what }) }
+}
+
+/// The same when the window has closed, for what has not been written by then. A disk that does not answer is not waited for.
+priv fn Win.keep_last(mut w: Win) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.perf.now_ns() + LAST_WORDS_NS
+    while w.app.seen_shelf.busy && std.perf.now_ns() < until { w.hear(); std.sys.Clock.sleep(std.time.millis(5)) }
+    if w.app.seen_to_keep(18446744073709551615) is .Some(what) { let _ = write_kept(w.home, SEEN_FILE, what) }
 }
 
 /// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
@@ -470,6 +490,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     w.ready_fonts()
     w.ready_editors()
     w.hear()
+    w.keep_files()
     if w.app.aim.due { w.aim(); w.show_cursor() }
     if w.wants_frame() && !w.quit { w.draw_frame(); if w.app.aim.ctrl { w.aim(); w.show_cursor() }; w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
     w.select_number()
@@ -771,6 +792,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. }) || (does is .Tree(.Step { .. })) || (does is .Next(.Go { id }) && a.can_go_there(id)) || (does is .Peek(.To { act: .Go, .. }))
     let peeks = (does is .Peek(.Open { .. } | .Step { .. })) || (does is .Next(.Write { .. }))
     let picks = does is .Settings(.Pick { .. })
+    let goes_on = does is .Review(.NextUnseen)
     let list = a.open_list()
     a.update(move does, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
@@ -783,6 +805,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     if peeks && a.dialog == .Peek { cmds.focus(a.peek_field() ?? ui.NO_KEY) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_team && a.dialog is .NewTeam(f) { cmds.focus(preset_id(f.preset)) }
+    if goes_on && a.file_to is .Some(at) { cmds.focus(file_row(at).child("open")) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }
     move cmds

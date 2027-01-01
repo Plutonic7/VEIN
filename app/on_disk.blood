@@ -1,0 +1,61 @@
+/// Files of the window with which something of the person would be lost: one that this version does not understand to the last word is
+/// never written over.
+namespace app
+
+/// How long a file rests between two writes, and after one that did not work.
+priv const REST_BETWEEN_NS: u64 = 1_000_000_000
+priv const REST_AFTER_NS: u64 = 20_000_000_000
+
+/// The `version` that each of these files has. A newer one can have the same fields and mean something else by them.
+const KEPT_VERSION: u64 = 1
+
+/// What is in such a file, if there is one. A foreign one is broken, from a newer version, or cannot be read.
+@derive(Copy, Eq, Show) enum OnDisk<T> { Nothing, There(T), Foreign }
+
+@derive(Copy, Eq, Show) enum Wrote { Done, Failed, Foreign }
+
+/// What `text` stands for, if there is nothing in it but that: a field that is missing, unknown or misspelt would come back as an empty
+/// one, and the next write would take away what was in it.
+fn strictly<T: std.Json + std.Clone>(text: str) -> Option<T> {
+    let raw = std.bytes.of_str(text)
+    if value_of<u64>(std.json.Cursor.new(raw.view_of()), "version") != .Some(KEPT_VERSION) { return .None }
+    let what = try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => return .None }
+    let again = std.json.encode(what)
+    if again == text || (try { std.json.format_pretty(again)? == std.json.format_pretty(text)? } catch { std.json.Bad { .. } => false }) { .Some(what.clone()) } else { .None }
+}
+
+fn read_kept<T: std.Json + std.Clone>(home: str, file: str) -> OnDisk<T> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(std.path.join(home, file))? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Nothing } else { .Foreign }
+        std.Malformed { .. } => return .Foreign
+    }
+    match strictly<T>(text) { .Some(what) => .There(what.clone()), .None => .Foreign }
+}
+
+/// Writes it in one step, if what is there now can be read. Another window may have written it since.
+fn write_kept<T: std.Json + std.Clone>(home: str, file: str, what: T) -> Wrote needs { std.sys.Fs } {
+    if read_kept<T>(home, file) is .Foreign { return .Foreign }
+    try { std.sys.Fs.write_atomic(std.path.join(home, file), std.bytes.of_str(std.json.encode(what)))?; .Done } catch { std.sys.IoError { .. } => .Failed }
+}
+
+/// What the window knows about one of these files: whether it was read, whether that is a foreign one, and what is to be written when.
+@derive(Copy, Eq, Show)
+struct Shelf { read: bool = false, foreign: bool = false, changed: bool = false, busy: bool = false, from_ns: u64 = 0 }
+
+/// Whether it is time to write. Then that counts as begun.
+fn Shelf.begins(mut s: Shelf, now_ns: u64) -> bool {
+    if !s.read || s.foreign || !s.changed || s.busy || now_ns < s.from_ns { return false }
+    s.changed = false
+    s.busy = true
+    true
+}
+
+/// The write that was begun is over.
+fn Shelf.wrote(mut s: Shelf, how: Wrote, now_ns: u64) {
+    s.busy = false
+    match how {
+        .Done => s.from_ns = now_ns + REST_BETWEEN_NS
+        .Failed => { s.changed = true; s.from_ns = now_ns + REST_AFTER_NS }
+        .Foreign => s.foreign = true
+    }
+}
