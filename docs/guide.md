@@ -220,7 +220,7 @@ need you, then those that ask you something, have failed, work, are busy in the 
 done now is at the end and says why. Before you type, the field shows who needs you and what you chose there last.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, what new threads start with, and the editor. Click a size to type a
+of the text in terminals, brighter grey text, what new threads start with, and the editor. "Edit presets…" is there too, see [Presets](#presets). Click a size to type a
 number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
 the window only: the agents keep their own.
 
@@ -251,6 +251,41 @@ Limits:
   Vein has started it itself, not in a shell. Any other program can say that it has failed or is busy, but no question
   at the end of its answer is noticed. A chat tells all that its agent does, but commands in the background only of
   Claude Code.
+
+### Presets
+
+A preset is an agent that you start again and again: a name, a program with its arguments, a terminal or a chat, a
+worktree of its own or not, and variables for it. Presets stand above the programs in the form for a new thread. Once
+you choose one, the form shows its whole command and the names of its variables, and starts just that. Folder, name and
+the rest can still be changed there. Ctrl+Shift+P finds each as "Start Reviewer…", which opens the form with it, and in a
+terminal `vein run --as reviewer` starts it at once. A name can be written in small letters there, with a dash for
+each space.
+
+"Save as preset…" in the form makes one of what the form shows, without the folder and the name of the agent. "Edit
+presets…" in the settings is where you change, order and delete them. They are in `presets.json`, in the same folder as
+Vein's other files. Nothing in a project can add or change one, and a program is a name that Windows finds or a whole path.
+If Vein cannot read all of that file, it says so and does not write to it until you have mended or deleted it.
+
+A variable is a line such as `MODE=test`. Do not put keys there, because every program that you run can read the file. Save
+a key as a Windows variable and write its name:
+
+```text
+API_KEY=%MY_API_KEY%
+```
+
+- Only a value that is nothing but `%NAME%` is taken from Windows. Everything else is used as it stands there.
+- The value is the one that the window has, or the terminal where you run `vein`. If you have just set the Windows variable,
+  close Vein's window or the terminal and open it again. A start without a variable that it needs is refused and says which.
+- Vein gives the values to the new process and to nothing else. They are not in `vein ls`, in what Vein tells other programs,
+  in its messages, in its files except `presets.json`, or on a command line. The agent itself and what it starts have them,
+  and can show them. Arguments are no place for a key either: every program can read the command line of another.
+- Names that begin with `VEIN_` are refused, because Vein sets those itself. Others, such as `PATH`, take the place of the
+  usual value for this agent only.
+- A chat that goes on with another agent does not have the variables any more.
+- A server from before this version cannot give variables to an agent. Vein then says that the server has to be started
+  again, and starts nothing.
+
+The presets for a team, see below, are others.
 
 ## The agent tree
 
@@ -423,7 +458,7 @@ A helper is a member below another member, and levels count how far below the le
 work is a member directly below the leader with all below it. A member rests when it has nothing to do although its task
 is not over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
 
-You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
+You cannot save presets for teams yet; those [for agents](#presets) are others. In all three the leader is Claude Code with `opus`, and you cannot choose
 another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
 (Claude Code, `sonnet`), "Design" (Codex, `gpt-6.3-astra`) and "Small, fast tasks" (Antigravity, `gemini-helium`).
 A member needs the program of its agent, installed and signed in.
@@ -718,6 +753,7 @@ of. It has the patterns of `.gitignore`, for example:
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
 vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
+vein run --as PRESET [--name N] [--cwd DIR] [--worktree NAME [--base REF]] [--chat]
 vein ls [--json]
 vein read <id> [--lines N]
 vein ask [--force] <id> [<text>] [--timeout SECONDS]
@@ -860,8 +896,8 @@ type anything.
   another folder.
 - Agents get the environment of the server, which Windows starts afresh, plus `VEIN_THREAD` and
   `VEIN_HOME`, and the folder of `vein` at the end of their `PATH`. Variables that you set in the terminal you
-  call `vein run` from do not reach them. Set them for your Windows user, or run the agent through a script that
-  sets them.
+  call `vein run` from do not reach them. Set them for your Windows user, or write them in a
+  [preset](#presets).
 - An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows

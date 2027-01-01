@@ -55,6 +55,8 @@ struct Win {
     peek_said: Option<(str, str)> = .None,
     /// Whether the settings were open when the editors were last looked for, if they were at all.
     looked: Option<bool> = .None,
+    /// Whether the presets were shown at the last look.
+    presets_open: bool = false,
     /// What the disk is being asked.
     asked: Vec<std.sys.Thread<FromDisk>>,
     /// How many pixels wide the logos are that the window has.
@@ -185,7 +187,18 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
         if w.app.to_save() is .Some(kept) { kept.save(home) }
         for e in w.take_effects() {
             if e is .Run(p) {
-                started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+                // This window has the variables of the person, and the server can be older than one of them.
+                match proto.resolved_vars(p.vars, { name => std.sys.Env.var(name) }) {
+                    .Ok(vars) => started = s.post(proto.run_method(p), proto.RunParams { program: proto.find_program(p.program, p.cwd), vars: vars.clone(), ..p.clone() })?
+                    .Err(why) => w.app.ran(.Err(why.clone()), std.perf.now_ns())
+                }
+            } else if e is .StartTree { n, args, vars } {
+                let exe = server_exe()
+                let problem = match proto.resolved_vars(vars, { name => std.sys.Env.var(name) }) {
+                    .Ok(all) => try { jobs.start_with(.Start { n }, exe, args, std.json.encode(all))?; "" } catch { e => "could not run $exe: $e" }
+                    .Err(why) => why.clone()
+                }
+                if !problem.is_empty() { w.app.finished(.Start { n }, Done { code: 1, out: "", problem }, std.perf.now_ns()) }
             } else if e is .Shell { p, by } {
                 shells.push((s.post("thread.run", p.clone())?, by.clone()))
             } else if e is .Resize { id, rows, cols } {
@@ -297,6 +310,16 @@ priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.s
     if w.app.next_program() is .Some(program) { w.ask(.Program(program)) }
 }
 
+/// Does with the file of the presets what the person has asked for, and reads it each time that the window begins to show them,
+/// because another window or an editor can have changed it.
+priv fn Win.ready_presets(mut w: Win) needs { std.sys.Fs } {
+    if w.home.is_empty() { return }
+    if w.app.preset_work() is .Some(what) { w.app.presets_kept(what, proto.AgentPresets.change(w.home, what)) }
+    let open = w.app.shows_presets()
+    if open && !w.presets_open { w.app.presets = proto.AgentPresets.load(w.home); w.dirty = true }
+    w.presets_open = open
+}
+
 /// Has the disk asked beside the window, and `hear` takes the answer.
 priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
     let typed = q is .Program(_)
@@ -385,7 +408,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -461,6 +484,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     w.apply()
     w.ready_fonts()
     w.ready_editors()
+    w.ready_presets()
     w.hear()
     if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
     w.select_number()
@@ -731,7 +755,9 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     // A line of the field stands for what it does.
     let .Some(does) = a.meant(move m, std.perf.now_ns()) else { return move cmds }
     let part = if does is .Settings(.Show { part }) { part.clone() } else { "" }
-    let opens_form = (does is .NewThread) || (does is .NewIn { .. })
+    // A press on a preset in the form leaves the keyboard there.
+    let opens_form = (does is .NewThread) || (does is .NewIn { .. }) || (does is .Presets(.Choose { .. })) && !(a.dialog is .New(_))
+    let opens_presets = does is .Presets(.Open | .New | .Edit { .. } | .FromForm)
     let goes: Option<SyncMove> = if does is .Sync(.Move(to)) { .Some(to) } else { .None }
     let opens_menu = (does is .Menu { .. }) || (does is .MoveMenu { .. }) || (does is .FolderMenu { .. })
     let opens_team = does is .Team(.New)
@@ -755,6 +781,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
     if peeks && a.dialog == .Peek { cmds.focus(a.peek_field() ?? ui.NO_KEY) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
+    if opens_presets && a.dialog is .Presets(b) { cmds.focus(if b.sheet is .Some(_) { sheet_field(b, "name") } else { team_panel("presets").child("all").child("foot").child("buttons").child("new") }) }
     if opens_team && a.dialog is .NewTeam(f) { cmds.focus(preset_id(f.preset)) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
     if types && a.message_field() is .Some(id) { cmds.focus(id) }

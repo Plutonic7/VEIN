@@ -112,6 +112,7 @@ enum Msg {
     Peek(PeekMsg),
     Pr(PrMsg),
     Settings(SettingsMsg),
+    Presets(PresetsMsg),
     Sync(SyncMsg),
     Find(FindMsg),
     /// Does what the keys of this shortcut do.
@@ -156,7 +157,11 @@ enum Effect {
     Look { n: u64, folder: str, program: str },
     /// Start a program for this folder. `program` is an .exe by its whole path.
     Start { program: str, args: Vec<str>, folder: str },
+    /// The values of its variables are as the person has written them, and come from Windows only when it is asked for.
     Run(proto.RunParams),
+    /// Run `vein` with these arguments for the job `Start { n }`, and hand it the variables where no other program can read
+    /// them, which is not in the arguments.
+    StartTree { n: u64, args: Vec<str>, vars: Vec<proto.Var> },
     /// Run PowerShell in the folder of the agent `by`, and give `App.shell_ran` the answer.
     Shell { p: proto.RunParams, by: str },
     PickFolder,
@@ -182,7 +187,7 @@ enum Effect {
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
 /// when `why` it was kept is lost work. `Peek` is the card of an agent, which is in `App.peek`.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek }
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Presets(PresetsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -403,6 +408,9 @@ struct App {
     /// Which server this is, to tell its threads from those of another.
     server_id: str = "",
     settings: Settings = Settings {},
+    /// The presets for agents as they were when the window showed them last, and what is to be done with their file.
+    presets: proto.AgentPresets = proto.AgentPresets { all: [] },
+    preset_change: Option<proto.PresetChange> = .None,
     spaces: Vec<Space>,
     /// Those that came by themselves a moment ago, see `order_fresh`, and whether the pointer is over the list of spaces.
     fresh: Vec<FreshSpace>,
@@ -512,10 +520,17 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
-        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else { a.dialog = .None }
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else if a.dialog is .Presets(_) { a.presets_msg(.Back, now_ns) } else { a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
-        .Program(p) => a.fill({ mut f => f.program = p.clone() })
+        .Program(p) => {
+            let usual = a.settings.chat
+            a.fill { mut f =>
+                f.program = p.clone()
+                // What a preset has set goes with it.
+                if f.preset is .Some(_) { f.preset = .None; f.chat = usual; f.own_tree = false }
+            }
+        }
         .Command(t) => a.fill({ mut f => f.command = t.clone() })
         .Folder(t) => a.fill({ mut f => f.folder = t.clone() })
         .Name(t) => if a.dialog is .New(old) {
@@ -538,6 +553,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Peek(sub) => a.peek_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
+        .Presets(sub) => a.presets_msg(sub, now_ns)
         .Sync(sub) => a.sync_msg(sub, now_ns)
         .Find(sub) => a.find_msg(sub, now_ns)
         .Press(s) => a.shortcut(s, now_ns)
@@ -555,14 +571,14 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
 }
 
 /// Opens the form for a new agent in `folder`.
-priv fn App.ask_new(mut a: App, folder: str) {
+fn App.ask_new(mut a: App, folder: str) {
     if a.link != .Live || a.dialog != .None { return }
     a.carry = .None
     a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat })
 }
 
 /// Changes the form, if it is open.
-priv fn App.fill(mut a: App, change: |mut Form| -> ()) {
+fn App.fill(mut a: App, change: |mut Form| -> ()) {
     if a.dialog is .New(old) {
         let f = old.clone()
         change(mut f)
@@ -588,7 +604,10 @@ priv fn App.create(mut a: App) {
                 a.carry_told()
                 a.starts += 1
                 f.start = a.starts
-                a.cli(.Start { n: f.start }, tree_args(sized))
+                if sized.vars.is_empty() { a.cli(.Start { n: f.start }, tree_args(sized)) } else {
+                    a.running.push(.Start { n: f.start })
+                    a.effects.push(.StartTree { n: f.start, args: tree_args(sized), vars: sized.vars.clone() })
+                }
             } else { a.effects.push(.Run(sized)) }
             f.busy = true
             f.problem = ""
@@ -1212,7 +1231,7 @@ fn App.divided(a: App, l: Tiles, id: str, new: str, down: bool) -> Option<Tiles>
 fn App.can_split(a: App, at: u64, down: bool) -> bool { a.with_split(at, "", down) is .Some(_) }
 
 /// Where a new agent starts: where the empty pane with the focus was made, else in the folder of the space.
-priv fn App.new_folder(a: App) -> str {
+fn App.new_folder(a: App) -> str {
     if a.focus < a.panes.len() && (a.panes[a.focus].empty is .Some(_)) { return a.folder_of(a.focus) }
     match a.chosen { .Some(at) => a.spaces[at].folder.clone(), .None => a.home.clone() }
 }

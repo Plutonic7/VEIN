@@ -1,0 +1,221 @@
+namespace app
+
+/// A made-up value that only the form for a preset may show.
+const MARKED: str = "made-up-7f3a"
+
+priv fn reviewer() -> proto.AgentPreset {
+    proto.AgentPreset { name: "Reviewer", program: "claude", args: ["--model", "my opus"], chat: true, vars: [proto.Var { name: "API_KEY", value: "%MY_KEY%" }, proto.Var { name: "MODE", value: MARKED }] }
+}
+
+/// The window with that preset and another one.
+priv fn with_presets() -> App {
+    let a = three()
+    a.presets = proto.AgentPresets { all: [reviewer(), proto.AgentPreset { name: "tests", program: "codex", own_tree: true }] }
+    a
+}
+
+priv fn presets_open(a: App) -> PresetsBox { if a.dialog is .Presets(b) { b.clone() } else { PresetsBox { problem: "closed" } } }
+priv fn sheet_of(a: App) -> PresetSheet { presets_open(a).sheet ?? PresetSheet { name: "no sheet" } }
+priv fn tell(mut a: App, move m: PresetsMsg) { a.update(.Presets(m), S) }
+priv fn type_var(mut a: App, at: u64, text: str) { tell(mut a, .Line { at, line: VarLine { text: text.clone() } }) }
+
+/// What a window does with the file, for one that has `presets`.
+priv fn kept(mut a: App) {
+    let .Some(what) = a.preset_work() else { return }
+    let all = a.presets.clone()
+    let r: std.Result<proto.AgentPresets, str> = match what {
+        .Put { p, was } => {
+            let why = all.fault_of(p, was)
+            if why.is_empty() {
+                match all.all.find_index({ x => x.name == was }) { .Some(i) => all.all[i] = p.clone(), .None => all.all.push(p.clone()) }
+                .Ok(all)
+            } else { .Err(why) }
+        }
+        .Drop { name } => { all.all.retain { x => x.name != name }; .Ok(all) }
+        .Move { .. } => { all.all.swap(0, 1); .Ok(all) }
+    }
+    a.presets_kept(what, r)
+}
+
+test "the form shows all that a preset starts, and starts just that" {
+    let a = with_presets()
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "Reviewer" })
+    let f = form(a)
+    assert f.shown_command() == "claude --model \"my opus\"" && f.shown_vars() == "API_KEY from MY_KEY, MODE" && f.to_start() == "Start Reviewer" && f.chat
+    // The file can have changed by now, and the form has not.
+    a.presets = proto.AgentPresets { all: [proto.AgentPreset { name: "Reviewer", program: "codex" }] }
+    a.update(.Create, S)
+    let .Run(p) = a.effects[0] else { assert false; return }
+    assert p.program == "claude" && p.args == ["--model", "my opus"] && p.chat && p.name == "Reviewer" && p.vars == reviewer().vars
+}
+
+test "what the form says beside a preset counts" {
+    let a = with_presets()
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "tests" })
+    assert form(a).own_tree && !form(a).chat
+    a.update(.OwnTree, S)
+    a.update(.Name("fast"), S)
+    a.update(.Create, S)
+    assert done(mut a) == ["run codex[] in C:\\code as 'fast'"]
+    a.update(.CloseDialog, S)
+    // Another program has nothing of the preset.
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "Reviewer" })
+    a.update(.Program("codex"), S)
+    assert form(a) == Form { folder: form(a).folder, program: "codex" }
+}
+
+test "the values of a start with a worktree are in no command" {
+    let a = with_presets()
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "Reviewer" })
+    a.update(.OwnTree, S)
+    a.update(.Create, S)
+    let .StartTree { n, args, vars } = a.effects[0] else { assert false; return }
+    let words = std.text.join(args, " ")
+    assert words.starts_with("run --chat --vars-stdin --worktree Reviewer --cwd C:\\code ") && words.ends_with(" claude --model my opus") && !words.contains(MARKED) && !words.contains("API_KEY")
+    assert vars == reviewer().vars && a.running == [Job.Start { n }] && form(a).start == n
+}
+
+test "a preset is found as an action, and shown before it starts" {
+    let a = with_presets()
+    let x = action_of(a, "preset Reviewer")
+    assert x.label == "Start Reviewer…" && x.why.is_empty()
+    a.update(x.m, S)
+    assert form(a).preset == .Some(reviewer()) && done(mut a).is_empty()
+    a.update(.CloseDialog, S)
+    a.link = .Lost { why: "gone" }
+    assert action_of(a, "preset Reviewer").why == "The server is not answering" && action_of(a, "presets").why.is_empty()
+    for e in a.menu("t1") { assert !e.key.starts_with("preset") }
+}
+
+priv fn action_of(a: App, key: str) -> Action {
+    for x in a.actions() { if x.key == key { return x.clone() } }
+    Action { key: "none", label: "none", sign: "", m: Msg.CloseDialog }
+}
+
+test "a preset is made of what the form shows, and chosen there" {
+    let a = with_presets()
+    a.update(.NewThread, S)
+    a.update(.Program(""), S)
+    a.update(.Command("codex --model \"a b\""), S)
+    a.update(.OwnTree, S)
+    a.update(.Name("only this one"), S)
+    let before = form(a)
+    tell(mut a, .FromForm)
+    assert sheet_of(a) == PresetSheet { command: "codex --model \"a b\"", own_tree: true, lines: [VarLine { text: "" }] }
+    tell(mut a, .Back)
+    assert form(a) == before
+    tell(mut a, .FromForm)
+    tell(mut a, .Save)
+    assert a.preset_work() is .None && presets_open(a).problem == "a preset needs a name"
+    tell(mut a, .Name("Long one"))
+    assert presets_open(a).problem.is_empty()
+    tell(mut a, .Save)
+    kept(mut a)
+    assert form(a).preset == .Some(proto.AgentPreset { name: "Long one", program: "codex", args: ["--model", "a b"], own_tree: true }) && form(a).name == "only this one"
+}
+
+test "a preset is changed line by line" {
+    let a = with_presets()
+    a.update(.Settings(.Toggle), S)
+    tell(mut a, .Open)
+    assert presets_open(a).sheet is .None
+    tell(mut a, .Edit { name: "Reviewer" })
+    assert [l.text.clone() for l in sheet_of(a).lines] == ["API_KEY=%MY_KEY%", "MODE=$MARKED", ""]
+    // There is always an empty line for one more, and one that is emptied goes with the next save.
+    type_var(mut a, 2, "LEVEL= a=b ")
+    assert sheet_of(a).lines.len() == 4
+    type_var(mut a, 1, "")
+    tell(mut a, .Save)
+    kept(mut a)
+    assert [(v.name.clone(), v.value.clone()) for v in a.presets.all[0].vars] == [("API_KEY", "%MY_KEY%"), ("LEVEL", " a=b ")] && presets_open(a).sheet is .None
+    // Each step goes back to where it came from.
+    tell(mut a, .Edit { name: "tests" })
+    a.update(.CloseDialog, S)
+    assert (a.dialog is .Presets(_)) && presets_open(a).sheet is .None
+    a.update(.CloseDialog, S)
+    assert a.dialog is .Settings(_)
+}
+
+test "a fixed value that looks like a key is saved only after a warning" {
+    let a = with_presets()
+    tell(mut a, .Open)
+    tell(mut a, .Edit { name: "tests" })
+    type_var(mut a, 0, "GITHUB_TOKEN=$MARKED")
+    tell(mut a, .Save)
+    let why = presets_open(a).problem
+    assert a.preset_work() is .None && why.contains("GITHUB_TOKEN") && why.contains("Windows variable") && !why.contains(MARKED) && sheet_of(a).warned
+    // Whoever changes it is warned anew.
+    type_var(mut a, 0, "GITHUB_TOKEN=x$MARKED")
+    assert !sheet_of(a).warned
+    tell(mut a, .Save)
+    tell(mut a, .Save)
+    assert a.preset_work() is .Some(.Put { .. })
+}
+
+test "what cannot be a preset is said without a value, and what was typed stays" {
+    let a = with_presets()
+    tell(mut a, .Open)
+    tell(mut a, .New)
+    tell(mut a, .Name("x"))
+    tell(mut a, .Save)
+    assert presets_open(a).problem == "Type the command to run."
+    tell(mut a, .Command("codex"))
+    for (line, says) in [(MARKED, "a = after its name"), ("vein_home=$MARKED", "begin with VEIN_"), ("A B=$MARKED", "letters"), ("=$MARKED", "letters")] {
+        type_var(mut a, 0, line)
+        tell(mut a, .Save)
+        assert a.preset_work() is .None && presets_open(a).problem.contains(says) && !presets_open(a).problem.contains(MARKED) && sheet_of(a).lines[0].text == line
+    }
+    type_var(mut a, 0, "")
+    tell(mut a, .Name("TESTS"))
+    tell(mut a, .Save)
+    kept(mut a)
+    assert presets_open(a).problem == "there is a preset called tests already" && sheet_of(a).name == "TESTS"
+}
+
+test "presets are deleted only when asked twice, and change their places" {
+    let a = with_presets()
+    tell(mut a, .Open)
+    tell(mut a, .Drop { name: "tests" })
+    assert a.preset_work() is .None && presets_open(a).drop == "tests"
+    tell(mut a, .Drop { name: "Reviewer" })
+    assert a.preset_work() is .None && presets_open(a).drop == "Reviewer"
+    tell(mut a, .Drop { name: "Reviewer" })
+    assert a.preset_work() is .None && presets_open(a).drop == "Reviewer"
+    a.update(.Presets(.Drop { name: "Reviewer" }), 2 * S)
+    assert a.preset_work() == .Some(.Drop { name: "Reviewer" })
+    let b = with_presets()
+    tell(mut b, .Open)
+    tell(mut b, .Move { name: "tests", up: true })
+    assert b.preset_work() == .Some(.Move { name: "tests", up: true })
+    b.presets_kept(.Move { name: "tests", up: true }, .Err("C:\\v\\presets.json cannot be written"))
+    assert presets_open(b).problem.contains("cannot be written")
+}
+
+test "no text of the window has a value of a preset" {
+    let a = with_presets()
+    let texts: Vec<str> = []
+    a.update(.NewThread, S)
+    tell(mut a, .Choose { name: "Reviewer" })
+    texts.push("${a.dialog}")
+    a.update(.Create, S)
+    a.ran(.Err("there is no program called claude"), S)
+    texts.push(form(a).problem.clone())
+    tell(mut a, .FromForm)
+    type_var(mut a, 1, "MODE=x$MARKED")
+    texts.push("${a.dialog} ${Msg.Presets(.Line { at: 0, line: VarLine { text: MARKED } })}")
+    tell(mut a, .Name("other"))
+    tell(mut a, .Save)
+    if a.preset_work() is .Some(w) { texts.push("$w ${a.presets}") } else { assert false }
+    a.update(.CloseDialog, S)
+    a.update(.CloseDialog, S)
+    a.moved = true
+    if a.to_save() is .Some(s) { texts.push(s.text()) } else { assert false }
+    texts.push(a.settings.text())
+    for x in a.actions() { texts.push("${x.label} ${x.why} ${x.m}") }
+    let all = std.text.join(texts, "\n")
+    assert all.contains("MODE") && !all.contains(MARKED)
+}

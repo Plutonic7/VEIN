@@ -1,0 +1,239 @@
+/// What a person starts again and again: a program with its arguments and variables, under a name. They are in
+/// `presets.json` in Vein's data folder, and nothing in a project's folder is read for them. The presets of teams
+/// are others, and built in.
+namespace proto
+
+priv const PRESETS_FILE: str = "presets.json"
+priv const MAX_PRESETS: u64 = 30
+pub const MAX_PRESET_NAME: u64 = 40
+pub const MAX_VARS: u64 = 32
+/// Windows takes no longer command, and the program needs room in it too.
+priv const MAX_ARGS: u64 = 8000
+/// Of all values of a start together. They go over the connection, where a line has an end.
+priv const MAX_VALUES: u64 = 100_000
+/// Windows keeps no longer value.
+priv const MAX_VALUE: u64 = 32_000
+
+/// A variable of a new process. Its value can be a key, so it is never shown with the rest: only its name is.
+@derive(Eq, std.Json) pub struct Var { pub name: str, pub value: str }
+
+impl std.Show for Var {
+    fn show(x: Self, mut s: str) { s.push(x.name) }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentPreset {
+    pub name: str,
+    /// A name that is looked up on the `PATH`, or a whole path.
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub chat: bool = false,
+    /// Whether it gets a git worktree of its own.
+    pub own_tree: bool = false,
+    pub vars: Vec<Var> = [],
+}
+
+/// Those of a data folder, in the order of the person. `problem` says what of the file could not be read.
+@derive(Eq, Show) pub struct AgentPresets { pub all: Vec<AgentPreset>, pub problem: str = "" }
+
+/// What a person does with them. `was` is the name of the one that `p` takes the place of, or empty if it is new.
+@derive(Eq, Show) pub enum PresetChange { Put { p: AgentPreset, was: str }, Move { name: str, up: bool }, Drop { name: str } }
+
+priv fn presets_path(home: str) -> str { std.path.join_in(std.path.host_flavor(), home, PRESETS_FILE) }
+
+/// The presets of the data folder `home`. What cannot be used of the file is left out and said.
+pub fn AgentPresets.load(home: str) -> AgentPresets needs { std.sys.Fs } {
+    let path = presets_path(home)
+    try { AgentPresets.parse(std.sys.Fs.read_text(path)?, path) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => AgentPresets { all: [] },
+        std.sys.IoError { .. } | std.Malformed { .. } => AgentPresets { all: [], problem: "$path cannot be read" },
+    }
+}
+
+/// The presets in `text`, which is what the file `path` says. A problem names no more than the place, because what
+/// stands there can be a value.
+fn AgentPresets.parse(text: str, path: str) -> AgentPresets {
+    let out: Vec<AgentPreset> = []
+    let (n, bad, first) = (0u64, 0u64, "")
+    try {
+        let bare = std.text.strip_prefix(text, "\u{feff}") ?? text.clone()
+        let all = std.json.Cursor.new(std.bytes.of_str(bare))
+        // A file that ends too early is not read in part.
+        let whole = all
+        whole.skip_value()?
+        if all.opt_field("presets")? is .Some(list) {
+            let rest = list
+            while rest.next_elem()? is .Some(c) {
+                n += 1
+                let why = match move try c.decode<AgentPreset>() {
+                    .Ok(p) => {
+                        let why = AgentPresets { all: out.clone() }.fault_of(p, "")
+                        if why.is_empty() { out.push(move p) }
+                        why
+                    }
+                    .Err(_) => "it is not written as a preset"
+                }
+                if why.is_empty() { continue }
+                if bad == 0 { first = "number $n: $why" }
+                bad += 1
+            }
+        } else if all.kind()? != .Object { return AgentPresets { all: [], problem: "$path is not written as presets" } }
+    } catch { std.json.Bad { .. } => return AgentPresets { all: [], problem: "$path is not written as presets" } }
+    let problem = if bad == 0 { "" } else if bad == 1 { "One of the presets in $path cannot be used, $first" } else { "$bad of the presets in $path cannot be used; the first is $first" }
+    AgentPresets { all: out, problem }
+}
+
+/// Reads the presets of `home` again, does `what` with them and writes them, because another window can have changed
+/// them. A file that has a problem stays as it is: what could not be read of it would be lost.
+pub fn AgentPresets.change(home: str, what: PresetChange) -> std.Result<AgentPresets, str> needs { std.sys.Fs } {
+    let old = AgentPresets.load(home)
+    if !old.problem.is_empty() { return .Err(old.problem) }
+    match old.changed(what) {
+        .Ok(new) => if (try new.write(home)) is .Ok(_) { .Ok(new.clone()) } else { .Err("${presets_path(home)} cannot be written") }
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+priv fn AgentPresets.write(a: AgentPresets, home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(Written { presets: a.all.clone() })
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.Fs.write_atomic(presets_path(home), std.bytes.of_str(std.json.format_pretty(text) ?? text))?
+}
+
+@derive(std.Json) priv struct Written { presets: Vec<AgentPreset> }
+
+fn AgentPresets.changed(a: AgentPresets, what: PresetChange) -> std.Result<AgentPresets, str> {
+    let all = a.all.clone()
+    match what {
+        .Put { p, was } => {
+            let why = a.fault_of(p, was)
+            if !why.is_empty() { return .Err(why) }
+            match a.place_of(was) {
+                .Some(i) => all[i] = p.clone()
+                .None => {
+                    if all.len() >= MAX_PRESETS { return .Err("there are $MAX_PRESETS presets already, and no more fit") }
+                    all.push(p.clone())
+                }
+            }
+        }
+        .Move { name, up } => {
+            let .Some(i) = a.place_of(name) else { return .Err("there is no preset called $name") }
+            if if up { i > 0 } else { i + 1 < all.len() } { all.swap(i, if up { i - 1 } else { i + 1 }) }
+        }
+        .Drop { name } => {
+            let .Some(i) = a.place_of(name) else { return .Err("there is no preset called $name") }
+            let _ = all.try_remove(i)
+        }
+    }
+    .Ok(AgentPresets { all })
+}
+
+/// What two names have in common that are the same one. In a command a name is easier to write with dashes.
+priv fn name_key(name: str) -> str { std.text.lower(name).replace("-", " ") }
+
+priv fn AgentPresets.place_of(a: AgentPresets, name: str) -> Option<u64> {
+    if name.is_empty() { .None } else { a.all.find_index({ p => name_key(p.name) == name_key(name) }) }
+}
+
+/// The preset called `name`, however that is written.
+pub fn AgentPresets.named(a: AgentPresets, name: str) -> Option<AgentPreset> { if a.place_of(name) is .Some(i) { .Some(a.all[i].clone()) } else { .None } }
+
+/// Why `p` cannot be one of them, in the place of the one called `was`. Empty if it can.
+pub fn AgentPresets.fault_of(a: AgentPresets, p: AgentPreset, was: str) -> str {
+    let why = p.fault()
+    if !why.is_empty() { return why }
+    if a.place_of(p.name) is .Some(i) && a.place_of(was) != .Some(i) { return "there is a preset called ${a.all[i].name} already" }
+    ""
+}
+
+priv fn has_control(text: str) -> bool { std.bytes.of_str(text).any({ b => b < 32 || b == 127 }) }
+
+/// Why nobody could start that, or empty. What the window shows of it has to be all there is to it.
+pub fn AgentPreset.fault(p: AgentPreset) -> str {
+    let (n, seen) = (0u64, true)
+    for c in p.name.chars() {
+        let v: u32 = c
+        n += 1
+        if !((v >= 32 && v < 127) || std.text.is_alphanumeric(c)) { seen = false }
+    }
+    if n == 0 { return "a preset needs a name" }
+    if n > MAX_PRESET_NAME { return "the name can have $MAX_PRESET_NAME characters at most" }
+    if !seen { return "the name has a character that cannot be seen" }
+    if in_a_line(p.name, MAX_PRESET_NAME) != p.name { return "the name has spaces that cannot be seen" }
+    if p.program.is_empty() { return "a preset needs a program" }
+    if has_control(p.program) || p.program.contains("\"") { return "the program has a quote or a character that cannot be seen" }
+    let whole = p.program.starts_with("\\\\") || p.program.starts_with("//") || (p.program.len() > 2 && p.program.byte(1) == ':' && (p.program.byte(2) == '\\' || p.program.byte(2) == '/'))
+    if !whole && (p.program.contains("\\") || p.program.contains("/") || p.program.contains(":")) { return "the program has to be a name or a whole path, because it would be another one in each folder" }
+    if p.args.any({ x => has_control(x) || x.contains("\"") }) { return "an argument has a quote or a character that cannot be seen" }
+    if p.args.fold(0u64, { (sum: u64, x: str) -> u64 => sum + x.len() + 1 }) > MAX_ARGS { return "the command is too long" }
+    for v in p.vars {
+        if var_fault(v.name).is_empty() && has_control(v.value) { return "the value of ${v.name} has a line break or another character that cannot be seen; save it as a Windows variable and write its name" }
+    }
+    vars_fault(p.vars)
+}
+
+/// Whether `name` can be the name of a variable here. Windows takes more, but those few could not be told from a mistake.
+priv fn var_fault(name: str) -> str {
+    let fits = !name.is_empty() && name.len() <= 200 && std.bytes.of_str(name).all({ b => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '(' || b == ')' })
+    if !fits { return "the name of a variable has letters, digits and _ only" }
+    if std.text.ascii_upper_str(name).starts_with("VEIN_") { return "Vein uses names that begin with VEIN_ itself, such as $name" }
+    ""
+}
+
+/// Why no process can get these variables from Vein, or empty. It says no value, and no name that could be one.
+pub fn vars_fault(vars: Vec<Var>) -> str {
+    if vars.len() > MAX_VARS { return "there can be $MAX_VARS variables at most" }
+    let sum: u64 = 0
+    for i in 0..vars.len() {
+        let v = vars[i]
+        let why = var_fault(v.name)
+        if !why.is_empty() { return why }
+        for k in 0..i { if std.text.ascii_upper_str(vars[k].name) == std.text.ascii_upper_str(v.name) { return "${v.name} is there twice" } }
+        if v.value.contains("\u{0}") { return "the value of ${v.name} has a character that no variable can have" }
+        sum += v.value.len()
+        if v.value.len() > MAX_VALUE { return "the value of ${v.name} is too long" }
+        if sum > MAX_VALUES { return "the values of the variables are too long together" }
+    }
+    ""
+}
+
+/// The Windows variable whose value this one gets, or empty if the value stands here itself.
+pub fn Var.taken_from(v: Var) -> str {
+    let n = v.value.len()
+    if n < 3 || !v.value.starts_with("%") || !v.value.ends_with("%") { return "" }
+    let name = v.value[1..n - 1].clone()
+    if name.contains("%") || name.contains("=") { "" } else { name }
+}
+
+/// Whether the value looks like a key that stands here itself, by the name of the variable.
+pub fn Var.is_open_secret(v: Var) -> bool {
+    let name = std.text.ascii_upper_str(v.name)
+    !v.value.is_empty() && v.taken_from().is_empty() && ["KEY", "TOKEN", "SECRET", "PASSWORD"].to_vec().any({ w => name.contains(w) })
+}
+
+/// The start that `p` stands for, without a folder, or why there is none.
+pub fn resolved(p: AgentPreset, env: |str| -> Option<str>) -> std.Result<RunParams, str> {
+    match resolved_vars(p.vars, env) {
+        .Ok(vars) => .Ok(RunParams { program: p.program.clone(), args: p.args.clone(), cwd: "", name: p.name.clone(), chat: p.chat, vars: vars.clone() })
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+/// `all` with the values that they take from Windows variables, or the name of one that is missing. `env` knows those
+/// of whoever starts something: the window or `vein`, and not the server, which can be older than a variable.
+pub fn resolved_vars(all: Vec<Var>, env: |str| -> Option<str>) -> std.Result<Vec<Var>, str> {
+    let vars: Vec<Var> = []
+    for v in all {
+        let from = v.taken_from()
+        if from.is_empty() { vars.push(v.clone()); continue }
+        let value = env(from) ?? ""
+        if value.is_empty() { return .Err("${v.name} takes its value from the Windows variable $from, which is not set here. A program does not see a variable that is newer than itself, so open the window or the terminal again once it is set") }
+        vars.push(Var { name: v.name.clone(), value })
+    }
+    let why = vars_fault(vars)
+    if why.is_empty() { .Ok(vars) } else { .Err(why) }
+}
+
+/// What asks the server for the start `p`. An older one does not know variables and would leave them out without a word,
+/// so a start that has some goes by a name that it does not know either.
+pub fn run_method(p: RunParams) -> str { if p.vars.is_empty() { "thread.run" } else { "thread.run_with_vars" } }

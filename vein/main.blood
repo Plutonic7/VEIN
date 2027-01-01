@@ -35,7 +35,7 @@ fn complain(problem: str) -> u8 needs { std.sys.Stdio } {
 }
 
 /// Tells why the server refused something, with `code`, and gives the code to end with.
-fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), why) }
+fn refused_by(code: i32, why: str) -> u8 needs { std.sys.Stdio } { stopped(exit_code(code), if code == NO_METHOD { OLD_SERVER } else { why }) }
 
 fn exit_code(code: i32) -> u8 { if code == proto.ERR_TEAM { PROTECTED } else { FAILED } }
 
@@ -57,27 +57,20 @@ priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError,
             if code != 0 { std.sys.Stdio.eprintln("vein: a server is already running here") }
             code
         }
-        .Run(p) => {
-            p.program = proto.find_program(p.program, cwd)
-            let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
-            defer proto.Client.close(move c)
-            if p.chat && !proto.has_agent(c.version, proto.agent_name(p.program)) { return complain(OLD_SERVER) }
-            say("${c.call<proto.RunParams, proto.ThreadInfo>("thread.run", p)?.id}\n")?
-            0
-        }
-        .RunInTree { run, name, base } => {
-            let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
-            defer proto.Client.close(move c)
-            if c.version == BEFORE_TREES || (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) { return complain(OLD_SERVER) }
-            let tree = work.make_tree(run.cwd, work.NewTree { name: name.clone(), base: base.clone(), home: home.clone() })?
-            let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
-            tell_copied(work.copy_into(tree, run.cwd))
-            let info = try { c.call<proto.RunParams, proto.ThreadInfo>("thread.run", inside)? } catch {
-                proto.ClientError.Refused { code, message } => { work.undo_tree(tree); return refused_by(code, message) }
-                _ => ?
+        .Run(p) => run_here(p, home, cwd)?
+        .RunInTree { run, name, base, piped } => {
+            if piped {
+                let .Some(vars) = piped_vars() else { return misused("the variables have to come on stdin") }
+                run.vars = vars.clone()
             }
-            say("${info.id}\n")?
-            0
+            run_in_tree(run, work.NewTree { name: name.clone(), base: base.clone(), home }, cwd)?
+        }
+        .RunAs(f) => {
+            // The variables are taken from here, where whoever starts it has set them. The server can be older than they are.
+            match start_as(f, proto.AgentPresets.load(home), { name => std.sys.Env.var(name) }) {
+                .Ok((run, tree)) => if tree.is_empty() { run_here(run, home, cwd)? } else { run_in_tree(run, work.NewTree { name: tree.clone(), base: f.base.clone(), home }, cwd)? }
+                .Err(why) => complain(why)
+            }
         }
         .Events(form) => tell_events(proto.Client.connect(home)?, form, own_output())?
         .Team(form) => team(form, home, cwd)?
@@ -87,6 +80,31 @@ priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError,
             ask(mut c, other)?
         }
     }
+}
+
+priv fn run_here(p: proto.RunParams, home: str, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, std.sys.IoError } {
+    let run = proto.RunParams { program: proto.find_program(p.program, cwd), ..p.clone() }
+    let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
+    defer proto.Client.close(move c)
+    if run.chat && !proto.has_agent(c.version, proto.agent_name(run.program)) { return complain(OLD_SERVER) }
+    say("${c.call<proto.RunParams, proto.ThreadInfo>(proto.run_method(run), run)?.id}\n")?
+    0
+}
+
+/// Starts `run` in the new worktree `want`.
+priv fn run_in_tree(run: proto.RunParams, want: work.NewTree, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
+    let c = proto.ensure_server(want.home, std.sys.Process.self_path()?)?
+    defer proto.Client.close(move c)
+    if c.version == BEFORE_TREES || (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) { return complain(OLD_SERVER) }
+    let tree = work.make_tree(run.cwd, want)?
+    let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: work.start_folder(run.cwd, tree)?, tree: .Some(tree.clone()), ..run.clone() }
+    tell_copied(work.copy_into(tree, run.cwd))
+    let info = try { c.call<proto.RunParams, proto.ThreadInfo>(proto.run_method(inside), inside)? } catch {
+        proto.ClientError.Refused { code, message } => { work.undo_tree(tree); return refused_by(code, message) }
+        _ => ?
+    }
+    say("${info.id}\n")?
+    0
 }
 
 priv fn misused(problem: str) -> u8 needs { std.sys.Stdio } {
@@ -146,7 +164,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunInTree { .. } | .RunAs(_) | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }

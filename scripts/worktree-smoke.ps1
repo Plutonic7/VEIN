@@ -149,6 +149,38 @@ try {
     # Without that file nothing is copied or said from here on.
     Remove-Item (Join-Path $repo '.worktreeinclude')
 
+    # A preset gives its program variables, and nobody else hears their values. Those of Windows come from whoever starts it.
+    $fixed = 'made-up-fixed'
+    $taken = 'made-up-taken'
+    $preset = @{ name = 'Env check'; program = 'cmd.exe'; own_tree = $true
+        args = @('/d', '/c', 'set MODE> got.txt& set FROM>> got.txt& echo done& ping -n 4 127.0.0.1 > nul')
+        vars = @(@{ name = 'MODE'; value = $fixed }, @{ name = 'FROM'; value = '%SMOKE_SOURCE%' }) }
+    [IO.File]::WriteAllText((Join-Path $env:VEIN_HOME 'presets.json'), (@{ presets = @($preset) } | ConvertTo-Json -Depth 5))
+    $said = Vein 1 "run --as env-check --cwd `"$repo`""
+    Check ($said -match 'FROM' -and $said -match 'SMOKE_SOURCE' -and $said -notmatch 'made-up') "a variable that is missing was not explained: $said"
+    Check (@(Get-ChildItem $trees -Filter 'env-check*').Count -eq 0) 'a refused start left a worktree'
+    $env:SMOKE_SOURCE = $taken
+    $events = New-Object Diagnostics.ProcessStartInfo $Vein, 'events'
+    $events.UseShellExecute = $false
+    $events.CreateNoWindow = $true
+    $events.RedirectStandardOutput = $true
+    $watch = [Diagnostics.Process]::Start($events)
+    $heard = $watch.StandardOutput.ReadToEndAsync()
+    try {
+        $g = Vein 0 "run --as env-check --cwd `"$repo`""
+        $lines = @(Get-CimInstance Win32_Process | ForEach-Object { "$($_.CommandLine)" })
+        Check (@($lines -match 'got\.txt').Count -gt 0 -and @($lines -match $fixed).Count -eq 0 -and @($lines -match $taken).Count -eq 0) 'a value is on a command line'
+        $said = (Vein 0 'ls') + (Vein 0 'ls --json')
+        Vein 0 "wait $g --for exited --timeout 20" | Out-Null
+        $said += Vein 0 "read $g"
+    } finally { if (-not $watch.HasExited) { $watch.Kill() }; Remove-Item Env:SMOKE_SOURCE }
+    $got = Get-Content -Raw (Join-Path $trees 'env-check\got.txt')
+    Check ($got -match "MODE=$fixed" -and $got -match "FROM=$taken") "the program did not get its variables: $got"
+    Check (($said + $heard.Result) -match 'Env check' -and ($said + $heard.Result) -notmatch 'made-up') 'Vein told a value'
+    $files = @(Get-ChildItem $env:VEIN_HOME -Recurse -File | Where-Object { $_.Name -ne 'presets.json' -and $_.Name -ne 'got.txt' } | Select-String -SimpleMatch 'made-up')
+    Check ($files.Count -eq 0) "a value is in a file of Vein: $($files | ForEach-Object Path)"
+    Vein 0 "rm $g --force" | Out-Null
+
     # A program outside Vein that has a folder open keeps Windows from deleting it.
     $d = New-Thread four
     $four = Join-Path $trees 'four'
@@ -159,7 +191,7 @@ try {
     } finally { Stop-Process -Id $holder.Id }
 
     Check ((Vein 1 'run --worktree five --cwd "C:\Windows" cmd.exe') -match 'git repository') 'a folder without git was not explained'
-    Write-Output 'ok: worktree, copies of ignored files, starts at once, diff, commit, push and rm'
+    Write-Output 'ok: worktree, copies of ignored files, starts at once, a preset with variables, diff, commit, push and rm'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

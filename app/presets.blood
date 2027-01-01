@@ -1,0 +1,216 @@
+/// Presets for agents in the window: the form takes one, and a box changes them. What `proto` keeps in `presets.json`
+/// is read and written in main.blood. The presets of the box for a leader are others, see teams.blood.
+namespace app
+
+/// What a person types for one variable, which can be a key. So it never shows itself.
+@derive(Eq) struct VarLine { text: str }
+
+impl std.Show for VarLine {
+    fn show(x: Self, mut s: str) { s.push(if x.text.is_empty() { "no variable" } else { "a variable" }) }
+}
+
+@derive(Eq, Show)
+enum PresetsMsg {
+    /// Opens the box with the list of them.
+    Open,
+    New,
+    /// Makes one of what the form shows.
+    FromForm,
+    Edit { name: str },
+    /// Puts one into the form, which opens if nothing is open.
+    Choose { name: str },
+    Name(str),
+    Command(str),
+    Chat { on: bool },
+    OwnTree,
+    Line { at: u64, line: VarLine },
+    Save,
+    /// One step back: to the list, the form or the settings.
+    Back,
+    Move { name: str, up: bool },
+    /// Deletes it if that was asked just before too.
+    Drop { name: str },
+}
+
+/// A preset that is being changed, or a new one if `was` is empty. The last of the `lines` is for one more variable.
+/// `warned` means that the person knows that a key would stand in the file.
+@derive(Eq, Show) struct PresetSheet { was: str = "", name: str = "", command: str = "", chat: bool = false, own_tree: bool = false, lines: Vec<VarLine> = [], warned: bool = false }
+
+/// The box. It goes back to the `form` that it was opened from, or to the settings. `drop` is the one that was asked to go
+/// at `drop_ns`, and `turn` counts the sheets, so that each begins at its top.
+@derive(Eq, Show) struct PresetsBox { sheet: Option<PresetSheet> = .None, form: Option<Form> = .None, in_settings: bool = false, problem: str = "", drop: str = "", drop_ns: u64 = 0, turn: u64 = 0 }
+
+/// `words` in one line that `split_command` takes apart again.
+fn command_line(words: Vec<str>) -> str { std.text.join([if w.is_empty() || w.contains(" ") { "\"$w\"" } else { w.clone() } for w in words], " ") }
+
+/// Fills the form with what the preset says. Where it starts and what it is called stays.
+priv fn Form.take(mut f: Form, p: proto.AgentPreset) {
+    f.chat = p.chat
+    f.own_tree = p.own_tree
+    f.preset = .Some(p.clone())
+}
+
+/// The whole command of the chosen preset, with what nobody would see written out.
+fn Form.shown_command(f: Form) -> str { chat.visible(command_line(f.words())) }
+
+/// The names of its variables, and from which others they take their values. A value that stands there itself is not said.
+fn Form.shown_vars(f: Form) -> str {
+    let .Some(p) = f.preset else { return "" }
+    std.text.join([if v.taken_from().is_empty() { v.name.clone() } else { "${v.name} from ${chat.visible(v.taken_from())}" } for v in p.vars], ", ")
+}
+
+/// The sheet for what the form shows. Folder, name of the agent and what it is to do belong to this start alone.
+priv fn Form.sheet(f: Form) -> PresetSheet {
+    let vars: Vec<proto.Var> = if f.preset is .Some(p) { p.vars.clone() } else { [] }
+    PresetSheet { command: if f.preset is .None && f.program.is_empty() { f.command.clone() } else { command_line(f.words()) }, chat: f.chat && f.can_chat(), own_tree: f.own_tree, lines: var_lines(vars) }
+}
+
+priv fn var_lines(vars: Vec<proto.Var>) -> Vec<VarLine> {
+    let out: Vec<VarLine> = [VarLine { text: "${v.name}=${v.value}" } for v in vars]
+    if out.len() < proto.MAX_VARS { out.push(VarLine { text: "" }) }
+    out
+}
+
+fn PresetSheet.can_chat(s: PresetSheet) -> bool { (Form { program: "", command: s.command.clone() }).can_chat() }
+
+/// The preset that the sheet describes, or what is wrong with a line. That says no value, and no line that could be one.
+priv fn PresetSheet.preset(s: PresetSheet) -> std.Result<proto.AgentPreset, str> {
+    let words = split_command(s.command)
+    if words.is_empty() || words[0].is_empty() { return .Err("Type the command to run.") }
+    let program = words[0].clone()
+    let _ = words.try_remove(0)
+    let vars: Vec<proto.Var> = []
+    for i in 0..s.lines.len() {
+        let text = s.lines[i].text
+        if text.trim().is_empty() { continue }
+        let at: Option<u64> = try text.find("=")
+        let .Some(n) = at else { return .Err("Variable ${i + 1} needs a = after its name, such as MODE=test.") }
+        vars.push(proto.Var { name: text[0..n].trim().clone(), value: text[n + 1..text.len()].clone() })
+    }
+    .Ok(proto.AgentPreset { name: s.name.trim().clone(), program, args: words, chat: s.chat && s.can_chat(), own_tree: s.own_tree, vars })
+}
+
+/// What a person should know before that is saved, or empty.
+priv fn key_warning(p: proto.AgentPreset) -> str {
+    for v in p.vars { if v.is_open_secret() { return "${v.name} looks like a key, and everything that runs for you can read it in the file. Save it as a Windows variable and write ${v.name}=%ITS_NAME% here." } }
+    ""
+}
+
+/// Whether the window needs what stands in the file of the presets now.
+fn App.shows_presets(a: App) -> bool { (a.dialog is .New(_)) || (a.dialog is .Find(_)) || (a.dialog is .Presets(_)) }
+
+/// What is to be done with that file, if there is something. `App.presets_kept` takes what came of it.
+fn App.preset_work(mut a: App) -> Option<proto.PresetChange> { std.mem.replace(mut a.preset_change, .None) }
+
+fn App.presets_msg(mut a: App, m: PresetsMsg, now_ns: u64) {
+    match m {
+        .Open => {
+            let in_settings = a.dialog is .Settings(_)
+            if in_settings { a.close_settings() }
+            if a.dialog == .None { a.dialog = .Presets(PresetsBox { in_settings }) }
+            return
+        }
+        .Choose { name } => {
+            let .Some(p) = a.presets.named(name) else { return }
+            if a.dialog == .None { a.ask_new(a.new_folder()) }
+            a.fill { mut f => f.take(p) }
+            return
+        }
+        .FromForm => {
+            if a.dialog is .New(f) && !f.busy { a.dialog = .Presets(PresetsBox { sheet: .Some(f.sheet()), form: .Some(f.clone()), turn: 1 }) }
+            return
+        }
+        _ => {}
+    }
+    // What was asked for is not answered yet.
+    if a.preset_change is .Some(_) { return }
+    let .Presets(open) = a.dialog else { return }
+    let b = open.clone()
+    let asked = std.mem.replace(mut b.drop, "")
+    b.problem = ""
+    match m {
+        .New => b.show(PresetSheet { lines: var_lines([]) })
+        .Edit { name } => if a.presets.named(name) is .Some(p) {
+            let words: Vec<str> = [p.program.clone()]
+            for w in p.args { words.push(w.clone()) }
+            b.show(PresetSheet { was: p.name.clone(), name: p.name.clone(), command: command_line(words), chat: p.chat, own_tree: p.own_tree, lines: var_lines(p.vars) })
+        }
+        .Name(t) => b.write { mut s => s.name = t.clone() }
+        .Command(t) => b.write { mut s => s.command = t.clone() }
+        .Chat { on } => b.write { mut s => s.chat = on }
+        .OwnTree => b.write { mut s => s.own_tree = !s.own_tree }
+        .Line { at, line } => b.write { mut s =>
+            if at >= s.lines.len() { return }
+            s.lines[at] = line.clone()
+            s.warned = false
+            if at + 1 == s.lines.len() && !line.text.is_empty() && s.lines.len() < proto.MAX_VARS { s.lines.push(VarLine { text: "" }) }
+        }
+        .Save => a.save_preset(mut b)
+        .Back => {
+            if b.sheet is .Some(_) && b.form is .None { b.sheet = .None } else {
+                a.dialog = if b.form is .Some(f) { .New(f.clone()) } else if b.in_settings { .Settings(SettingsBox {}) } else { .None }
+                return
+            }
+        }
+        .Move { name, up } => a.preset_change = .Some(.Move { name: name.clone(), up })
+        .Drop { name } => {
+            // The second press of a double press was not meant as an answer.
+            if asked != name { b.drop_ns = now_ns; b.drop = name.clone() } else if now_ns < b.drop_ns + a.double_ns { b.drop = name.clone() } else { a.preset_change = .Some(.Drop { name: name.clone() }) }
+        }
+        _ => {}
+    }
+    a.dialog = .Presets(b)
+}
+
+priv fn PresetsBox.show(mut b: PresetsBox, s: PresetSheet) {
+    b.sheet = .Some(s.clone())
+    b.turn += 1
+}
+
+priv fn PresetsBox.write(mut b: PresetsBox, change: |mut PresetSheet| -> ()) {
+    let .Some(old) = b.sheet else { return }
+    let s = old.clone()
+    change(mut s)
+    b.sheet = .Some(s)
+}
+
+/// Asks for the preset of the sheet to be saved, if it can be one. One with a key in it is saved when that is asked again.
+priv fn App.save_preset(mut a: App, mut b: PresetsBox) {
+    let .Some(s) = b.sheet else { return }
+    match s.preset() {
+        .Err(why) => b.problem = why.clone()
+        .Ok(p) => {
+            b.problem = a.presets.fault_of(p, s.was)
+            if !b.problem.is_empty() { return }
+            if !s.warned { b.problem = key_warning(p) }
+            if b.problem.is_empty() { a.preset_change = .Some(.Put { p: p.clone(), was: s.was.clone() }) } else { b.write { mut s => s.warned = true } }
+        }
+    }
+}
+
+/// What came of `what`. The form that a new one was made from has it chosen.
+fn App.presets_kept(mut a: App, what: proto.PresetChange, r: std.Result<proto.AgentPresets, str>) {
+    a.stale = true
+    if r is .Ok(all) { a.presets = all.clone() }
+    let .Presets(open) = a.dialog else { return }
+    let b = open.clone()
+    match r {
+        .Err(why) => b.problem = why.clone()
+        .Ok(_) => if what is .Put { p, .. } {
+            if b.form is .Some(old) {
+                let f = old.clone()
+                f.take(p)
+                f.problem = ""
+                a.dialog = .New(f)
+                return
+            }
+            b.sheet = .None
+        }
+    }
+    a.dialog = .Presets(b)
+}
+
+/// A preset for each way to start one. They are in no menu, because there can be more than that has room for.
+fn App.add_preset_actions(a: App, away: str, mut out: Vec<Action>) {
+    for p in a.presets.all { out.push(Action { key: "preset ${p.name}", label: "Start ${p.name}…", sign: SIGN_NEW_THREAD, why: away.clone(), m: Msg.Presets(.Choose { name: p.name.clone() }) }) }
+}

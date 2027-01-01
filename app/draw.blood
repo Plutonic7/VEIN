@@ -45,6 +45,7 @@ fn draw(a: App, mut v: ui.View<Msg>) {
         // That of an entry goes with its menu.
         if a.tip is .Some(t) && t.shown && t.in_menu == a.has_menu() && (t.in_menu || a.dialog == .None || (a.dialog is .Find(_))) { draw_tip(a, t, mut v) }
         if a.dialog is .New(f) { draw_form(a, f, mut v) }
+        if a.dialog is .Presets(b) { draw_presets(a, b, mut v) }
         if a.dialog is .Pr(p) { draw_pr(a, p, mut v) }
         if a.dialog is .Settings(b) { draw_settings(a, b, mut v) }
         if a.dialog == .Sync { draw_sync(a, mut v) }
@@ -218,20 +219,25 @@ priv const BROWSE_W: f32 = 116.0
 priv fn draw_form(a: App, f: Form, mut v: ui.View<Msg>) {
     let w = std.num.min<f32>(740.0, a.w - 20.0)
     let top = std.num.max<f32>((a.h - FORM_H) / 2.0, 12.0)
-    cover(mut v, "new", w, 1.0, .Some(top)) { mut v => v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: std.num.max<f32>(a.h - top - 14.0, 60.0) }) { mut v => v.row("both", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-        let side = v.style(ui.Style { bg: .Some(color(SIDE_BG)), pad: ui.Insets.xy(10.0, 18.0) })
-        v.col("left", ui.Box { style: side, w: .Fixed { pt: 210.0 }, h: .Fill, gap: 2.0 }) { mut v =>
-            v.text_box("title", "New thread", .Fill, .Fixed { pt: 32.0 }, v.style(ui.Style { font: ui.Font.sized(18.0, SERIF), color: .Some(color(TEXT)), pad: ui.Insets.xy(10.0, 0.0) }))
-            for c in CHOICES { option(mut v, "to ${c.1}", c.0, c.1 == f.program, Msg.Program(c.1.clone())) }
-        }
-        v.rect("rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(color(LINE)) }) })
-        v.col("right", ui.Box { w: .Fill, h: .Hug, gap: 15.0, pad: ui.Insets.xy(22.0, 20.0) }) { mut v => draw_details(a, f, w - 2.0 - 211.0 - 44.0, mut v) }
-    } } }
+    cover(mut v, "new", w, 1.0, .Some(top)) { mut v =>
+        // With many presets some of it is out of sight, where nothing can get the keyboard.
+        for (key, by) in [(ui.KeyIn.PageUp, TeamScroll.PageUp), (ui.KeyIn.PageDown, TeamScroll.PageDown)] { v.key(key, ui.Mods {}, Msg.Team(.Scroll(by))) }
+        v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: std.num.max<f32>(a.h - top - 14.0, 60.0) }) { mut v => v.row("both", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let side = v.style(ui.Style { bg: .Some(color(SIDE_BG)), pad: ui.Insets.xy(10.0, 18.0) })
+            v.col("left", ui.Box { style: side, w: .Fixed { pt: 210.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("title", "New thread", .Fill, .Fixed { pt: 32.0 }, v.style(ui.Style { font: ui.Font.sized(18.0, SERIF), color: .Some(color(TEXT)), pad: ui.Insets.xy(10.0, 0.0) }))
+                draw_form_presets(a, f, mut v)
+                for c in CHOICES { option(mut v, "to ${c.1}", c.0, c.1 == f.program && f.preset is .None, Msg.Program(c.1.clone())) }
+            }
+            v.rect("rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(color(LINE)) }) })
+            v.col("right", ui.Box { w: .Fill, h: .Hug, gap: 15.0, pad: ui.Insets.xy(22.0, 20.0) }) { mut v => draw_details(a, f, w - 2.0 - 211.0 - 44.0, mut v) }
+        } }
+    }
 }
 
 /// How and where the chosen program is started, in `w` points.
 priv fn draw_details(a: App, f: Form, w: f32, mut v: ui.View<Msg>) {
-    if f.program.is_empty() { draw_field(a, mut v, "command", "Command", f.command, Msg.Create, .None) { move t => Msg.Command(t) } }
+    if f.preset is .Some(_) { draw_shown_preset(a, f, mut v) } else if f.program.is_empty() { draw_field(a, mut v, "command", "Command", f.command, Msg.Create, .None) { move t => Msg.Command(t) } }
     if f.can_chat() {
         v.col("kind", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
             v.text("label", "Show it as", words(mut v, 12.0, a.grey()))
@@ -256,10 +262,18 @@ priv fn draw_details(a: App, f: Form, w: f32, mut v: ui.View<Msg>) {
     }
     draw_field(a, mut v, "name", "Name (optional)", f.name, Msg.Create, .None) { move t => Msg.Name(t) }
     if !f.problem.is_empty() { v.text_box("problem", sentence(f.problem), .Fill, .Hug, words(mut v, 12.0, RED)) }
-    v.row("buttons", ui.Box { gap: 8.0, h: .Hug, pad: ui.Insets { top: 6.0 } }) { mut v =>
-        button(mut v, "start", f.to_start(), .Main, !f.busy, Msg.Create)
+    let font = ui.Font.sized(13.0, SANS_MEDIUM)
+    let save = "Save as preset…"
+    let (cancel_w, save_w) = (v.measure_text("Cancel", font).ceil() + 36.0, v.measure_text(save, ui.Font.sized(12.0, SANS)).ceil() + 24.0)
+    let start = shortened(mut v, f.to_start(), font, w - cancel_w - 30.0, false)
+    // Without room beside the others it stands below them.
+    let beside = v.measure_text(start, font) + 30.0 + cancel_w + save_w <= w
+    v.row("buttons", ui.Box { gap: 8.0, h: .Hug, align: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        button(mut v, "start", start, .Main, !f.busy, Msg.Create)
         button(mut v, "cancel", "Cancel", .Plain, true, Msg.CloseDialog)
+        if beside { v.spacer("space", .Fill, .Fixed { pt: 1.0 }); button(mut v, "save", save, .Quiet, !f.busy, Msg.Presets(.FromForm)) }
     }
+    if !beside { v.row("more", ui.Box { h: .Hug }) { mut v => button(mut v, "save", save, .Quiet, !f.busy, Msg.Presets(.FromForm)) } }
 }
 
 /// A field below its label. With a `path_w` it holds a path that nobody is typing in, and shows both ends of one
