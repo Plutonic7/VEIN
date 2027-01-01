@@ -34,6 +34,8 @@ struct Edge {
     /// Whether what is typed goes to the view, and whether a key led there, so that its first control gets it.
     keys: bool = false,
     led: bool = false,
+    /// Whether what happens now was asked for by nobody, so that the keyboard stays where it is.
+    stays: bool = false,
     /// When Escape gave the keyboard back to the pane, if nothing else has happened since.
     left_ns: Option<u64> = .None,
     /// The agent with the focus, and since when it has that.
@@ -159,9 +161,18 @@ fn App.edge_hides(a: App, at: u64) -> bool {
 /// Whether that is so for the pane with the focus. Then nobody sees what is typed there.
 fn App.edge_hides_focus(a: App) -> bool { a.focus < a.panes.len() && a.edge_hides(a.focus) }
 
+/// Does what nobody asks for at this moment: something comes or goes by itself. If the keyboard is in the view, that stays as it is,
+/// with the keyboard, also when it covers the panes.
+fn App.unasked(mut a: App, change: |mut App| -> ()) {
+    let was = a.edge.stays
+    a.edge.stays = was || a.edge_has_keys()
+    change(mut a)
+    a.edge.stays = was
+}
+
 /// Gives the keyboard to the view because a key asked for that, or back to the panes.
 fn App.give_edge_keys(mut a: App, on: bool) {
-    if (a.edge.tool is .None) || a.edge.keys == on { return }
+    if (a.edge.tool is .None) || a.edge.keys == on || (!on && a.edge.stays) { return }
     a.edge.keys = on
     a.edge.led = on
     a.edge.left_ns = .None
@@ -172,14 +183,32 @@ fn App.give_edge_keys(mut a: App, on: bool) {
 /// The pointer has pressed something in the view. Only the changes have a field, so only they take the keyboard then.
 fn App.press_in_view(mut a: App) { if a.shows(.Changes) && !a.edge.keys { a.edge.keys = true; a.edge.led = false; a.stale = true } }
 
-/// A key has led to the control `focused` at `r`. If that is in the view, so is the keyboard.
-fn App.reach_view(mut a: App, focused: ui.Id, r: ui.Rect) { if focused != a.key_at && a.dialog == .None && holds(a.edge_rect(), r.x + r.w / 2.0, r.y + r.h / 2.0) { a.press_in_view() } }
+/// A key has led to the control `focused` at `r`. If that is in the view, so is the keyboard, whichever view it is: Escape is for that
+/// then, and not for the agent.
+fn App.reach_view(mut a: App, focused: ui.Id, r: ui.Rect) { if focused != a.key_at && a.dialog == .None && !a.edge.keys && a.is_in_view(r) { a.edge.keys = true; a.edge.led = false; a.edge.left_ns = .None; a.stale = true } }
 
-/// What gets the keyboard when a key has led to the view.
+/// Whether a control at `r` is in the view, also when it is scrolled out of sight there.
+fn App.is_in_view(a: App, r: ui.Rect) -> bool {
+    let (e, middle) = (a.edge_rect(), r.x + r.w / 2.0)
+    (a.edge.tool is .Some(_)) && middle >= e.x && middle < e.x + e.w && !(r.y >= 0.0 && r.y + r.h <= TOP_H)
+}
+
+/// Whether the message for a commit is what somebody goes to the changes for. Who has begun to write is not sent away.
+priv fn App.wants_message(a: App) -> bool { a.review is .Some(r) && ((r.changes is .None) || r.to_commit() > 0 || !a.kept(r.id).message.is_empty()) }
+
+/// What gets the keyboard when a key has led to the view, and when nothing has it there any more.
 fn App.edge_key(a: App) -> Option<ui.Id> {
     if a.dialog != .None || !a.edge_has_keys() || !a.edge.led { return .None }
     if a.shows(.Agents) { return a.tree_key() }
-    .Some(view_part("head").child(if a.is_narrow() { "close" } else { "large" }).child("press"))
+    if !a.shows(.Changes) { return .Some(view_part("head").child("large").child("press")) }
+    if a.wants_message() { return .Some(commit_field()) }
+    .Some(if a.review is .Some(r) && r.changes is .Some(c) && !c.files.is_empty() { file_row(std.num.min(r.file, MOST_FILES - 1)).child("open") } else { view_part("head").child("close").child("press") })
+}
+
+/// The person has gone to the control `focused` of the view. What a key had led to is over then, but the message keeps the keyboard.
+fn App.leave_lead(mut a: App, focused: ui.Id) {
+    if !a.edge_has_keys() || a.dialog != .None || a.shows(.Agents) || focused.is_none() || focused == a.given { return }
+    if focused == commit_field() { a.edge.led = a.wants_message() } else if a.edge.led && a.edge_key() != .Some(focused) { a.edge.led = false }
 }
 
 /// A part of the view that is open.
@@ -271,12 +300,14 @@ fn App.is_second_escape(a: App, ev: ui.engine.HostEvent) -> bool {
 
 /// Anything else that the person does comes between two presses of Escape.
 fn App.heed_escape(mut a: App, ev: ui.engine.HostEvent) {
+    // Who types something meanwhile does not wait for the new agent any more.
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_KEY { a.opens_next = false }
     if (a.edge.left_ns is .Some(_)) && (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || (ev.kind == ui.engine.EV_KEY && ev.a != ui.engine.HOST_KEY_ESCAPE)) { a.edge.left_ns = .None; a.stale = true }
 }
 
 /// Puts the panes in front, if something covers them.
 fn App.uncover(mut a: App, now_ns: u64) {
-    if !a.is_large() { return }
+    if !a.is_large() || a.edge.stays { return }
     if a.is_narrow() { a.close_edge(now_ns); return }
     a.set_large(false, now_ns)
     a.give_edge_keys(false)
@@ -289,6 +320,7 @@ fn App.show_opened(mut a: App, id: str, now_ns: u64) { if a.pane_of(id) is .Some
 /// them goes. Their tab is scrolled into view.
 fn App.show_panes(mut a: App, now_ns: u64) {
     a.row_follows = true
+    if a.edge.stays { return }
     a.uncover(now_ns)
     a.give_edge_keys(false)
     if a.edge_lies_over() { a.close_edge(now_ns) }

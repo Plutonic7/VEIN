@@ -308,7 +308,9 @@ written for a commit, the file that you were reading and your place in it stay w
 also if you close the view. While you write there, nothing follows.
 
 A click on the strip leaves the keyboard in the pane. A click into the review or Ctrl+Shift+R brings it there, and Ctrl+Alt+Right
-from the last pane leads into every view. Esc first makes a large view small and gives the keyboard back to the pane. A second Esc
+from the last pane leads into every view. Ctrl+Shift+R goes to the message for a commit, or to the files if there is nothing to
+commit. The keyboard stays in the view until you take it away: an agent that is removed, has started or asks something does not
+change that. If the agent goes whose changes you have open, a box says so first. Esc first makes a large view small and gives the keyboard back to the pane. A second Esc
 within a second and a half closes the view. Any later one is for the program in the pane.
 
 ## The agent tree
@@ -738,6 +740,8 @@ work on one repository without touching each other's files or yours.
   "left out" with git's reason. The other files can still be reviewed and committed.
 - "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
   came from. If there is one already, you get its link.
+- You can look at other agents while a commit, a push or a pull request is under way. If it does not work, a box says whose it
+  was, and the reason is still there when you come back.
 - Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
   that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
 - After the server has been stopped, its threads are gone but their worktrees are not.

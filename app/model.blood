@@ -300,6 +300,8 @@ struct App {
     rests_on: str = "",
     rests_since_ns: u64 = 0,
     key_at: ui.Id = ui.Id.none(),
+    /// The last control that got the keyboard from the window itself and not from the person.
+    given: ui.Id = ui.Id.none(),
     subs: Vec<proto.SubInfo>,
     messages: Vec<Heard>,
     /// What else is known of agents, see `known.blood`.
@@ -413,6 +415,8 @@ struct App {
     chosen: Option<u64> = .None,
     /// A thread that was started here, until it has a space to be shown in.
     to_open: Option<str> = .None,
+    /// Whether the person waits for that, and has done nothing else since.
+    opens_next: bool = false,
     /// What the folder that the person is choosing is for, and one that was chosen, until it is known which
     /// repository it is in.
     picking: Picking = .Form,
@@ -615,7 +619,7 @@ fn App.cli(mut a: App, job: Job, args: Vec<str>) {
 fn App.finished(mut a: App, job: Job, move done: Done, now_ns: u64) {
     a.running.retain { r => r != job }
     // There can be a lot in it, so there is no copy of that.
-    if job is .Look { .. } { let _ = a.reviewed(job, move done); return }
+    if job is .Look { .. } { let _ = a.reviewed(job, move done); a.look_next(); return }
     if a.reviewed(job, done.clone()) || a.team_told(job, done, now_ns) { return }
     match job {
         .SyncLook => a.sync_looked(done, now_ns)
@@ -626,7 +630,7 @@ fn App.finished(mut a: App, job: Job, move done: Done, now_ns: u64) {
             if !old.busy || old.start != n { a.notice(done); return }
             if done.code == 0 {
                 a.dialog = .None
-                a.show_new(done.out.trim(), now_ns)
+                a.show_new(done.out.trim(), now_ns, true)
                 a.notice(done)
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
@@ -640,8 +644,7 @@ fn App.finished(mut a: App, job: Job, move done: Done, now_ns: u64) {
         .Where { cwd } => a.found_repo(cwd, done, now_ns)
         .Branch { n, cwd } => a.found_branch(n, cwd, done, now_ns)
         // Nobody waits for this any more.
-        .Look { .. } | .Team { .. } | .Decide { .. } => {}
-        .Commit { .. } | .Push { .. } | .Pr { .. } => a.notice(done)
+        .Look { .. } | .Team { .. } | .Decide { .. } | .Commit { .. } | .Push { .. } | .Pr { .. } => {}
     }
 }
 
@@ -657,7 +660,7 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
             a.know(info, now_ns)
             if a.dialog is .New(f) && f.waits_for_server() {
                 a.dialog = .None
-                a.show_new(info.id, now_ns)
+                a.show_new(info.id, now_ns, true)
             }
         }
         .Err(problem) => if a.dialog is .New(old) && old.waits_for_server() { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
@@ -683,12 +686,15 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
     let .Some(path) = folder else { return }
     if what == .Form { a.fill({ mut f => f.folder = path.clone() }); return }
     a.found = .Some((path.clone(), what))
-    a.house(now_ns)
+    a.house(now_ns, true)
 }
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
     let (card, unsure) = a.peek_cut_off()
+    let view = if a.dialog == .None && a.edge_has_keys() { a.edge.tool } else { Option<Tool>.None }
+    // While it is known whose it is.
+    a.end_review()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
@@ -703,7 +709,6 @@ fn App.lost(mut a: App, why: str) {
     a.unseen.clear()
     a.answered.clear()
     a.later.clear()
-    a.end_review()
     a.edge = Edge { width: a.edge.width }
     a.tree = TreeView { by_turn: a.tree.by_turn, here: a.tree.here }
     a.turned = Turned {}
@@ -727,7 +732,7 @@ fn App.lost(mut a: App, why: str) {
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
     // The server can be back before the person has stopped typing.
-    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } }
+    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } } else if view is .Some(t) { a.lose_view(t) }
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -812,10 +817,12 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             a.unseen.retain { u => u != id }
             a.unfolded.retain { u => u.split("/")[0] != id }
             a.forget_changes(id, now_ns)
-            let open = a.panes.len()
-            a.forget_agents(id, now_ns)
-            if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
-            if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
+            a.unasked { mut a =>
+                let open = a.panes.len()
+                a.forget_agents(id, now_ns)
+                if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
+                if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
+            }
             a.drafts.retain { d => d.id != id }
             a.peek_lost(id, name, "It was removed.")
             a.keep_typing(typing, id)
@@ -980,7 +987,7 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
         if a.over is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
         if target is .Border { at } { a.grip = if borders[at].down { y - borders[at].rect.y } else { x - borders[at].rect.x } }
         if target == .Edge { a.grip = x - a.edge_rect().x }
-        if a.dialog == .None && holds(a.edge_rect(), x, y) { a.press_in_view() }
+        if a.dialog == .None && target != .Edge && holds(a.edge_rect(), x, y) { a.press_in_view() }
         if target == .Board { a.pan_x = x; a.pan_y = y }
     }
     if kind == ui.engine.EV_MOVE && a.pressed is .Some(.Border { at }) && at < borders.len() && a.layout is .Some(l) {

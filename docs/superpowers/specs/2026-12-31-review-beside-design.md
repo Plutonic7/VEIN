@@ -37,7 +37,7 @@ beginning. And once an agent is done, its work is forgotten until you open the r
 
 ## The right edge (13, 146)
 
-A narrow strip at the right edge of the window, 40 points wide: signs for Agents, Questions, Plan, Changes, each with its name as a tip and a number if it has one (questions that wait, changed files). A press opens that view between the
+A narrow strip at the right edge of the window, 40 points wide: signs for Agents, Questions, Plan, Changes, each with its name as a tip and a number if it has one (questions that wait; changed files only while Changes is open, because each number costs a question to git). A press opens that view between the
 panes and the strip; a second press gives the room back.
 
 - One view at a time, in one width that is remembered. "Larger" gives it all the room, as the review and the tree have today. Ctrl+Shift+L and the key of the review work as before and press the same buttons.
