@@ -165,8 +165,10 @@ width of the pane has cut become one line again, and those that the agent itself
 as it is, and so does a rectangle, which you select with Alt held. "Copy exactly" in the menu of a right click copies what
 stands there with its indentation and its frame.
 
-If an agent is removed elsewhere while you type in its pane or in its review, that goes, and a box says so. It has the
-keyboard until you close it, so that the next key is for no other agent.
+Only what you do changes who gets what you type. If an agent is removed elsewhere while you type in its pane or in its review, or
+the server is lost while you write in a view or a box, that goes, and a box says so. It has the keyboard until you close it, so
+that the next key is for no other agent. If another box is open then, this one comes after it. A pull request that you were writing when the server
+was lost is there again when you press the button the next time.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and
@@ -313,7 +315,8 @@ also if you close the view. While you write there, nothing follows.
 A click on the strip leaves the keyboard in the pane. A click into the review or Ctrl+Shift+R brings it there, and Ctrl+Alt+Right
 from the last pane leads into every view. Ctrl+Shift+R goes to the message for a commit, or to the files if there is nothing to
 commit. The keyboard stays in the view until you take it away: an agent that is removed, has started or asks something does not
-change that. If the agent goes whose changes you have open, a box says so first. Esc first makes a large view small and gives the keyboard back to the pane. A second Esc
+change that, also while a box is open or another window is in front. If the agent goes whose changes you have open, a box says so
+first. Esc first makes a large view small and gives the keyboard back to the pane. A second Esc
 within a second and a half closes the view. Any later one is for the program in the pane.
 
 ## The agent tree

@@ -209,7 +209,10 @@ try {
     # Nobody was opened for that, and the terminal has its size.
     $tabs = @((Get-Content $file -Raw | ConvertFrom-Json).spaces | ForEach-Object { $_.tabs } | Where-Object { $_ })
     if (($tabs | ConvertTo-Json -Depth 20 -Compress) -match "`"$three`"") { throw 'the agent was opened' }
-    if ((Get-Agent $three).cols -ne $wide) { throw "the terminal of the agent had $wide columns and has $((Get-Agent $three).cols)" }
+    # A long line says how wide it is: as long as no pane shows the agent, that is what `vein run` gives it.
+    & $Vein send $three ('x' * 300) | Out-Null
+    $widest = Wait-Until { @(& $Vein read $three) | Where-Object { $_ -match '^read: x' } | ForEach-Object { $_.Length } } 'the long line in the terminal'
+    if ($widest -ne 120) { throw "the terminal of the agent had 120 columns and has $widest" }
 
     [void][VeinNeeds.Win]::PostMessage($window.MainWindowHandle, 0x10, [IntPtr]0, [IntPtr]0)
     if (-not $window.WaitForExit(5000)) { throw 'the window did not close within 5 seconds' }

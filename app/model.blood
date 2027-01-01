@@ -288,6 +288,8 @@ struct App {
     running: Vec<Job>,
     /// The agents that the person has removed here, until the server says that they are gone.
     taken_off: Vec<str>,
+    /// Who gets the next letter, and what there is to say about it.
+    letters: Letters = Letters {},
     /// How many threads with a worktree and leaders of teams this window has started.
     starts: u64 = 0,
     /// What covers the panes, if anything does.
@@ -474,6 +476,11 @@ fn App.grey(a: App) -> u32 { if a.settings.bright { 0xddd2d0 } else { GREY } }
 fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
+    a.do_update(move m, now_ns)
+    a.chose_hand()
+}
+
+priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
     if m is .Chosen { key } { if a.chosen_entry(key) is .Some(does) { a.update(does, now_ns) }; return }
     if m is .StepMenu { from, back } { a.step_menu(from, back); return }
     // Whatever is chosen, the menu has done its work, and so has the tip of an entry.
@@ -641,6 +648,12 @@ fn App.cli(mut a: App, job: Job, args: Vec<str>) {
 
 /// What came of an `Effect.Cli`.
 fn App.finished(mut a: App, job: Job, move done: Done, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_finished(job, move done, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_finished(mut a: App, job: Job, move done: Done, now_ns: u64) {
     a.running.retain { r => r != job }
     // There can be a lot in it, so there is no copy of that.
     if job is .Look { .. } { let _ = a.reviewed(job, move done); a.look_next(); return }
@@ -679,6 +692,12 @@ fn failure(done: Done) -> str { if done.problem.is_empty() { "vein failed and di
 
 /// The server's answer to `Effect.Run`.
 fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_ran(r, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
     match r {
         .Ok(info) => {
             a.know(info, now_ns)
@@ -693,6 +712,12 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
 
 /// The server's answer to `Effect.Shell`. The thread is shown like one from the form.
 fn App.shell_ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, by: str, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_shell_ran(r, by, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_shell_ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, by: str, now_ns: u64) {
     match r {
         .Ok(info) => {
             // Where the agent is, and that can be another space than the folder's.
@@ -710,24 +735,21 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
     let .Some(path) = folder else { return }
     if what == .Form { a.fill({ mut f => f.folder = path.clone() }); return }
     a.found = .Some((path.clone(), what))
+    a.letters.typed = false
     a.house(now_ns, true)
 }
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
+    let closes = a.closing()
     let notes = a.cut_off_notes()
-    let box = a.dialog is .Send(b) && b.gone.is_empty()
-    let (card, unsure) = a.peek_cut_off()
+    let unsure = a.peek_cut_off()
     if !notes.is_empty() { unsure = "${if unsure.is_empty() { "" } else { "$unsure " }}Your notes to ${named_all(notes.view_of())} may not have arrived." }
-    let view = if a.dialog == .None && a.edge_has_keys() { a.edge.tool } else { Option<Tool>.None }
     // While it is known whose it is.
     a.end_review()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
-    let menu = a.has_menu()
-    let team = a.dialog is .Agree(_)
-    let named = if a.naming is .Some(n) { n.was.clone() } else if a.renaming is .Some(_) { "the tab" } else { "" }
     a.renaming = .None
     a.naming = .None
     a.moved = false
@@ -758,8 +780,7 @@ fn App.lost(mut a: App, why: str) {
     a.hold_stopping()
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
-    // The server can be back before the person has stopped typing.
-    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } } else if box { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box with your notes has closed. They are kept." } } else if view is .Some(t) { a.lose_view(t) }
+    a.say_closed(closes)
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -808,6 +829,12 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
 
 /// Shows the threads that a server has, and at first opens the one that most needs a person.
 fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_set_threads(move threads, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
     a.threads = move threads
     a.link = .Live
     a.heard_of("", now_ns)
@@ -826,8 +853,13 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
 /// Takes a notification from the server. One that makes no sense, or that a newer server sends, is
 /// ignored.
 fn App.receive(mut a: App, n: jsonrpc.Notification, now_ns: u64) {
-    try { a.take(n, now_ns)? } catch { jsonrpc.RpcError { .. } => return }
-    a.keep_naming()
+    // What a terminal shows moves nothing, and there is a lot of it.
+    if n.method == "thread.output" { try { a.take(n, now_ns)? } catch { jsonrpc.RpcError { .. } => return }; return }
+    let w = a.watch_hand()
+    let known = true
+    try { a.take(n, now_ns)? } catch { jsonrpc.RpcError { .. } => known = false }
+    if known { a.keep_naming() }
+    a.keep_hand(w)
 }
 
 priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonrpc.RpcError } {
@@ -835,7 +867,8 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
-            let typing = a.typing_to()
+            // Who removes an agent knows that it goes.
+            if a.taken_off.contains(id) { a.letters.asked = true; a.stays_on(id) }
             let name = a.name_of(id)
             let place = a.place_of_changes(id)
             a.threads.retain { t => t.id != id }
@@ -856,7 +889,6 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             }
             a.drafts.retain { d => d.id != id }
             a.peek_lost(id, name, "It was removed.")
-            a.keep_typing(typing, id)
             a.show_left()
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
@@ -926,6 +958,12 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
 
 /// Runs whatever is due in the terminals, and opens the next dialog.
 fn App.tick(mut a: App, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_tick(now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_tick(mut a: App, now_ns: u64) {
     a.house(now_ns)
     a.order_fresh(now_ns)
     a.close_lost_menu()
@@ -1080,6 +1118,11 @@ priv fn App.copy_from(mut a: App, at: u64, now_ns: u64, exactly: bool = false) {
 }
 
 fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
+    a.do_shortcut(s, now_ns)
+    a.chose_hand()
+}
+
+priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     // Whoever cannot read what is open needs these now.
     match s {
         .Larger => { a.resize_contents(stepped(a.settings.size, true, .Window)); return }
