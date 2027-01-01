@@ -81,9 +81,10 @@ When Vein makes a worktree, it copies the ignored files that `.worktreeinclude` 
 
 ## Who else is here (155)
 
-- The form says below the folder: "fix login and tests were also started here." with "Use a worktree of its own", if an agent that has not ended was started in the same checkout without one. The comparison is by the real path of the checkout's top.
+- The form says above the checkbox "In its own git worktree": "fix login and tests were also started here.", if an agent that has not ended was started in the same checkout without one. The comparison is by the real path of the checkout's top.
 - It does not stop anything: "Start" stays as it is.
 - The review of such an agent says at its head: "2 agents were started in this folder. These changes can be from any of them."
+  That counts agents that have ended and are still listed too, because their changes are in the folder as well.
 - It says "started here", because Vein cannot know who changed a file. Programs that are no agents do not count.
 
 ## Steps
