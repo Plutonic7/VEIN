@@ -8,6 +8,8 @@ priv const MOST_NEWS: u64 = 200
 pub const MOST_NEWS_TEXT: u64 = 300
 /// How long a member can have nothing to do before that is news.
 priv const MEMBER_REST_MS: u64 = 10_000
+/// The same while something of it still runs in the background, which can be a server that never ends.
+priv const MEMBER_BEHIND_MS: u64 = 180_000
 
 /// The news of one team, and what is known of the threads that its members are or were.
 struct News { boxes: Vec<Inbox> = [], seen: Vec<Watched> = [] }
@@ -15,8 +17,9 @@ struct News { boxes: Vec<Inbox> = [], seen: Vec<Watched> = [] }
 /// What waits for the agent in thread `id`, and how many lines before that were left out.
 struct Inbox { id: str, lines: Vec<NewsLine> = [], left: u64 = 0 }
 
-/// `ended` is the thread of the member whose end this comes from, or empty.
-struct NewsLine { text: str, ended: str = "" }
+/// `ended` is the thread of the member whose end this comes from, and `asks` that of the one whose question it is, or
+/// empty.
+struct NewsLine { text: str, ended: str = "", asks: str = "" }
 
 /// Thread `id` of member `name`, as it was called when it started. `rested` is whether somebody was told that it
 /// rests, asks or has failed since it last worked, `behind_ns` is when it was last seen to be busy in the background,
@@ -121,7 +124,7 @@ fn Hub.tell_over(mut h: Hub, p: proto.Plan, over: Vec<u64>) {
         if ended is .Some(w) && w.name == t.id && w.ended == .Some(h.hears(at, id)) { continue }
         let how = if t.state == .Done { "done" } else { "failed" }
         let text = if t.result.is_empty() { "${t.id}: $how" } else { "${t.id}: $how. ${t.result}" }
-        h.add_news(at, id, text, if ended is .Some(w) { w.id } else { "" })
+        h.add_line(at, id, NewsLine { text, ended: if ended is .Some(w) { w.id } else { "" } })
     }
 }
 
@@ -144,12 +147,23 @@ fn Hub.step_news(mut h: Hub, now_ns: u64) {
             let .Some(n) = h.find(h.teams.all[at].team.members[i].thread) else { continue }
             match h.threads[n].info.status {
                 .Exited => h.see_end(at, i)
-                .Working => { let s = h.watched(at, i); h.teams.all[at].news.seen[s].rested = false }
+                .Working => {
+                    let s = h.watched(at, i)
+                    if h.teams.all[at].news.seen[s].rested { h.settle(at, h.teams.all[at].news.seen[s].id) }
+                    h.teams.all[at].news.seen[s].rested = false
+                }
                 .Idle => h.see_rest(at, i, h.threads[n].idle_ns, now_ns)
                 .Blocked => {}
             }
         }
     }
+}
+
+/// Drops the question of member thread `id`, which works again or has ended, where nobody has read it, also from news that
+/// may still come back.
+priv fn Hub.settle(mut h: Hub, at: u64, id: str) {
+    for b in 0..h.teams.all[at].news.boxes.len() { h.teams.all[at].news.boxes[b].lines.retain { l => l.asks != id } }
+    for g in 0..h.teams.given.len() { h.teams.given[g].news.lines.retain { l => l.asks != id } }
 }
 
 /// Member `i` is idle since `idle_ns`. One that is busy in the background goes on by itself, a moment after that ends.
@@ -158,20 +172,23 @@ priv fn Hub.see_rest(mut h: Hub, at: u64, i: u64, idle_ns: u64, now_ns: u64) {
     let w = h.teams.all[at].news.seen[s]
     if w.rested || (w.ended is .Some(_)) || h.is_done(at, s) { return }
     let .Some(info) = h.shown(w.id) else { return }
-    if info.detail == .Background { h.teams.all[at].news.seen[s].behind_ns = now_ns; return }
-    if ms_between(std.num.max(idle_ns, w.behind_ns), now_ns) < MEMBER_REST_MS { return }
+    if info.detail == .Background {
+        h.teams.all[at].news.seen[s].behind_ns = now_ns
+        if ms_between(idle_ns, now_ns) < MEMBER_BEHIND_MS { return }
+    } else if ms_between(std.num.max(idle_ns, w.behind_ns), now_ns) < MEMBER_REST_MS { return }
     h.teams.all[at].news.seen[s].rested = true
     let m = h.teams.all[at].team.members[i]
     let who = "${m.name} (${m.thread})"
     let look = "look with vein read ${m.thread} before you write to it"
     // What the agent has written ends its line.
     let line = match info.detail {
-        .Asks if h.teams.all[at].team.setup.may.answer => "$who asks in its text, which the person sees too; answer with vein send ${m.thread} if that is about the work: ${info.why}"
+        .Asks if h.teams.all[at].team.setup.may.answer => "$who asks in its text, which the person sees too; $look, and answer with vein send ${m.thread} if that is about the work: ${info.why}"
         .Asks => "$who asks in its text, and that is for the person: ${info.why}"
         .Failed => "$who has stopped with an error; $look${if info.why.is_empty() { "" } else { ": ${info.why}" }}"
-        .Plain | .Background => "$who rests, but its task is not over; $look: it may be waiting for the person"
+        .Background => "$who rests, but ${info.why} of it still ${if info.why.starts_with("1 ") && !info.why.contains(", ") { "runs" } else { "run" }}; $look"
+        .Plain => "$who rests, but its task is not over; $look: it may be waiting for the person"
     }
-    h.add_news(at, thread_above(h.teams.all[at].team, m), line)
+    h.add_line(at, thread_above(h.teams.all[at].team, m), NewsLine { text: line, asks: if info.detail == .Asks { m.thread.clone() } else { "" } })
 }
 
 /// To be called when the thread of member `i` has ended, was stopped or gives way to another one. What waited for it
@@ -181,6 +198,7 @@ fn Hub.see_end(mut h: Hub, at: u64, i: u64) {
     let s = h.watched(at, i)
     if h.teams.all[at].news.seen[s].ended is .Some(_) { return }
     let (t, m) = (h.teams.all[at].team.clone(), h.teams.all[at].team.members[i].clone())
+    h.settle(at, m.thread)
     for w in h.teams.news_waits { if w.id == m.thread { h.teams.over.push((w.conn, error_line(w.request, refused("${m.name} has ended")))) } }
     h.teams.news_waits.retain { w => w.id != m.thread }
     let unread = h.take_news(m.thread)
@@ -192,7 +210,7 @@ fn Hub.see_end(mut h: Hub, at: u64, i: u64) {
     let code = if info is .Some(x) && x.exit_code is .Some(n) { ", exit code $n" } else { "" }
     let by = h.teams.all[at].news.seen[s].killed_by
     let how = if by.is_empty() { "has ended" } else { "was stopped by $by" }
-    h.add_news(at, to, "${m.name} (${m.thread}) $how before its task was done$code", m.thread)
+    h.add_line(at, to, NewsLine { text: "${m.name} (${m.thread}) $how before its task was done$code", ended: m.thread })
 }
 
 /// The same for one that agent `by` has just stopped. Its program may still run for a moment, but by then the member
@@ -247,9 +265,9 @@ priv fn Hub.hears(h: Hub, at: u64, id: str) -> str { if h.is_up(id) { id.clone()
 /// The thread that agent `id` is in.
 priv fn thread_in(id: str) -> str { id.split("/")[0].clone() }
 
-priv fn Hub.add_news(mut h: Hub, at: u64, id: str, text: str, ended: str = "") {
-    h.put_news(at, h.hears(at, id), Inbox { id: "", lines: [NewsLine { text: text.clone(), ended: ended.clone() }] })
-}
+priv fn Hub.add_news(mut h: Hub, at: u64, id: str, text: str) { h.add_line(at, id, NewsLine { text: text.clone() }) }
+
+priv fn Hub.add_line(mut h: Hub, at: u64, id: str, line: NewsLine) { h.put_news(at, h.hears(at, id), Inbox { id: "", lines: [line.clone()] }) }
 
 /// Puts `news` to what waits for thread `id`, at the end or `before` all else. What comes from the end of a member
 /// that `id` has stopped itself is left out, because it knows that.
