@@ -57,7 +57,7 @@ them again at most once a second. Looking changes nothing for the agent, and the
 
 Below that you can write to it: Enter sends, Shift+Enter begins a new line. The text arrives as one from `vein send` does.
 While the agent works, it reads it when it is ready. The card stays open and says "Sent". A text that was not sent is there
-when you open the card again, until you close the window or the server is lost. While an agent asks you something with
+when you open the card again, [also after the server was lost](#what-you-have-written-and-not-sent). While an agent asks you something with
 choices, nothing that you write is sent to it, because Enter would answer the question. If the question comes up in that
 moment, the text stays in the field and a line says why, at the bottom of the window if the card is closed by then.
 
@@ -67,8 +67,9 @@ missing in "Next" for the same reason. There is none either for other programs, 
 that has ended. The card says why.
 
 With nothing written, the arrows up and down go to the next agent. Escape or a click beside the card closes it, and the
-keyboard is on the row again. If the agent is removed or the server is lost while the card is open, you can still copy what
+keyboard is on the row again. If the agent is removed while the card is open, you can still copy what
 you wrote. Once that card is closed the text is gone, and a line at the bottom of the window says that it was not sent.
+If the server is lost, the text is kept.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
@@ -328,7 +329,7 @@ The presets for a team, see below, are others.
 With an agent chosen, the form for a new thread asks "What is it to do?". Enter makes a new line there, the arrows go from
 line to line, and Ctrl+Enter starts the agent from anywhere in the form. "Start and prepare another", or Ctrl+Shift+Enter,
 leaves the form open for the next agent: its name and its task are empty, and everything else is as it was. If you close
-the form without starting, what you wrote is there when you open it again for the same folder, until the window closes. The
+the form without starting, what you wrote is there when you open it again for the same folder, also in the next window. The
 form says "Kept from the form you closed.", and "Clear" takes the text away. If a start fails after you have closed the form,
 the window says so, and the text is there again. A preset has no task.
 Programs that are no agents have no such field, because they could take the text for a command.
@@ -347,7 +348,7 @@ Until then the agent "waits with its task" in the list and above its pane. Its c
 
 - "Send now" sends it, unless the agent asks something. The card then says why it was not sent, and the task stays.
 - "Edit" shows all of it and holds it until you save or cancel, or until your window closes. If the connection ends before you
-  have saved, the window says that the change is lost.
+  have saved, [what you wrote is kept](#what-you-have-written-and-not-sent), but the task may go out as it was meanwhile.
 - "Drop" takes it away, and asks for a second press.
 
 "First task…" in the menu of the agent opens that card. Answering a question of the agent changes nothing. But if you type
@@ -696,7 +697,7 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   Ctrl+Shift+P finds the list as "Messages that wait".
 - While you change one, it and those behind it stay, until you press "Save" or "Leave as it was" (Escape). What you were
   writing in the field comes back then. If the window closes or loses its connection, the message stays as it was and goes
-  out when it is its turn. If a change comes too late, the window says so and keeps what you wrote in the field.
+  out when it is its turn, and [what you wrote is kept](#what-you-have-written-and-not-sent). If a change comes too late, the window says so and keeps what you wrote in the field.
 - Messages from other agents wait in the same list and say who sent them. You can move and remove them, but not change
   them. If you remove one, `vein ask` ends with an error, and an agent that used `vein send` is told when it next writes to
   that chat. At most 100 messages can wait in one chat.
@@ -708,6 +709,24 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
   Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
+
+### What you have written and not sent
+
+When the connection to the server is lost, Vein keeps what you have written: in the field of each chat, in your own answer to a
+question, on a card, in the change to a message that waits, and as a first task. The window says how many drafts are kept.
+
+- If the same server answers again and the agent is still there, each text is back where it was. Nothing is sent by that.
+- If it is another server, or the agent has gone, the text is under "Kept drafts". That box opens by itself once. After that
+  Ctrl+Shift+P finds it, and it is in the menu. There you can copy a text, put it into the field of an agent that you choose, or delete it.
+- A message of which the window does not know whether the server got it "may have arrived". It goes into no field by itself. Messages that
+  waited in the server are kept the same way until you meet that server again.
+- The drafts are in `%LOCALAPPDATA%\vein\drafts.json`, so the file holds what you wrote. It is written when the connection is
+  lost and when you close the window with a text in a field, and not while you type. It has at most 50 drafts and 1 MB, for 14 days.
+  If it cannot be written, the window asks before it closes.
+- An answer to a question that asks for something secret is never written to it, and neither is what you type into a terminal. Only Codex
+  says that a question is secret.
+- Each window keeps its own drafts. One that was brought back or deleted in one window is gone from the others. A window that opens takes
+  over what is in the file.
 
 ### Going on with another agent
 

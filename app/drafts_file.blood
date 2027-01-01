@@ -1,0 +1,138 @@
+/// The file of the texts that were not sent, for the next time that the window opens. All windows share it. Each text has a key that no
+/// other one has, so a window leaves those of the others alone, and learns which of its own were brought back or deleted elsewhere. A
+/// window that opens takes over what is there.
+namespace app
+
+const DRAFTS_FILE: str = "drafts.json"
+/// How many it has at most, how large it gets by that, and for how long it has them.
+const MOST_DRAFTS: u64 = 50
+priv const MOST_DRAFT_BYTES: u64 = 1_000_000
+priv const DRAFT_DAYS: u64 = 14
+
+@derive(Eq, Show, std.Json) struct DraftsFile { version: u64 = KEPT_VERSION, drafts: Vec<KeptDraft> }
+
+/// What a window wants of the file: that it has `mine`, and not any more those in `gone`, and what it takes out to bring it back. `filed`
+/// are those that were in it when the window last knew.
+@derive(Eq, Show) struct DraftsWork { mine: Vec<KeptDraft>, filed: Vec<u64>, gone: Vec<u64>, take: Vec<u64>, now_s: u64 }
+
+/// What came of it: what the file has `now`, which were `taken` out, and for which there was no room.
+@derive(Eq, Show) struct DraftsDone { how: Wrote, now: Vec<KeptDraft> = [], taken: Vec<u64> = [], over: Vec<u64> = [] }
+
+/// The texts of this window and those in the file, `theirs`, together. What was brought back or deleted elsewhere does not come back.
+fn joined_drafts(theirs: Vec<KeptDraft>, w: DraftsWork) -> DraftsDone {
+    let out = DraftsDone { how: .Done }
+    let all: Vec<KeptDraft> = []
+    for d in theirs {
+        if w.take.contains(d.key) { out.taken.push(d.key) }
+        else if !w.gone.contains(d.key) { all.push(KeptDraft { seen: d.seen || w.mine.any({ m => m.key == d.key && m.seen }), ..d.clone() }) }
+    }
+    for m in w.mine {
+        if theirs.any({ d => d.key == m.key }) || w.filed.contains(m.key) { continue }
+        if w.take.contains(m.key) { out.taken.push(m.key) } else { all.push(m.clone()) }
+    }
+    all.retain { d => d.at + DRAFT_DAYS * 86_400 > w.now_s }
+    // The newest ones stay.
+    all.sort_by({ x, y => if x.at > y.at { .Less } else if x.at < y.at { .Greater } else { .Equal } })
+    let room = MOST_DRAFT_BYTES
+    for d in all {
+        let n = std.json.encode(d).len()
+        if out.now.len() < MOST_DRAFTS && n <= room { room -= n; out.now.push(d.clone()) } else { out.over.push(d.key) }
+    }
+    out
+}
+
+/// Joins the texts of this window with those in the file. Nobody else writes it meanwhile.
+fn file_drafts(home: str, w: DraftsWork) -> DraftsDone needs { std.sys.Fs, std.sys.Clock } {
+    let lock = try { std.sys.Fs.lock_path_within(std.path.join(home, DRAFTS_FILE), std.time.millis(WAIT_FOR_LOCK_MS))? } catch { std.sys.IoError { kind, .. } => return DraftsDone { how: .Failed(reason_of(kind)) } }
+    let out = match read_kept<DraftsFile>(home, DRAFTS_FILE) {
+        .Foreign => DraftsDone { how: .Foreign }
+        .Failed(why) => DraftsDone { how: .Failed(why.clone()) }
+        .There(f) => joined_drafts(f.drafts, w)
+        // Somebody has deleted the file, but no text.
+        .Nothing => joined_drafts([], DraftsWork { filed: [], ..w.clone() })
+    }
+    if out.how == .Done { let how = replace_kept(home, DRAFTS_FILE, DraftsFile { drafts: out.now.clone() }); out = if how == .Done { out } else { DraftsDone { how } } }
+    std.sys.Fs.Lock.release(move lock)
+    out
+}
+
+/// The file was read, for the first time or again. What is in it at first is for this window, and what came later is for the one that
+/// wrote it.
+fn App.drafts_read(mut a: App, f: OnDisk<DraftsFile>, now_ns: u64) {
+    let first = !a.drafts_shelf.read
+    a.drafts_shelf.was_read(f, now_ns)
+    a.stale = true
+    match f {
+        .There(s) => if first { a.take_over(s.drafts) } else { a.drop_moved([d.key for d in s.drafts], a.filed.clone()) }
+        .Nothing => if !first && !a.filed.is_empty() { a.filed.clear(); a.drafts_shelf.changed = true }
+        .Foreign | .Failed(_) => {}
+    }
+    a.settle_drafts(now_ns)
+}
+
+priv fn App.take_over(mut a: App, all: Vec<KeptDraft>) {
+    for d in all {
+        a.filed.push(d.key)
+        let is_old = d.at + DRAFT_DAYS * 86_400 <= a.wall_s
+        if !is_old && !a.drafts_gone.contains(d.key) && !a.kept_drafts.any({ k => k.key == d.key }) { a.kept_drafts.push(d.clone()) }
+    }
+    a.drafts_due = true
+}
+
+/// Of those that were `filed`, the ones that the file has no more were brought back or deleted in another window.
+priv fn App.drop_moved(mut a: App, now: Vec<u64>, filed: Vec<u64>) {
+    let before = a.kept_drafts.len()
+    a.kept_drafts.retain { d => !filed.contains(d.key) || now.contains(d.key) }
+    a.filed.retain { k => now.contains(k) }
+    a.say_moved(before - a.kept_drafts.len())
+}
+
+priv fn App.say_moved(mut a: App, n: u64) {
+    if n == 0 { return }
+    a.say("${counted(n, "kept draft")} ${if n == 1 { "was" } else { "were" }} brought back or deleted in another window.", a.now_ns)
+    if a.dialog is .Drafts(b) && b.closes.is_empty() && a.boxed_drafts().is_empty() { a.dialog = .None }
+}
+
+/// What to do with that file now, if anything.
+fn App.drafts_to_keep(mut a: App, now_ns: u64) -> Option<DraftsWork> {
+    if !a.drafts_shelf.begins(now_ns) { return .None }
+    let mine = a.boxed_drafts()
+    if a.closing is .Some(c) { for d in c.texts { mine.push(d.clone()) } }
+    .Some(DraftsWork { mine, filed: a.filed.clone(), gone: a.drafts_gone.clone(), take: a.drafts_take.clone(), now_s: a.wall_s })
+}
+
+/// That was done, or not. Then what this window has taken out goes to its place. If that cannot be known, it does so too.
+fn App.drafts_written(mut a: App, w: DraftsWork, r: DraftsDone, now_ns: u64) {
+    a.drafts_shelf.wrote(r.how, now_ns)
+    a.stale = true
+    let took = !a.drafts_take.is_empty()
+    if r.how == .Done {
+        let there = [d.key for d in r.now]
+        a.filed = there.clone()
+        a.drafts_gone.retain { k => !w.gone.contains(k) }
+        for k in r.taken { there.push(k) }
+        for k in r.over { there.push(k) }
+        let known = w.filed.clone()
+        for k in w.take { known.push(k) }
+        let filed = a.filed.clone()
+        a.drop_moved(there, known)
+        a.filed = filed
+        let others = r.over.count({ k => !a.kept_drafts.any({ d => d.key == k }) && !w.mine.any({ d => d.key == k }) })
+        if others > 0 { a.say("${counted(others, "older draft")} ${if others == 1 { "was" } else { "were" }} let go, because Vein keeps at most $MOST_DRAFTS drafts and 1 MB.", now_ns) }
+        // Of those that were taken out, the ones that find no place now go back into the file.
+        if r.taken.any({ k => a.kept_drafts.any({ d => d.key == k }) }) && a.link != .Live { a.drafts_shelf.changed = true }
+    }
+    a.drafts_take.clear()
+    if !took || a.link != .Live { return }
+    a.return_drafts(a.server_name)
+    if r.how == .Done && a.boxed_drafts().any({ d => r.taken.contains(d.key) }) { a.drafts_shelf.changed = true }
+}
+
+/// When each of them was written, as a person would say it.
+fn draft_times(all: Vec<KeptDraft>) -> Vec<(u64, str)> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let (today, before) = (std.time.local(now)?, std.time.local(std.time.Timestamp { ns: now.ns - 86_400_000_000_000 })?)
+    let out: Vec<(u64, str)> = []
+    for d in all { out.push((d.key, said_time(std.time.local(std.time.Timestamp { ns: d.at.to_i64() * 1_000_000_000 })?, today, before))) }
+    out
+}

@@ -1,0 +1,351 @@
+/// What the person has written and not sent, when the connection goes, when its agent goes, and when the window closes. A text goes back
+/// only to the agent that it was written for: on the same server, by the random name that this says, and in the same thread. Nothing is
+/// sent by that. What has no place any more waits in a box until the person has done with it. The file is in drafts_file.blood, and the
+/// box in draw_drafts.blood.
+namespace app
+
+/// Where a text stood. `Answer` is one in the person's own words to question `ask`, and what was chosen beside it. `Change` is the new
+/// text of message `item`, `Task` that of a first task that was `was`, in which line `at` was in the field, and `Form` that of an agent
+/// that has not started. `Waited` was message `item` in the list of the server.
+@derive(Eq, Show, std.Json)
+enum DraftPlace {
+    Message,
+    Answer { ask: str, picked: Vec<str>, secret: bool },
+    Card,
+    Change { item: u64, version: u64 },
+    Task { was: str, at: u64 },
+    Form { at: u64 },
+    Waited { item: u64 },
+}
+
+/// A text that is kept. `key` is its own, in every window. `server` is the random name of the one that `thread` belongs to, or empty if
+/// that is older and says none. `at` is when it was kept, in seconds. If it is `unsure`, it may have arrived. `seen` is whether the box
+/// has shown it, and `cut` that only its start is known here.
+@derive(Eq, Show, std.Json)
+struct KeptDraft { key: u64, server: str, thread: str, name: str, folder: str, at: u64, text: str, place: DraftPlace, unsure: bool, seen: bool, cut: bool }
+
+/// A message, or the change to message `item`, that the server has not answered yet.
+@derive(Eq, Show) struct OnWay { id: str, text: str, item: u64 = 0, version: u64 = 0 }
+
+/// The window is to close, and waits until the file has `texts`. They are `told` once nothing is on its way any more.
+@derive(Eq, Show) struct Closing { since_ns: u64, texts: Vec<KeptDraft> = [], told: bool = false }
+
+/// The box with the texts that have no place. `whole` is the one of which all is shown, `into` the one for which an agent is chosen, and
+/// `sure` the one that was asked to be deleted, and when. `closes` says why the window could not close, if that is why it is open.
+@derive(Eq, Show) struct DraftsBox { whole: u64 = 0, into: u64 = 0, sure: Option<(u64, u64)> = .None, times: Vec<(u64, str)> = [], closes: str = "" }
+
+@derive(Eq, Show) enum DraftsMsg { Open, Whole { key: u64 }, Copy { key: u64 }, Into { key: u64 }, Back, To { key: u64, id: str }, Delete { key: u64 }, CloseAnyway }
+
+/// How long closing waits for what is on its way, and for the disk after that.
+priv const LAST_ANSWER_NS: u64 = 1_000_000_000
+priv const LAST_WRITE_NS: u64 = 3_000_000_000
+
+/// Whether it is never written to the disk or shown anywhere but at its question: a secret, and a choice without words.
+fn KeptDraft.is_private(d: KeptDraft) -> bool { d.text.trim().is_empty() || (d.place is .Answer { secret, .. } && secret) }
+
+/// Those that the file is to have, and those that the box has.
+fn App.to_be_filed(a: App, all: Vec<KeptDraft>) -> Vec<KeptDraft> { [d.clone() for d in all if !d.is_private()] }
+fn App.boxed_drafts(a: App) -> Vec<KeptDraft> { a.to_be_filed(a.kept_drafts) }
+
+/// A number for a text that no other window gives to one.
+fn draft_key(parts: [str]) -> u64 {
+    let h = std.hash.Blake3.new()
+    for p in parts { h.update(std.bytes.of_str("${p.len()} $p").view_of()) }
+    let all = h.finish()
+    let out: u64 = 0
+    for i in 0..8 { out = out * 256 + all[i].to_u64() }
+    out
+}
+
+/// A draft for agent `id`. It gets its key from `App.with_keys`.
+priv fn App.draft_for(a: App, id: str, text: str, place: DraftPlace, unsure: bool = false, name: str = "") -> KeptDraft {
+    let folder = match a.thread(id) { .Some(at) => a.threads[at].cwd.clone(), .None => "" }
+    KeptDraft { key: 0, server: a.server_name.clone(), thread: id.clone(), name: one_line(if name.is_empty() { a.name_of(id) } else { name }), folder, at: a.wall_s, text: text.clone(), place: place.clone(), unsure, seen: false, cut: false }
+}
+
+priv fn App.with_keys(mut a: App, move all: Vec<KeptDraft>) -> Vec<KeptDraft> {
+    for i in 0..all.len() { a.draft_ids += 1; all[i].key = draft_key([a.draft_seed.clone(), "${a.draft_ids}"]) }
+    all
+}
+
+/// All that is written in this window and not sent. If the connection was `cut` off, also what waited in the server, because nobody
+/// knows whether that comes back.
+fn App.unsent_texts(a: App, cut: bool) -> Vec<KeptDraft> {
+    let out: Vec<KeptDraft> = []
+    for p in a.panes { if p.talk is .Some(t) { a.add_talk_texts(p.id, t, cut, mut out) } }
+    for d in a.drafts {
+        out.push(a.draft_for(d.id, all_lines(d.lines, d.line), .Message))
+        if d.reply is .Some(r) { out.push(a.draft_for(d.id, r.own, .Answer { ask: r.ask.clone(), picked: r.picked.clone(), secret: r.secret })) }
+        if d.unsaved is .Some(u) { out.push(a.draft_for(d.id, u.text, .Change { item: u.item, version: u.version })) }
+    }
+    for w in a.on_way { out.push(a.draft_for(w.id, w.text, if w.item == 0 { .Message } else { .Change { item: w.item, version: w.version } }, true)) }
+    a.unsent.for_each { id, text => out.push(a.draft_for(id, text, .Card)) }
+    for t in a.telling { out.push(a.draft_for(t.id, t.text, .Card, true, t.name)) }
+    for t in a.task_views { if t.is_changed() && t.edit is .Some(l) { out.push(a.draft_for(t.id, l.text, .Task { was: t.was.clone(), at: l.at }, t.job == .Some(.Save))) } }
+    a.add_form_texts(mut out)
+    out.retain { d => !d.text.trim().is_empty() || (d.place is .Answer { picked, .. } && !picked.is_empty()) }
+    out
+}
+
+fn all_lines(lines: Vec<str>, line: str) -> str { if lines.is_empty() { line.clone() } else { "${std.text.join(lines, "\n")}\n$line" } }
+
+/// What stands in the conversation `t` of agent `id`.
+priv fn App.add_talk_texts(a: App, id: str, t: TalkView, cut: bool, mut out: Vec<KeptDraft>) {
+    let changed: Vec<u64> = [w.item for w in a.on_way if w.id == id]
+    if t.edit is .Some(e) {
+        out.push(a.draft_for(id, all_lines(e.lines, e.line), .Message))
+        changed.push(e.item)
+        if t.draft().trim() != e.was.trim() { out.push(a.draft_for(id, t.draft(), .Change { item: e.item, version: e.version })) }
+    } else { out.push(a.draft_for(id, t.draft(), .Message)) }
+    if t.unsaved is .Some(u) { changed.push(u.item); out.push(a.draft_for(id, u.text, .Change { item: u.item, version: u.version })) }
+    if t.unsent() is .Some(r) { out.push(a.draft_for(id, r.own, .Answer { ask: r.ask.clone(), picked: r.picked.clone(), secret: r.secret }, t.answering)) }
+    if !cut { return }
+    let ended = a.thread(id) is .Some(at) && a.threads[at].status == .Exited
+    for w in t.waiting { if w.from.is_empty() && !changed.contains(w.id) { out.push(KeptDraft { cut: w.cut && t.whole_of(w) == w.text, ..a.draft_for(id, t.whole_of(w), .Waited { item: w.id }, !ended) }) } }
+}
+
+/// The tasks of agents that have not started. One whose start is on its way may have arrived.
+priv fn App.add_form_texts(a: App, mut out: Vec<KeptDraft>) {
+    let all = a.task_drafts.clone()
+    let form = match a.dialog { .New(f) => f.clone(), .Presets(b) => b.form ?? Form {}, _ => Form {} }
+    if !all.any({ d => folder_key(d.0) == folder_key(form.place()) && d.1.text.trim() == form.task.text.trim() }) { all.push((form.place(), form.task.clone())) }
+    for (folder, l) in all {
+        let starts = a.tasks_sent.any({ t => t.folder == folder_key(folder) && t.text == l.text.trim() })
+        out.push(KeptDraft { server: "", folder: folder.clone(), ..a.draft_for("", l.text, .Form { at: l.at }, starts, "New agent") })
+    }
+}
+
+/// The connection is gone, and what is kept of all that was written here is this. The caller clears the rest.
+fn App.keep_drafts(mut a: App) {
+    let new = a.with_keys(a.unsent_texts(true))
+    if !new.is_empty() { a.drafts_shelf.changed = true }
+    for d in new { a.kept_drafts.push(d.clone()) }
+    a.task_drafts.clear()
+    a.on_way.clear()
+    a.drafts_take.clear()
+    a.drafts_due = true
+    // They are among those that are kept now.
+    if a.closing is .Some(c) { a.closing = .Some(Closing { texts: [], told: true, ..c.clone() }) }
+}
+
+/// Keeps one text whose agent or question has gone while the server is there. The box shows it by itself, unless the person knows.
+fn App.set_aside(mut a: App, move d: KeptDraft) {
+    if d.is_private() { a.say_secret(d); return }
+    for k in a.with_keys([move d]) { if !k.seen { a.drafts_offer = true }; a.kept_drafts.push(k.clone()) }
+    a.drafts_shelf.changed = true
+    a.stale = true
+}
+
+/// Agent `id` is removed now, and with it its conversation.
+fn App.set_texts_aside(mut a: App, id: str) {
+    let own = a.taken_off.contains(id)
+    for d in a.unsent_texts(false) { if d.thread == id && !d.unsure && (d.place == .Message || (d.place is .Answer { .. }) || (d.place is .Change { .. })) { a.set_aside(KeptDraft { seen: own, ..d.clone() }) } }
+}
+
+/// The server has refused `text` for agent `id`, which has gone meanwhile. True if that is so.
+fn App.came_back_late(mut a: App, id: str, text: str) -> bool {
+    if a.thread(id) is .Some(_) { return false }
+    a.set_aside(a.draft_for(id, text, .Message))
+    true
+}
+
+/// The question that the person was answering in `id` is over.
+fn App.set_answer_aside(mut a: App, id: str, r: Reply) { a.set_aside(a.draft_for(id, r.own, .Answer { ask: r.ask.clone(), picked: r.picked.clone(), secret: r.secret })) }
+
+priv fn App.say_secret(mut a: App, d: KeptDraft) { if !d.text.trim().is_empty() { a.say("What you wrote to ${d.name} was for a secret question, so it was not kept.", a.now_ns) } }
+
+/// Whether draft `d` can go back to where it was, on the server that is called `server`. A message that waited there is in its list.
+priv fn App.has_place(a: App, d: KeptDraft, server: str) -> bool {
+    if d.place is .Form { .. } { return !d.unsure }
+    if server.is_empty() || d.server != server || (d.unsure && !(d.place is .Waited { .. })) { return false }
+    let .Some(at) = a.thread(d.thread) else { return false }
+    match d.place {
+        .Card => a.takes_no_text(d.thread).is_empty()
+        .Task { .. } => a.threads[at].task_waits is .Some(_)
+        _ => a.threads[at].chat
+    }
+}
+
+/// Brings each text back that has a place on the server that is called `server`. The others wait in the box.
+fn App.return_drafts(mut a: App, server: str) {
+    let all = std.mem.replace(mut a.kept_drafts, [])
+    for d in all {
+        if a.has_place(d, server) && a.put_in_place(d) { a.forget_filed(d.key) } else if d.is_private() { a.say_secret(d) } else { a.kept_drafts.push(d.clone()) }
+    }
+    a.drafts_offer = true
+    a.stale = true
+}
+
+/// The file is to have `key` no more.
+priv fn App.forget_filed(mut a: App, key: u64) { if a.filed.contains(key) { a.drafts_gone.push(key); a.drafts_shelf.changed = true } }
+
+/// Puts it where it stood, before what was typed there since. False if its question is over.
+priv fn App.put_in_place(mut a: App, d: KeptDraft) -> bool {
+    let id = d.thread.clone()
+    let open = a.pane_of(id) is .Some(at) && (a.panes[at].talk is .Some(_))
+    match d.place {
+        .Message => a.give_text(id, d.text)
+        .Answer { ask, picked, secret } => return a.put_answer(id, Reply { ask: ask.clone(), picked: picked.clone(), own: d.text.clone(), secret })
+        .Card => a.put_on_card(id, d.text)
+        .Change { item, version } => {
+            let u = Unsaved { item, version, text: d.text.clone() }
+            let heard = false
+            if !open { a.draft_of(id) { mut o => if o.unsaved is .None { o.unsaved = .Some(u.clone()) } else { put_back(u.text, mut o.lines, mut o.line) } }; return true }
+            a.talk_with(id) { mut t => if t.unsaved is .None && t.edit is .None { t.unsaved = .Some(u.clone()); heard = t.heard } else { t.give_back(u.text) } }
+            if heard { a.resume_edit(id) }
+        }
+        .Task { was, at } => a.resume_task(id, was, Lines { text: d.text.clone(), at })
+        .Form { at } => a.put_draft(d.folder, Lines { text: d.text.clone(), at })
+        .Waited { .. } => {}
+    }
+    true
+}
+
+/// Puts `text` into the field of the conversation `id`, before what is typed there.
+priv fn App.give_text(mut a: App, id: str, text: str) {
+    if a.pane_of(id) is .Some(at) && (a.panes[at].talk is .Some(_)) { a.talk_with(id) { mut t => t.give_back(text) } } else { a.keep_for_later(id, text) }
+}
+
+/// The same on the card of an agent. A card that was open when the connection went has its field again.
+priv fn App.put_on_card(mut a: App, id: str, text: str) {
+    a.unsent.insert(id.clone(), both(text, a.unsent.lookup(id) ?? ""))
+    if a.peek_shown() is .Some(p) && p.id == id && (p.gone is .Some(_)) && !p.unsure { a.peek = .Some(Peek { gone: .None, waits: false, news: true, asked_ns: .None, ..p.clone() }) }
+}
+
+priv fn App.put_answer(mut a: App, id: str, r: Reply) -> bool {
+    let over = false
+    if a.pane_of(id) is .None { a.draft_of(id) { mut o => if o.reply is .None { o.reply = .Some(r.clone()) } else { over = true } }; return !over }
+    a.talk_with(id) { mut t =>
+        if !t.heard { t.kept = .Some(r.clone()) }
+        else if id_of(t.ask) == r.ask && t.picked.is_empty() && t.own.is_empty() { t.picked = r.picked.clone(); t.own = r.own.clone() }
+        else { over = true }
+    }
+    !over
+}
+
+/// The server has told which threads there are, or the file has been read. What belongs there leaves the file first, so that no other
+/// window brings it back too.
+fn App.settle_drafts(mut a: App, now_ns: u64) {
+    if !a.drafts_due || a.link != .Live { return }
+    let s = a.drafts_shelf.clone()
+    let by_file = a.keeps_files && !s.foreign && s.problem.is_empty()
+    if by_file && !s.read && (s.news_ns is .Some(_)) { return }
+    a.drafts_due = false
+    if by_file && s.read {
+        a.drafts_take = [d.key for d in a.kept_drafts if !d.is_private() && a.has_place(d, a.server_name)]
+        if !a.drafts_take.is_empty() { a.drafts_shelf.changed = true; a.drafts_shelf.from_ns = 0; return }
+    }
+    a.return_drafts(a.server_name)
+}
+
+/// What is due with the drafts at `now_ns`.
+fn App.step_drafts(mut a: App, now_ns: u64) {
+    if a.drafts_shelf.gives_up(now_ns) { a.stale = true }
+    a.settle_drafts(now_ns)
+    a.step_close(now_ns)
+    if !a.drafts_offer || a.link != .Live || a.drafts_due || !a.drafts_take.is_empty() || a.dialog != .None || a.types_name() || !a.later.is_empty() { return }
+    a.drafts_offer = false
+    if a.boxed_drafts().any({ d => !d.seen }) { a.open_drafts() }
+}
+
+fn App.open_drafts(mut a: App) {
+    if a.dialog != .None || a.boxed_drafts().is_empty() { return }
+    a.dialog = .Drafts(DraftsBox {})
+    for i in 0..a.kept_drafts.len() { if !a.kept_drafts[i].seen { a.kept_drafts[i].seen = true; a.drafts_shelf.changed = true } }
+    a.stale = true
+}
+
+/// Opening that box.
+fn App.drafts_action(a: App) -> Action {
+    let n = a.boxed_drafts().len()
+    Action { key: "drafts", label: if n == 0 { "Kept drafts" } else { "Kept drafts · $n" }, own: "Kept drafts", sign: SIGN_FILE_EDIT, why: if n == 0 { "No draft is kept" } else { "" }, m: Msg.Drafts(.Open) }
+}
+
+/// What is said about them beside why the connection has gone, or nothing.
+fn App.kept_line(a: App) -> str {
+    let all = a.boxed_drafts()
+    let waited = all.count({ d => d.place is .Waited { .. } })
+    let own = all.len() - waited
+    if all.is_empty() { return "" }
+    let parts: Vec<str> = []
+    if own > 0 { parts.push(counted(own, "draft")) }
+    if waited > 0 { parts.push(if waited == 1 { "1 message that waited" } else { "$waited messages that waited" }) }
+    let why = a.drafts_shelf.lost(DRAFTS_FILE, "drafts")
+    "${std.text.join(parts, " and ")} ${if all.len() == 1 { "is" } else { "are" }} kept.${if why.is_empty() { "" } else { " $why" }}"
+}
+
+/// The agents that can be given a text.
+fn App.draft_takers(a: App) -> Vec<str> { if a.link == .Live { [t.id.clone() for t in a.threads if a.takes_no_text(t.id).is_empty()] } else { [] } }
+
+fn App.drafts_msg(mut a: App, m: DraftsMsg, now_ns: u64) {
+    if m == .Open { a.open_drafts(); return }
+    let .Drafts(old) = a.dialog else { return }
+    let b = DraftsBox { sure: .None, ..old.clone() }
+    match m {
+        .CloseAnyway => a.quits = true
+        .Whole { key } => b.whole = if b.whole == key { 0 } else { key }
+        .Into { key } => b.into = key
+        .Back => b.into = 0
+        .Copy { key } => if a.kept_draft(key) is .Some(d) { a.effects.push(.Copy { text: d.text.clone() }) }
+        .To { key, id } => if a.kept_draft(key) is .Some(d) && a.draft_takers().contains(id) { a.give_draft(d, id, now_ns); return }
+        .Delete { key } => if a.kept_draft(key) is .Some(_) {
+            // The second press of a double press was not meant as an answer.
+            if old.sure is .Some((k, ns)) && k == key { if now_ns >= ns + a.double_ns { a.drop_kept(key) } else { b.sure = old.sure } } else { b.sure = .Some((key, now_ns)) }
+        }
+        .Open => {}
+    }
+    a.stale = true
+    a.dialog = if a.boxed_drafts().is_empty() && b.closes.is_empty() { .None } else { .Drafts(b) }
+}
+
+priv fn App.kept_draft(a: App, key: u64) -> Option<KeptDraft> { for d in a.kept_drafts { if d.key == key { return .Some(d.clone()) } }; .None }
+priv fn App.drop_kept(mut a: App, key: u64) { a.kept_drafts.retain { d => d.key != key }; a.forget_filed(key) }
+
+/// The person gives `d` to agent `id`: it stands in the field there, and they send it or not.
+priv fn App.give_draft(mut a: App, d: KeptDraft, id: str, now_ns: u64) {
+    a.drop_kept(d.key)
+    a.dialog = .None
+    if a.thread(id) is .Some(at) && a.threads[at].chat { a.update(.Open { id: id.clone() }, now_ns); a.give_text(id, d.text); return }
+    a.put_on_card(id, d.text)
+    a.open_peek(id, .Elsewhere)
+}
+
+/// Whether the file has to be written before the window can go.
+priv fn App.needs_file(a: App) -> bool { a.drafts_shelf.busy || !a.drafts_gone.is_empty() || a.boxed_drafts().any({ d => !a.filed.contains(d.key) }) }
+
+/// The person closes the window. It closes at once if no text can be lost by that, or if they were told of it already. Else the texts
+/// are written first, see `step_close`.
+fn App.close_window(mut a: App, now_ns: u64) {
+    if a.dialog is .Drafts(b) && !b.closes.is_empty() { a.quits = true; return }
+    if a.closing is .Some(_) { return }
+    let nothing = a.to_be_filed(a.unsent_texts(false)).is_empty() && !a.needs_file()
+    if !a.keeps_files || nothing { a.quits = true; return }
+    a.closing = .Some(Closing { since_ns: now_ns })
+    a.drafts_shelf.problem = ""
+    a.drafts_shelf.look_ns = 0
+}
+
+/// Closes the window once the texts are in their file, or says why that does not work.
+priv fn App.step_close(mut a: App, now_ns: u64) {
+    let .Some(c) = a.closing.clone() else { return }
+    if !c.told {
+        let waits = a.link == .Live && (!a.on_way.is_empty() || !a.telling.is_empty())
+        if waits && now_ns < c.since_ns + LAST_ANSWER_NS { return }
+        a.closing = .Some(Closing { texts: a.with_keys(a.to_be_filed(a.unsent_texts(false))), told: true, ..c })
+        a.drafts_shelf.changed = true
+        a.drafts_shelf.from_ns = 0
+        return
+    }
+    if a.drafts_shelf.problem.is_empty() { a.drafts_shelf.from_ns = 0 }
+    let all_there = !a.needs_file() && c.texts.all({ d => a.filed.contains(d.key) })
+    if all_there && a.drafts_shelf.is_safe() { a.quits = true; return }
+    let why = if a.drafts_shelf.is_safe() { "They are more than the $MOST_DRAFTS drafts and 1 MB that Vein keeps." } else { a.drafts_shelf.lost(DRAFTS_FILE, "drafts") }
+    if why.is_empty() && now_ns < c.since_ns + LAST_WRITE_NS { return }
+    // They still stand in their fields, if the window stays.
+    for d in c.texts { a.forget_filed(d.key) }
+    a.closing = .None
+    a.keep_draft()
+    if a.dialog == .Peek { a.leave_peek() }
+    a.dialog = .Drafts(DraftsBox { closes: if why.is_empty() { "The disk does not answer." } else { why } })
+    a.stale = true
+}

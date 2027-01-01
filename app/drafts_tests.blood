@@ -1,0 +1,403 @@
+/// What becomes of texts that were not sent, when the connection goes and comes back.
+namespace app
+
+/// Agents `t1` in a terminal and `t2` in a chat that is open, on the server `s1`.
+fn at_s1() -> App {
+    let a = all_kinds()
+    a.server_name = "s1"
+    a.wall_s = 1000
+    a.draft_seed = "w"
+    a.threads[0].name = "fix login"
+    a.threads[1].name = "tests"
+    a.update(.Open { id: "t2" }, 0)
+    list_of_t2(mut a, [])
+    let _ = done(mut a)
+    a
+}
+
+priv fn list_of_t2(mut a: App, all: Vec<proto.Waiting>, ask: Option<proto.Ask> = .None) {
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: [], ask: ask.clone(), queued: [w.text.clone() for w in all], whole: true, waiting: all.clone() })), 0)
+}
+
+fn types_to_t2(mut a: App, text: str) { does(mut a, .Paste(text.clone()), S) }
+fn leaves_on_card(mut a: App, id: str, text: str) { writes_to(mut a, id, text); a.update(.CloseDialog, a.now_ns) }
+
+/// The server `name` answers, with these threads.
+fn comes_back(mut a: App, name: str, threads: Vec<proto.ThreadInfo>) {
+    a.tick(9 * S)
+    a.server_name = name.clone()
+    a.set_threads(threads.clone(), 9 * S)
+    a.tick(9 * S)
+}
+
+/// What is kept: whose it is, where it stood, the text, and "?" if it may have arrived.
+fn kept_ones(a: App) -> Vec<str> {
+    [ "${d.thread} ${match d.place { .Message => "message", .Answer { .. } => "answer", .Card => "card", .Change { item, .. } => "change $item", .Task { .. } => "task", .Form { .. } => "form", .Waited { item } => "waited $item" }}: ${d.text.replace("\n", "/")}${if d.unsure { "?" } else { "" }}" for d in a.kept_drafts ]
+}
+
+fn field_of_t2(a: App) -> str {
+    if a.pane_of("t2") is .Some(at) && a.panes[at].talk is .Some(t) { return t.draft() }
+    "not open"
+}
+priv fn own_answer(a: App) -> str { if a.pane_of("t2") is .Some(at) && a.panes[at].talk is .Some(t) { t.own.clone() } else { "not open" } }
+
+/// Nothing was sent by itself.
+priv fn sent_nothing(mut a: App) -> bool { !done(mut a).any({ e => ["say ", "tell ", "answer ", "run ", "start ", "input "].any({ s => e.starts_with(s) }) || (e.starts_with("queue ") && !e.contains(" Hold")) || (e.starts_with("task ") && !e.starts_with("task Hold")) }) }
+
+priv fn in_own_words(id: str) -> proto.Ask { proto.Ask { free: true, ..approve(id, "Which one?") } }
+
+test "on the same server each text is back where it was, and nothing is sent" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "half\na mess")
+    leaves_on_card(mut a, "t1", "one\ntwo")
+    a.lost("gone")
+    assert kept_ones(a) == ["t2 message: half/a mess", "t1 card: one/two"] && a.unsent.is_empty()
+    assert a.kept_drafts[0].name == "tests" && a.kept_drafts[0].folder == threads[1].cwd && a.kept_drafts[0].at == 1000 && a.kept_drafts[0].server == "s1"
+    assert a.empty_words().1.ends_with("2 drafts are kept.")
+    comes_back(mut a, "s1", threads)
+    assert a.kept_drafts.is_empty() && a.dialog == .None
+    a.update(.Open { id: "t2" }, 9 * S)
+    // The line in the field is the one that was there, with what stands above it.
+    assert field_of_t2(a) == "half\na mess" && a.panes[a.pane_of("t2") ?? 0].talk is .Some(t) && t.line == "a mess"
+    peeks_at(mut a, "t1", .List, 9 * S)
+    assert a.peek_text() == "one\ntwo" && sent_nothing(mut a)
+}
+
+test "another server with the same numbers gets none of them, and the box opens once" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "for tests")
+    leaves_on_card(mut a, "t1", "for login")
+    a.lost("gone")
+    comes_back(mut a, "s2", threads)
+    assert kept_ones(a) == ["t2 message: for tests", "t1 card: for login"] && a.dialog is .Drafts(_)
+    a.update(.CloseDialog, 10 * S)
+    a.update(.Open { id: "t2" }, 10 * S)
+    assert field_of_t2(a).is_empty() && a.unsent.is_empty() && sent_nothing(mut a)
+    a.tick(30 * S)
+    assert a.dialog == .None
+    // It can be opened again.
+    a.update(.Drafts(.Open), 31 * S)
+    assert a.dialog is .Drafts(_)
+}
+
+test "a server that says no name is never taken for the one before" {
+    let a = at_s1()
+    a.server_name = ""
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "text")
+    a.lost("gone")
+    comes_back(mut a, "", threads)
+    a.update(.CloseDialog, 10 * S)
+    a.update(.Open { id: "t2" }, 10 * S)
+    assert kept_ones(a) == ["t2 message: text"] && field_of_t2(a).is_empty()
+}
+
+test "the text of an agent that was removed meanwhile stays in the box" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "for tests")
+    leaves_on_card(mut a, "t1", "for login")
+    a.lost("gone")
+    comes_back(mut a, "s1", [threads[0].clone()])
+    assert kept_ones(a) == ["t2 message: for tests"] && (a.dialog is .Drafts(_)) && a.unsent.lookup("t1") == .Some("for login")
+}
+
+test "what an agent cannot take on its card any more stays in the box" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    leaves_on_card(mut a, "t1", "for login")
+    a.lost("gone")
+    threads[0].status = .Exited
+    comes_back(mut a, "s1", threads)
+    assert kept_ones(a) == ["t1 card: for login"] && a.unsent.is_empty()
+}
+
+test "several losses in a row lose nothing and double nothing" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "one")
+    for _ in 0..3 { a.lost("gone"); assert kept_ones(a) == ["t2 message: one"] }
+    for i in 0..3 {
+        comes_back(mut a, "s1", threads)
+        a.update(.Open { id: "t2" }, 9 * S)
+        assert field_of_t2(a) == "one" && a.kept_drafts.is_empty()
+        a.lost("gone")
+        // Another server was there in between.
+        if i == 1 { comes_back(mut a, "s2", threads); a.update(.CloseDialog, 9 * S); a.lost("gone") }
+        assert kept_ones(a) == ["t2 message: one"]
+    }
+}
+
+test "a message on its way is kept as one that may have arrived, and is put into no field by itself" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "sent")
+    does(mut a, .Send, S)
+    types_to_t2(mut a, "next")
+    writes_to(mut a, "t1", "told")
+    on_card(mut a, "t1", .Send, S)
+    a.update(.CloseDialog, S)
+    assert told_agents(mut a) == ["say t2 sent", "tell t1 told"]
+    a.lost("gone")
+    assert kept_ones(a) == ["t2 message: next", "t2 message: sent?", "t1 card: told?"]
+    comes_back(mut a, "s1", threads)
+    assert kept_ones(a) == ["t2 message: sent?", "t1 card: told?"] && (a.dialog is .Drafts(_)) && a.unsent.is_empty()
+    a.update(.CloseDialog, 9 * S)
+    a.update(.Open { id: "t2" }, 9 * S)
+    assert field_of_t2(a) == "next" && sent_nothing(mut a)
+}
+
+test "a message that was taken, or refused, is not on its way any more" {
+    for refused in [false, true] {
+        let a = at_s1()
+        types_to_t2(mut a, "one")
+        does(mut a, .Send, S)
+        a.said("t2", .Message { text: "one" }, if refused { .Err("no") } else { .Ok(()) })
+        a.lost("gone")
+        assert kept_ones(a) == if refused { ["t2 message: one"] } else { Vec.new<str>() }
+    }
+}
+
+test "an answer is back at its question, and only there" {
+    for (now, want) in [("q1", "blue"), ("q2", "")] {
+        let a = at_s1()
+        let threads = a.threads.clone()
+        list_of_t2(mut a, [], .Some(in_own_words("q1")))
+        does(mut a, .Own("blue"), S)
+        a.lost("gone")
+        assert kept_ones(a) == ["t2 answer: blue"]
+        comes_back(mut a, "s1", threads)
+        a.update(.Open { id: "t2" }, 9 * S)
+        list_of_t2(mut a, [], .Some(in_own_words(now)))
+        assert own_answer(a) == want
+        // That question is over, so the text stands in the box.
+        assert kept_ones(a) == if want.is_empty() { ["t2 answer: blue"] } else { Vec.new<str>() }
+        assert sent_nothing(mut a)
+    }
+}
+
+test "what answers a secret question comes back in this window, and is in no file and no box" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    list_of_t2(mut a, [], .Some(proto.Ask { secret: true, ..in_own_words("q1") }))
+    does(mut a, .Own("hunter2"), S)
+    assert a.to_be_filed(a.unsent_texts(false)).is_empty()
+    a.lost("gone")
+    assert kept_ones(a) == ["t2 answer: hunter2"] && a.to_be_filed(a.kept_drafts).is_empty()
+    a.update(.Drafts(.Open), S)
+    assert a.boxed_drafts().is_empty()
+    let b = a.clone()
+    comes_back(mut a, "s1", threads)
+    a.update(.Open { id: "t2" }, 9 * S)
+    list_of_t2(mut a, [], .Some(proto.Ask { secret: true, ..in_own_words("q1") }))
+    assert own_answer(a) == "hunter2"
+    comes_back(mut b, "s2", threads)
+    assert b.kept_drafts.is_empty() && b.dialog == .None && b.remark is .Some(r) && r.text == "What you wrote to tests was for a secret question, so it was not kept."
+}
+
+test "a message that was being changed is opened for that again, if it still waits" {
+    for still in [true, false] {
+        let a = at_s1()
+        let threads = a.threads.clone()
+        let waiting: Vec<proto.Waiting> = [proto.Waiting { id: 3, version: 1, text: "look at a" }]
+        list_of_t2(mut a, waiting)
+        types_to_t2(mut a, "new one")
+        does(mut a, .Wait { item: 3, act: .Change }, S)
+        a.queue_told("t2", QueueJob { item: 3, version: 1, what: .Hold }, .Ok("look at a"))
+        does(mut a, .Line("look at b"), S)
+        a.lost("gone")
+        // The one that waited is known here in its new words.
+        assert kept_ones(a) == ["t2 message: new one", "t2 change 3: look at b"]
+        comes_back(mut a, "s1", threads)
+        a.update(.Open { id: "t2" }, 9 * S)
+        let _ = done(mut a)
+        list_of_t2(mut a, if still { waiting.clone() } else { [] })
+        if still {
+            assert done(mut a) == ["queue t2 3.1 Hold"]
+            a.queue_told("t2", QueueJob { item: 3, version: 1, what: .Hold }, .Ok("look at a"))
+            assert field_of_t2(a) == "look at b"
+        } else { assert field_of_t2(a) == "look at b\nnew one" }
+        assert a.kept_drafts.is_empty()
+    }
+}
+
+test "messages that waited are kept in case their server is gone for good, and are its own if it is not" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    list_of_t2(mut a, [proto.Waiting { id: 3, version: 1, text: "mine" }, proto.Waiting { id: 4, version: 1, text: "of an agent", from: "t1" }])
+    a.lost("gone")
+    assert kept_ones(a) == ["t2 waited 3: mine?"] && a.empty_words().1.ends_with("1 message that waited is kept.")
+    let b = a.clone()
+    comes_back(mut a, "s1", threads)
+    assert a.kept_drafts.is_empty() && a.dialog == .None
+    comes_back(mut b, "s2", threads)
+    assert kept_ones(b) == ["t2 waited 3: mine?"] && b.dialog is .Drafts(_)
+}
+
+test "a first task that was being changed is open for that again" {
+    let a = at_s1()
+    a.threads[0].task_waits = .Some(proto.TaskWaits { text: "Fix", stage: .Waits })
+    let threads = a.threads.clone()
+    peeks_at(mut a, "t1", .List, S)
+    on_card(mut a, "t1", .First(.Edit), S)
+    a.task_told("t1", .Read, .Ok("Fix\nthis"))
+    on_card(mut a, "t1", .First(.Write(.Up)), S)
+    on_card(mut a, "t1", .First(.Write(.Line("Fix it, and"))), S)
+    a.update(.CloseDialog, S)
+    a.lost("gone")
+    assert kept_ones(a) == ["t1 task: Fix it, and/this"]
+    let b = a.clone()
+    let _ = done(mut a)
+    comes_back(mut a, "s1", threads)
+    assert a.task_view("t1").edit == .Some(Lines { text: "Fix it, and\nthis", at: 0 }) && a.kept_drafts.is_empty()
+    // The server keeps it from going out meanwhile.
+    assert done(mut a).any({ e => e == "task Hold t1 Edit |" })
+    let c = a.clone()
+    a.task_told("t1", .Hold, .Ok("Fix\nthis"))
+    assert a.task_view("t1").problem.is_empty() && a.task_view("t1").job is .None
+    c.task_told("t1", .Hold, .Ok("other"))
+    assert c.task_view("t1").problem.contains("meanwhile") && c.task_view("t1").was == "other" && c.task_view("t1").is_changed()
+    // It has gone out.
+    threads[0].task_waits = .None
+    comes_back(mut b, "s1", threads)
+    assert kept_ones(b) == ["t1 task: Fix it, and/this"] && b.task_views.is_empty()
+}
+
+test "the task in a form waits for the next form in its folder, on any server" {
+    for server in ["s1", "s2"] {
+        let a = at_s1()
+        let threads = a.threads.clone()
+        a.tasks = true
+        a.update(.NewIn { folder: "C:\\code\\x" }, S)
+        a.update(.FirstTask(.Paste("Do this")), S)
+        a.lost("gone")
+        assert kept_ones(a) == [" form: Do this"] && a.kept_drafts[0].folder == "C:\\code\\x"
+        comes_back(mut a, server, threads)
+        assert a.kept_drafts.is_empty() && a.dialog == .None
+        a.update(.NewIn { folder: "c:\\code\\X" }, 9 * S)
+        assert form(a).task.text == "Do this"
+    }
+}
+
+test "a task whose agent was starting may have arrived, and is in no form" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    a.tasks = true
+    a.update(.NewIn { folder: "C:\\code\\x" }, S)
+    a.update(.FirstTask(.Paste("Do this")), S)
+    a.update(.Create, S)
+    a.lost("gone")
+    assert kept_ones(a) == [" form: Do this?"]
+    let _ = done(mut a)
+    comes_back(mut a, "s1", threads)
+    assert kept_ones(a) == [" form: Do this?"] && (a.dialog is .Drafts(_)) && sent_nothing(mut a)
+    a.update(.CloseDialog, 9 * S)
+    a.update(.NewIn { folder: "C:\\code\\x" }, 9 * S)
+    assert form(a).task.text.is_empty()
+}
+
+test "a card that was open has its text in its field again" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    writes_to(mut a, "t1", "half")
+    a.lost("gone")
+    assert a.peek_text() == "half" && a.peek_field() is .None
+    comes_back(mut a, "s1", threads)
+    assert carded(a) == "t1" && a.peek_text() == "half" && (a.peek_field() is .Some(_)) && a.kept_drafts.is_empty()
+    // On another server the card still says what was there, and the box comes after it.
+    let b = at_s1()
+    writes_to(mut b, "t1", "half")
+    b.lost("gone")
+    comes_back(mut b, "s2", threads)
+    assert carded(b) == "t1" && (b.peek_field() is .None)
+    b.update(.CloseDialog, 9 * S)
+    b.tick(10 * S)
+    assert (b.dialog is .Drafts(_)) && kept_ones(b) == ["t1 card: half"]
+}
+
+test "from the box a text is copied, or put where the person says" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "one")
+    leaves_on_card(mut a, "t1", "two")
+    a.lost("gone")
+    comes_back(mut a, "s2", threads)
+    let _ = done(mut a)
+    let (one, two) = (a.kept_drafts[0].key, a.kept_drafts[1].key)
+    assert one != two
+    a.update(.Drafts(.Copy { key: one }), 20 * S)
+    assert done(mut a) == ["copy one"] && a.kept_drafts.len() == 2
+    a.update(.Drafts(.Into { key: one }), 20 * S)
+    assert a.draft_takers() == ["t1", "t2"]
+    // A chat is opened with it in its field.
+    a.update(.Drafts(.To { key: one, id: "t2" }), 20 * S)
+    assert a.dialog == .None && field_of_t2(a) == "one" && a.kept_drafts.len() == 1 && sent_nothing(mut a)
+    // No other program gets one.
+    a.update(.Drafts(.Open), 21 * S)
+    a.update(.Drafts(.To { key: two, id: "t3" }), 21 * S)
+    assert a.kept_drafts.len() == 1
+    // One in a terminal has its card.
+    a.update(.Drafts(.To { key: two, id: "t1" }), 21 * S)
+    assert carded(a) == "t1" && a.peek_text() == "two" && a.kept_drafts.is_empty() && sent_nothing(mut a)
+}
+
+test "deleting a draft takes two presses that are not one double press" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    types_to_t2(mut a, "one")
+    a.lost("gone")
+    comes_back(mut a, "s2", threads)
+    let key = a.kept_drafts[0].key
+    a.update(.Drafts(.Delete { key }), 10 * S)
+    a.update(.Drafts(.Delete { key }), 10 * S + a.double_ns / 2)
+    assert a.kept_drafts.len() == 1
+    a.update(.Drafts(.Delete { key }), 12 * S)
+    assert a.kept_drafts.is_empty() && a.dialog == .None
+}
+
+test "what was typed for an agent that is removed while the server is there is kept too" {
+    for own in [false, true] {
+        let a = at_s1()
+        types_to_t2(mut a, "text")
+        if own { a.take_off("t2") }
+        a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 2 * S)
+        assert kept_ones(a) == ["t2 message: text"]
+        if a.dialog is .Notice { .. } { a.update(.CloseDialog, 2 * S) }
+        a.tick(3 * S)
+        // Who removes an agent knows that, and has the box in the menu.
+        assert (a.dialog is .Drafts(_)) != own
+    }
+}
+
+priv fn drafts_why(a: App) -> str { for x in a.window_actions() { if x.key == "drafts" { return x.why.clone() } }; "not there" }
+
+test "the box is in the table of actions, which says why it cannot be opened" {
+    let a = at_s1()
+    assert drafts_why(a) == "No draft is kept"
+    a.update(.Drafts(.Open), S)
+    assert a.dialog == .None
+    types_to_t2(mut a, "text")
+    a.lost("gone")
+    // Also without a server.
+    assert drafts_why(a).is_empty()
+    a.update(.Drafts(.Open), S)
+    assert a.dialog is .Drafts(_)
+}
+
+/// Whether the menu of the top row has the box, and that of the chat.
+priv fn in_menus(a: App) -> Vec<bool> { [a.menu_for(what).any({ e => e.key == "drafts" }) for what in [About.Row, .Pane { id: "t2" }]] }
+
+test "the menus have the box only while something is kept, and never more than twelve entries" {
+    let a = at_s1()
+    let threads = a.threads.clone()
+    assert in_menus(a) == [false, false]
+    types_to_t2(mut a, "one")
+    a.lost("gone")
+    comes_back(mut a, "s2", threads)
+    a.update(.CloseDialog, 9 * S)
+    a.update(.Open { id: "t2" }, 9 * S)
+    assert in_menus(a) == [true, true] && a.menu_for(.Row).any({ e => e.label == "Kept drafts · 1" })
+    for t in a.threads { a.update(.Open { id: t.id.clone() }, 9 * S); let all = a.menu(t.id); assert all.len() <= 12 && (!all.any({ e => e.key == "stop" }) || all[all.len() - 1].key == "stop") }
+}

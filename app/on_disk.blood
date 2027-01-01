@@ -1,0 +1,143 @@
+/// Files of the window with which something of the person would be lost: one that this version does not understand to the last word is
+/// never written over.
+namespace app
+
+/// How long a file rests between two writes, and after one that did not work.
+priv const REST_BETWEEN_NS: u64 = 1_000_000_000
+priv const REST_AFTER_NS: u64 = 20_000_000_000
+/// How long a box waits for what another window has written, and a window for the one that is writing.
+priv const WAIT_FOR_NEWS_NS: u64 = 1_000_000_000
+const WAIT_FOR_LOCK_MS: i64 = 500
+
+/// The `version` that each of these files has. A newer one can have the same fields and mean something else by them.
+const KEPT_VERSION: u64 = 1
+
+/// What is in such a file, if there is one. A foreign one is broken or from a newer version. One that cannot be read now `Failed`, with the
+/// reason, and may be read later.
+@derive(Eq, Show) enum OnDisk<T> { Nothing, There(T), Foreign, Failed(str) }
+
+@derive(Eq, Show) enum Wrote { Done, Foreign, Failed(str) }
+
+/// Why Windows did not do it, for after "because".
+fn reason_of(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "Windows does not allow it."
+        .TimedOut | .WouldBlock => "another window is writing it."
+        .IsDir | .NotDir => "there is a folder in its place."
+        .Other { code: 32 } | .Other { code: 33 } => "another program has it open."
+        .Other { code: 112 } | .Other { code: 39 } => "the disk is full."
+        .Other { code } => "Windows reports error $code."
+        _ => "the disk does not answer as it should."
+    }
+}
+
+/// What `text` stands for, if there is nothing in it but that: a field that is missing, unknown or misspelt would come back as an empty
+/// one, and the next write would take away what was in it.
+fn strictly<T: std.Json + std.Clone>(text: str) -> Option<T> {
+    let raw = std.bytes.of_str(text)
+    if value_of<u64>(std.json.Cursor.new(raw.view_of()), "version") != .Some(KEPT_VERSION) { return .None }
+    let what = try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => return .None }
+    let again = std.json.encode(what)
+    if again == text || (try { std.json.format_pretty(again)? == std.json.format_pretty(text)? } catch { std.json.Bad { .. } => false }) { .Some(what.clone()) } else { .None }
+}
+
+fn read_kept<T: std.Json + std.Clone>(home: str, file: str) -> OnDisk<T> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(std.path.join(home, file))? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Nothing } else { .Failed(reason_of(kind)) }
+        std.Malformed { .. } => return .Foreign
+    }
+    match strictly<T>(text) { .Some(what) => .There(what.clone()), .None => .Foreign }
+}
+
+/// Writes it in one step, if what is there now can be read. Another window may have written it since.
+fn write_kept<T: std.Json + std.Clone>(home: str, file: str, what: T) -> Wrote needs { std.sys.Fs } {
+    match read_kept<T>(home, file) { .Foreign => return .Foreign, .Failed(why) => return .Failed(why.clone()), .Nothing | .There(_) => {} }
+    replace_kept(home, file, what)
+}
+
+/// Writes it whatever is there.
+fn replace_kept<T: std.Json>(home: str, file: str, what: T) -> Wrote needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(std.path.join(home, file), std.bytes.of_str(std.json.encode(what)))?; .Done } catch { std.sys.IoError { kind, .. } => .Failed(reason_of(kind)) }
+}
+
+/// What the window knows about one of these files: whether it was read, whether that is a foreign one, why it could not be read or written
+/// the last time, and what is to be read or written when.
+@derive(Eq, Show)
+struct Shelf {
+    read: bool = false,
+    foreign: bool = false,
+    problem: str = "",
+    changed: bool = false,
+    busy: bool = false,
+    from_ns: u64 = 0,
+    /// It is to be read, from then on. `news_ns` is when that was asked for last, as long as it is waited for.
+    look: bool = false,
+    look_ns: u64 = 0,
+    news_ns: Option<u64> = .None,
+}
+
+/// Has the file read, because another window may have written it.
+fn Shelf.ask(mut s: Shelf, now_ns: u64) {
+    if s.foreign { return }
+    s.look = true
+    s.look_ns = 0
+    s.news_ns = .Some(now_ns)
+}
+
+/// A disk that does not answer is not waited for any longer. True if it was until now.
+fn Shelf.gives_up(mut s: Shelf, now_ns: u64) -> bool {
+    if s.news_ns is .Some(ns) && now_ns >= ns + WAIT_FOR_NEWS_NS { s.news_ns = .None; return true }
+    false
+}
+
+/// Whether it is time to read. Then that counts as begun.
+fn Shelf.looks(mut s: Shelf, now_ns: u64) -> bool {
+    if !s.look || s.foreign || s.busy || now_ns < s.look_ns { return false }
+    s.look = false
+    s.busy = true
+    true
+}
+
+/// The file was read, or why not. Before the first time nothing is written, so that is tried again.
+fn Shelf.was_read<T>(mut s: Shelf, f: OnDisk<T>, now_ns: u64) {
+    s.busy = false
+    if !s.look { s.news_ns = .None }
+    match f {
+        .Nothing | .There(_) => { s.read = true; s.problem = "" }
+        .Foreign => { s.read = true; s.foreign = true }
+        .Failed(why) => { s.problem = "read, because $why"; if !s.read { s.look = true; s.look_ns = now_ns + REST_BETWEEN_NS } }
+    }
+}
+
+/// Whether it is time to write. Then that counts as begun.
+fn Shelf.begins(mut s: Shelf, now_ns: u64) -> bool {
+    if !s.read || s.foreign || !s.changed || s.busy || now_ns < s.from_ns { return false }
+    s.changed = false
+    s.busy = true
+    true
+}
+
+/// The write that was begun is over.
+fn Shelf.wrote(mut s: Shelf, how: Wrote, now_ns: u64) {
+    s.busy = false
+    match how {
+        .Done => { s.problem = ""; s.from_ns = now_ns + REST_BETWEEN_NS }
+        .Failed(why) => { s.problem = "written, because $why"; s.changed = true; s.from_ns = now_ns + REST_AFTER_NS }
+        .Foreign => s.foreign = true
+    }
+}
+
+/// What was begun did not even begin: no thread could be made for it. A file that was not read yet is to be read again.
+fn Shelf.failed(mut s: Shelf, now_ns: u64) {
+    if s.read { s.wrote(.Failed("Windows has no room for it."), now_ns) } else { s.was_read(OnDisk<u64>.Failed("Windows has no room for it."), now_ns) }
+}
+
+/// Whether all is in the file.
+fn Shelf.is_safe(s: Shelf) -> bool { s.read && !s.foreign && !s.changed && !s.busy }
+
+/// Why `what` is not kept in `file` now, or nothing.
+fn Shelf.lost(s: Shelf, file: str, what: str) -> str {
+    if s.foreign { "$file in Vein's folder is broken or from a newer version. It stays as it is, and the $what go with the window." }
+    else if !s.problem.is_empty() { "$file in Vein's folder could not be ${s.problem} The $what go with the window if that stays so." }
+    else { "" }
+}

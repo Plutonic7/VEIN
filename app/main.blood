@@ -69,7 +69,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
@@ -79,6 +79,9 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     }
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
+    w.app.keeps_files = !w.home.is_empty()
+    w.app.draft_seed = try { proto.new_token()? } catch { std.os.Errno { .. } => "${std.sys.Process.pid()} ${std.sys.Clock.wall().ns} ${std.perf.now_ns()}" }
+    w.app.drafts_shelf.ask(std.perf.now_ns())
     w.apply()
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
@@ -117,6 +120,7 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let c = proto.ensure_server(home, server_exe())?
     w.app.server = c.version.clone()
     w.app.tasks = c.tasks
+    w.app.server_name = c.server.clone()
     w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }, std.perf.now_ns())
     w.app.saved = Saved.load(home)
     let s = proto.Session.start(move c)?
@@ -332,7 +336,7 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
 
 /// Asks which editors are there, also one that was installed since the settings were open last, and whether the program is
 /// there that the person has typed.
-priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, Win32 } {
+priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, Win32 } {
     let open = w.app.dialog is .Settings(_)
     if (w.looked is .None) || open && w.looked == .Some(false) { w.app.seeks_editors = w.app.editors.is_empty(); w.app.ask_program_again(); w.ask(.Editors(installed_here())) }
     w.looked = .Some(open)
@@ -355,12 +359,13 @@ priv fn Win.ready_presets(mut w: Win) needs { std.sys.Fs } {
 }
 
 /// Has the disk asked beside the window, and `hear` takes the answer.
-priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, Win32 } {
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
+    let drafts = (q is .ReadDrafts { .. }) || (q is .KeepDrafts { .. })
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if drafts { w.app.drafts_shelf.failed(std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -376,9 +381,23 @@ priv fn Win.hear(mut w: Win) {
             .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
             .Program { program, problem } => w.app.program_said(program, problem)
             .Include { top, there } => w.app.include_seen(top, there)
+            .DraftsRead(f) => w.app.drafts_read(f, std.perf.now_ns())
+            .DraftsKept { w: asked, r } => w.app.drafts_written(asked, r, std.perf.now_ns())
         }
         w.dirty = true
     }
+}
+
+/// Reads and writes what is kept for the next time, beside the window, and says when the texts in the box were written.
+priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, Win32 } {
+    if w.app.dialog is .Drafts(b) && w.app.kept_drafts.any({ d => !b.times.any({ t => t.0 == d.key }) }) {
+        let times = draft_times(w.app.kept_drafts) ?? [(d.key, "") for d in w.app.kept_drafts]
+        w.app.dialog = .Drafts(DraftsBox { times, ..b.clone() })
+        w.dirty = true
+    }
+    if w.home.is_empty() { return }
+    if w.app.drafts_shelf.looks(std.perf.now_ns()) { w.ask(.ReadDrafts { home: w.home.clone() }) }
+    if w.app.drafts_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepDrafts { home: w.home.clone(), w: what }) }
 }
 
 /// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
@@ -467,7 +486,7 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
 }
 
 /// Does what the window can do alone, and returns the effects that need the server.
-fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let out: Vec<Effect> = []
     while !w.app.effects.is_empty() {
         let now = std.mem.replace(mut w.app.effects, [])
@@ -493,7 +512,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
 }
 
 /// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
-fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let wait = if w.wants_frame() { 0 } else { ms }
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let n: u64 = {
@@ -513,6 +532,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     if w.app.saving && n < EVENTS && !holds_left(w.sh.host_handle()) { w.app.lose_press() }
     w.app.set_away(is_out_of_sight(w.sh.host_handle()))
     if w.app.dialog is .New(f) { w.app.own_drive = is_on_own_disk(drive_of(f.place()), { l => drive_device(l) }, { r => is_own_drive(r) }) }
+    w.app.wall_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
@@ -526,6 +546,8 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     w.ready_editors()
     w.ready_presets()
     w.hear()
+    w.keep_files()
+    if w.app.quits { w.quit = true }
     if w.app.aim.due { w.aim(); w.show_cursor() }
     if w.wants_frame() && !w.quit { w.draw_frame(); if w.app.aim.ctrl { w.aim(); w.show_cursor() }; w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
     w.select_number()
@@ -638,8 +660,8 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, W
     w.app.heed(ev)
     if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
-        ui.engine.EV_QUIT => w.quit = true
-        ui.engine.EV_FOCUS => { w.app.activate(true, now); w.dirty = true }
+        ui.engine.EV_QUIT => w.app.close_window(now)
+        ui.engine.EV_FOCUS => { w.app.activate(true, now); if !w.app.filed.is_empty() { w.app.drafts_shelf.ask(now) }; w.dirty = true }
         ui.engine.EV_BLUR => { w.app.activate(false, now); w.to_pane(ev, w.app.focus, now); w.dirty = true }
         ui.engine.EV_RESIZE => {
             w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)
