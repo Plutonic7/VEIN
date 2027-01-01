@@ -695,8 +695,8 @@ vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
 vein ls [--json]
 vein read <id> [--lines N]
-vein ask <id> [<text>] [--timeout SECONDS]
-vein send <id> <text>
+vein ask [--force] <id> [<text>] [--timeout SECONDS]
+vein send [--force] <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
@@ -764,8 +764,15 @@ as it does in a chat, and for Claude Code and Codex in a terminal when Vein can 
 or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
 `vein ask t1`. `vein send`, `vein wait` and
 `vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
-would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
-and `vein wait` says `blocked`.
+would pick an answer. It ends once Enter is pressed. If a question comes up in the moment before that, Enter is not
+pressed: `vein send` says that the text stands in the agent's field, and ends with code 1.
+
+In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
+Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
+a number or a sign such as `❯`, or words such as `y/n`, `allow` or `esc to` near the cursor. A list in an answer with an
+empty field below it is none. This is a guess on the safe side, and the agent is not shown as one that needs you. Look with
+`vein read t4`; if it asks nothing, `vein send --force t4 "..."` sends the text all the same, and so does
+`vein ask --force`. Into a question that Vein knows, nothing is sent with `--force` either.
 
 ```powershell
 $id = vein run --worktree fix-login claude
