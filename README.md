@@ -63,6 +63,14 @@ things. "Stop now" does not wait. If you close the window in these seconds, the 
 hold down "Undo" at that moment. If the window crashes, the thread runs on. If the window loses its server, the thread
 runs on too, and is stopped only if the same server answers again while the window is open.
 
+Below the agents, in every space, "Next" shows who of all agents has waited longest for you: its name, for how long, and
+what it asks. Those that cannot go on without you come first, then those that asked you something at the end of an
+answer. It stays until that agent waits no more, also if another one begins to wait, and then shows the next one. If the
+whole question has room there, in two lines and with no more than three short buttons, you can answer it at once. The
+buttons take nothing for the first half second, so that no click or key that was meant for one question answers another.
+"Go there" opens the agent in its space, or the box of an agent from another tool in the agent tree. If nobody waits, the
+list has all the room. In a window that is less than 420 points high, "Next" is one line without the question.
+
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
 that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it says how

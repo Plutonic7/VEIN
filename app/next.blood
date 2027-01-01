@@ -1,0 +1,108 @@
+/// The foot of the list: who has waited longest for the person, and answering there without going to the agent.
+namespace app
+
+/// The most height that it takes from the list, and how high the window has to be for more than one line of it.
+const NEXT_H: f32 = 132.0
+const NEXT_FROM: f32 = 420.0
+
+/// Each names whom it is for, because somebody else can have come to that place.
+@derive(Eq, Show)
+enum NextMsg {
+    /// Answers the question `ask` of agent `id`.
+    Reply { id: str, ask: str, answer: str },
+    /// Opens the agent.
+    Go { id: str },
+}
+
+/// All that wait for the person: first those that cannot go on, then those that asked something at the end of an answer. In
+/// each the longest wait is the first. One that was put away waits no more.
+fn App.who_waits(a: App) -> Vec<Need> {
+    let out = a.needs()
+    let asks: Vec<Need> = []
+    for t in a.threads { if state_of(t) == .Asks && !out.any({ n => n.id == t.id }) { asks.push(Need { id: t.id.clone(), ask: .None, since_ns: a.waits_since(t.id), guest: false }) } }
+    for n in longest_first(move asks) { out.push(n.clone()) }
+    out
+}
+
+/// The one of `all` that is shown: the same as before for as long as it waits.
+fn App.next_of(a: App, all: [Need]) -> Option<Need> {
+    if all.is_empty() { return .None }
+    let at: u64 = match a.next { .Some(id) => all.find_index({ n => n.id == id }) ?? 0, .None => 0 }
+    .Some(all[at].clone())
+}
+
+fn App.next_need(a: App) -> Option<Need> { a.next_of(a.who_waits().view_of()) }
+
+/// What stands there: whose question, whether an answer to it is under way, and how the box looks.
+priv fn App.next_shown(a: App, n: Need) -> Vec<str> { [a.ask_shown(n), if a.is_answering(n.id) { "sent" } else { "" }, if a.h < NEXT_FROM { "low" } else { "" }] }
+
+/// Notices who is shown, and when it has been the same for long enough.
+fn App.step_next(mut a: App, now_ns: u64) {
+    let need = a.next_need()
+    let id: Option<str> = match need { .Some(n) => .Some(n.id.clone()), .None => .None }
+    if a.next != id { a.next = id; a.stale = true }
+    // What is behind a dialog begins anew when that closes.
+    let .Some(n) = need else { a.asking.next = Stood {}; return }
+    if a.dialog != .None { if a.asking.next.ready { a.stale = true }; a.asking.next = Stood {}; return }
+    let shown = a.next_shown(n)
+    // Without a question there are no buttons that could look different.
+    if a.asking.next.step(move shown, now_ns) && (n.ask is .Some(_)) { a.stale = true }
+}
+
+/// Whether a press there is meant for what is there now. News can have been drawn since the last look at it.
+fn App.is_next_ready(a: App) -> bool { a.asking.next.ready && a.next_need() is .Some(n) && a.asking.next.shown == a.next_shown(n) }
+
+fn App.next_msg(mut a: App, m: NextMsg, now_ns: u64) {
+    if !a.is_next_ready() { return }
+    match m {
+        .Reply { id, ask, answer } => if a.next == .Some(id.clone()) { a.reply_to(id, ask, [answer.clone()]) }
+        .Go { id } => if a.guest(id) is .Some(_) { a.show_in_tree(id, now_ns) } else { a.update(.Open { id: id.clone() }, now_ns) }
+    }
+}
+
+/// Opens the tree at the box of agent `id`, which gets the keyboard, and everything that hides it there.
+fn App.show_in_tree(mut a: App, id: str, now_ns: u64) {
+    a.end_review()
+    a.open_tree(now_ns)
+    // One box after the other, from the outermost one.
+    for _ in 0..a.guests.len() + a.threads.len() + a.subs.len() {
+        let all = a.family()
+        let .Some(at) = all.find_index({ m => m.id == id }) else { return }
+        let .Some(top) = all[at].inside else { break }
+        if a.tree is .Some(old) {
+            let t = old.clone()
+            if all[top].kind is .Done { .. } { if all[top].parent is .Some(lead) { t.shown.push(all[lead].id.clone()) } } else { t.folded.retain { f => f != all[top].id } }
+            a.tree = .Some(move t)
+        }
+    }
+    if a.tree is .Some(t) { a.tree = .Some(TreeView { side: .Nothing, keys: true, first: id.clone(), about: id.clone(), follows: a.focused_agent(), ..t.clone() }) }
+    a.stale = true
+    a.bring_in_sight(id)
+}
+
+/// What a screen reader says about it, after what tells one question from another with the same words.
+fn App.next_says(a: App) -> (str, str) {
+    let .Some(n) = a.next_need() else { return ("", "") }
+    let all: Vec<str> = [p.0.clone() for p in a.next_parts(n)]
+    ("${n.id} ${match n.ask { .Some(q) => q.id.clone(), .None => "" }}", "Next: ${a.next_name(n)} ${a.next_state(n).words()}. ${in_a_line(std.text.join(all, ". ").replace("?. ", "? "), MOST_READ_OUT)}")
+}
+
+/// So much of a question is read out without being asked for.
+priv const MOST_READ_OUT: u64 = 300
+
+fn App.next_name(a: App, n: Need) -> str { one_line(match a.guest(n.id) { .Some(g) => a.guests[g].guest.name.clone(), .None => a.name_of(n.id) }) }
+
+fn App.next_state(a: App, n: Need) -> State { if n.guest || (n.ask is .Some(_)) { .NeedsYou } else if a.state_at(n.id) is .Some((s, _)) { s } else { .NeedsYou } }
+
+/// What it asks, line by line, and whether a line is from a program. Of one whose question nobody knows, what to do.
+fn App.next_parts(a: App, n: Need) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if n.guest { return [("Answer it where it runs.", false)] }
+    if n.ask is .Some(q) {
+        let all: Vec<(str, bool)> = match q.card { .Some(c) => [(c.does.clone(), false), (c.what.clone(), true), (c.why.clone(), false), (c.rest.clone(), true)], .None => [(q.title.clone(), false), (if q.text == q.title { "" } else { q.text.clone() }, true)] }
+        for (text, code) in all { for l in clean(text).split("\n") { if !l.trim().is_empty() { out.push((l.clone(), code)) } } }
+        if !out.is_empty() { return out }
+    }
+    let why = match a.state_at(n.id) { .Some((_, w)) => in_a_line(w), .None => "" }
+    [(if !why.is_empty() { why } else if a.next_state(n) == .Asks { "Open it to read its answer." } else { "Open it to see what it asks." }, false)]
+}
