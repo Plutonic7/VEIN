@@ -1,0 +1,286 @@
+/// What the work of an agent is for the others: which files two of them change in worktrees of the same project.
+///
+/// Git is asked about one worktree after the other, beside the window, when an agent comes to rest or a review opens, and never by a
+/// clock.
+namespace app
+
+/// How soon the worktrees of a project are looked at again.
+priv const ROUND_NS: u64 = 30_000_000_000
+/// How often the window looks at who is there. That takes a moment when there are many.
+priv const STEP_NS: u64 = 200_000_000
+/// So many files are named in a sentence. Of more, one less is.
+priv const FILES_SAID: u64 = 3
+/// The sign for it, and the gap before that.
+const SHARED_W: f32 = 16.0 + 7.0
+
+/// What git is asked for this, and its answer. `key` is the `folder_key` of the worktree.
+enum GitAsk { Touched { key: str, tree: proto.Tree } }
+enum GitSaid { Touched { key: str, files: std.Result<Vec<str>, str> } }
+
+/// A worktree that Vein made, with the agents that run in it.
+struct Worktree {
+    key: str,
+    /// The `folder_key` of its project.
+    repo: str,
+    tree: proto.Tree,
+    agents: Vec<str>,
+    names: Vec<str> = [],
+    /// Whether one of them works.
+    works: bool,
+    /// Whether its files can be others than when git was asked last, and whether it is asked as soon as it has time.
+    due: bool = false,
+    next: bool = false,
+    /// What they have changed, each with the name that it has for whoever compares it.
+    files: Vec<(str, str)> = [],
+}
+
+struct After {
+    trees: Vec<Worktree> = [],
+    /// Whether git is being asked. It can answer after the connection was lost.
+    asks: bool = false,
+    looked_ns: Option<u64> = .None,
+    /// When each project was looked at last.
+    rounds: Map<str, u64> = Map.new(),
+    /// Which worktrees change the same file, by project and file.
+    shared: Map<str, Vec<str>> = Map.new(),
+    /// What is said about that, for each agent.
+    said: Map<str, str> = Map.new(),
+}
+
+/// Two ways to write the name of a file are one for Windows.
+priv fn file_key(path: str) -> str { path.lower() }
+
+/// The worktrees with an agent that has not ended.
+priv fn App.worktrees(a: App) -> Vec<Worktree> {
+    let out: Vec<Worktree> = []
+    let at: Map<str, u64> = Map.new()
+    for t in a.threads {
+        let .Some(tree) = t.tree else { continue }
+        let key = folder_key(tree.path)
+        if at.lookup(key) is .Some(_) { continue }
+        at.insert(key.clone(), out.len())
+        out.push(Worktree { key, repo: folder_key(tree.repo), tree: tree.clone(), agents: [], works: false })
+    }
+    if out.is_empty() { return out }
+    for t in a.threads {
+        if t.status == .Exited || !is_coder(t) { continue }
+        let .Some(i) = at.lookup(folder_key(a.top_for(t))) else { continue }
+        out[i].agents.push(t.id.clone())
+        out[i].names.push(t.name.clone())
+        if t.status == .Working { out[i].works = true }
+    }
+    out.retain { w => !w.agents.is_empty() }
+    out
+}
+
+/// Sees who has come to rest, who is new and who is gone.
+fn App.step_after(mut a: App, now_ns: u64) {
+    if a.after.looked_ns is .Some(at) && now_ns >= at && now_ns < at + STEP_NS { return }
+    a.after.looked_ns = .Some(now_ns)
+    let all = a.worktrees()
+    if all.is_empty() && a.after.trees.is_empty() { return }
+    let same = all.len() == a.after.trees.len()
+    let had: Map<str, u64> = Map.new()
+    for i in 0..a.after.trees.len() { had.insert(a.after.trees[i].key.clone(), i) }
+    for i in 0..all.len() {
+        // What a new one has changed is not known. While somebody works there, it waits until they rest.
+        let .Some(at) = had.lookup(all[i].key) else { all[i].due = !all[i].works; same = false; continue }
+        let was = a.after.trees[at]
+        all[i].due = was.due || (was.works && !all[i].works)
+        all[i].next = was.next
+        all[i].files = was.files.clone()
+        if was.agents != all[i].agents || was.names != all[i].names { same = false }
+    }
+    a.after.trees = move all
+    if !same { a.find_shared() }
+}
+
+/// The changes of agent `id` are being looked at. Those of who works now can be others than when they rested last.
+fn App.look_beside(mut a: App, id: str) {
+    let .Some(own) = a.worktree_of(id) else { return }
+    let repo = a.after.trees[own].repo.clone()
+    for i in 0..a.after.trees.len() { if a.after.trees[i].repo == repo && (i == own || a.after.trees[i].works) { a.after.trees[i].due = true } }
+}
+
+/// What git is to be asked now. That is never more than one thing, so that a review has its turn at once.
+fn App.next_git(mut a: App, now_ns: u64) -> Option<GitAsk> {
+    if a.after.asks || a.looks_running() >= MOST_LOOKS { return .None }
+    let at = a.after.trees.find_index { w => w.next }
+    if at is .None { a.begin_round(now_ns); at = a.after.trees.find_index { w => w.next } }
+    let .Some(i) = at else { return .None }
+    a.after.trees[i].next = false
+    a.after.trees[i].due = false
+    a.after.asks = true
+    .Some(.Touched { key: a.after.trees[i].key.clone(), tree: a.after.trees[i].tree.clone() })
+}
+
+/// Chooses a project whose worktrees have to be looked at, and have not been for a while. One alone has nobody to compare it with.
+priv fn App.begin_round(mut a: App, now_ns: u64) {
+    let many: Map<str, u64> = Map.new()
+    for w in a.after.trees { many.insert(w.repo.clone(), (many.lookup(w.repo) ?? 0) + 1) }
+    let found: Option<str> = .None
+    for w in a.after.trees {
+        if !w.due || (many.lookup(w.repo) ?? 0) < 2 { continue }
+        if a.after.rounds.lookup(w.repo) is .Some(ns) && now_ns < ns + ROUND_NS { continue }
+        found = .Some(w.repo.clone())
+        break
+    }
+    let .Some(repo) = found else { return }
+    a.after.rounds.insert(repo.clone(), now_ns)
+    for i in 0..a.after.trees.len() { if a.after.trees[i].repo == repo && a.after.trees[i].due { a.after.trees[i].next = true } }
+}
+
+/// What git has answered. Nothing is said about a worktree of which it could not tell what has changed.
+fn App.git_said(mut a: App, said: GitSaid, now_ns: u64) {
+    a.after.asks = false
+    match said {
+        .Touched { key, files } => if a.after.trees.find_index({ w => w.key == key }) is .Some(at) {
+            a.after.trees[at].files = match files { .Ok(all) => [(file_key(f), f.clone()) for f in all], .Err(_) => [] }
+            a.find_shared()
+        }
+    }
+    a.look_next()
+}
+
+priv fn App.find_shared(mut a: App) {
+    let first: Map<str, str> = Map.new()
+    let out: Map<str, Vec<str>> = Map.new()
+    for w in a.after.trees {
+        for (key, _) in w.files {
+            let at = "${w.repo}|$key"
+            let .Some(one) = first.lookup(at) else { first.insert(at, w.key.clone()); continue }
+            if one == w.key { continue }
+            let all: Vec<str> = out.lookup(at) ?? [one.clone()]
+            if !all.contains(w.key) { all.push(w.key.clone()) }
+            out.insert(at, all)
+        }
+    }
+    a.after.shared = move out
+    let said: Map<str, str> = Map.new()
+    for w in a.after.trees { for id in w.agents { if a.says_shared(id) is .Some(text) { said.insert(id.clone(), text) } } }
+    a.after.said = move said
+    a.stale = true
+}
+
+/// The worktree that agent `id` runs in, if it counts.
+priv fn App.worktree_of(a: App, id: str) -> Option<u64> { a.after.trees.find_index { w => w.agents.contains(id) } }
+
+/// The other worktrees of the project of `w` where file `key` changes.
+priv fn App.sharers(a: App, w: Worktree, key: str) -> Vec<str> {
+    match a.after.shared.lookup("${w.repo}|$key") { .Some(all) => [k.clone() for k in all if k != w.key], .None => [] }
+}
+
+/// The agents that change the file `path` of agent `id` as well, in worktrees of their own.
+fn App.also_changes(a: App, id: str, path: str) -> Vec<str> {
+    let .Some(at) = a.worktree_of(id) else { return [] }
+    let keys = a.sharers(a.after.trees[at], file_key(path))
+    if keys.is_empty() { return [] }
+    let out: Vec<str> = []
+    for w in a.after.trees { if keys.contains(w.key) { for other in w.agents { out.push(other.clone()) } } }
+    out
+}
+
+/// Who changes files that agent `id` changes too, and which, or nothing.
+fn App.overlaps(a: App, id: str) -> Option<str> { a.after.said.lookup(id) }
+
+/// The sentences for that. Those with the same files are named together.
+priv fn App.says_shared(a: App, id: str) -> Option<str> {
+    let .Some(at) = a.worktree_of(id) else { return .None }
+    let own = a.after.trees[at]
+    let by: Vec<(str, Vec<str>)> = []
+    for (key, path) in own.files {
+        for other in a.sharers(own, key) {
+            if by.find_index({ b => b.0 == other }) is .Some(i) { by[i].1.push(path.clone()) } else { by.push((other.clone(), [path.clone()])) }
+        }
+    }
+    if by.is_empty() { return .None }
+    let groups: Vec<(Vec<str>, Vec<str>)> = []
+    for (key, files) in by {
+        if groups.find_index({ g => g.1 == files }) is .Some(i) { groups[i].0.push(key.clone()) } else { groups.push(([key.clone()], files.clone())) }
+    }
+    let said: Vec<str> = []
+    for (keys, files) in groups {
+        let ids: Vec<str> = []
+        for w in a.after.trees { if keys.contains(w.key) { for other in w.agents { ids.push(other.clone()) } } }
+        said.push("${a.named_together(ids)} also ${if ids.len() == 1 { "changes" } else { "change" }} ${files_named(files)}.")
+    }
+    .Some(std.text.join(said, " "))
+}
+
+/// Their names in a sentence, so that those that look alike are told apart.
+priv fn App.named_together(a: App, ids: Vec<str>) -> str {
+    let names = [one_line(a.name_of(id)) for id in ids]
+    named_all(a.cut_names(names.view_of(), ids.view_of(), { _, t => t.len() <= NAMED_MOST }).view_of())
+}
+
+/// Some files in a sentence.
+fn files_named(files: Vec<str>) -> str {
+    let most = if files.len() > FILES_SAID { FILES_SAID - 1 } else { files.len() }
+    let few = [one_line(unhidden(files[i])) for i in 0..most]
+    let last = if files.len() > most { "${files.len() - most} more files" } else { few.pop() ?? "" }
+    if few.is_empty() { last } else { "${std.text.join(few, ", ")} and $last" }
+}
+
+/// Who else changes the file at `at` of the review, by the name that it has now or had before.
+fn App.also_at(a: App, r: Review, at: u64) -> Vec<str> {
+    let .Some(c) = r.changes else { return [] }
+    if at >= c.files.len() { return [] }
+    let out = a.also_changes(r.id, c.files[at].path)
+    if !c.files[at].was.is_empty() { for id in a.also_changes(r.id, c.files[at].was) { if !out.contains(id) { out.push(id.clone()) } } }
+    out
+}
+
+/// Whose change of a file the sign at it leads to: that of the next one after agent `id` in the list, and after the last one the first.
+priv fn App.next_sharer(a: App, id: str, others: Vec<str>) -> Option<str> {
+    let own = a.thread(id) ?? 0
+    for o in others { if a.thread(o) is .Some(at) && at > own { return .Some(o.clone()) } }
+    others.get_cloned(0)
+}
+
+/// What the sign at the file at `at` says, or empty.
+fn App.also_tip(a: App, r: Review, at: u64) -> str {
+    let ids = a.also_at(r, at)
+    let .Some(next) = a.next_sharer(r.id, ids) else { return "" }
+    "${a.named_together(ids)} also ${if ids.len() == 1 { "changes" } else { "change" }} this file. Press for what ${a.named_together([next])} does there."
+}
+
+/// Shows the change of the file `path` by the next one who changes it too. Changes that stay with an agent stay with that one then, and
+/// those that follow the focus go on doing that.
+fn App.see_other(mut a: App, path: str) {
+    let .Some(r) = a.review else { return }
+    let .Some(c) = r.changes else { return }
+    let .Some(at) = c.files.find_index({ f => f.path == path }) else { return }
+    let .Some(to) = a.next_sharer(r.id, a.also_at(r, at)) else { return }
+    let want: Vec<str> = [file_key(path)]
+    if !c.files[at].was.is_empty() { want.push(file_key(c.files[at].was)) }
+    if !a.edge.pin.is_empty() { a.edge.pin = to.clone() }
+    a.start_review(to)
+    a.on_review { mut r => r.wants = .Some((path.clone(), want.clone())) }
+    a.stale = true
+}
+
+/// Git has answered about the agent to which the sign of a file has led: that file is to be on screen.
+fn App.find_wanted(mut a: App, now_ns: u64) {
+    let found: Option<Option<u64>> = .None
+    let (id, path) = ("", "")
+    if a.review is .Some(r) && r.changes is .Some(c) && r.wants is .Some((name, want)) {
+        found = .Some(c.files.find_index({ f => want.contains(file_key(f.path)) || (!f.was.is_empty() && want.contains(file_key(f.was))) }))
+        id = r.id.clone()
+        path = name.clone()
+    }
+    let .Some(at) = found else { return }
+    a.on_review { mut r => r.wants = .None }
+    let .Some(to) = at else { a.say("${a.named_together([id])} does not change ${one_line(unhidden(path))} any more.", now_ns); return }
+    a.review_msg(.Pick { at: to }, now_ns)
+    a.file_to = .Some(to)
+}
+
+/// What git says. This runs beside the window, which gives it its variables.
+fn GitAsk.answer(q: GitAsk, vars: Vec<(str, str)>) -> GitSaid needs { std.sys.Fs, std.sys.Process } {
+    match q {
+        .Touched { key, tree } => .Touched { key: key.clone(), files: match try work.touched(tree.path, tree, vars) { .Ok(all) => .Ok(all.clone()), .Err(p) => .Err(p.message.clone()) } }
+    }
+}
+
+/// Git could not be asked at all.
+fn GitAsk.failed(q: GitAsk) -> GitSaid { match q { .Touched { key, .. } => .Touched { key: key.clone(), files: .Err("git could not be started") } } }

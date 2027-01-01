@@ -819,6 +819,12 @@ work on one repository without touching each other's files or yours.
 - If you start an agent in a checkout where others were started that have not ended, the form names them above the
   box for a worktree. The reviews say how many agents were started there and that the changes can be from any of
   them: Vein cannot know who changed a file. They also count those that have ended, as long as they are in the list.
+- If two agents that have not ended change the same file in worktrees of the same project, the rows of both get a sign of two arrows
+  that meet, in the list and in "By turn". Point at it to read who else changes which files. In the review the file itself has the
+  sign, and a click on it shows what the other agent does to that file; with three agents it goes on to the next one. Lock files and files that
+  the project marks as `linguist-generated` do not count. Vein compares the files that differ since each branch began, committed or
+  not, and changes nothing. It looks when an agent comes to rest and when a review opens, at most every 30 seconds for each
+  project, so a sign can come a little late.
 - Tick a file once you have seen it, with a click or with Space. Above the files you read how many that are. When the file changes,
   the tick goes and the file says "changed since"; "Next not seen" or N leads to what is left. You can commit without any tick.
   Ticks belong to a worktree, for at most 200 of them and 2000 files each. Vein keeps them in `seen.json` in its own folder, as

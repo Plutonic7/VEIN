@@ -1,0 +1,96 @@
+/// What the work of an agent is for the others and for the main branch: which files it touches, and how it stands. It only looks:
+/// nothing in the repository changes, no remote is asked, and no program is started for it that the repository names, apart from
+/// the filters that `git diff` needs.
+namespace work
+
+/// How long one look takes at most.
+priv const LOOK_NS: u64 = 30_000_000_000
+/// How many bytes of names one command gets. Windows takes no more than 32767 letters.
+priv const MOST_NAMES: u64 = 20_000
+/// Files in which a package manager writes down what it has chosen. Those of the others end with `.lock`.
+priv const LOCK_FILES: [str; 8] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lockb", "packages.lock.json", "gradle.lockfile", "go.sum", "go.work.sum"]
+
+/// A checkout that is looked at, and until when. 0 is for no end. With an `index`, git uses that one in place of its own.
+/// `vars` are the variables of the program: this also runs on threads that cannot read them.
+struct Look { top: str, until_ns: u64, vars: Vec<(str, str)>, index: str = "" }
+
+/// One at which somebody looks for as long as it takes.
+fn unhurried(top: str) -> Look needs { std.sys.Env } { Look { top: top.clone(), until_ns: 0, vars: std.sys.Env.vars() } }
+
+priv fn look_at(cwd: str, vars: Vec<(str, str)>) -> Look needs { std.sys.Process } fails { Problem } {
+    let l = Look { top: cwd.clone(), until_ns: std.perf.now_ns() + LOOK_NS, vars: vars.clone() }
+    // Without its link to the repository, git would answer about one that is around it.
+    if !l.ask(["rev-parse", "--show-prefix"])?.is_empty() { fail Problem { message: "$cwd is no worktree any more" } }
+    l
+}
+
+priv fn Look.outcome(l: Look, args: [str], cwd: str = "") -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let now = std.perf.now_ns()
+    if l.until_ns != 0 && now >= l.until_ns { fail Problem { message: TOO_SLOW } }
+    git_with(l.vars, if cwd.is_empty() { l.top } else { cwd }, quiet(args).view_of(), l.index, if l.until_ns == 0 { 0 } else { l.until_ns - now }, true)?
+}
+
+/// What git printed, without the line breaks at the end.
+fn Look.ask(l: Look, args: [str]) -> str needs { std.sys.Process } fails { Problem } { l.ask_raw(args)?.trim_end().clone() }
+
+priv fn Look.ask_raw(l: Look, args: [str]) -> str needs { std.sys.Process } fails { Problem } {
+    let out = l.outcome(args)?
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail Problem { message: complaint("git", out) }
+}
+
+/// A new folder outside of every repository, for what git has to write down while it looks.
+priv fn Look.scratch(l: Look) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let temp = if l.vars.find_index({ v => v.0.upper() == "TEMP" }) is .Some(at) { l.vars[at].1.clone() } else { "" }
+    if temp.is_empty() { fail Problem { message: "there is no folder for temporary files" } }
+    let dir = beside(std.path.join_in(.Windows, temp, "look"))
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { e => fail Problem { message: "could not make the folder $dir: $e" } }
+    dir
+}
+
+/// The files that are different since the worktree `tree` in `cwd` left its branch, committed or not, with `/` between their folders.
+/// One that was renamed has both names there. Files that are produced are left out.
+/// `vars` are the variables of this program.
+pub fn touched(cwd: str, tree: proto.Tree, vars: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let l = look_at(cwd, vars)?
+    let dir = l.scratch()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    // Git writes its index anew when it compares it with the files, whatever it is told about locks.
+    let index = windows_path(l.ask(["rev-parse", "--path-format=absolute", "--git-path", "index"])?)
+    l.index = "$dir\\index"
+    if std.sys.Fs.exists(index) ?? false { copy(index, l.index)? }
+    let out = l.names_since(start_of(l, .Some(tree.clone()))?)?
+    for n in names_in(l.ask_raw(["ls-files", "--others", "--exclude-standard", "-z"])?) { if !n.ends_with("/") && !out.contains(n) { out.push(n.clone()) } }
+    out.retain { n => !is_lock_file(n) }
+    let made = l.generated(out)?
+    out.retain { n => !made.contains(n) }
+    out
+}
+
+/// The files in which the folder, or the commit `end`, is different from the commit `start`.
+priv fn Look.names_since(l: Look, start: str, end: str = "") -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", start.clone()]
+    if !end.is_empty() { args.push(end.clone()) }
+    args.push("--")
+    names_in(l.ask_raw(args.view_of())?)
+}
+
+priv fn is_lock_file(path: str) -> bool {
+    let name = std.text.ascii_lower_str(last_part(windows_path(path)))
+    name.ends_with(".lock") || LOCK_FILES.any({ n => n == name })
+}
+
+/// Those of `names` that the project marks as `linguist-generated`.
+priv fn Look.generated(l: Look, names: Vec<str>) -> Set<str> needs { std.sys.Process } fails { Problem } {
+    let out: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < names.len() {
+        let args: Vec<str> = ["check-attr", "-z", "linguist-generated", "--"]
+        let size: u64 = 0
+        while at < names.len() && (size == 0 || size + names[at].len() < MOST_NAMES) { size += names[at].len() + 3; args.push(names[at].clone()); at += 1 }
+        // Three fields for each: the name, the attribute, and what it is set to.
+        let said = l.ask_raw(args.view_of())?.split("\0")
+        for i in 0..said.len() / 3 { if said[3 * i + 2] == "set" || said[3 * i + 2] == "true" { let _ = out.insert(said[3 * i].clone()) } }
+    }
+    out
+}

@@ -1,0 +1,149 @@
+/// What the work of agents is for each other. Each look is compared with the whole folder before and after it.
+namespace work
+
+/// All files below `dir`, those of git too, each with a fingerprint of what is in it and its time.
+priv fn all_in(dir: str) -> Vec<str> needs { Real } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let left: Vec<str> = [dir.clone()]
+    while (try left.pop()) is .Ok(at) {
+        for e in std.sys.Fs.list(at)? {
+            let path = "$at\\${e.name}"
+            if e.kind == .Dir { out.push("$path\\"); left.push(path) } else { out.push("$path ${std.hash.xxh64(std.sys.Fs.read(path)?.view_of(), 0)} ${std.sys.Fs.stat(path)?.modified}") }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The files that are different from `before`, or empty.
+priv fn changed_since(dir: str, before: Vec<str>) -> str needs { Real } fails { std.sys.IoError } {
+    let now = all_in(dir)?
+    let all = [f.clone() for f in now if !before.contains(f)]
+    for f in before { if !now.contains(f) { all.push("not $f") } }
+    std.text.join(all, "|")
+}
+
+/// What `touched` says of `t`, in order, after which nothing in `dir` is different.
+priv fn files_of(t: proto.Tree, dir: str) -> str needs { Real } fails { Problem, std.sys.IoError } {
+    let before = all_in(dir)?
+    let out = touched(t.path, t, std.sys.Env.vars())?
+    out.sort()
+    "${std.text.join(out, "|")}${changed_since(dir, before)?}"
+}
+
+test "the files of an agent are all that are different since it left its branch" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        for n in ["both", "gone", "moved", "back"] { put("$repo\\$n.txt", "$n 1\n$n 2\n$n 3\n")? }
+        save(repo, "more")?
+        let t = new_tree(repo, "x", "", dir)?
+        assert files_of(t, dir)? == ""
+        put("${t.path}\\both.txt", "1\n")?
+        put("${t.path}\\back.txt", "1\n")?
+        put("${t.path}\\done.txt", "1\n")?
+        save(t.path, "one")?
+        put("${t.path}\\both.txt", "2\n")?
+        put("${t.path}\\back.txt", "back 1\nback 2\nback 3\n")?
+        put("${t.path}\\a.txt", "only here\n")?
+        std.sys.Fs.make_dir_all("${t.path}\\new place")?
+        put("${t.path}\\new place\\it's 100% [new] ü.txt", "x")?
+        std.sys.Fs.remove("${t.path}\\gone.txt")?
+        let _ = git(t.path, ["mv", "moved.txt", "sub/moved on.txt"])?
+        // What others do on the branch meanwhile is not its own.
+        put("$repo\\theirs.txt", "o\n")?
+        save(repo, "theirs")?
+        assert files_of(t, dir)? == "a.txt|both.txt|done.txt|gone.txt|moved.txt|new place/it's 100% [new] ü.txt|sub/moved on.txt"
+    }
+}
+
+test "a file that has only changed the case of its name has both names" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let t = new_tree(new_repo(dir)?, "x", "", dir)?
+        let _ = git(t.path, ["mv", "a.txt", "A.txt"])?
+        save(t.path, "case")?
+        assert files_of(t, dir)? == "A.txt|a.txt"
+    }
+}
+
+test "files that are produced do not count" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        put("$repo\\.gitattributes", "gen/** linguist-generated\n*.min.js linguist-generated=true\ngen/own.ts -linguist-generated\nno.js linguist-generated=false\n")?
+        save(repo, "attributes")?
+        let t = new_tree(repo, "x", "", dir)?
+        std.sys.Fs.make_dir_all("${t.path}\\gen")?
+        for n in ["gen\\made.ts", "gen\\own.ts", "x.min.js", "no.js", "package-lock.json", "sub\\Cargo.lock", "yarn.lock", "go.sum", "lock.ts"] { put("${t.path}\\$n", "x")? }
+        assert files_of(t, dir)? == "gen/own.ts|lock.ts|no.js"
+    }
+}
+
+test "more files than fit into one command are asked about all the same" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        put("$repo\\.gitattributes", "*9.txt linguist-generated\n")?
+        save(repo, "attributes")?
+        let t = new_tree(repo, "x", "", dir)?
+        for i in 0..500 { put("${t.path}\\sub\\${"long-name-".repeat(12)}$i.txt", "x")? }
+        assert touched(t.path, t, std.sys.Env.vars())?.len() == 450
+    }
+}
+
+test "without the place where a branch began there is no answer, and not a wrong one" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree(repo, "x", "", dir)?
+        put("${t.path}\\c.txt", "1\n")?
+        let gone = proto.Tree { base: "0123456789012345678901234567890123456789", into: "gone", ..t.clone() }
+        assert (try touched(t.path, gone, std.sys.Env.vars())) is .Err(_)
+        // The branch that it goes into still says where it began.
+        assert touched(t.path, proto.Tree { into: "main", ..gone.clone() }, std.sys.Env.vars())? == ["c.txt"]
+        // A folder that is no checkout any more is not answered for by one around it.
+        std.sys.Fs.make_dir_all("$repo\\inside")?
+        assert (try touched("$repo\\inside", t, std.sys.Env.vars())) is .Err(_)
+        assert (try touched("$dir\\none", t, std.sys.Env.vars())) is .Err(_)
+    }
+}
+
+test "no program of the repository is run for a look" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let way = dir.replace("\\", "/")
+        put("$dir\\run.sh", "#!/bin/sh\necho ran > '$way/mark'\n")?
+        put("$repo\\.gitattributes", "*.txt diff=mine merge=mine\n")?
+        put("$repo\\b.txt", "one\n")?
+        save(repo, "attributes")?
+        let t = new_tree(repo, "x", "", dir)?
+        put("${t.path}\\b.txt", "mine\n")?
+        save(t.path, "mine")?
+        put("$repo\\b.txt", "theirs\n")?
+        save(repo, "theirs")?
+        for name in ["core.fsmonitor", "diff.external", "diff.mine.textconv", "diff.mine.command", "merge.mine.driver", "gpg.program"] { let _ = git(repo, ["config", name.clone(), "$way/run.sh"])? }
+        let _ = git(repo, ["config", "log.showSignature", "true"])?
+        put("$repo\\.git\\hooks\\post-index-change", "#!/bin/sh\necho ran > '$way/mark'\n")?
+        assert touched(t.path, t, std.sys.Env.vars())? == ["b.txt"]
+        put("${t.path}\\b.txt", "mine too\n")?
+        assert touched(t.path, t, std.sys.Env.vars())? == ["b.txt"]
+        assert !there("$dir\\mark")
+        // It does run where git is asked as usual.
+        let _ = git(repo, ["status"])?
+        assert there("$dir\\mark")
+    }
+}

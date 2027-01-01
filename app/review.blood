@@ -18,7 +18,7 @@ const MOST_FILES: u64 = 200
 /// About as many bytes as fit in one line of the foot in a small window.
 priv const ONE_LINE: u64 = 90
 /// For how many agents git is asked at the same time what has changed.
-priv const MOST_LOOKS: u64 = 2
+const MOST_LOOKS: u64 = 2
 /// The row above the files that says how many were seen, and the box for that at a file.
 const SEEN_H: f32 = 30.0
 const TICK_W: f32 = 34.0
@@ -41,6 +41,8 @@ enum ReviewMsg {
     Tick { path: str, shown: u64 },
     /// Goes to the next file that has not been seen.
     NextUnseen,
+    /// Shows what another agent does to this file, which changes it too.
+    Other { path: str },
 }
 
 /// What is typed in the dialog for a pull request.
@@ -89,6 +91,8 @@ struct Review {
     /// The lines of the patch that are chosen, from where that began to where it has got, and whether the list of notes is shown.
     mark: Option<(u64, u64)> = .None,
     lists: bool = false,
+    /// The file to go to once git has answered, as it was called where the person came from, and the names that it can have here.
+    wants: Option<(str, Vec<str>)> = .None,
 }
 
 fn App.can_commit(a: App, r: Review) -> bool { r.busy.is_empty() && !a.kept(r.id).message.trim().is_empty() && (r.changes is .Some(c) && c.unsaved > c.left_out()) }
@@ -179,6 +183,7 @@ fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
         }
         .Tick { path, shown } => a.tick_file(path, shown)
         .NextUnseen => if a.next_unseen() is .Some(at) { a.review_msg(.Pick { at }, now_ns); a.file_to = .Some(at) }
+        .Other { path } => a.see_other(path)
         .Link => if web_link(.Url(kept.link.clone())) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
     }
     // The foot may have become lower.
@@ -189,6 +194,7 @@ fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
 fn App.start_review(mut a: App, id: str) {
     a.end_review()
     a.review = .Some(Review { id: id.clone() })
+    a.look_beside(id)
     a.look()
 }
 
@@ -216,11 +222,14 @@ priv fn App.look(mut a: App) {
     let .Some(r) = a.review else { return }
     let id = r.id.clone()
     let job = Job.Look { id: id.clone() }
-    let waits = !a.running.contains(job) && a.running.count({ j => j is .Look { .. } }) >= MOST_LOOKS
+    let waits = !a.running.contains(job) && a.looks_running() >= MOST_LOOKS
     if !waits { a.cli(job, ["diff", id.clone(), "--json"]) }
     a.on_review { mut r => r.waits = waits; r.problem = "" }
     a.say_busy(id)
 }
+
+/// How many looks at what agents have changed are under way, for a review or for the signs.
+fn App.looks_running(a: App) -> u64 { a.running.count({ j => j is .Look { .. } }) + if a.after.asks { 1 } else { 0 } }
 
 /// Git has answered about somebody, so that the review on screen has its turn if it waits.
 fn App.look_next(mut a: App) { if a.review is .Some(r) && r.waits { a.look() } }
@@ -284,6 +293,7 @@ fn App.reviewed(mut a: App, job: Job, move done: Done) -> bool {
         a.look_at_ticks()
         a.place_notes()
         a.lay_out()
+        a.find_wanted(a.now_ns)
         return true
     }
     if job is .Commit { .. } { a.was_committed(id, done) }
