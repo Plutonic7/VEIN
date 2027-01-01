@@ -141,10 +141,20 @@ the header of a pane, or the text in a terminal. It chooses nothing. What you se
 until you choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu
 closes and a box says so, so that the next key is for no agent. A program that asked for the mouse gets the right click
 itself; hold Shift for the menu. In a terminal the menu copies what is selected, pastes, and opens or copies the link
-under the pointer. "Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
+under the pointer. Over the name of a file it opens that in the editor, shows its folder in Explorer, or copies its path.
+"Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
 while the tab that you see stays. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from
 one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
 itself.
+
+Hold Ctrl over the name of a file in a terminal or a chat, and if there is such a file it is underlined. A click opens it in
+your editor, at its line if the name has one, as in `src/app.ts:42`, `src/app.ts:42:7`, `src/app.ts(42,7)` or
+`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. One with spaces needs
+quotes around it. Vein only gives a file to the editor as something to show: it runs no script and follows no shortcut. It
+does not look for files on other computers or on network drives, nor on a drive letter made with `subst`. Files that tell an
+editor which folders to open, such as `.code-workspace`, stay closed, because those folders can be on another computer. A
+program that asked for the mouse gets the click itself, as with links; there, Shift and a right click open the menu, which
+has the file too.
 
 What you copy from a terminal comes without what an agent puts around it: the indentation that all lines have, a frame such
 as "│" that every line has, and spaces at the ends of lines. What is further in than the rest stays so. Lines that only the
@@ -200,7 +210,7 @@ restarted; the size of the window itself does not.
 | A folder | A new thread there, and what opens or copies the folder |
 | A space | What opens or copies the folder, and taking the space off the list |
 | The free part of the row of tabs | A new tab, bringing back what was closed, a new pane, and arranging the panes |
-| The text in a terminal | Copy, copy exactly, paste, and open or copy the link under the pointer |
+| The text in a terminal | Copy, copy exactly, paste, and open or copy the link under the pointer, or open the file that is named there, show its folder or copy its path |
 
 | Keys | What they do |
 | --- | --- |
@@ -604,8 +614,8 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   settings.
 - A message that you send while the agent works waits until it is done. Interrupting the agent drops
   the messages that wait, and the conversation says so.
-- The text is plain: no bold, no links to click, and no selecting with the mouse. The button beside a message
-  copies all of it. It shows when the pointer is there.
+- The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
+  Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
 
 ### Going on with another agent

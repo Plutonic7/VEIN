@@ -1,0 +1,640 @@
+/// Files that an agent names in its output: finding such names in a line, asking the disk whether they are there, and opening
+/// one in the editor. The output is not trusted. What could be on another computer, a device or a stream is refused from the
+/// text alone, and a file is only ever an argument of the editor.
+namespace app
+
+/// A file that a text names, and the place in it. The name stands from `from` to `to` in the text, with its line.
+@derive(Eq, Show) struct Named { path: str, line: Option<u64> = .None, column: Option<u64> = .None, from: u64, to: u64 }
+
+/// What can be done with one from a menu.
+@derive(Copy, Eq, Show) enum FileAct { Open, Folder, Copy }
+
+/// What the disk said about a path, and when.
+struct Sight { path: str, there: bool, at_ns: u64 }
+
+/// A question to the disk. Its `places` are whole paths, the best one first. With `act` the person has chosen that in a menu, and
+/// hears that the file is `missing` if it is.
+struct Seek { n: u64, places: Vec<Named>, act: Option<FileAct> = .None, until_ns: u64, missing: str = "" }
+
+/// The file under the pointer while Ctrl is held: `file` has its whole path. In a conversation it is in the row `row`, with
+/// lines at `marks`, counted from the corner of what the text is in.
+@derive(Eq) struct FileLink { id: str, file: Named, hover: Option<ui.terminal.HoverLink> = .None, row: Option<(u64, u64)> = .None, marks: Vec<ui.Rect> = [] }
+
+/// Where the pointer is, whether Ctrl is held, and what is known of the files there. `due` says that the disk has said something new.
+struct Aim { ctrl: bool = false, x: f32 = -1.0, y: f32 = -1.0, link: Option<FileLink> = .None, sights: Vec<Sight> = [], seeks: Vec<Seek> = [], asked: u64 = 0, due: bool = false }
+
+/// How many bytes a name can have with its folders. A longer one is none, and so is one that goes on further than is looked.
+priv const MOST_NAMED: u64 = 1000
+
+/// How long the disk counts for what it has said about a path.
+priv const KNOWN_NS: u64 = 10_000_000_000
+
+/// A letter of a line, and where it stands there.
+@derive(Copy) priv struct Letter { at: u64, c: u32 }
+
+/// Quotes that a name can stand in.
+priv const QUOTES: [(u32, u32); 6] = [('"', '"'), ('\'', '\''), ('`', '`'), (0x201C, 0x201D), (0x2018, 0x2019), (0xAB, 0xBB)]
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 0x7F && c < 0xA0 }
+priv fn is_space(c: u32) -> bool { c == ' ' || c == 0xA0 || c >= 0x2000 && c <= 0x200A || c == 0x3000 }
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+priv fn is_latin(c: u32) -> bool { c | 0x20 >= 'a' && c | 0x20 <= 'z' }
+
+/// Whether a name without quotes ends before this letter: at a space, a quote, a sign that no name can have, a line of a box, the
+/// dots of something that was cut, and what ends a sentence in Chinese and Japanese.
+priv fn ends_word(c: u32) -> bool {
+    if is_space(c) || is_control(c) || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' { return true }
+    if QUOTES.any({ q => q.0 == c || q.1 == c }) { return true }
+    c >= 0x2500 && c <= 0x259F || c == 0x2026 || c == 0x2192 || c >= 0x3001 && c <= 0x3002 || c >= 0x3008 && c <= 0x3011 || c == 0xFF01 || c == 0xFF08 || c == 0xFF09 || c == 0xFF0C || c == 0xFF1A || c == 0xFF1B || c == 0xFF1F
+}
+
+/// Whether a letter cannot be seen or changes how the others are read.
+priv fn is_unseen(c: u32) -> bool {
+    is_control(c) || c == 0xAD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c >= 0x17B4 && c <= 0x17B5 || c >= 0x180B && c <= 0x180F || c >= 0x200B && c <= 0x200F || c >= 0x2028 && c <= 0x202E
+        || c >= 0x2060 && c <= 0x206F || c == 0x3164 || c >= 0xFE00 && c <= 0xFE0F || c == 0xFEFF || c == 0xFFA0 || c >= 0xFFF0 && c <= 0xFFFD || c >= 0xE0000 && c <= 0xE0FFF
+}
+
+/// The bracket that closes this one, or 0.
+priv fn closes(c: u32) -> u32 { if c == '(' { ')' } else if c == '[' { ']' } else if c == '{' { '}' } else { 0 } }
+priv fn is_closing(c: u32) -> bool { c == ')' || c == ']' || c == '}' }
+
+/// Whether the words of a tool can end at this letter.
+priv fn ends_piece(c: u32) -> bool { ends_word(c) || closes(c) != 0 || is_closing(c) || c == ',' || c == ';' || c == '=' }
+
+/// What a piece of text is: the name of a file with its place, which takes `len` bytes of it, or none. `Away` is one that leads to
+/// another computer, a device or a stream, or that is written so that nobody can tell. Then nothing beside it counts either.
+@derive(Eq, Show) priv enum Judged { Name { path: str, line: Option<u64>, column: Option<u64>, len: u64 }, Nothing, Away }
+
+/// The number that begins at `at`, and where it ends. None that an editor could not have, such as 0, counts as one.
+priv fn digits_at(text: str, at: u64) -> (Option<u64>, u64) {
+    let (end, n): (u64, u64) = (at, 0)
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+        if end - at < 9 { n = n * 10 + (text.byte(end) - '0').to_u64() }
+        end += 1
+    }
+    (if n == 0 || end - at > 9 { .None } else { .Some(n) }, end)
+}
+
+/// Whether what begins at `at` can follow a place.
+priv fn place_ends(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    let c = text.byte(at)
+    c == ':' || c == '-' || c == ',' || c == ';' || c == ')' || c == ']' || c == ' ' || c == '.' || c >= 128
+}
+
+/// The line and the column that begin at `at`, such as ":42:7", "(42,7)" or "#L42C7", and where they end.
+priv fn spot_at(text: str, at: u64) -> Option<(Option<u64>, Option<u64>, u64)> {
+    if at >= text.len() { return .None }
+    let c = text.byte(at)
+    if c == ':' || c == '(' {
+        let (line, end) = digits_at(text, at + 1)
+        if end == at + 1 { return .None }
+        let column: Option<u64> = .None
+        if end < text.len() && text.byte(end) == if c == ':' { c } else { ',' } {
+            let from = if c == '(' && end + 1 < text.len() && text.byte(end + 1) == ' ' { end + 2 } else { end + 1 }
+            let (n, to) = digits_at(text, from)
+            if to > from { column = n; end = to } else if c == '(' { return .None }
+        }
+        if c == '(' { if end >= text.len() || text.byte(end) != ')' { return .None }; end += 1 }
+        return if place_ends(text, end) { .Some((line, column, end)) } else { .None }
+    }
+    if c != '#' || at + 2 >= text.len() || text.byte(at + 1) != 'L' { return .None }
+    let (line, end) = digits_at(text, at + 2)
+    if end == at + 2 { return .None }
+    let column: Option<u64> = .None
+    if end < text.len() && text.byte(end) == 'C' { let (n, to) = digits_at(text, end + 1); if to > end + 1 { column = n; end = to } }
+    // Where a part ends does not matter, but it belongs to the link.
+    if end + 1 < text.len() && text.byte(end) == '-' {
+        let from = if text.byte(end + 1) == 'L' { end + 2 } else { end + 1 }
+        let (_, to) = digits_at(text, from)
+        if to > from { end = to; if end < text.len() && text.byte(end) == 'C' { let (_, last) = digits_at(text, end + 1); if last > end + 1 { end = last } } }
+    }
+    if place_ends(text, end) { .Some((line, column, end)) } else { .None }
+}
+
+/// Whether a text begins with the letter of a drive and a slash.
+priv fn has_drive(text: str) -> bool { text.len() > 2 && is_latin(text.byte(0).to_u32()) && text.byte(1) == ':' && is_slash(text.byte(2)) }
+priv fn is_slash(c: u8) -> bool { c == '\\' || c == '/' }
+
+/// What `text` is, read as one name with the place behind it.
+priv fn judged(text: str) -> Judged {
+    if text.is_empty() { return .Nothing }
+    if is_slash(text.byte(0)) { return .Away }
+    for c in text.chars() { if is_unseen(c) { return .Away } }
+    let root: u64 = if has_drive(text) { 2 } else { 0 }
+    let (cut, line, column, len): (u64, Option<u64>, Option<u64>, u64) = (text.len(), .None, .None, text.len())
+    for i in root..text.len() {
+        let c = text.byte(i)
+        if c != ':' && c != '(' && c != '#' { continue }
+        if spot_at(text, i) is .Some((l, n, end)) { cut = i; line = l; column = n; len = end; break }
+        // Only a place can stand behind a colon. Anything else would be a stream of the file.
+        if c == ':' { return .Away }
+    }
+    let path = text[0..cut].clone()
+    match file_name(path, line is .Some(_)) { .Name { .. } => .Name { path, line, column, len }, other => other.clone() }
+}
+
+/// Files that are known without an ending.
+priv const KNOWN_FILES: [str; 16] = ["Makefile", "Dockerfile", "Jenkinsfile", "Procfile", "Gemfile", "Rakefile", "Justfile", "justfile", "Vagrantfile", "LICENSE", "README", "NOTICE", "CHANGELOG", "AUTHORS", "CODEOWNERS", "COPYING"]
+
+/// Whether `path`, without a place, is the name of a file, or only words with a slash between them.
+priv fn file_name(path: str, placed: bool) -> Judged {
+    if path.len() > MOST_NAMED || path.is_empty() { return .Nothing }
+    let p = path.replace("/", "\\")
+    if p.contains("\\\\") { return .Away }
+    let whole = has_drive(p)
+    let parts = (if whole { p[3..p.len()].clone() } else { p.clone() }).split("\\")
+    if parts.any({ n => is_device(n) }) { return .Away }
+    for n in parts { if n != "." && n != ".." && !is_plain(n) { return .Nothing } }
+    let last = parts[parts.len() - 1].clone()
+    if last == "." || last == ".." { return .Nothing }
+    let sure = whole || p.starts_with(".\\") || p.starts_with("..\\") || last.starts_with(".") || has_ending(last) || placed && parts.len() > 1 || KNOWN_FILES.any({ k => k == last })
+    if sure { .Name { path: path.clone(), line: .None, column: .None, len: path.len() } } else { .Nothing }
+}
+
+/// Whether a name has an ending such as ".txt". That of a number or of a date has no letter.
+priv fn has_ending(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    let end = parts[parts.len() - 1].clone()
+    if end.is_empty() || end.len() > 16 { return false }
+    let letter = false
+    for i in 0..end.len() {
+        let c = end.byte(i).to_u32()
+        if is_latin(c) { letter = true } else if !is_digit(c) && c != '-' && c != '_' && c != '+' { return false }
+    }
+    letter
+}
+
+/// A line of a text around the pointer. Without an edge it goes on further than is looked.
+priv struct Around { text: str, all: Vec<Letter>, here: u64, end: u64, left: bool, right: bool }
+
+priv fn Around.new(text: str, at: u64) -> Around {
+    let here = text.floor_char_boundary(at)
+    let from = here
+    let left = true
+    while from > 0 {
+        let p = text.floor_char_boundary(from - 1)
+        if is_control(std.text.decode_char(text, p).c) { break }
+        if here - p > MOST_NAMED { left = false; break }
+        from = p
+    }
+    let out = Around { text: text.clone(), all: [], here: 0, end: from, left, right: true }
+    while out.end < text.len() {
+        let d = std.text.decode_char(text, out.end)
+        if is_control(d.c) && out.end != here { break }
+        if out.end > here + MOST_NAMED { out.right = false; break }
+        if out.end == here { out.here = out.all.len() }
+        out.all.push(Letter { at: out.end, c: d.c })
+        out.end += std.num.max(d.len, 1)
+    }
+    out
+}
+
+/// Where letter `i` stands, or where the line ends.
+priv fn Around.at(l: Around, i: u64) -> u64 { if i < l.all.len() { l.all[i].at } else { l.end } }
+priv fn Around.part(l: Around, from: u64, to: u64) -> str { l.text[l.at(from)..l.at(to)].clone() }
+
+/// The letters around the pointer up to those at which `ends` says so.
+priv fn Around.within(l: Around, ends: |u32| -> bool) -> (u64, u64) {
+    let (from, to) = (l.here, l.here)
+    while from > 0 && !ends(l.all[from - 1].c) { from -= 1 }
+    while to < l.all.len() && !ends(l.all[to].c) { to += 1 }
+    (from, to)
+}
+
+/// Where the bracket at `i` is closed before `to`, or `to`.
+priv fn Around.closed_at(l: Around, i: u64, to: u64) -> u64 {
+    let (open, close) = (l.all[i].c, closes(l.all[i].c))
+    let deep: u64 = 0
+    for k in i..to {
+        if l.all[k].c == open { deep += 1 }
+        if l.all[k].c == close { deep -= 1; if deep == 0 { return k } }
+    }
+    to
+}
+
+/// Whether the bracket at `i` closes none that begins at `from` or later.
+priv fn Around.is_loose(l: Around, from: u64, i: u64) -> bool {
+    for k in from..i { if closes(l.all[k].c) == l.all[i].c && l.closed_at(k, i + 1) == i { return false } }
+    true
+}
+
+/// The same letters without what the sentence around them has: the sign at its end, and brackets.
+priv fn Around.bare(l: Around, a: u64, b: u64) -> (u64, u64) {
+    let (from, to) = (a, b)
+    while from < to {
+        let (first, last) = (l.all[from].c, l.all[to - 1].c)
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' { to -= 1 }
+        else if closes(first) != 0 && l.closed_at(from, to) == to - 1 { from += 1; to -= 1 }
+        else if is_closing(last) && l.is_loose(from, to - 1) { to -= 1 }
+        else if closes(first) != 0 && l.closed_at(from, to) == to { from += 1 }
+        else { break }
+    }
+    (from, to)
+}
+
+/// Whether the quote at `i` can open or close a name. An apostrophe in a word does not.
+priv fn Around.is_quote(l: Around, i: u64, closing: bool) -> bool {
+    if l.all[i].c != '\'' { return true }
+    let beside = if closing { i + 1 } else if i == 0 { return true } else { i - 1 }
+    beside >= l.all.len() || !(is_latin(l.all[beside].c) || is_digit(l.all[beside].c))
+}
+
+/// Whether all brackets in a name belong together.
+priv fn is_even(path: str) -> bool {
+    let open: Vec<u32> = []
+    for c in path.chars() {
+        if closes(c) != 0 { open.push(closes(c)) }
+        if is_closing(c) && (open.pop() ?? 0) != c { return false }
+    }
+    open.is_empty()
+}
+
+/// The files that the text at byte `at` of `line` can name, the longest name first. It is none of them if it leads away from the
+/// files of this computer, whatever is left of it then.
+fn named_at(line: str, at: u64) -> Vec<Named> {
+    if at >= line.len() { return [] }
+    let l = Around.new(line, at)
+    let here = l.all[l.here].c
+    if is_control(here) { return [] }
+    let found: Vec<Named> = []
+    let (from, to) = l.within({ c => is_space(c) })
+    if from == 0 && !l.left || to == l.all.len() && !l.right { return [] }
+    if l.part(from, to).contains("://") { return [] }
+    for (open, close) in QUOTES {
+        // The pointer can be in the quotes, or on the line behind them.
+        for behind in [false, true] {
+            let b = l.here
+            if behind { while b > 0 && !(l.all[b].c == close && l.is_quote(b, true)) { b -= 1 } } else { while b < l.all.len() && !(l.all[b].c == close && l.is_quote(b, true)) { b += 1 } }
+            if b == 0 || b >= l.all.len() || l.all[b].c != close { continue }
+            let a = if behind { b } else { l.here }
+            while a > 0 && !(l.all[a - 1].c == open && l.is_quote(a - 1, false)) { a -= 1 }
+            if a == 0 || a >= b { continue }
+            let text = l.part(a, b)
+            if text.starts_with(" ") || text.ends_with(" ") { continue }
+            let inside = !behind && b > l.here
+            if inside && text.contains("://") { return [] }
+            match judged(text) {
+                .Name { path, line: n, column, len } => {
+                    let tail = l.part(b + 1, l.all.len())
+                    if n is .None && len == text.len() && spot_at(tail, 0) is .Some((n2, c2, end)) { found.push(Named { path, line: n2, column: c2, from: l.at(a), to: l.at(b + 1) + end }) }
+                    else { found.push(Named { path, line: n, column, from: l.at(a), to: l.at(a) + len }) }
+                }
+                .Away => if inside && (is_slash(text.byte(0)) || has_drive(text)) { return [] }
+                .Nothing => {}
+            }
+        }
+    }
+    if !ends_word(here) {
+        let (a, b) = l.within({ c => ends_word(c) })
+        let (from, to) = l.bare(a, b)
+        match judged(l.part(from, to)) {
+            .Name { path, line: n, column, len } => if is_even(path) { found.push(Named { path, line: n, column, from: l.at(from), to: l.at(from) + len }) }
+            .Away => return []
+            .Nothing => {}
+        }
+        // A tool puts its words around a name, as in "Read(a.txt)" and "--file=a.txt".
+        if !ends_piece(here) {
+            let (a, b) = l.within({ c => ends_piece(c) })
+            if a == 0 || !is_closing(l.all[a - 1].c) {
+                let (from, to) = l.bare(a, b)
+                match judged(l.part(from, to)) {
+                    .Name { path, line: n, column, len } => found.push(Named { path, line: n, column, from: l.at(from), to: l.at(from) + len })
+                    .Away => return []
+                    .Nothing => {}
+                }
+            }
+        }
+    }
+    let out: Vec<Named> = []
+    found.retain { n => at >= n.from && at < n.to }
+    while !found.is_empty() {
+        let best: u64 = 0
+        for i in 1..found.len() { if found[i].path.len() > found[best].path.len() { best = i } }
+        let .Some(n) = found.try_remove(best) else { break }
+        if !out.any({ o => o.path == n.path }) { out.push(move n) }
+    }
+    out
+}
+
+/// Which of these paths, which `local_path` gave, are files of this computer. It ends with the first one that is.
+fn seek_in(paths: [str], see: |str| -> std.Result<AtPath, Unfit>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for p in paths {
+        let there = walked(p, see) is .Ok(r) && r.kind == .File
+        out.push((p.clone(), there))
+        if there { break }
+    }
+    out
+}
+
+/// Where the files with these names can be, with their whole paths: for each name the folder of agent `id`, and then the top of its
+/// checkout. What is not on a drive of this computer is not among them.
+priv fn App.places_of(a: App, id: str, names: [Named]) -> Vec<Named> {
+    let bases: Vec<str> = []
+    // A subagent works in the folder of its agent.
+    if a.thread(id.split("/")[0]) is .Some(at) {
+        let t = a.threads[at].clone()
+        bases.push(t.cwd.clone())
+        let top = a.tree_of(t)
+        let key = folder_key(t.cwd)
+        if top is .None { for r in a.roots { if r.0 == key && r.1 is .Some(root) { top = .Some(root.top.clone()) } } }
+        if top is .Some(path) { bases.push(path) }
+    }
+    let out: Vec<Named> = []
+    for n in names {
+        let tries: Vec<str> = if has_drive(n.path) { [n.path.clone()] } else { ["$b\\${n.path}" for b in bases if local_path(b) is .Ok(_)] }
+        for t in tries { if local_path(t) is .Ok(path) && !out.any({ o => o.path == path }) { out.push(Named { path, ..n.clone() }) } }
+    }
+    out
+}
+
+/// The first of these files that is there, as far as that is known. What is not known is asked, one question at a time.
+priv fn App.first_there(mut a: App, places: [Named], now_ns: u64) -> Option<Named> {
+    let (out, open): (Option<Named>, Vec<Named>) = (.None, [])
+    for p in places {
+        let known = a.aim.sights.find_index { s => s.path == p.path }
+        if known is .Some(i) {
+            let s = a.aim.sights[i].clone()
+            let old = now_ns >= s.at_ns + KNOWN_NS
+            if old { open.push(p.clone()) } else if !s.there { continue }
+            // One that was there stays a link while it is asked again.
+            if s.there { if open.len() == if old { 1 } else { 0 } { out = .Some(p.clone()) }; break }
+        } else { open.push(p.clone()) }
+    }
+    if !open.is_empty() && !a.aim.seeks.any({ s => s.act is .None }) { a.seek(move open, .None, now_ns) }
+    out
+}
+
+priv fn App.seek(mut a: App, move places: Vec<Named>, act: Option<FileAct>, now_ns: u64) {
+    a.aim.asked += 1
+    a.effects.push(.Seek { n: a.aim.asked, paths: [p.path.clone() for p in places] })
+    a.aim.seeks.push(Seek { n: a.aim.asked, places, act, until_ns: now_ns + LOOK_NS })
+}
+
+/// Remembers from an event where the pointer is and whether Ctrl is held.
+fn App.heed(mut a: App, ev: ui.engine.HostEvent) {
+    match ev.kind {
+        ui.engine.EV_MOVE | ui.engine.EV_DOWN | ui.engine.EV_UP => { a.aim.x = ev.a.to_f32() / 16.0; a.aim.y = ev.b.to_f32() / 16.0 }
+        ui.engine.EV_SCROLL | ui.engine.EV_KEY | ui.engine.EV_KEY_UP | ui.engine.EV_MODS => {}
+        ui.engine.EV_BLUR => { a.aim.ctrl = false; return }
+        _ => return
+    }
+    let m = ui.terminal.mods_from_host(ev.mods)
+    // AltGr is both for Windows.
+    a.aim.ctrl = m.ctrl && !m.alt
+}
+
+/// Whether a file under the pointer would be a link now.
+priv fn App.is_aiming(a: App) -> bool {
+    a.aim.ctrl && a.dialog == .None && (a.outline is .None) && (a.pressed is .None) && (a.renaming is .None) && (a.naming is .None) && !a.on_stop_line(a.aim.x, a.aim.y)
+}
+
+/// Looks at what is under the pointer while Ctrl is held, and marks it if it is a file.
+fn App.aim(mut a: App, w: ui.Scene<Msg>, host: ui.engine.HostText, now_ns: u64) needs { ui.engine.HostTextProbe } {
+    a.aim.due = false
+    let (x, y) = (a.aim.x, a.aim.y)
+    let link: Option<FileLink> = .None
+    if a.is_aiming() {
+        if a.text_at(x, y) is .Some(at) {
+            // A program that asked for the mouse gets the click, also on a link.
+            if (a.panes[at].term.overlay is .None) && a.panes[at].term.term.modes().mouse_tracking is vt.MouseTracking.None && !a.is_on_web(at) {
+                if a.term_text(at, x, y) is .Some(t) { link = a.link_in(at, t, now_ns) }
+                // The library underlines names too, without knowing whether there is such a file.
+                if (link is .None) && (a.panes[at].term.hover is .Some(_)) { a.panes[at].term.hover = .None; a.panes[at].term.dirty = true }
+            }
+        } else if a.talk_under(x, y) is .Some(at) && a.row_text(w, host, at, x, y) is .Some((row, t, n)) {
+            let places = a.places_of(a.panes[at].id, named_at(t.text, n).view_of())
+            if a.first_there(places.view_of(), now_ns) is .Some(f) { link = .Some(FileLink { id: a.panes[at].id.clone(), row: .Some(row), marks: t.marks(host, f.from, f.to), file: f }) }
+        }
+    }
+    a.set_link(move link)
+}
+
+/// Makes this the link, in place of the one before.
+priv fn App.set_link(mut a: App, move link: Option<FileLink>) {
+    if a.aim.link is .Some(old) && link != a.aim.link {
+        if old.hover is .Some(h) && a.pane_of(old.id) is .Some(at) && a.panes[at].term.hover == .Some(h.clone()) { a.panes[at].term.hover = .None; a.panes[at].term.dirty = true }
+        if old.row is .Some(_) { a.stale = true }
+    }
+    if link is .Some(new) {
+        if new.hover is .Some(h) && a.pane_of(new.id) is .Some(at) && a.panes[at].term.hover != .Some(h.clone()) { a.panes[at].term.hover = .Some(h.clone()); a.panes[at].term.dirty = true }
+        if (new.row is .Some(_)) && a.aim.link != link { a.stale = true }
+    }
+    a.aim.link = move link
+}
+
+/// Whether the terminal in pane `at` has a link for the browser under the pointer.
+priv fn App.is_on_web(a: App, at: u64) -> bool { a.panes[at].term.hover is .Some(h) && (web_link(h.target) is .Some(_)) }
+
+/// The link in pane `at` for the name that the text there has.
+priv fn App.link_in(mut a: App, at: u64, t: TermText, now_ns: u64) -> Option<FileLink> {
+    let places = a.places_of(a.panes[at].id, named_at(t.text, t.at).view_of())
+    let .Some(f) = a.first_there(places.view_of(), now_ns) else { return .None }
+    // What is underlined is the part in the row of the pointer, as with other links.
+    let (from, to) = (std.u64.MAX, 0u64)
+    for i in f.from..std.num.min(f.to, t.cells.len()) { if t.cells[i].row == t.row { from = std.num.min(from, t.cells[i].from); to = std.num.max(to, t.cells[i].to) } }
+    if from >= to { return .None }
+    let hover = ui.terminal.HoverLink { row: t.row, start_col: from, end_col: to, target: .File { path: f.path.clone(), line: f.line, col: f.column } }
+    .Some(FileLink { id: a.panes[at].id.clone(), file: f, hover: .Some(hover) })
+}
+
+/// The columns of a row that a byte of a text takes.
+@derive(Copy) priv struct Cells { row: u64, from: u64, to: u64 }
+
+/// The text of a terminal under the pointer, with all rows over which it wraps. The pointer is at byte `at` of it.
+priv struct TermText { text: str, at: u64, row: u64, cells: Vec<Cells> }
+
+priv fn App.term_text(a: App, at: u64, x: f32, y: f32) -> Option<TermText> {
+    let r = a.screens()[at]
+    let t = a.panes[at].term
+    let size = t.term.size()
+    let (col, row) = a.metrics.hit_cell(x - r.x, y - r.y, size)
+    let count = t.snap.rows.len()
+    if row >= count { return .None }
+    for l in t.snap.rows[row].links { if col >= l.start_col && col < l.end_col && (web_link(.Url(l.uri.clone())) is .Some(_)) { return .None } }
+    let (first, last) = (row, row)
+    while first > 0 && t.snap.rows[first - 1].wrapped { first -= 1 }
+    while last + 1 < count && t.snap.rows[last].wrapped { last += 1 }
+    let raw = ""
+    let (rows, starts, ends): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in first..last + 1 { ui.terminal.snap_row_text_and_cols(t.snap.rows[i], i, size.cols, t.snap_width_method, t.snap_unmerged_ri.view_of(), t.snap_wide_pua.view_of(), mut raw, mut rows, mut starts, mut ends) }
+    let out = TermText { text: "", at: std.u64.MAX, row, cells: [] }
+    let i: u64 = 0
+    while i < raw.len() {
+        let n = std.num.max(std.text.decode_char(raw, i).len, 1)
+        // What nobody can see ends a name.
+        let hidden = t.snap.rows[rows[i]].runs.any({ q => q.style.has_attr(vt.ATTR_HIDDEN) && starts[i] >= q.start_col && starts[i] < q.end_col })
+        if rows[i] == row && col >= starts[i] && col < ends[i] && out.at == std.u64.MAX { out.at = out.text.len() }
+        for _ in 0..if hidden { 1 } else { n } { out.cells.push(Cells { row: rows[i], from: starts[i], to: ends[i] }) }
+        if hidden { out.text.push("\u{1}") } else { out.text.push(raw[i..i + n]) }
+        i += n
+    }
+    if out.at == std.u64.MAX { .None } else { .Some(move out) }
+}
+
+/// The names under the pointer in the terminal of pane `at`, for its menu. Nothing is looked for.
+fn App.names_at(a: App, at: u64, x: f32, y: f32) -> Vec<Named> {
+    let .Some(t) = a.term_text(at, x, y) else { return [] }
+    let names = named_at(t.text, t.at)
+    if a.places_of(a.panes[at].id, names.view_of()).is_empty() { [] } else { names }
+}
+
+/// The pane whose conversation is at this place.
+priv fn App.talk_under(a: App, x: f32, y: f32) -> Option<u64> {
+    if y < TOP_H || a.is_covered() || (a.tree_rect() is .Some(r) && holds(r, x, y)) { return .None }
+    let all = a.screens()
+    if all.find_index({ r => holds(r, x, y) }) is .Some(at) && (a.panes[at].talk is .Some(_)) { .Some(at) } else { .None }
+}
+
+/// The row of a conversation under the pointer, its text as it was drawn, and at which byte of that the pointer is.
+priv fn App.row_text(a: App, w: ui.Scene<Msg>, host: ui.engine.HostText, at: u64, x: f32, y: f32) -> Option<((u64, u64), DrawnText, u64)> needs { ui.engine.HostTextProbe } {
+    let .Some(t) = a.panes[at].talk else { return .None }
+    let rows = rows_id(a.panes[at].id)
+    if !(w.rect_of(rows) is .Some(all) && holds(all, x, y)) { return .None }
+    let l = t.list.shown()
+    for n in l.first..std.num.min(l.end, t.rows.len()) {
+        let r = t.rows[n]
+        let (group, text) = text_ids(rows.child(row_key(r)), r.kind)
+        if w.rect_of(group) is .Some(g) && w.rect_of(text) is .Some(b) && holds(g, x, y) && holds(b, x, y) {
+            let drawn = DrawnText.new(r.text, b, g, row_font(r.kind), host)
+            return if drawn.letter_at(host, x, y) is .Some(i) { .Some(((r.n, r.part), drawn, i)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The disk has answered question `n`. What was under the pointer then can be something else now, so only the paths count.
+fn App.files_seen(mut a: App, n: u64, seen: [(str, bool)], now_ns: u64) {
+    a.end_seeks(now_ns)
+    let .Some(i) = a.aim.seeks.find_index { s => s.n == n } else { return }
+    let .Some(s) = a.aim.seeks.try_remove(i) else { return }
+    a.aim.due = true
+    a.aim.sights.retain { k => now_ns < k.at_ns + KNOWN_NS * 2 && !seen.any({ p => p.0 == k.path }) }
+    for p in seen { a.aim.sights.push(Sight { path: p.0.clone(), there: p.1, at_ns: now_ns }) }
+    while a.aim.sights.len() > MOST_SIGHTS { let _ = a.aim.sights.try_remove(0) }
+    let .Some(act) = s.act else { return }
+    for p in s.places { if seen.any({ q => q.1 && q.0 == p.path }) { a.do_file(p, act, now_ns); return } }
+    a.say(s.missing, now_ns)
+}
+
+/// How many paths are remembered.
+priv const MOST_SIGHTS: u64 = 400
+
+/// Waits no longer for what has had its time. A person who has chosen something hears of it.
+fn App.end_seeks(mut a: App, now_ns: u64) {
+    if a.aim.seeks.any({ s => now_ns >= s.until_ns && (s.act is .Some(_)) }) { a.say("Windows did not answer in time about that file, so nothing was done.", now_ns) }
+    a.aim.seeks.retain { s => now_ns < s.until_ns }
+}
+
+/// Opens the file under the pointer in the editor. Returns whether there is one.
+fn App.press_file(mut a: App, now_ns: u64) -> bool {
+    let .Some(l) = a.aim.link else { return false }
+    a.do_file(l.file.clone(), .Open, now_ns)
+    true
+}
+
+/// Does `act` with the first of these files that is there, once the disk has said which. The last choice counts.
+fn App.seek_named(mut a: App, id: str, names: [Named], act: FileAct, now_ns: u64) {
+    if names.is_empty() { return }
+    let places = a.places_of(id, names)
+    let missing = "There is no file ${brief_path(names[0].path)}${if has_drive(names[0].path) { "" } else { " where this agent works" }}."
+    if places.is_empty() { a.say(missing, now_ns); return }
+    a.aim.seeks.retain { s => s.act is .None }
+    a.seek(move places, .Some(act), now_ns)
+    let last = a.aim.seeks.len() - 1
+    a.aim.seeks[last].missing = missing
+}
+
+/// Does `act` with a file that is there, by its whole path. The disk is asked once more before the editor gets it.
+priv fn App.do_file(mut a: App, f: Named, act: FileAct, now_ns: u64) {
+    match act {
+        .Copy => a.effects.push(.Copy { text: f.path.clone() })
+        .Folder => a.in_folder(std.path.parent_in(.Windows, f.path) ?? f.path, "", .Explorer, now_ns)
+        .Open => match a.editor() {
+            .Err(why) => a.say(sentence(why), now_ns)
+            .Ok(e) => {
+                let why = e.why_not(f.path)
+                if why.is_empty() { a.ask_about(f.path, .Editor, e.program, .Start { program: e.program.clone(), args: e.command(f.path, f.line, f.column), folder: f.path.clone() }, now_ns, true) } else { a.say(why, now_ns) }
+            }
+        }
+    }
+}
+
+/// Files that are more than text for an editor: they say which folders it opens, also on other computers.
+priv const PROJECTS: [str; 3] = [".code-workspace", ".sublime-project", ".sublime-workspace"]
+
+/// Why `file` is not given to this editor, or nothing. Most editors only show what they get, also a script.
+fn Editor.why_not(e: Editor, file: str) -> str {
+    let low = std.text.ascii_lower_str(last_part(file))
+    if PROJECTS.any({ p => low.ends_with(p) }) { return "${last_part(file)} can lead an editor to other computers, so Vein does not open it." }
+    // It opens what a shortcut leads to.
+    if low.ends_with(".lnk") && (e.name == "Notepad++" || std.text.ascii_lower_str(last_part(e.program)).contains("notepad++")) { return "${e.name} would follow the shortcut ${last_part(file)}, so Vein does not open it." }
+    ""
+}
+
+/// A line of a text as it was drawn, from its top at `y`.
+@derive(Copy) struct DrawnLine { from: u64, to: u64, y: f32 }
+
+/// A text as it was drawn in `rect`, in what has the place `group`. Its lines are `high`, and the letters stand at `base`.
+struct DrawnText { text: str, rect: ui.Rect, group: ui.Rect, font: ui.Font, lines: Vec<DrawnLine>, high: f32, base: f32 }
+
+/// How many lines of a text are looked at.
+priv const MOST_DRAWN: u64 = 4096
+
+/// Breaks the text into lines as the library does when it draws it.
+fn DrawnText.new(text: str, rect: ui.Rect, group: ui.Rect, font: ui.Font, host: ui.engine.HostText) -> DrawnText needs { ui.engine.HostTextProbe } {
+    let bytes = ui.engine.shell_bytes(text)
+    let one = host.wrap_with(font, bytes.view_of(), 0, 0, 1.0e9)
+    let out = DrawnText { text: text.clone(), rect, group, font, lines: [], high: one.h, base: one.base }
+    let runs: Vec<ui.engine.TextRun> = []
+    let run = ui.engine.text_run(rect, rect, 0, text.len().to_u32(), font.size_pt, font.face, 0, 0, 0, 0, 255)
+    if !ui.engine.expand_single_line_runs_with(host, [run], bytes.view_of(), [], 4096.0, MOST_DRAWN, mut runs) { out.lines.push(DrawnLine { from: 0, to: text.len(), y: rect.y }); return out }
+    for r in runs {
+        let (from, y) = (r.byte_off.to_u64(), std.simd.f32x4.to_array(r.rect)[1])
+        let to = from + r.byte_len.to_u64()
+        let n = out.lines.len()
+        if n > 0 && out.lines[n - 1].y == y { out.lines[n - 1].to = to } else { out.lines.push(DrawnLine { from, to, y }) }
+    }
+    out
+}
+
+/// How wide the text is between two of its bytes.
+priv fn DrawnText.width(t: DrawnText, host: ui.engine.HostText, from: u64, to: u64) -> f32 needs { ui.engine.HostTextProbe } {
+    if from >= to { 0.0 } else { host.wrap_with(t.font, ui.engine.shell_bytes(t.text).view_of(), from.to_u32(), (to - from).to_u32(), 1.0e9).w }
+}
+
+/// The byte where the letter at this place begins.
+fn DrawnText.letter_at(t: DrawnText, host: ui.engine.HostText, x: f32, y: f32) -> Option<u64> needs { ui.engine.HostTextProbe } {
+    let .Some(i) = t.lines.find_index { l => y >= l.y && y < l.y + t.high } else { return .None }
+    let l = t.lines[i]
+    let in_line = x - t.rect.x
+    if in_line < 0.0 || in_line >= t.width(host, l.from, l.to) { return .None }
+    // The last byte up to which the line is no wider than that.
+    let (low, high) = (l.from, l.to)
+    while low + 1 < high {
+        let mid = t.text.floor_char_boundary((low + high) / 2)
+        if mid <= low { mid = low + std.num.max(std.text.decode_char(t.text, low).len, 1); if mid >= high { break } }
+        if t.width(host, l.from, mid) <= in_line { low = mid } else { high = mid }
+    }
+    .Some(low)
+}
+
+/// The lines below the letters from `from` to `to`, counted from the corner of the group.
+fn DrawnText.marks(t: DrawnText, host: ui.engine.HostText, from: u64, to: u64) -> Vec<ui.Rect> needs { ui.engine.HostTextProbe } {
+    let out: Vec<ui.Rect> = []
+    for l in t.lines {
+        let (a, b) = (std.num.max(from, l.from), std.num.min(to, l.to))
+        if a >= b { continue }
+        let x = t.width(host, l.from, a)
+        out.push(ui.Rect { x: t.rect.x - t.group.x + x, y: l.y - t.group.y + t.base + 2.0, w: t.width(host, l.from, b) - x, h: 1.0 })
+    }
+    out
+}
+
+/// Draws the line below a file that is a link, in the group that has the text of row `r`.
+fn draw_link(a: App, id: str, r: TalkRow, mut v: ui.View<Msg>) {
+    let .Some(l) = a.aim.link else { return }
+    if l.id == id && l.row == .Some((r.n, r.part)) { for m in l.marks { let _ = v.paint_rect(ui.PaintRect { at: m, fill: color(TEXT) }) } }
+}
