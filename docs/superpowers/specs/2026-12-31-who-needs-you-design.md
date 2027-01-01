@@ -1,6 +1,6 @@
 # Who needs you: design
 
-Status: written on 2026-12-31. Not built yet.
+Status: written and built on 2026-12-31, as 0.21.0. Where building it changed something, this text says what is true now.
 
 What marks a decision: **(owner)** was chosen by the owner of Vein on 2026-12-30, from a list of proposed changes. Everything else is a
 proposal of the author. The numbers are those of that list. It builds on what each agent does (`2026-12-30-agent-states-design.md`) and on find,
@@ -94,10 +94,15 @@ Space on an agent in the list, in the tree or by turn, "Peek" in its menu, or "P
 - **Field:** "Write to fix login". Enter sends, Shift+Enter makes a new line. The text goes the same way as `vein send`, so the server refuses it when a
   question has come up in the meantime; then the text stays in the field and a line says why.
 - **When there is no field:** while the agent asks for permission or a choice, for a program that is no agent, for a subagent, a guest and one that has ended. A line says why.
+- **Who has one at all:** chats, and Claude Code and Codex in a terminal. Of any other agent in a terminal Vein does not surely see a question: a menu there can pass for idle,
+  and the Enter after the text would choose something in it. The line says "Vein cannot see when this one asks something. Open it to type there." "Answer" in "Next" follows the same rule.
 - While the agent works there is a field: "It reads this when it is ready."
-- After sending, the card stays and says "Sent". Text that was not sent is kept for that agent until the window closes, and is there at the next peek.
+- After sending, the card stays and says "Sent". Text that was not sent is kept for that agent until the window closes or the connection to the
+  server is lost, and is there at the next peek. It goes with the connection because another server can have the same ids.
 - Escape or a press elsewhere closes it, and the keyboard goes back to the row. Up and down in the list, with the card open and nothing written, go to the next agent.
-- A card is for one agent, by its id. If it ends or goes, the card says so and has no field; the written text can still be copied.
+- A card is for one agent, by its id. If it ends or goes, the card says so and has no field; the written text can still be copied. If that card closes, or none was open, a line at the
+  bottom says "What you wrote to NAME was not sent". It has no "Copy": that line takes no press from what is below it.
+- What the server refuses while the card is closed or shows somebody else is said there too: "Not sent to NAME: why". A screen reader hears "Sent", a refusal and "It asks something now".
 - Looking does not mark an answer as seen. Sending does.
 
 ## The head of a pane (42)

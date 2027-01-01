@@ -57,14 +57,18 @@ them again at most once a second. Looking changes nothing for the agent, and the
 
 Below that you can write to it: Enter sends, Shift+Enter begins a new line. The text arrives as one from `vein send` does.
 While the agent works, it reads it when it is ready. The card stays open and says "Sent". A text that was not sent is there
-when you open the card again, until you close the window or the server is lost. There is no field for a program that is no
-agent, a subagent, an agent of another tool and one that has ended, and the card says why. While an agent asks you something
-with choices, nothing that you write is sent to it, because Enter would answer the question. If the question comes up in that
-moment, the text stays in the field and a line says why.
+when you open the card again, until you close the window or the server is lost. While an agent asks you something with
+choices, nothing that you write is sent to it, because Enter would answer the question. If the question comes up in that
+moment, the text stays in the field and a line says why, at the bottom of the window if the card is closed by then.
+
+There is a field for chats, and for Claude Code and Codex in a terminal. Of any other agent in a terminal, such as OpenCode,
+Cursor, aider or Copilot, Vein cannot surely see when it asks something, so you have to open it to type there. "Answer" is
+missing in "Next" for the same reason. There is none either for other programs, a subagent, an agent of another tool and one
+that has ended. The card says why.
 
 With nothing written, the arrows up and down go to the next agent. Escape or a click beside the card closes it, and the
 keyboard is on the row again. If the agent is removed or the server is lost while the card is open, you can still copy what
-you wrote.
+you wrote. Once that card is closed the text is gone, and a line at the bottom of the window says that it was not sent.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
@@ -283,9 +287,9 @@ what is open in the lower part, and then makes the sidebar small.
 
 Each row says where the agent is and for how long it waits, and in one line what it asks, why it failed, how its last answer
 ends or what it works on. Click it to open the agent, or click it with the right button for its menu. With the keyboard, the
-arrows go from row to row, `Enter` opens the agent and `Space` peeks at it. Agents from other tools are there too, but no subagents. The last line,
-such as "3 ended", shows those that have ended. "This space" leaves out the agents of all other spaces. Vein remembers both
-switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
+arrows go from row to row, `Enter` opens the agent and `Space` peeks at it. Agents from other tools are there too, but no
+subagents. The last line, such as "3 ended", shows those that have ended. "This space" leaves out the agents of all other
+spaces. Vein remembers both switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
 something has changed, and only their signs and words change at once.
 
 A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has

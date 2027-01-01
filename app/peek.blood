@@ -46,10 +46,15 @@ struct Peek {
     sent: bool = false,
     /// Why the agent is not there any more, and what was written to it. Another one with its id is not this one.
     gone: Option<(str, str)> = .None,
+    /// Whether some of that may have arrived all the same.
+    unsure: bool = false,
     /// The row that it stands beside, once that was looked up.
     spot: Option<ui.Rect> = .None,
     placed: bool = false,
 }
+
+/// A text that is on its way to agent `id`, whose name was `name`. Once that one has `gone`, another one can have its id.
+@derive(Eq, Show) struct Telling { id: str, text: str, name: str, gone: bool = false }
 
 /// The server is asked about one agent no more often than this, and about one after the other no faster.
 priv const AGAIN_NS: u64 = 1_000_000_000
@@ -68,6 +73,7 @@ fn App.open_peek(mut a: App, id: str, from: PeekFrom) {
     a.goes_back = false
     a.asking.peek = Stood {}
     let at = a.beside_peek(from).find_index({ i => i == id }) ?? 0
+    a.drop_text()
     a.peek = .Some(Peek { id: id.clone(), name: one_line(a.name_of(id)), from, at })
     a.dialog = .Peek
     a.stale = true
@@ -90,10 +96,18 @@ fn App.close_peek(mut a: App) {
 
 /// The same without the keyboard, for when something else opens.
 fn App.leave_peek(mut a: App) {
+    a.drop_text()
     a.peek = .None
     a.asking.peek = Stood {}
     if a.dialog == .Peek { a.dialog = .None }
     a.stale = true
+}
+
+/// The card goes, and with it what was written to an agent that is not there any more.
+priv fn App.drop_text(mut a: App) { if a.peek is .Some(p) && p.gone is .Some((_, text)) { a.say_dropped(p.name, text, p.unsure) } }
+
+priv fn App.say_dropped(mut a: App, name: str, text: str, unsure: bool = false) {
+    if !text.trim().is_empty() { a.say("What you wrote to ${one_line(name)} ${if unsure { "may not have arrived" } else { "was not sent" }}.", a.now_ns) }
 }
 
 /// The agents that the arrows go through, in their order.
@@ -127,6 +141,7 @@ fn App.takes_no_text(a: App, id: str) -> str {
     let t = a.threads[at]
     if t.status == .Exited { return "It has ended." }
     if !is_coder(t) { return "This is a program and no agent. Open it to type there." }
+    if !sees_asks(t) { return "Vein cannot see when this one asks something. Open it to type there." }
     ""
 }
 
@@ -138,7 +153,7 @@ fn App.asks_first(a: App, id: str) -> bool { !a.asks_now(id).is_empty() || (a.th
 fn App.has_peek_field(a: App, p: Peek) -> bool { p.gone is .None && a.takes_no_text(p.id).is_empty() && (!a.asks_first(p.id) || !a.peek_text().is_empty()) }
 
 /// Whether a text to agent `id` is on its way.
-fn App.is_telling(a: App, id: str) -> bool { a.telling.any { t => t.0 == id } }
+fn App.is_telling(a: App, id: str) -> bool { a.telling.any { t => t.id == id && !t.gone } }
 
 fn App.peek_msg(mut a: App, m: PeekMsg, now_ns: u64) {
     match m {
@@ -183,41 +198,48 @@ priv fn App.tell_agent(mut a: App, id: str) {
     if text.trim().is_empty() || a.is_telling(id) || !a.takes_no_text(id).is_empty() || a.asks_first(id) { return }
     if std.json.encode(text).len() > MAX_MESSAGE { a.untaken.insert(id.clone(), "The message is too long to be sent."); a.stale = true; return }
     a.write_unsent(id, "")
-    a.telling.push((id.clone(), text.clone()))
+    a.telling.push(Telling { id: id.clone(), text: text.clone(), name: a.name_of(id) })
     a.effects.push(.Tell { id: id.clone(), text })
     // Who answers has read it.
     a.saw([id.clone()])
     a.answered.retain { o => o != id }
 }
 
+priv const NOT_SENT: str = "It was not sent, because "
+
 /// Why the server has not taken a text. It words that for the command line.
-fn untaken_why(code: i32, message: str) -> str { if code == proto.ERR_BLOCKED { "It was not sent, because the agent has just asked something." } else { sentence(message) } }
+fn untaken_why(code: i32, message: str) -> str { if code == proto.ERR_BLOCKED { "${NOT_SENT}the agent has just asked something." } else { sentence(message) } }
 
 /// The server has taken `text` for agent `id`, or says why not. Then it stands in the field again, before what was written since.
 fn App.peek_told(mut a: App, id: str, text: str, r: std.Result<(), str>) {
     // One from before the connection was lost has been given back already.
-    let .Some(at) = a.telling.find_index({ t => t.0 == id && t.1 == text }) else { return }
-    let _ = a.telling.try_remove(at)
+    let .Some(at) = a.telling.find_index({ t => t.id == id && t.text == text }) else { return }
+    let .Some(was) = a.telling.try_remove(at) else { return }
     a.stale = true
     let card = a.peek.clone()
     match r {
-        .Ok(_) => if card is .Some(p) && p.id == id { a.peek = .Some(Peek { sent: a.peek_text().is_empty(), news: true, ..p.clone() }) }
+        .Ok(_) => if card is .Some(p) && p.id == id && !was.gone { a.peek = .Some(Peek { sent: a.peek_text().is_empty(), news: true, ..p.clone() }) }
         .Err(why) => {
             if card is .Some(p) && p.id == id && p.gone is .Some((left, since)) { a.peek = .Some(Peek { gone: .Some((left.clone(), both(text, since))), ..p.clone() }); return }
-            if a.thread(id) is .None { return }
+            if was.gone || a.thread(id) is .None { a.say_dropped(was.name, text); return }
             a.write_unsent(id, both(text, a.unsent.lookup(id) ?? ""))
             a.untaken.insert(id.clone(), why.clone())
+            if carded_id(a) != id { a.say("Not sent to ${one_line(was.name)}: ${why.replace(NOT_SENT, "")}", a.now_ns) }
         }
     }
 }
 
 priv fn both(first: str, then: str) -> str { if then.is_empty() { first.clone() } else if first.is_empty() { then.clone() } else { "$first\n$then" } }
 
-/// Agent `id` has gone. If it is on the card, that says `why` and keeps what was written.
-fn App.peek_lost(mut a: App, id: str, why: str) {
+/// The agent on the card, or nothing.
+priv fn carded_id(a: App) -> str { match a.peek_shown() { .Some(p) => p.id.clone(), .None => "" } }
+
+/// Agent `id` with this name has gone. If it is on the card, that says `why` and keeps what was written.
+fn App.peek_lost(mut a: App, id: str, name: str, why: str) {
+    for i in 0..a.telling.len() { if a.telling[i].id == id { a.telling[i].gone = true } }
     let text = a.unsent.remove(id) ?? ""
     let _ = a.untaken.remove(id)
-    if a.peek_shown() is .Some(p) && p.id == id && p.gone is .None { a.peek = .Some(Peek { gone: .Some((why.clone(), text)), waits: false, ..p }); a.stale = true }
+    if a.peek_shown() is .Some(p) && p.id == id && p.gone is .None { a.peek = .Some(Peek { gone: .Some((why.clone(), text)), waits: false, ..p }); a.stale = true } else { a.say_dropped(name, text) }
 }
 
 /// The connection was lost, and with it all agents. Nobody knows whether what was on its way has arrived. Returns whether the
@@ -226,9 +248,10 @@ fn App.peek_cut_off(mut a: App) -> bool {
     let card = a.peek_shown()
     if card is .Some(p) {
         let way = ""
-        for t in a.telling { if t.0 == p.id { way = both(way, t.1) } }
+        for t in a.telling { if t.id == p.id { way = both(way, t.text) } }
         if !way.is_empty() { a.unsent.insert(p.id.clone(), both(way, a.unsent.lookup(p.id) ?? "")) }
-        a.peek_lost(p.id, if way.is_empty() { "The connection to Vein's server was lost." } else { "The connection to Vein's server was lost before it said whether this has arrived." })
+        a.peek_lost(p.id, p.name, if way.is_empty() { "The connection to Vein's server was lost." } else { "The connection to Vein's server was lost before it said whether this has arrived." })
+        if !way.is_empty() && a.peek is .Some(q) { a.peek = .Some(Peek { unsure: true, ..q.clone() }) }
     }
     a.unsent = Map.new()
     a.untaken = Map.new()
@@ -257,7 +280,7 @@ fn App.is_peek_ready(a: App) -> bool { a.asking.peek.ready && a.peek_shown() is 
 /// Notices what has changed on the card, and asks the server for more when it is time.
 fn App.step_peek(mut a: App, now_ns: u64) {
     if a.dialog != .Peek { if a.peek is .Some(_) { a.leave_peek() }; return }
-    if a.peek_shown() is .Some(p) && p.gone is .None && !a.is_agent(p.id) { a.peek_lost(p.id, "It is not there any more.") }
+    if a.peek_shown() is .Some(p) && p.gone is .None && !a.is_agent(p.id) { a.peek_lost(p.id, p.name, "It is not there any more.") }
     let .Some(p) = a.peek_shown() else { a.dialog = .None; return }
     let asks = a.peek_need(p) is .Some(_)
     if a.asking.peek.step(a.peek_stands(p), now_ns) && asks { a.stale = true }

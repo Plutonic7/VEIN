@@ -23,7 +23,9 @@ fn writes_to(mut a: App, id: str, text: str) { peeks_at(mut a, id, .List, a.now_
 test "only agents have a field, and the others say why not" {
     let a = all_kinds()
     a.threads.push(info("t4", .Exited))
-    for (id, why) in [("t1", ""), ("t2", ""), ("t3", "This is a program and no agent. Open it to type there."), ("t4", "It has ended."), ("t1/a2", "A subagent hears only from the agent that started it."), ("x:one", "It runs in another tool. Write to it there.")] {
+    for (id, name, chat) in [("t5", "codex", false), ("t6", "opencode", false), ("t7", "opencode", true), ("t8", "agy", false), ("t9", "grok", false), ("t10", "cursor-agent", false)] { a.threads.push(proto.ThreadInfo { agent: name.clone(), chat, ..info(id, .Working) }) }
+    let blind = "Vein cannot see when this one asks something. Open it to type there."
+    for (id, why) in [("t5", ""), ("t6", blind.clone()), ("t7", ""), ("t8", blind.clone()), ("t9", blind.clone()), ("t10", blind.clone()), ("t1", ""), ("t2", ""), ("t3", "This is a program and no agent. Open it to type there."), ("t4", "It has ended."), ("t1/a2", "A subagent hears only from the agent that started it."), ("x:one", "It runs in another tool. Write to it there.")] {
         peeks_at(mut a, id, .List, 0)
         assert carded(a) == id && (a.peek_field() is .Some(_)) == why.is_empty()
         assert peek_line(a) == (if why.is_empty() { "It reads this when it is ready." } else { why })
@@ -344,4 +346,161 @@ test "nothing else is open beside it" {
     a.link = .Lost { why: "x" }
     peeks_at(mut a, "t1", .List, 0)
     assert a.dialog == .None
+}
+
+priv fn remarked(a: App) -> str { match a.remark { .Some(r) => r.text.clone(), .None => "" } }
+
+test "Next offers to answer only where Vein can see a question" {
+    for (agent, chat, can) in [("claude", false, true), ("codex", false, true), ("opencode", true, true), ("opencode", false, false), ("agy", false, false)] {
+        let a = all_kinds()
+        a.threads[0] = proto.ThreadInfo { agent: agent.clone(), chat, status: .Idle, detail: .Asks, why: "Go on?", ..a.threads[0].clone() }
+        a.know_about(proto.About { id: "t1", since_ms: 1 }, S)
+        a.tick(2 * S)
+        assert a.next_need() is .Some(n) && n.id == "t1" && a.wants_text(n) == can
+    }
+}
+
+test "Open on the card opens its agent, and the card is gone" {
+    let a = all_kinds()
+    writes_to(mut a, "t1", "later")
+    on_card(mut a, "t2", .Go, S)
+    assert carded(a) == "t1" && a.panes.is_empty()
+    on_card(mut a, "t1", .Go, S)
+    assert a.dialog == .None && a.panes.len() == 1 && a.panes[0].id == "t1" && (a.typing_in() is .Some(_))
+    // What was written waits for the next look.
+    peeks_at(mut a, "t1", .List, S)
+    assert a.peek_text() == "later"
+}
+
+test "the card of a leader shows its open proposal, and its box takes the place of the card" {
+    let a = with_teams()
+    peeks_at(mut a, "t1", .List, S)
+    assert a.peek is .Some(p) && a.peek_need(p) is .None
+    hear_team(mut a, team_now([], 1, crew()), S)
+    assert a.peek is .Some(p) && a.peek_need(p) is .Some(n) && n.id == "t1" && n.ask is .None
+    a.update(.Team(.See { id: "t1" }), S)
+    assert (a.dialog is .Agree(_)) && a.peek is .None
+    a.tick(2 * S)
+    assert a.dialog is .Agree(_)
+}
+
+test "a subagent or an agent of another tool that goes while it is on the card says so" {
+    for id in ["t1/a2", "x:one"] {
+        let a = all_kinds()
+        peeks_at(mut a, id, .List, S)
+        a.tick(S)
+        assert peek_line(a) != "It is not there any more."
+        if id == "x:one" { a.receive(note("agents.gone", "{\"id\":\"x:one\"}"), S) } else { a.subs.retain { s => s.id != "t1/a2" } }
+        assert !a.is_agent(id)
+        a.tick(2 * S)
+        assert carded(a) == id && peek_line(a) == "It is not there any more." && a.peek is .Some(p) && p.gone is .Some(_)
+    }
+}
+
+test "a question on the card begins its half second anew once a window that nobody could see is back" {
+    let a = all_kinds()
+    needs_you(mut a, "t1", approve("q1", "rm a"), S)
+    peeks_at(mut a, "t1", .List, S)
+    a.tick(S)
+    a.tick(2 * S)
+    assert a.is_peek_ready()
+    a.set_away(true)
+    a.set_away(false)
+    a.tick(3 * S)
+    on_card(mut a, "t1", .Reply { ask: "q1", answer: ["allow"] }, 3 * S)
+    assert !a.is_peek_ready() && told_agents(mut a).is_empty()
+    a.tick(4 * S)
+    on_card(mut a, "t1", .Reply { ask: "q1", answer: ["allow"] }, 4 * S)
+    assert told_agents(mut a) == ["answer t1 q1 [allow]"]
+}
+
+test "a refusal is said where its card is not in sight" {
+    for closed in [true, false] {
+        let a = all_kinds()
+        a.threads[0].name = "fix login"
+        writes_to(mut a, "t1", "one")
+        on_card(mut a, "t1", .Send, S)
+        if closed { a.update(.CloseDialog, S) } else { peeks_at(mut a, "t2", .List, S) }
+        a.said("t1", .Told { text: "one" }, .Err(untaken_why(proto.ERR_BLOCKED, "")))
+        assert remarked(a) == "Not sent to fix login: the agent has just asked something."
+        peeks_at(mut a, "t1", .List, S)
+        assert a.peek_text() == "one"
+    }
+    let a = all_kinds()
+    writes_to(mut a, "t1", "one")
+    on_card(mut a, "t1", .Send, S)
+    a.update(.CloseDialog, S)
+    a.said("t1", .Told { text: "one" }, .Err("No room."))
+    assert remarked(a) == "Not sent to ${a.name_of("t1")}: No room."
+    // On its card it stands there.
+    a.remark = .None
+    peeks_at(mut a, "t1", .List, S)
+    on_card(mut a, "t1", .Send, S)
+    a.said("t1", .Told { text: "one" }, .Err("No room."))
+    assert remarked(a).is_empty() && peek_line(a) == "No room."
+}
+
+/// The card of an agent called "fix login" with `text` in its field, and that agent goes.
+priv fn login_writes(text: str) -> App { let a = all_kinds(); a.threads[0].name = "fix login"; writes_to(mut a, "t1", text); a }
+priv fn t1_goes(mut a: App) { a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S) }
+
+test "what was written to an agent that has gone is not lost without a word" {
+    let gone = "What you wrote to fix login was not sent."
+    // Behind a closed card, at once.
+    let a = login_writes("one")
+    a.update(.CloseDialog, S)
+    t1_goes(mut a)
+    assert remarked(a) == gone && a.unsent.is_empty()
+    // On the card it can be copied until that closes, whatever takes its place.
+    for way in 0..3 {
+        let b = login_writes("one")
+        t1_goes(mut b)
+        assert remarked(b).is_empty() && b.peek_text() == "one"
+        match way { 0 => b.update(.CloseDialog, S), 1 => peeks_at(mut b, "t2", .List, S), _ => b.leave_peek() }
+        assert remarked(b) == gone
+    }
+    // Nothing was written.
+    let c = login_writes("")
+    t1_goes(mut c)
+    c.update(.CloseDialog, S)
+    assert remarked(c).is_empty()
+    // It was on its way. Another agent with the same id does not get it back.
+    let d = login_writes("one")
+    on_card(mut d, "t1", .Send, S)
+    d.update(.CloseDialog, S)
+    t1_goes(mut d)
+    assert remarked(d).is_empty()
+    d.receive(note("thread.changed", std.json.encode(info("t1", .Idle))), S)
+    assert !d.is_telling("t1")
+    d.said("t1", .Told { text: "one" }, .Err("there is no thread t1"))
+    assert remarked(d) == gone && d.unsent.is_empty() && d.untaken.is_empty() && d.telling.is_empty()
+    // Without the server nobody knows.
+    let e = login_writes("one")
+    on_card(mut e, "t1", .Send, S)
+    e.lost("gone")
+    e.update(.CloseDialog, S)
+    assert remarked(e) == "What you wrote to fix login may not have arrived."
+}
+
+test "a screen reader hears what has become of a text, and that the agent asks something now" {
+    let a = all_kinds()
+    assert a.peek_heard() == ("", "")
+    writes_to(mut a, "t1", "one")
+    assert a.peek_heard() == ("t1", "")
+    on_card(mut a, "t1", .Send, S)
+    assert a.peek_heard() == ("t1", "")
+    a.said("t1", .Told { text: "one" }, .Ok(()))
+    assert a.peek_heard() == ("t1", "Sent")
+    on_card(mut a, "t1", .Line("two"), S)
+    assert a.peek_heard() == ("t1", "")
+    on_card(mut a, "t1", .Send, S)
+    a.said("t1", .Told { text: "two" }, .Err("No room."))
+    assert a.peek_heard() == ("t1", "No room.")
+    needs_you(mut a, "t1", approve("q1", "rm a"), S)
+    assert a.peek_heard() == ("t1", "It asks something now. Your text stays here until that is answered.")
+    on_card(mut a, "t1", .Line(""), S)
+    assert a.peek_heard() == ("t1", "It asks something now.")
+    a.receive(note("agents.ask", "{\"id\":\"t1\"}"), S)
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+    assert a.peek_heard() == ("t1", "It was removed.")
 }
