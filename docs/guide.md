@@ -691,8 +691,16 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
   Antigravity does not ask either, and may change files in the folder without asking, depending on its
   settings.
-- A message that you send while the agent works waits until it is done. Interrupting the agent drops
-  the messages that wait, and the conversation says so.
+- A message that you send while the agent works waits until it is done. "Show" above the field opens the list of those that
+  wait. Press one to see all of it and to change, move, copy or remove it, or to send it next.
+  Ctrl+Shift+P finds the list as "Messages that wait".
+- While you change one, it and those behind it stay, until you press "Save" or "Leave as it was" (Escape). What you were
+  writing in the field comes back then. If the window closes or loses its connection, the message stays as it was and goes
+  out when it is its turn. If a change comes too late, the window says so and keeps what you wrote in the field.
+- Messages from other agents wait in the same list and say who sent them. You can move and remove them, but not change
+  them. If you remove one, `vein ask` ends with an error, and an agent that used `vein send` is told when it next writes to
+  that chat. At most 100 messages can wait in one chat.
+- Interrupting the agent drops the messages that wait, and the conversation says so.
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
   Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.

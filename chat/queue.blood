@@ -1,0 +1,123 @@
+/// The messages that wait for an agent, in the order in which it gets them. Each goes out at most once, never while somebody
+/// changes it, and nothing goes past one that is held.
+namespace chat
+
+/// The most messages that can wait in one chat.
+pub const MOST_WAITING: u64 = 100
+/// The most bytes of all of them together that are told to windows. As JSON it can be six times as much.
+priv const MAX_LISTED: u64 = 30_000
+/// How many of those that were removed are still known as such.
+priv const MAX_REMOVED: u64 = 1000
+
+/// One message that waits. `head` is what Vein puts before the text, and `from` the thread that sent it, or empty for a person.
+struct Item { id: u64, version: u64 = 1, text: str, head: str = "", from: str = "" }
+
+/// `holds` are the connections that change a message, each with its id, and `rev` counts what has changed. `removed` are those that
+/// somebody took away, and `sent` those that went out since `Talk.take_sent`.
+struct Queue { items: Vec<Item> = [], rev: u64 = 0, next_id: u64 = 1, holds: Vec<(u64, u64)> = [], removed: Vec<u64> = [], sent: Vec<Sent> = [] }
+
+/// A message that has gone out, and the entry that it is in the conversation.
+pub struct Sent { pub id: u64, pub from: str, pub text: str, pub n: u64 }
+
+/// What has become of a message that had to wait.
+@derive(Copy, Eq, Show) pub enum Fate { Waits, Gone, Removed }
+
+/// Why nothing was done with a message: it has gone out, somebody has removed it, its text is another one by now, it is the
+/// message of another agent, or its new text is empty.
+@derive(Copy, Eq, Show) pub enum Refusal { Gone, Removed, Changed, NotYours, Empty }
+
+/// Puts a message at the end, or sends it if nothing keeps it. Gives its id.
+pub fn Talk.enqueue(mut t: Talk, text: str, from: str = "", head: str = "") -> u64 {
+    let id = t.queue.next_id
+    t.queue.next_id += 1
+    t.queue.items.push(Item { id, text: text.clone(), head: head.clone(), from: from.clone() })
+    t.queue.rev += 1
+    t.next_turn()
+    id
+}
+
+/// Does `what` with message `item`, for connection `conn`, and gives all of its text. Afterwards the next one goes out if nothing
+/// keeps it any more.
+pub fn Talk.queue_do(mut t: Talk, conn: u64, item: u64, version: u64, what: proto.QueueDo) -> str fails { Refusal } {
+    // What the message is by now does not matter to whoever lets go of it.
+    if what == .LetGo { t.queue.holds.retain { h => h != (conn, item) } }
+    let at = t.queue.place(item, if what == .LetGo { .None } else { .Some(version) })?
+    let text = t.queue.items[at].text.clone()
+    match what {
+        .Read => return text
+        .LetGo => {}
+        .Hold => { t.queue.check_own(at)?; if !t.queue.holds.contains((conn, item)) { t.queue.holds.push((conn, item)) } }
+        .Change { text: new } => {
+            t.queue.check_own(at)?
+            if new.trim().is_empty() { fail .Empty }
+            t.queue.items[at].text = new.clone()
+            t.queue.items[at].version += 1
+            t.queue.holds.retain { h => h != (conn, item) }
+            text = new.clone()
+        }
+        .Up => if at > 0 { t.queue.move_to(at, at - 1) }
+        .Down => if at + 1 < t.queue.items.len() { t.queue.move_to(at, at + 1) }
+        .Next => t.queue.move_to(at, 0)
+        .Remove => t.queue.take_away(at)
+    }
+    t.queue.rev += 1
+    t.next_turn()
+    text
+}
+
+/// Connection `conn` has closed. What it was changing stays as it was, and may go out.
+pub fn Talk.forget(mut t: Talk, conn: u64) {
+    if !t.queue.holds.any({ h => h.0 == conn }) { return }
+    t.queue.holds.retain { h => h.0 != conn }
+    t.queue.rev += 1
+    t.next_turn()
+}
+
+/// The messages that wait, for a window. Together they fit in one message to it, so the more there are, the less of each is told.
+pub fn Talk.waiting(t: Talk) -> Vec<proto.Waiting> {
+    let most = MAX_LISTED / std.num.max(t.queue.items.len(), 1)
+    [proto.Waiting {
+        id: i.id, version: i.version, text: i.text[0..std.text.floor_char_boundary(i.text, std.num.min(i.text.len(), most))].clone(), from: i.from.clone()
+        cut: i.text.len() > most, held: t.queue.is_held(i.id)
+    } for i in t.queue.items]
+}
+
+/// The same as the agent will get them.
+pub fn Talk.queued(t: Talk) -> Vec<str> { ["${i.head}${i.text}" for i in t.queue.items] }
+
+/// All of message `item` and the thread that sent it, or nothing if it does not wait.
+pub fn Talk.text_of(t: Talk, item: u64) -> str { for i in t.queue.items { if i.id == item { return i.text.clone() } }; "" }
+pub fn Talk.sender_of(t: Talk, item: u64) -> str { for i in t.queue.items { if i.id == item { return i.from.clone() } }; "" }
+
+pub fn Talk.fate(t: Talk, item: u64) -> Fate { if t.queue.items.any({ i => i.id == item }) { .Waits } else if t.queue.removed.contains(item) { .Removed } else { .Gone } }
+
+/// Takes what has gone out since this was asked last.
+pub fn Talk.take_sent(mut t: Talk) -> Vec<Sent> { std.mem.replace(mut t.queue.sent, []) }
+
+/// Where message `item` stands, if it still waits and has that version.
+priv fn Queue.place(q: Queue, item: u64, version: Option<u64>) -> u64 fails { Refusal } {
+    let .Some(at) = q.items.find_index({ i => i.id == item }) else { fail if q.removed.contains(item) { Refusal.Removed } else { Refusal.Gone } }
+    if version is .Some(v) && v != q.items[at].version { fail .Changed }
+    at
+}
+
+/// What another agent wrote goes out under its name, so nobody else may write it.
+priv fn Queue.check_own(q: Queue, at: u64) fails { Refusal } { if !q.items[at].from.is_empty() { fail .NotYours } }
+
+priv fn Queue.is_held(q: Queue, item: u64) -> bool { q.holds.any({ h => h.1 == item }) }
+
+priv fn Queue.move_to(mut q: Queue, from: u64, to: u64) { if q.items.try_remove(from) is .Some(i) { q.items.insert(to, i) ?? () } }
+
+fn Queue.take_away(mut q: Queue, at: u64) {
+    let .Some(i) = q.items.try_remove(at) else { return }
+    q.holds.retain { h => h.1 != i.id }
+    q.removed.push(i.id)
+    if q.removed.len() > MAX_REMOVED { let _ = q.removed.try_remove(0) }
+}
+
+/// Takes the first one, unless it is held.
+fn Queue.next(mut q: Queue) -> Option<Item> {
+    if q.items.is_empty() || q.is_held(q.items[0].id) { return .None }
+    q.rev += 1
+    q.items.try_remove(0)
+}

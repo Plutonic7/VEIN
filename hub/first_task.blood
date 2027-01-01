@@ -21,13 +21,14 @@ priv const TYPED: str = "Someone has typed into the agent, so the task waits. \"
 priv const IN_CHANGE: str = "Someone is changing it, so it waits."
 priv const TOO_LATE: str = "The agent was not ready within 2 minutes."
 priv const LINES_APART: str = "The agent would take each line for a message of its own, so a task of several lines cannot be sent. Make it one line."
-priv const HAS_ENDED: str = "The agent has ended."
+const HAS_ENDED: str = "The agent has ended."
 priv const NO_ENTER: str = "Enter was not pressed, because the agent has just asked something. The text stands in its own field: look there before you send it again."
 priv const NO_SIGN: str = "Nothing shows that the agent has begun with it. Look there before you send it again."
 
 /// `is_edited` is whether it is held only because someone changes it, and `editors` are their connections. `calm_ns` is since when
-/// the agent is ready, `is_going` whether the task is being typed, and `given_ns` when Enter was pressed after it, or when a chat was given it.
-struct FirstTask { text: str, stage: proto.TaskStage = .Waits, why: str = "", is_edited: bool = false, editors: Vec<u64> = [], calm_ns: Option<u64> = .None, is_going: bool = false, given_ns: Option<u64> = .None }
+/// the agent is ready, `is_going` whether the task is being typed, and `given_ns` when Enter was pressed after it, or when a chat was given it,
+/// where it waits as message `item`.
+struct FirstTask { text: str, item: u64 = 0, stage: proto.TaskStage = .Waits, why: str = "", is_edited: bool = false, editors: Vec<u64> = [], calm_ns: Option<u64> = .None, is_going: bool = false, given_ns: Option<u64> = .None }
 
 /// What windows are told of `f`, or nothing if there is none or the agent has it as far as is known.
 fn told_of_task(f: Option<FirstTask>) -> Option<proto.TaskWaits> {
@@ -135,9 +136,15 @@ priv fn Hub.task_of(h: Hub, id: str) -> Option<FirstTask> {
     if h.find(id) is .Some(at) { h.threads[at].first.clone() } else { .None }
 }
 
-priv fn Hub.keep_task(mut h: Hub, id: str, f: Option<FirstTask>) {
+fn Hub.keep_task(mut h: Hub, id: str, f: Option<FirstTask>) {
     if h.find_chat(id) is .Some(at) { h.chats[at].info.task_waits = told_of_task(f); h.chats[at].first = f.clone() }
     if h.find(id) is .Some(at) { h.threads[at].keep_task(f) }
+}
+
+/// Agent `id` does not get its task `text` any more, so it is not what it works at either.
+fn Hub.forget_task(mut h: Hub, id: str, text: str) {
+    if !h.abouts.is_other_task(id, .Some(text.clone())) { h.abouts.change(id, .Some(""), .None) }
+    h.keep_task(id, .None)
 }
 
 /// Connection `conn` has gone. What it was changing may go again, unless another one changes that too.
@@ -152,7 +159,7 @@ fn Hub.forget_editor(mut h: Hub, conn: u64) {
 }
 
 /// `task` without the ends of lines behind it, of which each could be another Enter.
-priv fn without_end(task: str) -> str { let n = task.len(); while n > 0 && (task.byte(n - 1) == 10 || task.byte(n - 1) == 13) { n -= 1 }; task[0..n].clone() }
+fn without_end(task: str) -> str { let n = task.len(); while n > 0 && (task.byte(n - 1) == 10 || task.byte(n - 1) == 13) { n -= 1 }; task[0..n].clone() }
 
 /// Keeps `task` for agent `id`, which was only just started. A chat has a queue of its own, and takes it from there.
 fn Hub.begin_task(mut h: Hub, id: str, task: str, now_ns: u64) {
@@ -160,8 +167,7 @@ fn Hub.begin_task(mut h: Hub, id: str, task: str, now_ns: u64) {
     h.abouts.change(id, .Some(task.clone()), .None)
     let f = FirstTask { text: without_end(task) }
     if h.find_chat(id) is .Some(at) {
-        h.chats[at].talk.say(task)
-        h.chats[at].turn.was_sent(now_ns)
+        f.item = h.chats[at].talk.enqueue(task)
         f.given_ns = .Some(now_ns)
     } else if h.find(id) is .Some(at) {
         let why = proto.ready_fault(h.threads[at].info.agent)
@@ -181,8 +187,7 @@ fn Hub.change_task(mut h: Hub, conn: u64, r: jsonrpc.Request, now_ns: u64) -> Re
     if changes && info.status == .Exited { fail exited(p.id) }
     match p.act {
         .Drop => {
-            if !h.abouts.is_other_task(p.id, .Some(f.text.clone())) { h.abouts.change(p.id, .Some(""), .None) }
-            h.keep_task(p.id, .None)
+            h.forget_task(p.id, f.text)
             .Now(line_of(jsonrpc.Response.ok_null(r.id.clone())))
         }
         .Edit => {
@@ -226,7 +231,7 @@ priv fn Hub.give_task(mut h: Hub, at: u64, conn: u64, teller: Option<Teller>, no
 
 /// Gives each agent that is ready its task, and sees what has become of those that were given.
 fn Hub.step_tasks(mut h: Hub, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
-    for i in 0..h.chats.len() { h.chats[i].see_task() }
+    for i in 0..h.chats.len() { h.see_chat_task(i) }
     for i in 0..h.threads.len() {
         let .Some(f) = h.threads[i].first.clone() else { continue }
         if f.is_going { continue }
@@ -256,17 +261,6 @@ priv fn Thread.see_begun(mut t: Thread, f: FirstTask, from_ns: u64, now_ns: u64)
     // One that asks something can begin after that.
     if t.looked == .Blocked { t.first = .Some(FirstTask { given_ns: .Some(now_ns), ..f.clone() }); return }
     if ms_between(from_ns, now_ns) >= BEGUN_MS { t.task_is(.Unclear, NO_SIGN) }
-}
-
-/// Once the agent has taken its task, or a person has stopped it before that, the conversation shows so.
-priv fn Chat.see_task(mut c: Chat) {
-    let .Some(f) = c.first else { return }
-    if f.given_ns is .None { return }
-    let has_it = c.talk.has_said(f.text)
-    if has_it || (c.info.status != .Exited && c.talk.queued().is_empty()) { c.first = .None; return }
-    if c.info.status != .Exited { return }
-    c.first = .Some(FirstTask { stage: .Unsent, why: HAS_ENDED, given_ns: .None, ..f.clone() })
-    c.info.task_waits = told_of_task(c.first)
 }
 
 /// Whether thread `id` is still to get its task without a person, so that it is not idle for whoever waits for that.

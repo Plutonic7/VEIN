@@ -1,0 +1,116 @@
+/// The messages that wait in a chat: changing them for a window, and what those who sent them hear of it.
+namespace hub
+
+/// How much of a message that was removed its sender is told.
+priv const MAX_REMOVED_TOLD: u64 = 200
+
+/// Connection `conn` has sent message `item` of a chat and waits for the answer. `n` is its entry once it has gone out.
+@derive(Copy) struct Asker { conn: u64, item: u64, n: Option<u64> = .None }
+
+/// A message of thread `from` that somebody has removed. Nobody waits for its answer, so its sender hears of it when it writes again.
+struct Untold { from: str, text: str }
+
+/// What has become of the message whose answer a wait is for.
+priv enum Asked { Waits, Removed, Answered(str), Other }
+
+/// Answers `chat.queue`, with which connection `conn` changes a message that waits in chat `at`.
+fn Hub.change_queue(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request) -> str fails { jsonrpc.RpcError } {
+    let p = r.decode_params<proto.QueueParams>()?
+    let from = h.chats[at].talk.sender_of(p.item)
+    let text = try { h.chats[at].talk.queue_do(conn, p.item, p.version, p.what)? } catch { why => fail refused_for(p.id, why) }
+    if p.what == .Remove && !from.is_empty() && !h.chats[at].askers.any({ a => a.item == p.item }) { h.chats[at].untold.push(Untold { from, text: gist(text, MAX_REMOVED_TOLD) }) }
+    result_line(r.id, proto.TextResult { text })
+}
+
+priv fn refused_for(id: str, why: chat.Refusal) -> jsonrpc.RpcError {
+    match why {
+        .Gone => jsonrpc.RpcError.new(proto.ERR_STALE, "this message has gone out already")
+        .Removed => jsonrpc.RpcError.new(proto.ERR_STALE, "this message has been removed meanwhile")
+        .Changed => jsonrpc.RpcError.new(proto.ERR_CHANGED, "this message has been changed meanwhile")
+        .NotYours => jsonrpc.RpcError.invalid_params("this message was written by another agent, so it can only be moved or removed")
+        .Empty => jsonrpc.RpcError.invalid_params("the message is empty")
+    }
+}
+
+/// Keeps the message `p` of connection `conn` for chat `at`, or sends it at once.
+fn Hub.write_to_chat(mut h: Hub, conn: u64, at: u64, p: proto.SendParams, now_ns: u64) fails { jsonrpc.RpcError } {
+    h.chats[at].tell_removed(p.from)?
+    if h.chats[at].talk.waiting().len() >= chat.MOST_WAITING { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "${chat.MOST_WAITING} messages wait for ${p.id} already, so this one was not taken") }
+    let item = h.chats[at].talk.enqueue(p.text, p.from, h.head_for(p))
+    if p.answer {
+        h.chats[at].askers.retain { a => a.conn != conn }
+        h.chats[at].askers.push(Asker { conn, item })
+    }
+    h.see_sent(at, now_ns)
+}
+
+/// Fails if somebody has removed messages of thread `from` that it has not heard of yet.
+priv fn Chat.tell_removed(mut c: Chat, from: str) fails { jsonrpc.RpcError } {
+    let gone = [u.text.clone() for u in c.untold if u.from == from]
+    if gone.is_empty() { return }
+    c.untold.retain { u => u.from != from }
+    let what = if gone.len() == 1 { "your message \"${gone[0]}\" was" } else { "${gone.len()} of your messages, the last one \"${gone[gone.len() - 1]}\", were" }
+    fail jsonrpc.RpcError.new(proto.ERR_STALE, "$what removed before ${c.info.id} got ${if gone.len() == 1 { "it" } else { "them" }}, so this one was not sent either; send it again if it still fits")
+}
+
+/// Takes note of the messages that have gone out to chat `at`. Until then nobody has said anything to it.
+fn Hub.see_sent(mut h: Hub, at: u64, now_ns: u64) {
+    let id = h.chats[at].info.id.clone()
+    for s in h.chats[at].talk.take_sent() {
+        h.chats[at].turn.was_sent(now_ns)
+        for i in 0..h.chats[at].askers.len() { if h.chats[at].askers[i].item == s.id { h.chats[at].askers[i].n = .Some(s.n) } }
+        h.heard_between(s.from, id, s.text, now_ns)
+    }
+}
+
+/// Connection `conn` has closed. What it was changing may go out, and nobody waits for its answers.
+fn Hub.forget_in_chats(mut h: Hub, conn: u64) {
+    for i in 0..h.chats.len() {
+        h.chats[i].talk.forget(conn)
+        h.chats[i].askers.retain { a => a.conn != conn }
+    }
+}
+
+/// The message of connection `conn` in chat `id` whose answer it waits for, or 0.
+fn Hub.asked_by(h: Hub, conn: u64, id: str) -> u64 {
+    let .Some(at) = h.find_chat(id) else { return 0 }
+    for a in h.chats[at].askers { if a.conn == conn { return a.item } }
+    0
+}
+
+priv fn Hub.asked_in(h: Hub, w: Wait) -> Asked {
+    let .Some(at) = h.find_chat(w.thread) else { return .Other }
+    let .Some(i) = h.chats[at].askers.find_index({ a => a.conn == w.conn && a.item == w.message }) else { return .Other }
+    if h.chats[at].askers[i].n is .Some(n) { return if h.chats[at].talk.answer_to(n) is .Some(said) { .Answered(said) } else { .Other } }
+    match h.chats[at].talk.fate(w.message) { .Waits => .Waits, .Removed => .Removed, .Gone => .Other }
+}
+
+/// Why `w` ends without an answer: its message will never get to the agent.
+fn Hub.cut_short(h: Hub, w: Wait) -> Option<jsonrpc.RpcError> {
+    match h.asked_in(w) {
+        .Removed => .Some(jsonrpc.RpcError.new(proto.ERR_STALE, "the message was removed before ${w.thread} got it"))
+        _ => .None
+    }
+}
+
+/// Whether the message of `w` still waits, so that what the agent says or does not say now is no answer to it.
+fn Hub.is_still_waiting(h: Hub, w: Wait) -> bool { h.asked_in(w) is .Waits }
+
+/// What was said to the message of `w`, if the chat has gone on with another one since.
+fn Hub.answer_in_chat(h: Hub, w: Wait) -> Option<str> { if h.asked_in(w) is .Answered(said) { .Some(said.clone()) } else { .None } }
+
+/// Once the agent has its first task, the conversation shows that. Until then it is a message that waits, and somebody can change or
+/// remove it there.
+fn Hub.see_chat_task(mut h: Hub, at: u64) {
+    let .Some(f) = h.chats[at].first.clone() else { return }
+    if f.given_ns is .None { return }
+    let id = h.chats[at].info.id.clone()
+    let fate = h.chats[at].talk.fate(f.item)
+    if fate == .Gone { h.chats[at].first = .None; return }
+    if h.chats[at].info.status == .Exited { h.keep_task(id, .Some(FirstTask { stage: .Unsent, why: HAS_ENDED, given_ns: .None, ..f })); return }
+    if fate == .Removed { h.forget_task(id, f.text); return }
+    let text = h.chats[at].talk.text_of(f.item)
+    if without_end(text) == f.text { return }
+    h.abouts.change(id, .Some(text.clone()), .None)
+    h.chats[at].first = .Some(FirstTask { text: without_end(text), ..f })
+}
