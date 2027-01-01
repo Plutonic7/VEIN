@@ -153,10 +153,10 @@ it in your editor, at its line if the name has one, as in `src/app.ts:42`, `src/
 `a/src/app.ts` or `b/src/app.ts`, as a diff writes them, it is tried without the `a/` or `b/`, and `/c/code/app.ts` is
 `C:\code\app.ts`. A name with spaces needs quotes around it. Vein only gives a file to the editor as something to show:
 it runs no script, and it gives no shortcut (`.lnk`) to an editor, because that can lead to another computer. It does
-not look for files on other computers or on network drives, nor on a drive letter made with `subst`. Files that tell an
-editor which folders to open, such as `.code-workspace`, stay closed, because those folders can be on another computer.
-A program that asked for the mouse gets the click itself, as with links; there, Shift and a right click open the menu,
-which has the file too.
+not look for files on other computers or on network drives. A drive letter made with `subst` counts as the folder that
+it stands for, if that is on this computer. Files that tell an editor which folders to open, such as `.code-workspace`,
+stay closed, because those folders can be on another computer. A program that asked for the mouse gets the click itself,
+as with links; there, Shift and a right click open the menu, which has the file too.
 
 What you copy from a terminal comes without what an agent puts around it: the indentation that all lines have, a frame such
 as "│" that every line has, and spaces at the ends of lines. What is further in than the rest stays so. Lines that only the
@@ -168,12 +168,13 @@ If an agent is removed elsewhere while you type in its pane or in its review, th
 keyboard until you close it, so that the next key is for no other agent.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
-PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
-branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind "Folder…".
-Vein opens a folder only if it is there and on this computer, and otherwise says
-why not. It opens none on a network drive or on a drive letter made with `subst`, because that can lead to another computer. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
-space that the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not
-give it those.
+PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and
+"Copy branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind
+"Folder…". Vein opens a folder only if it is there and on this computer, and otherwise says why not. It opens none on a
+network drive, and one on a drive letter made with `subst` only if that stands for a folder of this computer. If the
+disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the space that
+the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not give it
+those.
 
 "Put away" is in the menus of an agent, a pane and a tab, and in the field that finds things, while the agent asks you
 something or has failed, and when its program has ended with an error. The agent then has the sign of what is left: idle,
