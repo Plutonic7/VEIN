@@ -675,6 +675,8 @@ work on one repository without touching each other's files or yours.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder.
+- If you start an agent in a checkout where others were started that have not ended, the form names them and offers
+  a worktree. Their reviews say that the changes can be from any of them: Vein cannot know who changed a file.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
