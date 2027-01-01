@@ -117,14 +117,15 @@ sign. Its menu is in the top row, beside minimize. Panes next to each other have
 its menu there, and the others when the pointer is over them, together with buttons to review the thread, to show only that
 pane and to close it.
 
-A right click opens a menu for what is under the pointer: an agent in the list or in the tree, a tab, a folder, a space, the
-header of a pane, or the text in a terminal. It chooses nothing. What you see and where you type stay as they are until you
-choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu closes. A program
-that asked for the mouse gets the right click itself; hold Shift for the menu. In a terminal the menu copies what is
-selected, pastes, and opens or copies the link under the pointer. "Close the other tabs" ends no agent, and one Ctrl+Shift+U
-brings all of them back to their places, while the tab that you see stays. Shift+F10 and the menu key open the menu of what
-has the keyboard. Up and down go from one entry to the next, Enter does it, and Escape closes the menu. A program that asked
-for every key gets Shift+F10 itself.
+A right click opens a menu for what is under the pointer: an agent in the list or in the tree, a tab, a folder, a space,
+the header of a pane, or the text in a terminal. It chooses nothing. What you see and where you type stay as they are
+until you choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu
+closes and a box says so, so that the next key is for no agent. A program that asked for the mouse gets the right click
+itself; hold Shift for the menu. In a terminal the menu copies what is selected, pastes, and opens or copies the link
+under the pointer. "Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
+while the tab that you see stays. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from
+one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
+itself.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
