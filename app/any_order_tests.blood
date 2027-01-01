@@ -206,6 +206,7 @@ priv fn seen_now(a: App) -> str {
 /// is a pane, a tab, a tab of its own, or a pane and then its tab.
 priv fn wrong_at_once(a: App, kind: u64, at: u64, now_ns: u64) -> str {
     let b = a.clone()
+    reads_on(mut b, now_ns)
     b.update(.Review(.Close), now_ns)
     b.update(.TakeName, now_ns)
     let tabs = b.spaces[b.chosen ?? 0].tabs.len()
@@ -295,6 +296,7 @@ priv fn back_with_care(mut a: App, now_ns: u64) -> str {
 /// the focus where it was.
 priv fn others_and_back(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let .Some(space) = a.chosen else { return "" }
+    reads_on(mut a, now_ns)
     let tabs = a.with_shown(space).tabs
     let entries = a.entries
     if tabs.len() < 2 { return "" }
@@ -360,6 +362,7 @@ priv fn git_tells(mut a: App, at: str, found: bool, now_ns: u64) {
 
 /// Does one thing that a person, an agent or the server can do, and says which.
 priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    reads_on(mut a, now_ns)
     let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
@@ -376,8 +379,8 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
         10 => {
             // Those with a message stay, to see that it does.
             if id == "t1" || id == "t4" { return "" }
-            a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
-            "remove $id"
+            let wrong = goes_away(mut a, id, now_ns)
+            "remove $id$wrong"
         }
         11 => {
             // Some are started by another one, also in its folder.
@@ -883,8 +886,8 @@ priv fn by_itself_now(mut a: App, mut seed: u64, now_ns: u64) -> str {
     match dice(mut seed, 7) {
         0 | 1 => {
             if id == "t1" || id == "t4" { return "" }
-            a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
-            "$id is removed"
+            let wrong = goes_away(mut a, id, now_ns)
+            "$id is removed$wrong"
         }
         2 => { let at = [APP, WEB, TREE, OWN][n].clone(); a.receive(note("thread.changed", std.json.encode(if at == OWN { in_tree("m${now_ns / S}", at) } else { works_in("m${now_ns / S}", at) })), now_ns); "m${now_ns / S} starts in $at" }
         3 => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][n], detail: [proto.Detail.Plain, .Failed, .Asks, .Background][(now_ns / S) % 4], ..a.threads[a.thread(id) ?? 0].clone() })), now_ns); "$id changes" }
@@ -907,7 +910,7 @@ priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
     let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
     if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
     match m {
-        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Peek(.Open { id: who, .. }) | .Talk { id: who, .. } => who == id
         .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
         // What starts a program is only ever for the folder that the menu named.
         .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
@@ -1072,4 +1075,197 @@ test "the spaces stand in the order of the agents, whenever git answers" {
         assert ("$first $answers", [folder_key(f) for f in folders_of(a)]) == ("$first $answers", [folder_key(f) for f in right])
     }
     assert moved > 500
+}
+
+/// What a person can see and answer below the list now: the agent and its question.
+priv fn asked_below(a: App) -> (str, str) {
+    let .Some(n) = a.next_need() else { return ("", "") }
+    (n.id.clone(), match n.ask { .Some(q) => q.id.clone(), .None => "" })
+}
+
+/// Something happens to one of four agents or a guest, without the person: it asks, asks something else, goes on, ends its
+/// answer with a question, ends, or is put away. Sometimes the server goes, and another one has agents and questions with the
+/// same names.
+priv fn news_of_questions(mut a: App, mut seed: u64, mut asked: u64, now_ns: u64) {
+    let at = dice(mut seed, 4)
+    let id = "t${at + 1}"
+    match dice(mut seed, 12) {
+        0 | 1 | 2 | 3 => { asked += 1; if a.thread(id) is .Some(i) { is_now(mut a, i, .Blocked, .Plain, "") }; needs_you(mut a, id, approve("q$asked", "rm $asked"), now_ns); a.know_about(know(id, "", "", 1000 * dice(mut seed, 90)), now_ns) }
+        4 | 5 | 6 => { a.receive(note("agents.ask", "{\"id\":\"$id\"}"), now_ns); if a.thread(id) is .Some(i) { is_now(mut a, i, .Working, .Plain, "") } }
+        7 => if a.thread(id) is .Some(i) { a.receive(note("agents.ask", "{\"id\":\"$id\"}"), now_ns); is_now(mut a, i, .Idle, .Asks, "Which?") }
+        8 => if a.thread(id) is .Some(i) { is_now(mut a, i, .Exited, .Plain, "") }
+        9 => a.know_guest(visitor("one", if dice(mut seed, 2) == 0 { .Blocked } else { .Working }), now_ns)
+        10 => a.said(id, .Answer { ask: if dice(mut seed, 2) == 0 { a.asks_now(id) } else { "q${dice(mut seed, asked + 1)}" } }, if dice(mut seed, 2) == 0 { .Ok(()) } else { .Err("not open") })
+        _ => if dice(mut seed, 6) == 0 {
+            a.lost("gone")
+            a.set_threads([info("t$n", .Blocked) for n in 1..5], now_ns)
+            // Numbers begin anew there.
+            if dice(mut seed, 2) == 0 { asked = 0 }
+        }
+    }
+}
+
+test "no answer that is given below the list goes to another question, in any order of things" {
+    let (answers, late, stale): (u64, u64, u64) = (0, 0, 0)
+    for round in 0..40 {
+        let seed: u64 = round * 7919 + 3
+        let a = three()
+        a.threads.push(info("t4", .Working))
+        let (now, asked): (u64, u64) = (1000 * S, 0)
+        // What was there at the last look, and since when without a break.
+        let (seen, since_ns): ((str, str), u64) = (("", ""), now)
+        let story = ""
+        for _ in 0..400 {
+            let was = asked_below(a)
+            if dice(mut seed, 3) == 0 { news_of_questions(mut a, mut seed, mut asked, now) }
+            // The window does not always look before the next press.
+            if dice(mut seed, 4) > 0 { now += 40_000_000 * (1 + dice(mut seed, 9)); a.tick(now) }
+            if dice(mut seed, 20) == 0 { a.update(.Tree(if dice(mut seed, 2) == 0 { TreeMsg.Asks } else { TreeMsg.Hide }), now) }
+            let is = asked_below(a)
+            if is != seen || is != was { seen = is.clone(); since_ns = now }
+            let _ = done(mut a)
+            // A press on what stands there, or on a button that was drawn before the news.
+            let old = dice(mut seed, 3) == 0
+            let aim = if old { was } else { is.clone() }
+            a.update(.Next(.Reply { id: aim.0.clone(), ask: aim.1.clone(), answer: "allow" }), now)
+            for e in done(mut a) {
+                if !e.starts_with("answer ") { continue }
+                story = "$round: $e, with $is there for ${(now - since_ns) / 1_000_000} ms"
+                assert (if e == "answer ${is.0} ${is.1} [allow]" && now - since_ns >= TOO_SOON_NS && a.asks.any({ k => k.id == is.0 && k.ask is .Some(q) && q.id == is.1 }) { "" } else { story }) == ""
+                answers += 1
+            }
+            if now - since_ns < TOO_SOON_NS { late += 1 }
+            if old && aim != is { stale += 1 }
+        }
+    }
+    assert (if answers > 200 && late > 2000 && stale > 200 { "" } else { "$answers $late $stale" }) == ""
+}
+
+/// Agents of each kind, a shell and a guest, of which the server does not tell everything: for some of them the window does not
+/// know yet that they ask.
+priv fn for_cards() -> App {
+    let a = all_kinds()
+    for n in 4..7 { a.threads.push(info("t$n", .Idle)); a.homes.push(Home { thread: "t$n", folder: "C:\\code" }) }
+    a.threads[4].chat = true
+    a
+}
+
+/// What goes to the server from `a` that must not, when `card` is the agent on the card and `asks` says whether it was asking. Each
+/// text begins with the id of the one that it is for.
+priv fn wrong_from_card(mut a: App, card: str, asks: bool) -> str {
+    for e in done(mut a) {
+        let w = e.split(" ")
+        if w[0] == "glance" { if w[1] != card { return "$e, but the card is of $card" }; continue }
+        if w[0] == "answer" { if w[1] != card { return "$e, but the card is of $card" }; if w[2] != "q${w[1]}" { return "$e is for another question" }; continue }
+        if ["input", "say", "interrupt", "switch", "kill", "remove"].any({ x => x == w[0] }) { return "a card does not do this: $e" }
+        if w[0] != "tell" { continue }
+        if w[1] != card || w[2].split("\n")[0] != card { return "$e, but the card is of $card" }
+        if asks { return "$e, but it asks something" }
+        if card == "t3" || card.contains("/") || card.contains(":") { return "$e, but that one reads nothing" }
+    }
+    ""
+}
+
+test "in any order, a text from a card reaches only its agent, and none that asks" {
+    let sent: u64 = 0
+    for round in 0..150 {
+        let seed = 1 + round * 7919
+        let a = for_cards()
+        let now = S
+        let story = ""
+        for _ in 0..80 {
+            now += dice(mut seed, 4) * 300_000_000
+            let all: Vec<str> = [t.id.clone() for t in a.threads]
+            all.push("t1/a2")
+            all.push("x:one")
+            let id = all[dice(mut seed, all.len())].clone()
+            // The one on the card, or sometimes another one: a message that comes late.
+            let card = carded(a)
+            let who = if card.is_empty() || dice(mut seed, 8) == 0 { id.clone() } else { card.clone() }
+            let did = match dice(mut seed, 20) {
+                0 | 1 => { peeks_at(mut a, id, [PeekFrom.List, .Tree, .Turns, .Next, .Elsewhere][dice(mut seed, 5)], now); "look at $id" }
+                2 | 3 | 4 | 5 => { if a.peek_text().is_empty() { on_card(mut a, who, .Line("$who text"), now) } else { on_card(mut a, who, .Break, now) }; "write to $who" }
+                6 | 7 | 8 | 9 | 10 => { on_card(mut a, who, .Send, now); "send to $who" }
+                11 => { a.update(.Peek(.Step { back: dice(mut seed, 2) == 0 }), now); "step" }
+                12 => { a.update(.CloseDialog, now); "close" }
+                13 => { if a.thread(id) is .Some(_) { needs_you(mut a, id, approve("q$id", "rm"), now) }; "$id asks" }
+                14 => {
+                    // First the state, the question, or both.
+                    if a.thread(id) is .Some(at) && dice(mut seed, 3) > 0 { a.threads[at].status = [proto.Status.Idle, .Working, .Blocked][dice(mut seed, 3)] }
+                    if dice(mut seed, 3) > 0 { a.receive(note("agents.ask", "{\"id\":\"$id\"}"), now) }
+                    "$id goes on"
+                }
+                15 | 16 => { on_card(mut a, who, .Reply { ask: "q$who", answer: ["allow"] }, now); "answer $who" }
+                17 => {
+                    if !a.telling.is_empty() { let t = a.telling[0].clone(); a.said(t.id, .Told { text: t.text }, if dice(mut seed, 2) == 0 { .Ok(()) } else { .Err("It asks something") }) }
+                    "the server has answered"
+                }
+                18 => {
+                    if a.threads.len() > 3 && id != "t3" && !id.contains("/") && !id.contains(":") { a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now); if dice(mut seed, 2) == 0 { a.receive(note("thread.changed", std.json.encode(info(id, .Idle))), now) } }
+                    "$id goes, and maybe there is another one"
+                }
+                _ => {
+                    if dice(mut seed, 4) > 0 { "" } else {
+                        a.lost("lost")
+                        let b = for_cards()
+                        a.link = .Live
+                        a.set_threads(b.threads, now)
+                        for s in b.subs { a.know_sub(s) }
+                        a.know_guest(visitor("one", .Working), now)
+                        "another server"
+                    }
+                }
+            }
+            story.push("$did; ")
+            let shown = carded(a)
+            let asks = a.thread(shown) is .Some(at) && (a.threads[at].status == .Blocked || a.ask_of(shown) is .Some(_))
+            if did.starts_with("send") { sent += a.effects.count { e => e is .Tell { .. } } }
+            // What a card sends, the one that was there has sent.
+            let wrong = wrong_from_card(mut a, if card.is_empty() { shown } else if did.starts_with("look") || did == "step" { shown } else { card }, asks)
+            if wrong.is_empty() && !shown.is_empty() && !a.peek_text().is_empty() && a.peek_text().split("\n")[0] != "$shown text" { wrong = "${a.peek_text()} is on the card of $shown" }
+            a.tick(now)
+            if wrong.is_empty() { wrong = wrong_from_card(mut a, carded(a), false) }
+            if !wrong.is_empty() { dbg("$round: $story") }
+            assert wrong == ""
+        }
+    }
+    assert sent > 150
+}
+
+test "whatever is typed while a card is open, no key goes to another agent or presses an answer" {
+    let (sent, asked) = (0u64, 0u64)
+    for round in 0..6 {
+        let seed = 5 + round * 104729
+        let a = for_cards()
+        a.resized(1240.0, 800.0, S)
+        a.update(.Open { id: "t6" }, S)
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+        let now = S
+        peek_turn(mut a, mut w, mut sh, now)
+        let _ = done(mut a)
+        for i in 0..120 {
+            now += dice(mut seed, 3) * 400_000_000
+            if carded(a).is_empty() { peeks_at(mut a, ["t1", "t2", "t4", "t5", "t3"][dice(mut seed, 5)], .List, now); peek_turn(mut a, mut w, mut sh, now) }
+            let card = carded(a)
+            let asks = a.asks_first(card)
+            let _ = done(mut a)
+            match dice(mut seed, 12) {
+                0 | 1 | 2 => if !w.focused().is_none() && a.peek_field() == .Some(w.focused()) && a.peek_text().is_empty() { w.input_with(mut a, .Commit { text: "$card text" }, draw, on) }
+                3 | 4 | 5 => w.input_with(mut a, .Key { key: .Enter }, draw, on)
+                6 => w.input_with(mut a, .Key { key: .Space }, draw, on)
+                7 => w.input_with(mut a, .Key { key: if dice(mut seed, 2) == 0 { ui.KeyIn.Up } else { ui.KeyIn.Down } }, draw, on)
+                8 => { a.leave_from(w.focused()); w.input_with(mut a, .Key { key: .Escape }, draw, on) }
+                9 => if a.thread(card) is .Some(_) { needs_you(mut a, card, approve("q$card", "rm"), now); asked += 1 }
+                10 => if a.thread(card) is .Some(at) { a.threads[at].status = .Working; a.receive(note("agents.ask", "{\"id\":\"$card\"}"), now) }
+                _ => if !a.telling.is_empty() { let t = a.telling[0].clone(); a.said(t.id, .Told { text: t.text }, if dice(mut seed, 2) == 0 { .Ok(()) } else { .Err("It asks something") }) }
+            }
+            for e in done(mut a) {
+                assert !e.starts_with("answer") && !e.starts_with("input") && !e.starts_with("say")
+                if e.starts_with("tell") { assert e.starts_with("tell $card $card text") && !asks && card != "t3"; sent += 1 }
+            }
+            peek_turn(mut a, mut w, mut sh, now)
+        }
+    }
+    assert sent > 15 && asked > 10
 }

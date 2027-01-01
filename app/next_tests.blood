@@ -1,0 +1,254 @@
+namespace app
+
+/// `id` has waited like this for `ms` milliseconds at `now_ns`.
+priv fn since(mut a: App, id: str, ms: u64, now_ns: u64) { a.know_about(proto.About { id: id.clone(), since_ms: ms }, now_ns) }
+
+/// `t1` asked something at the end of its answer 9 minutes ago, `t2` has a question for 2 minutes and `t3` one for 4.
+priv fn three_wait() -> App {
+    let a = three()
+    let now = 1000 * SECOND
+    is_now(mut a, 0, .Idle, .Asks, "Shall I go on?")
+    needs_you(mut a, "t2", approve("q2", "rm b"), now)
+    needs_you(mut a, "t3", approve("q3", "rm c"), now)
+    for (id, minutes) in [("t1", 9u64), ("t2", 2u64), ("t3", 4u64)] { since(mut a, id, minutes * 60_000, now) }
+    a.tick(now)
+    a
+}
+
+priv fn says_yes(mut a: App, id: str, ask: str) -> Vec<str> {
+    a.update(.Next(.Reply { id: id.clone(), ask: ask.clone(), answer: "allow" }), a.now_ns)
+    done(mut a)
+}
+
+priv fn goes(mut a: App, id: str) { a.update(.Next(.Go { id: id.clone() }), a.now_ns) }
+
+/// The question of `id` is gone, and it works.
+priv fn has_answer(mut a: App, id: str) { is_now(mut a, a.thread(id) ?? 9, .Working, .Plain, ""); a.receive(note("agents.ask", "{\"id\":\"$id\"}"), a.now_ns) }
+
+test "those that cannot go on come before those that ask, and in each the longest wait first" {
+    let a = three_wait()
+    assert [n.id.clone() for n in a.who_waits()] == ["t3", "t2", "t1"] && a.next == .Some("t3")
+    // Nobody waits who was put away, has failed, or only has done its work.
+    is_now(mut a, 0, .Idle, .Plain, "")
+    is_now(mut a, 1, .Idle, .Failed, "API error")
+    a.receive(note("agents.ask", "{\"id\":\"t2\"}"), a.now_ns)
+    assert [n.id.clone() for n in a.who_waits()] == ["t3"]
+    // Nobody is there twice.
+    is_now(mut a, 2, .Idle, .Asks, "Which?")
+    assert [n.id.clone() for n in a.who_waits()] == ["t3"]
+}
+
+test "the one that is shown stays until it waits no more, whoever else begins to" {
+    let a = three_wait()
+    a.know_guest(visitor("old", .Blocked), a.now_ns)
+    since(mut a, "x:old", 3_000_000, a.now_ns)
+    a.tick(1001 * SECOND)
+    assert a.who_waits()[0].id == "x:old" && a.next == .Some("t3") && a.next_need() is .Some(n) && n.id == "t3"
+    // Another question of the same agent is no reason either.
+    needs_you(mut a, "t3", approve("q4", "rm d"), a.now_ns)
+    a.tick(1002 * SECOND)
+    assert a.next == .Some("t3") && !a.asking.next.ready
+    has_answer(mut a, "t3")
+    a.tick(1003 * SECOND)
+    assert a.next == .Some("x:old")
+    a.forget_known_of("x:old")
+    a.tick(1004 * SECOND)
+    assert a.next == .Some("t2")
+    has_answer(mut a, "t2")
+    a.tick(1005 * SECOND)
+    assert a.next == .Some("t1")
+    is_now(mut a, 0, .Idle, .Plain, "")
+    a.tick(1006 * SECOND)
+    assert a.next is .None && a.next_need() is .None
+}
+
+test "an answer counts once its question has stood there for half a second, and only for that question" {
+    let a = three_wait()
+    assert says_yes(mut a, "t3", "q3").is_empty()
+    a.tick(1000 * SECOND + 499_000_000)
+    assert says_yes(mut a, "t3", "q3").is_empty()
+    a.stale = false
+    a.tick(1000 * SECOND + 500_000_000)
+    assert a.stale && a.asking.next.ready
+    // Not another one of it, not that of another agent, and not what it does not offer.
+    assert says_yes(mut a, "t3", "q2").is_empty() && says_yes(mut a, "t2", "q2").is_empty()
+    a.update(.Next(.Reply { id: "t3", ask: "q3", answer: "always" }), a.now_ns)
+    assert done(mut a).is_empty()
+    assert says_yes(mut a, "t3", "q3") == ["answer t3 q3 [allow]"] && says_yes(mut a, "t3", "q3").is_empty()
+    // It stays until the agent goes on, and then the next one has its own half second.
+    a.tick(1002 * SECOND)
+    assert a.next == .Some("t3") && !a.takes_answer(.Next, "t3")
+    a.said("t3", .Answer { ask: "q3" }, .Ok(()))
+    has_answer(mut a, "t3")
+    a.tick(1003 * SECOND)
+    assert a.next == .Some("t2") && says_yes(mut a, "t2", "q2").is_empty()
+    a.tick(1003 * SECOND + 500_000_000)
+    assert says_yes(mut a, "t2", "q2") == ["answer t2 q2 [allow]"]
+}
+
+test "what the server told since the last look is not answered" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    // It is drawn before the window looks at it.
+    needs_you(mut a, "t3", approve("q9", "rm all"), a.now_ns)
+    assert a.asking.next.ready && !a.is_next_ready() && says_yes(mut a, "t3", "q9").is_empty() && says_yes(mut a, "t3", "q3").is_empty()
+    has_answer(mut a, "t3")
+    assert a.next_need() is .Some(n) && n.id == "t2" && says_yes(mut a, "t2", "q2").is_empty()
+    // The same in the list.
+    a.update(.Tree(.Asks), a.now_ns)
+    a.tick(1002 * SECOND)
+    a.tick(1003 * SECOND)
+    needs_you(mut a, "t2", approve("q8", "rm all"), a.now_ns)
+    a.update(.Tree(.Reply { id: "t2", ask: "q8", answer: ["allow"] }), a.now_ns)
+    assert a.asking.list.ready && done(mut a).is_empty()
+}
+
+test "the list and Next each have their half second, and one answer is enough for both" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    a.update(.Tree(.Asks), a.now_ns)
+    a.tick(1001 * SECOND)
+    assert a.asking.next.ready && !a.asking.list.ready
+    a.tick(1002 * SECOND)
+    assert says_yes(mut a, "t3", "q3").len() == 1
+    a.update(.Tree(.Reply { id: "t3", ask: "q3", answer: ["decline"] }), a.now_ns)
+    assert done(mut a).is_empty()
+    // Without the list it is under way as long, and a refusal is said in Next.
+    a.update(.Tree(.Hide), a.now_ns)
+    a.tick(1003 * SECOND)
+    assert a.is_answering("t3") && !a.takes_answer(.Next, "t3")
+    a.said("t3", .Answer { ask: "q3" }, .Err("no such answer"))
+    a.tick(1004 * SECOND)
+    assert a.refusal("t3") == "no such answer" && !a.asking.next.ready
+    a.tick(1005 * SECOND)
+    assert a.refusal("t3") == "no such answer" && a.asking.next.ready
+    has_answer(mut a, "t3")
+    a.tick(1006 * SECOND)
+    assert a.refusal("t3").is_empty() && !a.is_answering("t3")
+}
+
+test "behind a dialog nothing is answered, and after it the half second begins again" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    a.update(.Settings(.Toggle), a.now_ns)
+    a.tick(1002 * SECOND)
+    assert a.next == .Some("t3") && says_yes(mut a, "t3", "q3").is_empty()
+    a.update(.CloseDialog, a.now_ns)
+    a.tick(1003 * SECOND)
+    assert a.dialog == .None && !a.asking.next.ready
+    a.tick(1004 * SECOND)
+    assert a.asking.next.ready
+}
+
+test "go there opens the agent in its own space, and the box of a guest" {
+    let a = two_projects()
+    needs_you(mut a, "t3", approve("q1", "rm a"), a.now_ns)
+    a.tick(1000 * SECOND)
+    let space = a.chosen
+    goes(mut a, "t3")
+    assert a.chosen == space
+    a.tick(1001 * SECOND)
+    goes(mut a, "t1")
+    assert a.chosen == space
+    goes(mut a, "t3")
+    assert a.chosen != space && a.panes[a.focus].id == "t3" && a.next == .Some("t3")
+    // The guest is hidden below an agent, and the list of questions is open.
+    let b = three()
+    b.know_guest(visitor("one", .Blocked, "t2"), 0)
+    b.update(.Tree(.Fold { id: "t2" }), 0)
+    b.update(.Tree(.Asks), 0)
+    b.update(.Tree(.Toggle), 0)
+    b.tick(0)
+    b.tick(SECOND)
+    assert b.next == .Some("x:one") && b.tree is .None
+    goes(mut b, "x:one")
+    assert b.tree is .Some(t) && t.about == "x:one" && t.side == .Nothing && t.folded.is_empty()
+    assert b.tree_has_keys() && b.tree_key() == .Some(spot_id("x:one").child("open"))
+    b.tick(2 * SECOND)
+    assert b.tree is .Some(t) && t.about == "x:one"
+}
+
+test "an agent that ends, and a server that is lost, take their question along" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    is_now(mut a, 2, .Exited, .Plain, "")
+    a.tick(1002 * SECOND)
+    assert a.next == .Some("t2") && says_yes(mut a, "t3", "q3").is_empty()
+    a.tick(1003 * SECOND)
+    assert a.asking.next.ready
+    a.lost("gone")
+    assert a.next is .None && a.next_need() is .None
+    // Another server has an agent and a question with the same names.
+    a.link = .Live
+    a.set_threads([info("t2", .Blocked)], a.now_ns)
+    let _ = done(mut a)
+    needs_you(mut a, "t2", approve("q2", "rm -r everything"), a.now_ns)
+    assert says_yes(mut a, "t2", "q2").is_empty()
+    a.tick(1004 * SECOND)
+    let _ = done(mut a)
+    assert a.next == .Some("t2") && says_yes(mut a, "t2", "q2").is_empty()
+    a.tick(1005 * SECOND)
+    assert says_yes(mut a, "t2", "q2") == ["answer t2 q2 [allow]"]
+}
+
+test "a screen reader hears a question once, and no minutes" {
+    let a = three_wait()
+    let (key, first) = (a.next_told(), a.next_says())
+    assert first == "Next: name-t3 needs you. Run rm. rm c"
+    a.tick(1400 * SECOND)
+    assert a.next_says() == first && a.next_told() == key
+    needs_you(mut a, "t3", approve("q7", "rm c"), a.now_ns)
+    assert a.next_says() == first && a.next_told() != key
+    has_answer(mut a, "t3")
+    has_answer(mut a, "t2")
+    assert a.next_says() == "Next: name-t1 asks you something. Shall I go on?"
+    is_now(mut a, 0, .Idle, .Plain, "")
+    assert a.next_says() == "" && a.next_told() == ""
+}
+
+test "the minutes are drawn anew when they change, and nothing else is" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    a.stale = false
+    for s in 1002..1060 { a.tick(s * SECOND) }
+    assert !a.stale
+    a.tick(1061 * SECOND)
+    assert a.stale
+}
+
+test "go there opens at once, unless somebody or something else has just come there" {
+    let a = three_wait()
+    a.tick(1001 * SECOND)
+    let before = a.clone()
+    // Its question has not been there for long enough in this size, which is nothing to who only opens it.
+    a.resized(1240.0, 500.0, a.now_ns)
+    a.tick(1001 * SECOND)
+    assert !a.asking.next.ready && a.can_go_there("t3") && !a.can_go_there("t2")
+    goes(mut a, "t3")
+    assert focused_id(a) == "t3"
+    // Another question of it, another agent, and its question just answered: the next press was for what was there before.
+    for what in ["question", "agent", "answered"] {
+        let b = before.clone()
+        match what { "question" => needs_you(mut b, "t3", approve("q9", "rm c"), b.now_ns), "agent" => has_answer(mut b, "t3"), _ => { let _ = says_yes(mut b, "t3", "q3") } }
+        let id = if what == "agent" { "t2" } else { "t3" }
+        goes(mut b, id)
+        b.tick(1001 * SECOND)
+        goes(mut b, id)
+        assert b.panes.is_empty()
+        b.tick(1001 * SECOND + 500_000_000)
+        goes(mut b, id)
+        assert focused_id(b) == id
+    }
+}
+
+priv fn focused_id(a: App) -> str { if a.panes.is_empty() { "" } else { a.panes[a.focus].id.clone() } }
+
+test "of a very long question only its start is made fit to show" {
+    let a = three()
+    needs_you(mut a, "t1", proto.Ask { text: "${"\n".repeat(5000)}rm a", ..approve("q1", "") }, 0)
+    let n = a.next_need()
+    assert n is .Some(need) && need.ask is .Some(q) && !is_all_there(q)
+    assert is_all_there(approve("q1", "rm a"))
+    a.tick(0)
+    assert a.next_says().len() < 400
+}
