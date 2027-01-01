@@ -20,8 +20,9 @@ struct Seek { n: u64, places: Vec<Named>, act: Option<FileAct> = .None, until_ns
 /// lines at `marks`, counted from the corner of what the text is in.
 @derive(Eq) struct FileLink { id: str, file: Named, hover: Option<ui.terminal.HoverLink> = .None, row: Option<(u64, u64)> = .None, marks: Vec<ui.Rect> = [] }
 
-/// Where the pointer is, whether Ctrl is held, and what is known of the files there. `due` says that the disk has said something new.
-struct Aim { ctrl: bool = false, x: f32 = -1.0, y: f32 = -1.0, link: Option<FileLink> = .None, sights: Vec<Sight> = [], seeks: Vec<Seek> = [], asked: u64 = 0, due: bool = false }
+/// Where the pointer is, whether Ctrl is held, and what is known of the files there. `due` says that the disk has said something new,
+/// and `waits` is the question for the pointer that has not ended yet, also if nobody waits for its answer any more.
+struct Aim { ctrl: bool = false, x: f32 = -1.0, y: f32 = -1.0, link: Option<FileLink> = .None, sights: Vec<Sight> = [], seeks: Vec<Seek> = [], asked: u64 = 0, due: bool = false, waits: Option<u64> = .None }
 
 /// How many bytes a name can have with its folders. A longer one is none, and so is one that goes on further than is looked.
 priv const MOST_NAMED: u64 = 1000
@@ -112,6 +113,16 @@ priv fn spot_at(text: str, at: u64) -> Option<(Option<u64>, Option<u64>, u64)> {
     if place_ends(text, end) { .Some((line, column, end)) } else { .None }
 }
 
+/// The line that a text begins with as Python says it behind a name, ", line 42", and where that ends.
+priv fn said_line(text: str) -> Option<(Option<u64>, Option<u64>, u64)> {
+    if !text.starts_with(", line ") { return .None }
+    let (line, end) = digits_at(text, 7)
+    if end == 7 || !place_ends(text, end) { .None } else { .Some((line, .None, end)) }
+}
+
+/// The place that stands behind a name in quotes, in one of the ways above.
+priv fn spot_behind(text: str) -> Option<(Option<u64>, Option<u64>, u64)> { if spot_at(text, 0) is .Some(s) { .Some(s) } else { said_line(text) } }
+
 /// Whether a text begins with the letter of a drive and a slash.
 priv fn has_drive(text: str) -> bool { text.len() > 2 && is_latin(text.byte(0).to_u32()) && text.byte(1) == ':' && is_slash(text.byte(2)) }
 priv fn is_slash(c: u8) -> bool { c == '\\' || c == '/' }
@@ -178,8 +189,25 @@ priv fn has_ending(name: str) -> bool {
     letter
 }
 
-/// A line of a text around the pointer. Without an edge it goes on further than is looked.
-priv struct Around { text: str, all: Vec<Letter>, here: u64, end: u64, left: bool, right: bool }
+/// A line of a text around the pointer. Without an edge it goes on further than is looked. For each letter that is a bracket, `mates`
+/// has where the other one of its kind is, or `NO_MATE`.
+priv struct Around { text: str, all: Vec<Letter>, mates: Vec<u64>, here: u64, end: u64, left: bool, right: bool }
+
+priv const NO_MATE: u64 = std.u64.MAX
+
+/// The brackets that belong together, each kind by itself. They are worked out once, or a line full of them would take too long.
+priv fn mates_in(all: [Letter]) -> Vec<u64> {
+    let out = [NO_MATE for _ in all]
+    let kinds: [u32; 3] = ['(', '[', '{']
+    for open in kinds {
+        let waiting: Vec<u64> = []
+        for i in 0..all.len() {
+            if all[i].c == open { waiting.push(i) }
+            if all[i].c == closes(open) { let k = waiting.pop() ?? NO_MATE; if k != NO_MATE { out[i] = k; out[k] = i } }
+        }
+    }
+    out
+}
 
 priv fn Around.new(text: str, at: u64) -> Around {
     let here = text.floor_char_boundary(at)
@@ -191,7 +219,7 @@ priv fn Around.new(text: str, at: u64) -> Around {
         if here - p > MOST_NAMED { left = false; break }
         from = p
     }
-    let out = Around { text: text.clone(), all: [], here: 0, end: from, left, right: true }
+    let out = Around { text: text.clone(), all: [], mates: [], here: 0, end: from, left, right: true }
     while out.end < text.len() {
         let d = std.text.decode_char(text, out.end)
         if is_control(d.c) && out.end != here { break }
@@ -200,7 +228,37 @@ priv fn Around.new(text: str, at: u64) -> Around {
         out.all.push(Letter { at: out.end, c: d.c })
         out.end += std.num.max(d.len, 1)
     }
+    out.mates = mates_in(out.all.view_of())
     out
+}
+
+/// Where a word ends that goes from `from` to `to`, if it stops in the middle of a place such as "(42, 7)": behind that.
+priv fn Around.with_column(l: Around, from: u64, to: u64) -> u64 {
+    let i = to
+    if i < from + 3 || l.all[i - 1].c != ',' { return to }
+    i -= 1
+    while i > from && is_digit(l.all[i - 1].c) { i -= 1 }
+    if i == from || i + 1 == to || l.all[i - 1].c != '(' { return to }
+    let end = to + 1
+    while end < l.all.len() && is_digit(l.all[end].c) { end += 1 }
+    if end == to + 1 || end >= l.all.len() || l.all[to].c != ' ' || l.all[end].c != ')' { to } else { end + 1 }
+}
+
+/// Whether the word that begins at `from` is the rest of a path with a space: the word before it is a path with a drive, or one of another
+/// computer, and nobody can tell where that ends.
+priv fn Around.goes_on(l: Around, from: u64) -> bool {
+    let to = from
+    while to > 0 && is_space(l.all[to - 1].c) { to -= 1 }
+    if to == 0 || to == from { return false }
+    let first = to
+    while first > 0 && !is_space(l.all[first - 1].c) { first -= 1 }
+    // What a tool or a sentence puts before a path does not belong to it.
+    for i in first..to {
+        if i > first && !ends_piece(l.all[i - 1].c) { continue }
+        let word = l.part(i, std.num.min(i + 3, to))
+        if has_drive(word) || word.len() > 1 && is_slash(word.byte(0)) && is_slash(word.byte(1)) || word.len() == 3 && word.byte(0) == '/' && is_latin(word.byte(1).to_u32()) && word.byte(2) == '/' { return true }
+    }
+    false
 }
 
 /// Where letter `i` stands, or where the line ends.
@@ -225,21 +283,10 @@ priv fn Around.can_begin(l: Around, i: u64) -> bool {
 }
 
 /// Where the bracket at `i` is closed before `to`, or `to`.
-priv fn Around.closed_at(l: Around, i: u64, to: u64) -> u64 {
-    let (open, close) = (l.all[i].c, closes(l.all[i].c))
-    let deep: u64 = 0
-    for k in i..to {
-        if l.all[k].c == open { deep += 1 }
-        if l.all[k].c == close { deep -= 1; if deep == 0 { return k } }
-    }
-    to
-}
+priv fn Around.closed_at(l: Around, i: u64, to: u64) -> u64 { std.num.min(l.mates[i], to) }
 
 /// Whether the bracket at `i` closes none that begins at `from` or later.
-priv fn Around.is_loose(l: Around, from: u64, i: u64) -> bool {
-    for k in from..i { if closes(l.all[k].c) == l.all[i].c && l.closed_at(k, i + 1) == i { return false } }
-    true
-}
+priv fn Around.is_loose(l: Around, from: u64, i: u64) -> bool { l.mates[i] == NO_MATE || l.mates[i] < from }
 
 /// The same letters without what the sentence around them has: the sign at its end, and brackets.
 priv fn Around.bare(l: Around, a: u64, b: u64) -> (u64, u64) {
@@ -299,7 +346,7 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
             match judged(text, l.can_begin(a)) {
                 .Name { path, line: n, column, len } => {
                     let tail = l.part(b + 1, l.all.len())
-                    if n is .None && len == text.len() && spot_at(tail, 0) is .Some((n2, c2, end)) { found.push(Named { path, line: n2, column: c2, from: l.at(a), to: l.at(b + 1) + end }) }
+                    if n is .None && len == text.len() && spot_behind(tail) is .Some((n2, c2, end)) { found.push(Named { path, line: n2, column: c2, from: l.at(a), to: l.at(b + 1) + end }) }
                     else { found.push(Named { path, line: n, column, from: l.at(a), to: l.at(a) + len }) }
                 }
                 .Away => if inside && (is_slash(text.byte(0)) || has_drive(text)) { return [] }
@@ -307,9 +354,9 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
             }
         }
     }
-    if !ends_word(here) {
+    if !ends_word(here) && !l.goes_on(l.within({ c => is_space(c) }).0) {
         let (a, b) = l.within({ c => ends_word(c) })
-        let (from, to) = l.bare(a, b)
+        let (from, to) = l.bare(a, l.with_column(a, b))
         match judged(l.part(from, to), l.can_begin(from)) {
             .Name { path, line: n, column, len } => if is_even(path) { found.push(Named { path, line: n, column, from: l.at(from), to: l.at(from) + len }) }
             .Away => return []
@@ -394,7 +441,8 @@ priv fn App.first_there(mut a: App, places: [Named], now_ns: u64) -> Option<Name
             if s.there { if open.len() == if old { 1 } else { 0 } { out = .Some(p.clone()) }; break }
         } else { open.push(p.clone()) }
     }
-    if !open.is_empty() && !a.aim.seeks.any({ s => s.act is .None }) { a.seek(move open, .None, now_ns) }
+    // A disk that hangs gets no second question from the pointer, or each one would wait there for good.
+    if !open.is_empty() && (a.aim.waits is .None) { a.seek(move open, .None, now_ns); a.aim.waits = .Some(a.aim.asked) }
     out
 }
 
@@ -539,6 +587,7 @@ priv fn App.row_text(a: App, w: ui.Scene<Msg>, host: ui.engine.HostText, at: u64
 /// The disk has answered question `n`. What was under the pointer then can be something else now, so only the paths count.
 fn App.files_seen(mut a: App, n: u64, seen: [(str, bool)], now_ns: u64) {
     a.end_seeks(now_ns)
+    if a.aim.waits == .Some(n) { a.aim.waits = .None; a.aim.due = true }
     let .Some(i) = a.aim.seeks.find_index { s => s.n == n } else { return }
     let .Some(s) = a.aim.seeks.try_remove(i) else { return }
     a.aim.due = true
@@ -596,13 +645,14 @@ priv fn App.do_file(mut a: App, f: Named, act: FileAct, now_ns: u64) {
 /// Files that are more than text for an editor: they say which folders it opens, also on other computers.
 priv const PROJECTS: [str; 3] = [".code-workspace", ".sublime-project", ".sublime-workspace"]
 
-/// Why `file` is not given to this editor, or nothing. Most editors only show what they get, also a script.
+/// Whether that is the name of a shortcut. Some editors open what it leads to, and that can be on another computer.
+fn is_shortcut(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".lnk") }
+
+/// Why `file` is not given to this editor, or nothing. Editors only show what they get, also a script.
 fn Editor.why_not(e: Editor, file: str) -> str {
     let low = std.text.ascii_lower_str(last_part(file))
     if PROJECTS.any({ p => low.ends_with(p) }) { return "${last_part(file)} can lead an editor to other computers, so Vein does not open it." }
-    // It opens what a shortcut leads to.
-    if low.ends_with(".lnk") && (e.name == "Notepad++" || std.text.ascii_lower_str(last_part(e.program)).contains("notepad++")) { return "${e.name} would follow the shortcut ${last_part(file)}, so Vein does not open it." }
-    ""
+    if is_shortcut(file) { Unfit.Shortcut.said(file) } else { "" }
 }
 
 /// A line of a text as it was drawn, from its top at `y`.

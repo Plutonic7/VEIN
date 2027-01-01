@@ -99,6 +99,54 @@ test "a path as a shell from Unix writes it counts as one of the drive" {
     for path in ["/c", "/c/", "/c//server/x.txt", "//c/x.txt", "/cc/x.txt", "/1/x.txt", "\\c\\x.txt", "/c\\x.txt", "/c/NUL.txt", "/c/x.txt:stream", "/c/C:/x.txt", "//?/c/x.txt", "//./c/x.txt", "\\\\?\\c/x.txt", "https://x.y/a?/c/x.txt", "file:///c/x.txt", "…/c/x.txt", "*/c/x.txt", "\"HOME\"/c/x.txt", "/c/a\u{200b}.txt"] { for at in 0..path.len() { assert named_at(path, at).is_empty() } }
 }
 
+test "a place is found too if there is a space in it, or a word" {
+    for (line, want, text) in [
+        ("see app/a.txt(42, 7): error", "app/a.txt:42:7", "app/a.txt(42, 7)"), ("(app/a.txt(42, 7))", "app/a.txt:42:7", "app/a.txt(42, 7)"), ("C:\\x\\a.cs(42, 7)", "C:\\x\\a.cs:42:7", "C:\\x\\a.cs(42, 7)")
+        ("  File \"C:\\x\\a.py\", line 42, in go", "C:\\x\\a.py:42", "C:\\x\\a.py\", line 42"), ("File \"my notes/a.py\", line 42", "my notes/a.py:42", "my notes/a.py\", line 42")
+    ] { let word = text[0..3].clone(); assert first_in(line, word) == (want.clone(), text.clone()) }
+    // Only a whole one counts.
+    for (line, want) in [("a.txt(42, x)", "a.txt"), ("a.txt(42, 7", "a.txt"), ("\"a.txt\", line", "a.txt"), ("\"a.txt\", line 4x", "a.txt"), ("\"a.txt\", lines 4", "a.txt")] { assert names_in(line, "a.txt")[0] == want }
+}
+
+test "the rest of a path with a space is no name of its own" {
+    for (line, words) in [("see C:\\my docs\\a.txt now", "docs a.txt"), ("see \\\\server\\my docs\\a.txt", "docs a.txt"), ("see //server/my docs/a.txt", "docs a.txt"), ("Read(C:\\my docs\\a.txt)", "docs a.txt"), ("see /c/my docs/a.txt", "docs a.txt"), ("--file=C:/my docs/a.txt", "docs a.txt")] {
+        for word in words.split(" ") { assert names_in(line, word).is_empty() }
+    }
+    // In quotes it is the whole one, and only that.
+    assert names_in("\"C:\\my docs\\a.txt\"", "docs") == ["C:\\my docs\\a.txt"]
+    // A word further off says nothing.
+    assert names_in("C:\\x is where app/a.txt is", "app") == ["app/a.txt"]
+}
+
+test "a line full of brackets, quotes or slashes takes no time" {
+    let all: Vec<(str, str)> = []
+    let slow: Vec<str> = []
+    let n: u64 = 499
+    all.push(("brackets", "${"(".repeat(n * 2)}x${"(".repeat(n)}${")".repeat(n)}"))
+    all.push(("open brackets", "${"(".repeat(n * 2)}x${"(".repeat(n * 2)}"))
+    all.push(("closing brackets", "${")".repeat(n * 2)}x${")".repeat(n * 2)}"))
+    all.push(("pairs", "${"()".repeat(n)}x${"()".repeat(n)}"))
+    all.push(("mixed brackets", "${"([{".repeat(n * 2 / 3)}x${"}])".repeat(n * 2 / 3)}"))
+    all.push(("crossed brackets", "${"([{".repeat(n * 2 / 3)}x${")]}".repeat(n * 2 / 3)}"))
+    all.push(("quotes", "${"\"'`".repeat(n * 2 / 3)}x${"`'\"".repeat(n * 2 / 3)}"))
+    all.push(("commas", "${",".repeat(n * 2)}x${",".repeat(n * 2)}"))
+    all.push(("slashes", "${"a/".repeat(n)}x${"/a".repeat(n)}"))
+    all.push(("numbers", "${"(1".repeat(n)}x${"(1,".repeat(n * 2 / 3)}"))
+    all.push(("colons", "${"a:1".repeat(n * 2 / 3)}x${":1".repeat(n)}"))
+    all.push(("spaces", "${" a".repeat(n)}x${" (1,".repeat(n / 2)}"))
+    for (name, line) in all {
+        let best = std.u64.MAX
+        for _ in 0..5 {
+            let from = std.perf.now_ns()
+            let _ = named_at(line, line.find("x")?)
+            best = std.num.min(best, std.perf.now_ns() - from)
+        }
+        // A frame has 16 ms, and a move asks two or three times.
+        if best > 5_000_000 { slow.push("$name: ${best / 1000} us") }
+    }
+    assert slow == []
+}
+
 test "text that is no file's name is none" {
     for (line, word) in [
         ("and/or", "or"), ("1/2 of it", "1/2"), ("on 2026-12-31", "2026"), ("on 31.12.2026", "31"), ("on 12/31/2026", "12"), ("2026/12/31", "12"), ("at 10:42:07", "10"), ("version 0.21.0", "0.21"), ("v1.2.3", "v1"), ("3.14", "3")
@@ -148,13 +196,16 @@ test "no step of a way leads to another computer, also behind a link" {
 }
 
 test "a letter of a drive counts only if it stands for a disk of this computer" {
-    for name in ["\\Device\\HarddiskVolume3", "\\Device\\CdRom0", "\\Device\\Volume{4801f12f-e838-412d-897b-e1b5703cbf18}"] { assert is_own_device(name) }
-    // What `subst` and a network drive make of it.
-    for name in ["", "\\??\\C:\\code", "\\??\\UNC\\server\\share", "\\Device\\LanmanRedirector\\;Z:0000000000012345\\server\\share", "\\Device\\Mup\\server\\share", "\\Device\\Mup", "\\Device\\WebDavRedirector\\;Y:1\\x", "\\Device\\VBoxMiniRdr\\;E:\\vboxsvr\\x"] { assert !is_own_device(name) }
+    for name in ["\\Device\\HarddiskVolume3", "\\Device\\CdRom0", "\\Device\\Volume{4801f12f-e838-412d-897b-e1b5703cbf18}", "\\Device\\Floppy0", "\\Device\\Ramdisk{d9b257fc-684e-4dcb-ab79-03cfa2f6b750}", "\\device\\harddiskvolume12"] { assert is_own_device(name) }
+    // What `subst`, a network drive, and what nobody knows make of it.
+    for name in [
+        "", "\\??\\C:\\code", "\\??\\UNC\\server\\share", "\\Device\\LanmanRedirector\\;Z:0000000000012345\\server\\share", "\\Device\\Mup\\server\\share", "\\Device\\Mup", "\\Device\\WebDavRedirector\\;Y:1\\x", "\\Device\\VBoxMiniRdr\\;E:\\vboxsvr\\x"
+        "\\Device\\NfsRdr\\server\\x", "\\Device\\hgfs\\;Z:1\\x", "\\Device\\Something", "\\Device\\", "\\Device\\HarddiskVolume3\\code", "HarddiskVolume3", "\\Device\\Mup\\HarddiskVolume3"
+    ] { assert !is_own_device(name) }
     // A folder is asked for with the same: the root says no, and nothing behind it is looked at.
-    assert unfit_device("\\Device\\HarddiskVolume3") == .None && unfit_device("") == .Some(.Elsewhere) && unfit_device("\\Device\\Mup\\server\\share") == .Some(.Elsewhere)
-    assert unfit_device("\\??\\C:\\code") == .Some(.Letter) && unfit_device("\\??\\UNC\\server\\share") == .Some(.Letter)
-    assert Unfit.Letter.said("S:\\app") == "Vein does not open S:\\app, because its letter stands for a folder, which could be on another computer."
+    assert unfit_device("\\Device\\HarddiskVolume3") == .None && unfit_device("") == .Some(.Elsewhere)
+    for name in ["\\Device\\Mup\\server\\share", "\\??\\C:\\code", "\\Device\\Something"] { assert unfit_device(name) == .Some(.Letter) }
+    assert Unfit.Letter.said("S:\\app") == "Vein does not open S:\\app, because the letter of its drive can lead to another computer."
     for (device, want) in [("\\Device\\HarddiskVolume3", true), ("\\??\\UNC\\server\\share", false), ("\\Device\\LanmanRedirector\\;N:1\\server\\share", false), ("", false)] {
         let asked: u64 = 0
         let got = root_of_drive("N:\\", device, { _ => asked += 1; true })
@@ -360,6 +411,18 @@ test "an answer that comes too late marks nothing" {
     assert answers(mut f, mut d, y, 7 * S) == 1 && !linked(f).is_empty()
 }
 
+test "while the disk hangs, the pointer asks nothing more" {
+    let (a, w) = shows_text("see a.txt or b.txt now")
+    let d = Disk { files: ["C:\\code\\t1\\a.txt", "C:\\code\\t1\\b.txt"] }
+    points(mut a, w, 5)
+    assert a.effects.len() == 1
+    for i in 1u64..20 { a.tick(i * 6 * S); points(mut a, w, if i % 2 == 0 { 5 } else { 14 }, CTRL, i * 6 * S) }
+    assert a.effects.len() == 1 && linked(a).is_empty()
+    // As soon as that has ended, what is under the pointer then is asked.
+    assert answers(mut a, mut d, w, 120 * S) == 1 && a.effects.len() == 1 && linked(a).is_empty()
+    assert answers(mut a, mut d, w, 120 * S) == 1 && linked(a) == "C:\\code\\t1\\b.txt"
+}
+
 test "a link goes when its text does" {
     let (a, w) = shows_text("see a.txt now")
     let d = Disk { files: ["C:\\code\\t1\\a.txt"] }
@@ -417,7 +480,9 @@ test "a name that wraps over two rows is one" {
 test "text that nobody can see is no part of a name" {
     let (a, w) = shows_text("see a\u{1b}[8m/../../secret\u{1b}[0m.txt now")
     for n in 0..30 { points(mut a, w, n) }
-    for e in a.effects { assert !(e is .Seek { paths, .. } && paths.any({ p => p.contains("secret") })) }
+    // What is left are two words, and the second one begins with a dot.
+    let .Seek { paths, .. } = a.effects[0] else { assert false; return }
+    assert a.effects.len() == 1 && paths == ["C:\\code\\t1\\.txt", "C:\\code\\.txt"]
 }
 
 test "a program that asked for the mouse gets the click with Ctrl, as with links" {
@@ -503,8 +568,8 @@ test "the editor gets the whole path as an argument, whatever the file is called
     } }
 }
 
-test "a script and a shortcut are shown in the editor and never run" {
-    for name in ["run.bat", "run.cmd", "run.lnk", "run.exe", "run.ps1", "run.url", "run.vbs"] {
+test "a script is shown in the editor and never run" {
+    for name in ["run.bat", "run.cmd", "run.exe", "run.ps1", "run.url", "run.vbs"] {
         let (a, w) = shows_text("run $name now")
         let d = Disk { files: ["C:\\code\\t1\\$name"] }
         points(mut a, w, 6)
@@ -517,16 +582,44 @@ test "a script and a shortcut are shown in the editor and never run" {
 }
 
 test "a file that an editor does not only show is not given to it" {
-    // A workspace can name folders of other computers, and Notepad++ opens what a shortcut points to.
+    // A workspace can name folders of other computers, and some editors open what a shortcut leads to.
     for e in every_editor() { for name in ["a.code-workspace", "A.CODE-WORKSPACE", "a.sublime-project", "a.sublime-workspace"] { assert !e.why_not("C:\\x\\$name").is_empty() } }
-    for e in every_editor() { assert e.why_not("C:\\x\\a.LNK").is_empty() == (e.name != "Notepad++") && e.why_not("C:\\x\\a.txt").is_empty() }
-    assert !typed("C:\\tools\\Notepad++.exe {file}").why_not("C:\\a.lnk").is_empty()
+    for e in every_editor() { assert !e.why_not("C:\\x\\a.LNK").is_empty() && e.why_not("C:\\x\\a.txt").is_empty() && e.why_not("C:\\x.lnk\\a.txt").is_empty() }
     let (a, w) = shows_text("see a.code-workspace now")
     let d = Disk { files: ["C:\\code\\t1\\a.code-workspace"] }
     points(mut a, w, 6)
     let _ = answers(mut a, mut d, w)
     assert a.press_file(S) && done(mut a) == [] && a.remark is .Some(_)
 }
+
+test "a shortcut is given to no editor, neither as a file nor as a folder" {
+    for e in own_too() {
+        let (a, w) = shows_text("see go.lnk now")
+        a.editors = [e.clone()]
+        let d = Disk { files: ["C:\\code\\t1\\go.lnk"] }
+        points(mut a, w, 5)
+        let _ = answers(mut a, mut d, w)
+        assert a.press_file(S) && done(mut a) == [] && a.remark is .Some(r) && r.text == "Vein does not open C:\\code\\t1\\go.lnk in an editor, because a shortcut can lead to another computer."
+        a.remark = .None
+        a.in_folder("C:\\code\\Go.LNK\\", "t1", .Editor, S)
+        assert done(mut a) == [] && a.remark is .Some(_)
+        // Explorer shows such a folder as any other.
+        a.in_folder("C:\\code\\go.lnk", "t1", .Explorer, S)
+        assert done(mut a).len() == 1
+    }
+    // The name of a file can hide one.
+    provide { std.sys.Host, Win32 } {
+        let dir = std.test.TempDir.with_prefix("vein-named")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = dir.join("top")?
+        std.sys.Fs.make_dir_all(top)?
+        std.sys.write_text("$top\\go.lnk", "x")?
+        assert wrong_on_disk("$top\\go.lnk", "", true) == Unfit.Shortcut.said("$top\\go.lnk")
+    }
+}
+
+/// Those, and one that a person has typed, which follows shortcuts.
+priv fn own_too() -> Vec<Editor> { let all = every_editor(); all.push(typed("C:\\Tools\\gvim.exe --remote-silent +{line} {file}")); all }
 
 /// The chat `t2` with these entries, drawn.
 priv fn chat_with(move entries: Vec<proto.Entry>) -> (App, ui.Scene<Msg>, ui.Window) {

@@ -162,7 +162,8 @@ pane. A line says which one it is, and "Undo" stands beside it.
 - **What is opened.** Only a file that exists, on a local drive. Paths to other computers (`\\server\share`, `//server`), devices (`\\.\`,
   `NUL`, `CON`) and streams (`file:name`) are not even looked for, because Windows would send the person's name to another computer by looking.
   A drive that is a network drive is left out too.
-- **How.** The file is always an argument for the editor. It is never opened "with Windows", so a `.bat` or `.lnk` is shown and not run.
+- **How.** The file is always an argument for the editor. It is never opened "with Windows", so a `.bat` is shown and not run. A `.lnk` is given to no editor:
+  some open what it leads to, and that can be on another computer.
 - **The editor** is a setting: Visual Studio Code, Cursor, Zed, Sublime Text, Notepad++ and Notepad, of which those are offered that are there, and
   "Other" with a program and its arguments, where `{file}`, `{line}` and `{column}` stand for the place. To begin with it is the first that is there.
 - The program itself is started, an `.exe`, with separate arguments. A `.cmd` or `.bat` is refused, because `cmd.exe` would read signs in a file's name as commands.

@@ -147,15 +147,16 @@ while the tab that you see stays. Shift+F10 and the menu key open the menu of wh
 one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
 itself.
 
-Hold Ctrl over the name of a file in a terminal or a chat, and if there is such a file it is underlined. A click opens it in
-your editor, at its line if the name has one, as in `src/app.ts:42`, `src/app.ts:42:7`, `src/app.ts(42,7)` or
-`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. If there
-is no `a/src/app.ts` or `b/src/app.ts`, as a diff writes them, it is tried without the `a/` or `b/`, and `/c/code/app.ts` is
-`C:\code\app.ts`. A name with spaces needs quotes around it. Vein only gives a file to the editor as something to show: it runs no script and follows no shortcut. It
-does not look for files on other computers or on network drives, nor on a drive letter made with `subst`. Files that tell an
-editor which folders to open, such as `.code-workspace`, stay closed, because those folders can be on another computer. A
-program that asked for the mouse gets the click itself, as with links; there, Shift and a right click open the menu, which
-has the file too.
+Hold Ctrl over the name of a file in a terminal or a chat, and if there is such a file it is underlined. A click opens
+it in your editor, at its line if the name has one, as in `src/app.ts:42`, `src/app.ts:42:7`, `src/app.ts(42,7)` or
+`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. If there is no
+`a/src/app.ts` or `b/src/app.ts`, as a diff writes them, it is tried without the `a/` or `b/`, and `/c/code/app.ts` is
+`C:\code\app.ts`. A name with spaces needs quotes around it. Vein only gives a file to the editor as something to show:
+it runs no script, and it gives no shortcut (`.lnk`) to an editor, because that can lead to another computer. It does
+not look for files on other computers or on network drives, nor on a drive letter made with `subst`. Files that tell an
+editor which folders to open, such as `.code-workspace`, stay closed, because those folders can be on another computer.
+A program that asked for the mouse gets the click itself, as with links; there, Shift and a right click open the menu,
+which has the file too.
 
 What you copy from a terminal comes without what an agent puts around it: the indentation that all lines have, a frame such
 as "│" that every line has, and spaces at the ends of lines. What is further in than the rest stays so. Lines that only the
