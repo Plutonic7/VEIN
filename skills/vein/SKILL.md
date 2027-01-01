@@ -50,7 +50,8 @@ Give your own tool as much time as `--timeout`. Exit codes:
   whole question.
 
 If `send` or `ask` says that an agent "may be asking something", look with `vein read t2`. Use `--force` only if you have
-looked and it is no question; if it is one, tell your user.
+looked and it is no question; if it is one, tell your user. If it says that the text stands in the agent's field, do not
+send it again: that would double it.
 
 ## When you close
 

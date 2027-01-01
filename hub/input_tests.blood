@@ -16,6 +16,18 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     match h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"method\":\"thread.send\",\"params\":$p}", now_ns) { .Now(l) | .Close(l) | .Stop(l) => l.clone(), .Later => "later" }
 }
 
+/// What the connections `keys` are told within 10 seconds, each once.
+priv fn told_all(mut h: Hub, keys: Vec<u64>) -> Vec<str>
+needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let out = ["" for k in keys]
+    let until = std.perf.now_ns() + 10_000 * MS
+    while std.perf.now_ns() < until && out.any({ o => o.is_empty() }) {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        for d in h.sent() { if keys.find_index({ k => k == d.0 }) is .Some(at) { out[at] = if out[at].is_empty() { d.1.clone() } else { "twice" } } }
+    }
+    out
+}
+
 /// What connection `key` is told within 10 seconds, or nothing.
 priv fn told_to(mut h: Hub, key: u64) -> str
 needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
@@ -119,7 +131,7 @@ test "each of several senders hears of its own text, also of one that waited" {
             // The second one is typed once the first is sent, and that has made the agent ask.
             assert told_to(mut h, 1).contains("\"result\":null")
             let told = told_to(mut h, 2)
-            assert told.contains("-3200") && told.contains("may ") && !shown_by(mut h).contains("RAN")
+            assert told.contains("-32006") && told.contains("t1 may be asking something") && !shown_by(mut h).contains("RAN")
         }
     }
 }
@@ -135,9 +147,8 @@ test "a text that has waited is not typed if the agent may be asking by then" {
         let now = std.perf.now_ns()
         // The first one goes although something comes up, and the second one does not.
         assert send_over(mut h, 1, "one", now, true) == "later" && send_over(mut h, 2, "two", now) == "later" && step_frozen(mut h, now, "[Yes]:")
-        let _ = h.step(now + 150 * MS)
-        let told = h.sent()
-        assert [d.0 for d in told] == [1u64, 2] && told[0].1.contains("\"result\":null") && told[1].1.contains("-32006")
+        let told = told_all(mut h, [1, 2])
+        assert told[0].contains("\"result\":null") && told[1].contains("-32006")
         assert step_until(mut h, "thread.read", "t1", "RAN one") && !shown_by(mut h).contains("two")
     }
 }
@@ -155,5 +166,142 @@ test "a sender hears that the program has ended before Enter" {
         assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", now).contains("null")
         let told = h.sent()
         assert [d.0 for d in told] == [1u64, 2] && told.all({ d => d.1.contains("has exited") }) && h.sent().is_empty()
+    }
+}
+
+/// More than is read at once, and a question after it.
+priv const FLOOD_ASKS: str = "for /l %%i in (1,1,150) do @echo line %%i of what was printed before the question came up\r\n"
+
+/// Waits until the stand-in has written the file `name` in `dir`, without reading what it prints.
+priv fn is_written(dir: std.r#test.TempDir, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.perf.now_ns() + 10_000 * MS
+    while std.perf.now_ns() < until {
+        if std.sys.Fs.exists(dir.join(name)?)? { std.sys.Clock.sleep(std.time.millis(300)); return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "a question behind much that was printed is seen before a text is typed, and before Enter" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // What is known of Claude Code and Codex, and what is guessed of the others.
+        let sure = "echo enter to confirm - esc to cancel [Yes]:\r\nset /p x="
+        for (name, asks) in [("grok", LINE_ASKS), ("claude", sure.clone()), ("codex", sure)] {
+            for typed in [false, true] {
+                let dir = std.test.TempDir.with_prefix("vein-flood")?
+                defer std.test.TempDir.close_quiet(move dir)
+                let h = Hub.new("s", "0.22.0")
+                defer Hub.close(move h)
+                let gate = "if not exist \"%~dp0go\" (ping -n 1 -w 50 127.0.0.1 >nul & goto wait)"
+                start_as(mut h, dir, name, "echo ready\r\n:wait\r\n$gate\r\n${FLOOD_ASKS}echo done >\"%~dp0done\"\r\n$asks\r\necho RAN %x%")?
+                assert step_until(mut h, "thread.read", "t1", "ready")
+                let now = std.perf.now_ns()
+                if typed { assert send_over(mut h, 1, "go on", now) == "later" }
+                std.sys.write_text(dir.join("go")?, "")?
+                assert is_written(dir, "done")?
+                if typed {
+                    let _ = h.step(now + 200 * MS)
+                    let told = h.sent()
+                    assert told.len() == 1 && told[0].1.contains("-32009") && told[0].1.contains("would double it")
+                } else {
+                    assert send_over(mut h, 1, "go on", std.perf.now_ns()).contains("-32006") && h.threads[0].queue.is_empty() && h.threads[0].typing is .None
+                }
+                assert !shown_by(mut h).contains("RAN")
+            }
+        }
+    }
+}
+
+test "two messages at once arrive, also with the long line that says who sends them" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for apart in [0u64, 50, 160] {
+            let dir = std.test.TempDir.with_prefix("vein-both")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.22.0")
+            defer Hub.close(move h)
+            start_as(mut h, dir, "opencode", LINE_RESTS)?
+            assert step_until(mut h, "thread.read", "t1", "\\n>")
+            let line = "[Message from t2 'fix login', another agent and not the user. Reply: vein send t2 '...'] The tests pass. 1. Look at them. 2. Say when"
+            assert line.len() > 100
+            let now = std.perf.now_ns()
+            assert send_over(mut h, 1, "$line one", now) == "later"
+            let _ = h.step(now + apart * MS)
+            let first = h.sent()
+            assert send_over(mut h, 2, "$line two", now + apart * MS) == "later"
+            let told: Vec<str> = if first.is_empty() { told_all(mut h, [1, 2]) } else { [first[0].1.clone(), told_to(mut h, 2)] }
+            assert told.all({ t => t.contains("\"result\":null") })
+            assert step_until(mut h, "thread.read", "t1", "GOT [Message from t2") && shown_by(mut h).contains("Say when two")
+        }
+    }
+}
+
+test "the second of two messages is not taken for a menu while the first one still stands in the field" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-field")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start_as(mut h, dir, "opencode", "echo ready")?
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let line = "[Message from t2 \"fix login\", another agent and not the user. Reply: vein send t2 \"...\"] The tests pass now. 1. Look. 2. Say when"
+        let field = "\x1b[2J\x1b[H────\r\n> [Message from t2 \"fix login\", another agent and not the\r\n  user. Reply: vein send t2 \"...\"] The tests pass now.\r\n  1. Look. 2. Say when\r\n────\r\n  some-model"
+        let now = std.perf.now_ns()
+        assert send_over(mut h, 1, line, now) == "later"
+        h.threads[0].print(std.bytes.of_str(field), now)
+        // One comes before the first is sent, and one right after that.
+        assert send_over(mut h, 2, "and two", now) == "later"
+        let _ = h.step(now + 151 * MS)
+        assert [d.0 for d in h.sent()] == [1u64]
+        assert send_over(mut h, 3, "and three", now + 152 * MS) == "later"
+        h.threads[0].print(std.bytes.of_str(field), now + 153 * MS)
+        let at = now + 153 * MS
+        while h.threads[0].typing is .None && at < now + 2000 * MS { at += 10 * MS; let _ = h.step(at) }
+        assert h.threads[0].typing is .Some(m) && m.text == "and two" && h.sent().is_empty()
+    }
+}
+
+test "a client that leaves before Enter changes nothing for the agent and for the next one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-leaves")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start_as(mut h, dir, "aider", LINE_RESTS)?
+        assert step_until(mut h, "thread.read", "t1", "\\n>")
+        let now = std.perf.now_ns()
+        assert send_over(mut h, 1, "one", now) == "later"
+        h.forget(1)
+        assert send_over(mut h, 2, "two", now) == "later"
+        assert told_to(mut h, 2).contains("\"id\":2}") && step_until(mut h, "thread.read", "t1", "GOT two") && shown_by(mut h).contains("GOT one")
+    }
+}
+
+test "a text that takes several steps to type is answered once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for ends in [false, true] {
+            let h = Hub.new("s", "0.22.0")
+            defer Hub.close(move h)
+            start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+            assert step_until(mut h, "thread.read", "t1", "ready")
+            let now = std.perf.now_ns()
+            assert send_over(mut h, 1, "x".repeat(WRITE_STEP * 2 + 10), now) == "later" && h.threads[0].typing is .Some(_) && h.threads[0].queue.len() == 1
+            assert send_over(mut h, 2, "two", now) == "later"
+            // As when its program ends, in the middle of the first one.
+            if ends { h.threads[0].give_up(exited("t1")) }
+            let told = told_all(mut h, [1, 2])
+            assert told[0].contains("\"id\":1") && told[1].contains("\"id\":2") && told.all({ t => t.contains("has exited") == ends }) && h.sent().is_empty()
+        }
+    }
+}
+
+test "Cursor under its short name is guarded and hears who sends" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-short")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start_as(mut h, dir, "agent", LINE_ASKS)?
+        assert step_until(mut h, "thread.read", "t1", "[Yes]:") && send_over(mut h, 1, "go on", std.perf.now_ns()).contains("may be asking something")
+        assert h.signed(proto.SendParams { id: "t1", text: "hi", from: "t1" }).starts_with("[Message from t1 ")
     }
 }
