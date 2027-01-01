@@ -541,7 +541,7 @@ chat as leader.
   with `vein commit`.
 - Antigravity asked before each command, also before those of Vein.
 - Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
-  about a command.
+  about a command. Since 0.22.1 Codex is shown as one that needs you there.
 
 The leader hears what members report, which tasks of its plan are done or failed, and which member has ended or rests. If
 you have stopped one, it hears that too. It also hears, after 10 seconds, that a member has stopped with an error, or ended
@@ -806,14 +806,24 @@ menu that takes single keys, such as `y`, can find one in the text. If two messa
 within half a second of each other, and its menu repeats the words of the first, Vein cannot tell that menu from the first
 message, and the second one can answer it.
 
-In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
+In a terminal Vein surely knows only questions of Claude Code and Codex, and not all of them. Codex is shown as one that needs
+you also when it asks whether to trust the folder, how to sign in, which model to take or in which folder to go on. In any other
+menu of these two, a text is refused too, although no sign shows it: when the line with the pointer has a number, or when keys
+such as `enter select · esc back` stand below it. What they have said above their field never matters. So a draft in that field
+that begins with `1.` makes Vein refuse a text as well.
+
+Antigravity, Grok Build, Cursor, OpenCode,
 Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
 a number or a sign such as `❯`, keys side by side such as `[a]` and `[q]` or `enter submit` and `esc dismiss`, or words such
 as `y/n`, `allow` or `esc to` near the cursor. The choices of Grok Build, such as `1 (●) Yes`, count anywhere on the screen. A
 list in an answer with an empty field below it is none. Cursor is known as `cursor-agent` and as `agent`. What it asks before
 it uses an MCP server has never been tried here, so look at it yourself when you send to Cursor. This is a guess on the safe side, and the agent is not shown as one that needs you. Look with
 `vein read t4`; if it asks nothing, `vein send --force t4 "..."` sends the text all the same, and so does
-`vein ask --force`. Into a question that Vein knows, nothing is sent with `--force` either.
+`vein ask --force`. Into a question that Vein knows for certain, nothing is sent with `--force` either.
+
+A text of several lines goes to an agent as one paste. Until the agent has told the terminal that it takes one, which it does when
+it starts, each line break would press Enter, so such a text is refused. Send it in one line, or with `--force`. A program that is
+no agent, such as PowerShell, gets the lines one by one, as you would type them.
 
 ```powershell
 $id = vein run --worktree fix-login claude

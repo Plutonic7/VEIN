@@ -1,5 +1,8 @@
-/// Whether a screen may show a choice, for agents whose questions nobody has recorded here. It is a guess on the safe
-/// side: it only decides whether a text is typed, and changes no sign and no state.
+/// Whether a screen may show a choice, beside what `detect` knows for certain. It is a guess on the safe side: it only decides
+/// whether a text is typed, and changes no sign and no state.
+///
+/// Claude Code and Codex draw their field and their menus in one way each, so they are judged by that: see `may_choose_known`.
+/// The rest is for agents whose questions nobody has recorded here.
 ///
 /// What makes an answer with a list different from a menu is the empty field below it. So the last line that looks like a
 /// field is looked for. What is below it is judged strictly, and of what is above it only what an answer hardly ever ends
@@ -33,8 +36,67 @@ priv const FIELDS: [str; 7] = ["ask anything", "type your", "type a message", "a
 /// with its sign.
 priv struct Row { at: u64, col: u64 = 0, raw: str = "", said: str = "", sign: Sign = .None, numbered: bool = false, framed: bool = false, is_line: bool = false, both: bool = false }
 
-/// Whether the questions of the program `agent` are only guessed.
-fn is_guessed(agent: str) -> bool { READERS.to_vec().contains(agent) && !is_known(agent) }
+/// Whether the program `agent` is one whose menus a text and its Enter could answer. In any other, the lines are meant.
+fn is_judged(agent: str) -> bool { READERS.to_vec().contains(agent) }
+
+/// Whether the screen `lines` of `agent` may be a choice. `sent` is the text that was sent last, if it can still stand in the field.
+fn may_ask_now(agent: str, lines: [str], sent: str, cursor: u64) -> bool {
+    is_judged(agent) && if is_known(agent) { may_choose_known([], lines, sent, cursor) } else { may_choose_past(lines, sent, cursor) }
+}
+
+/// Whether one may have come up since `text` was begun to be typed, when the screen was `before`.
+fn may_ask_since(agent: str, before: [str], lines: [str], text: str, cursor: u64) -> bool {
+    is_judged(agent) && if is_known(agent) { may_choose_known(before, lines, text, cursor) } else { may_choose_since(before, lines, text, cursor) }
+}
+
+/// The same for Claude Code and Codex. Their last line with a pointer is either the field or the one that is chosen in a menu, and
+/// a menu takes the place of the field. So nothing above it counts, which is the answer or what Codex lets one type on at. Below it
+/// a menu names its keys, and the field does not. What was there `before` has been judged already, and `text` is what was typed or sent.
+priv fn may_choose_known(before: [str], lines: [str], text: str, cursor: u64) -> bool {
+    let is_command = text.trim().starts_with("/")
+    let rows = [row_of(lines[i], i) for i in 0..lines.len]
+    let own = own_rows(rows.view_of(), text)
+    let at: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i].sign == .Pointer { at = .Some(i) } }
+    let is_new = [!own[i] && !before.any({ b => b == lines[i] }) for i in 0..rows.len()]
+    let below = [if i + 1 < rows.len() && rows[i + 1].has_text() { rows[i + 1].said.clone() } else { "" } for i in 0..rows.len()]
+    // Without one, as when it has yet to draw, nothing of its look is known but the keys.
+    let .Some(f) = at else {
+        if [i for i in 0..rows.len() if is_new[i]].any({ i => names_keys(rows[i].said, below[i]) }) { return true }
+        return if before.len == 0 { may_choose_past(lines, text, cursor) } else { may_choose_since(before, lines, text, cursor) }
+    }
+    if rows[f].numbered && is_new[f] { return true }
+    // Of the field it is known what is written in it now, but not of a menu whose keys are still to be drawn.
+    let is_ours = before.len == 0 || rows[f].said.is_empty() || rows[f].said.contains("[Pasted ")
+        // A draft stays in front of the text.
+        || before.any({ b => let w = row_of(b, 0); w.sign == .Pointer && !w.said.is_empty() && rows[f].said.starts_with(w.said) })
+    if is_new[f] && !is_ours && touching(rows.view_of(), f).any({ n => is_new[n] && rows[n].col == rows[f].col }) { return true }
+    let (in_field, numbers) = (true, 0u64)
+    for i in f + 1..rows.len() {
+        let r = rows[i].clone()
+        // A text of several lines goes on right below the first one.
+        in_field = in_field && r.has_text()
+        // For a command an agent offers others.
+        if !r.has_text() || !is_new[i] || (is_command && r.said.starts_with("/")) { continue }
+        if names_keys(r.said, below[i]) { return true }
+        if in_field { continue }
+        if r.numbered { numbers += 1 }
+        let low = std.text.ascii_lower_str(r.said).replace("esc to edit", "")
+        if numbers >= 2 || keys_in(low) >= 2 || has_any(low, KEYS) || low.contains(" to submit answer") || (low.ends_with("?") && has_any(low, WORDS)) { return true }
+    }
+    false
+}
+
+/// Whether `said` is a line in which a menu of Codex or Claude Code names its keys, such as `enter select · esc back`, or `t trust · esc
+/// back` where Enter does nothing. In a search of Codex a text would only be looked for. `next` is the line below it, on which a
+/// narrow one can go on.
+priv fn names_keys(said: str, next: str) -> bool {
+    let low = std.text.ascii_lower_str(said)
+    if ["press enter to ", "enter continue", "enter/esc ", "reverse-i-search"].any({ s => low.starts_with(s) }) || low.contains("space to toggle") { return true }
+    let parts = [p.trim().clone() for p in "$low ${std.text.ascii_lower_str(next)}".replace(" | ", " · ").replace("  ", " · ").split(" · ") if !p.trim().is_empty()]
+    let of_line = low.contains(" · ") || low.contains(" | ") || low.contains("  ")
+    of_line && parts.len() >= 2 && parts.any({ p => p == "enter" || ["enter ", "press enter ", "esc back", "esc cancel", "esc close", "esc quit", "esc skip"].any({ s => p.starts_with(s) }) })
+}
 
 /// Whether the end of the screen `lines` may be a choice, so that a text or the Enter after it would pick something.
 /// `cursor` is the line with the cursor, or the last one if that is hidden.
