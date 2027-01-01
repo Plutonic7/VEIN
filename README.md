@@ -1,13 +1,126 @@
 # Vein
 
-Vein runs coding agents such as Claude Code, Codex and OpenCode in terminals that keep going when
-you close the window you started them from. It shows which ones are working, which are waiting for
-you and which are done, and lets agents start and message each other. An agent can work in its own
-git worktree, and you can review, commit and publish what it did. Claude Code, Codex, Antigravity,
-Grok Build, Cursor and OpenCode can also run as a conversation in the window, without a terminal. The design is in `docs/superpowers/specs/`.
+**Run several coding agents side by side on Windows, and see at once which one needs you.**
 
-Vein runs on Windows 11 (x64) and is written in [Blood](https://github.com/anomalyco/blood), a
-language that is still in pre-alpha.
+Vein runs Claude Code, Codex, OpenCode and other agents in a background server, so they keep going when you close
+the window. It shows who is working, who is waiting for you and who is done. Each agent can have its own git worktree,
+and when it has finished you review the changes, commit them and open the pull request without leaving Vein.
+
+![Vein with two agents next to each other: Codex asks to run the tests, and Claude Code is fixing a bug](docs/screenshots/window.png)
+
+[Download](https://github.com/Plutonic7/VEIN/releases/latest) · [Get started](#get-started) · [Guide](docs/guide.md) · [Build it yourself](#build)
+
+## What it does
+
+### Shows who needs you
+
+A pulse is working, an amber drop needs you, an empty drop is idle and a coffin has ended. `Ctrl+Shift+J` goes to
+the next agent that is waiting, and the taskbar button flashes when one that you are not looking at needs you.
+
+- **Spaces** keep projects apart. Each has its own agents and tabs, and says how many agents need you.
+- **Tabs and panes** put agents next to each other. They are there again when you open the window.
+- **Terminals** run any program, not only agents.
+
+### Turns agents into chats
+
+Claude Code, Codex, Antigravity, Grok Build, Cursor and OpenCode can run as a conversation instead of a terminal. You see
+the messages, every tool that was used, and the whole request before you allow it. Vein allows things only once, and never
+answers for you.
+
+![A chat with Claude Code, which has split a task between three helpers](docs/screenshots/chat.png)
+
+You can also change the agent in the middle of a chat. The conversation, the folder and the worktree stay.
+
+![Choosing another agent to go on with a conversation](docs/screenshots/switch.png)
+
+### Lets agents work together
+
+An agent can start others, give them tasks, ask them things and wait for them. The agent tree shows who leads whom, what
+each one is doing and which tasks of the plan still wait for others.
+
+![The agent tree: a lead, three helpers and two tasks that wait for them](docs/screenshots/tree.png)
+
+For a bigger job, start a **team**: you talk to one leader, which proposes who does what and with which model. Nobody starts
+before you agree. In a git repository, the leader and the members that change files work in worktrees, where they may edit
+without asking. The [guide](docs/guide.md#teams) says what else they may do, and what Vein cannot hold back.
+
+### Takes you from a change to a pull request
+
+Give an agent its own git worktree, and it works on a branch of its own without touching your files or those of the others.
+Then review what it changed, commit it, push it and open the pull request.
+
+![Reviewing what an agent changed in its worktree](docs/screenshots/review.png)
+
+### Gives your agents the same setup
+
+Set up a skill, a plugin or an MCP server in Claude Code, Codex or Antigravity, and Vein offers it to the other two. You see
+the plan before anything is written, and can take the last sync back.
+
+![The sync box, with what Claude Code, Codex and Antigravity each have](docs/screenshots/sync.png)
+
+### Does it all from the command line too
+
+```powershell
+$id = vein run --worktree fix-login claude     # starts an agent in its own worktree
+vein ask $id "Fix the failing login test"      # waits, and prints only the answer
+vein diff $id --stat                           # what it has changed
+vein commit $id -m "Fix the login"
+vein pr $id                                    # pushes, and prints the link
+```
+
+Agents use the same commands to work with each other. [`skills/vein`](skills/vein/SKILL.md) teaches them how. All
+commands are in the [guide](docs/guide.md#the-command-line).
+
+## Get started
+
+You need Windows 11 (x64) and the agents that you want to use, installed and signed in. Worktrees need
+[git](https://git-scm.com), and pull requests the [GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
+
+1. Download the zip of the [latest release](https://github.com/Plutonic7/VEIN/releases/latest) and unpack it. Keep
+   `vein.exe`, `vein-app.exe` and the `fonts` folder together.
+2. Start `vein-app.exe`. The programs are not signed, so Windows may warn you the first time.
+3. Press `Ctrl+Shift+N` to start an agent. To use the command line, add the folder to your `PATH`.
+
+> [!NOTE]
+> The pictures show the current code. Version 0.9.1 does not have spaces, tabs, plans, teams or the sync box in the
+> window yet, and its agent tree looks different. To get those now, [build Vein yourself](#build).
+
+The keys to know first:
+
+| Keys | What they do |
+| --- | --- |
+| Ctrl+Shift+N | New agent |
+| Ctrl+Shift+J | Next agent that needs you |
+| Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
+| Ctrl+Shift+R | Review what the agent changed |
+| Ctrl+Shift+G | The agent tree |
+| Ctrl+Shift+Y | Sync skills, plugins and MCP servers |
+
+The [guide](docs/guide.md#the-window) has the rest.
+
+## Which agents
+
+| Agent | Terminal | Chat | Sync |
+| --- | :---: | :---: | :---: |
+| Claude Code | ✓ | ✓ | ✓ |
+| Codex | ✓ | ✓ | ✓ |
+| Antigravity | ✓ | ✓ | ✓ |
+| Grok Build | ✓ | ✓ | |
+| Cursor | ✓ | ✓ | |
+| OpenCode | ✓ | ✓ | |
+| Any other program | ✓ | | |
+
+## Good to know
+
+- Vein is young, and so is [Blood](https://github.com/anomalyco/blood), the language it is written in, which is still
+  in pre-alpha.
+- Chats with Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
+- In a terminal, only Claude Code and Codex are recognised by what they show. Any other program counts as idle after
+  two quiet seconds.
+- Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does.
+- The server listens on `127.0.0.1` only and contacts no other host. The agents talk to their own providers, as always.
+
+The guide has the limits of each feature, and [how Vein works](docs/guide.md#how-it-works).
 
 ## Build
 
@@ -27,639 +140,6 @@ language that is still in pre-alpha.
    blood build vein.main -o vein.exe
    blood build app.main -o vein-app.exe
    ```
-
-For worktrees you also need [git](https://git-scm.com), and for pull requests the
-[GitHub CLI](https://cli.github.com), signed in with `gh auth login`.
-
-## The window
-
-Start `vein-app.exe`. On the left you choose a space, and below it are the agents of that space, whether they were
-started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
-drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
-happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
-tab. Rest the pointer on it to read its whole name if that is cut, its folder, whether it is a terminal or a chat, and how
-it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
-is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
-
-A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
-agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
-space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
-says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
-come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
-of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
-
-The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
-repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all of
-them are in the main folder, no folder is shown. Click a folder to close it. It then has the number of its agents that are
-not shown, and one that needs you, has news or has the focus still is. The plus that appears at a folder starts a new agent
-there.
-
-The top row has the tabs of the space that is shown. A tab has one agent, or several next to each other. It shows the
-name, the sign of the agent in it that matters most, and a red star if there is news. While another tab is shown, one in
-which an agent needs you is amber. If there are more tabs than fit, scroll them with the wheel or with the arrow at each
-end.
-
-An agent that is not open goes into the empty pane that has the focus when you click it in the list or start it, or else
-into a new tab at the right. The plus after the tabs makes an empty tab. A subagent that you open goes next to its
-agent. An agent is in one tab at most, and it can be in none: one that was started with `vein run` or by another agent
-only appears in the list until you click it. A space that you have never opened begins with the agent that most needs
-you.
-
-The cross on a tab closes it, and so does the middle mouse button. Its agents keep running, in no tab, and a click in the
-list opens them again. When the last tab is closed, Vein says that nothing is open and offers a new thread.
-If a thread in any space needs you, it says that instead, and "Open next" opens it.
-
-A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
-name, and Escape leaves the old one. Without a name it is called by its agents again.
-
-An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads in
-the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news
-or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
-who started it.
-
-The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
-can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
-for it.
-
-The "…" menu of a pane has all that you can do with it, and the keys for that. A pane that is alone in its tab has no
-header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
-a header each. The one with the focus shows its menu there, and the others when the pointer is over them, together with
-buttons to review the thread, to show only that pane and to close it.
-
-"Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
-threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
-window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
-one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their
-tabs, panes and closed folders unless the server was restarted; the size of the window itself does not.
-
-| Keys | What they do |
-| --- | --- |
-| Ctrl+Shift+N | New thread in this space |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
-| Ctrl+Shift+T | New tab |
-| Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
-| Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
-| Ctrl+Shift+R | Review what the thread changed |
-| Ctrl+Shift+G | All agents as a tree, and back |
-| Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
-| Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
-| Ctrl+Shift+Z | Show only this pane, and all of them again |
-| Ctrl+Alt+arrow | Go to the pane on that side, or to the tree at the right of the last one |
-| Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
-| Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
-| Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
-| Ctrl+comma | Settings |
-| Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
-| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
-
-Everything else goes to the program in the focused pane. A terminal keeps left, right and F2 as well, so with one of those
-in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it. In a chat, the Tab key leads from the
-message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
-Page Down scroll.
-
-The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
-number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
-the window only: the agents keep their own.
-
-The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
-Code, Codex or any chat has been done for two seconds. The thread stays marked in the list, and
-in its tab, until you open it. Vein shows no Windows notifications. Vein never answers an agent's question for you.
-
-Limits:
-
-- Programs cannot write to the clipboard through the terminal.
-- A thread shown in two windows takes the size of the last one resized. Two windows also share one file for
-  the spaces, and the last change counts.
-- An agent stays in the space where it was started, even if it goes to work in another folder. You can move it.
-- Commands such as `vein ls` do not know of spaces or tabs.
-- Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
-- A new agent whose first task takes less than ten seconds finishes without a
-  sign.
-
-## The agent tree
-
-The tree button above the spaces opens a sidebar at the right of the panes with the agents of all spaces. It has a
-column for each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click
-a box to open its agent in its space; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
-write to.
-
-A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
-boxes there is also what it was asked, what came of it once it rests or has finished, or what it wants to know from
-you. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
-only changes what it does.
-
-- The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
-  needs you. An idle thread is not counted as done, because it can go on.
-- More than two helpers of one lead that have finished are one box, "3 done". Click it to see them.
-- Agents that another tool started have nothing to open. When Vein has not heard of one for five minutes while it
-  worked or waited, its box says how long ago it did, and it no longer counts as working.
-- Tasks of a plan that nobody does yet have a dashed edge and say what they wait for. An agent that does one shows it
-  as its task.
-
-Drag the left edge of the sidebar to make it wider, or give it all the room of the panes with the sign in its head. It
-gets narrower when the panes need the room, and in a small window it lies over them until you open an agent or choose a
-space.
-`Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
-what is open in the lower part, and then makes the sidebar small.
-
-A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has
-a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
-Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
-writes none to disk.
-
-"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with
-its whole question and buttons for the answer. An answer counts once the list has been the same for half a
-second, so that a click never lands on a question that has just come up. For Claude Code and Codex in a
-terminal, Vein reads the question from the screen. It offers buttons only when it is certain that all of the
-question is there, and presses the key only while that very question is still on the screen. It offers none
-while the program has not reacted to a key that was typed before, by you or by Vein, or has not drawn the
-question again after the terminal got another size; the list says so then. A request for
-permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
-files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
-
-To hear of subagents, of what an agent was asked and of what it said at the end, Vein starts Claude Code with
-`--settings` and a file of hooks in Vein's own folder. They run `vein hook` in the background when you send
-a prompt, when a turn ends, when a subagent starts or ends, and after Claude Code has used its tools for
-starting and writing to agents. Claude Code does not wait for them, and they add nothing to what the model
-reads. The server keeps the start of a prompt, at most 200 characters, and of an answer in memory only. Your
-own settings and hooks keep working, and starting a thread changes
-none of them. Only `vein sync` does, for what you say yes to.
-
-- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
-  The same goes for threads from before this version, and where an administrator has forbidden hooks
-  none appear either.
-- Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
-  web pages, because it does not announce itself.
-- Agents that talk through files or other programs have no line.
-- If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
-- In a terminal, only Claude Code tells what it was asked and what it said. Of other agents Vein knows what
-  `vein send` and `vein ask` sent them. A chat has both for every agent.
-
-### Agents from other tools
-
-`vein report` puts agents that Vein did not start into the tree, so that a script or another tool can show
-what its own agents do. The first word is a key that you choose for the agent. Report again with the same
-key whenever something changes; what you leave out stays as it was.
-
-```powershell
-vein report build --name "Build" --agent codex --status working --task "Make the tests pass"
-vein report build --to t3 "The tests pass"       # shown as a message, but not delivered to t3
-vein report build --status idle --result "42 tests pass"
-vein report build --gone                         # takes it out of the tree
-```
-
-- The status is `working`, `blocked`, `idle` or `exited`. A new agent without one counts as idle, because
-  nobody has said that it works. A new task, or going back to work, clears the old result.
-- `--parent` takes the id of a thread or the key of another agent, also one that is reported later. Without
-  it, a new agent hangs below the thread that the command runs in, if there is one.
-- `vein report --lines` reads one report as JSON from each line of stdin until it ends, over one connection.
-  The fields are `key`, `name`, `agent`, `parent`, `status`, `task`, `result`, `to`, `text` and `gone`, and a
-  status has a capital letter there: `{"key":"build","status":"Working"}`. A line that makes no sense is
-  named by its number on stderr. The others are still taken, and the exit code is 1.
-- Vein only shows these agents. It cannot open, stop or write to them, and it takes the word of whoever
-  reports.
-- There is room for 500. After that, the one that ended and was silent longest makes room for a new one,
-  and if none has ended, new ones are refused.
-- `vein report` starts no server. The agents are gone when the server stops.
-
-## Plans
-
-An agent that leads others can give Vein its tasks and say what each one waits for. Vein starts nothing and
-hands out nothing. It keeps the list, works out what can be begun, and wakes the lead once when a group of
-tasks is over, so that the lead does not have to ask each helper again and again.
-
-```text
-> vein plan set plan.txt          # or from stdin
-login: Fix the login
-tests: Write tests for it
-> vein plan start login --by t2
-> vein plan done login "The token is refreshed now"
-tests: Write tests for it
-> vein plan wait login tests
-login: done. The token is refreshed now
-tests: done. 12 tests
-```
-
-`plan.txt` has one task on each line, and `#` starts a line that is skipped:
-
-```text
-login: Fix the login
-tests: Write tests for it
-review after login tests: Review both
-```
-
-- A plan belongs to the thread that set it. A helper that was started from there needs no id: it says
-  `vein plan done login`, and Vein takes the plan of the nearest agent above it that has one. `--lead ID`
-  names another.
-- `vein plan set` again changes the plan. Tasks that are still in it stay as far as they are.
-- `set` and `done` print only what can be begun now, and `wait` only what is over. `wait` ends with 0 if
-  all of it is done, 1 if something failed or can never begin, and 124 when the time of `--timeout` ran out.
-  With `--any` it ends at the first task that is over.
-- A task whose agent ends before it is done has failed. The end of a turn means nothing. What waits for a
-  failed task cannot begin until that is begun again or taken out.
-- A result is what the agent says about its work. Vein does not check it.
-- Plans are only in memory: they end with the server, or when the thread that leads is removed.
-
-The window shows the plan of a lead beside the agents: its tasks in an order in which they can be done, who
-does each, what it waits for and what came of it. Click an agent there to open it. You cannot change the plan there.
-`vein guide` tells an agent in a few lines how to lead others this way.
-
-## Teams
-
-You talk to one leader, and it runs the rest. It asks what you want, proposes a team, and starts the members after
-you have agreed. A member is a thread like any other: you can watch it and type to it.
-
-Start a leader with "Orchestration", which stands in an empty pane, and below "New thread" when a space shows
-nothing, unless "Open next" stands there because an agent waits for you. The box has three presets and the folder of
-the space. In a terminal of your own, `vein team new` does the same, and `--preset`, `--cwd`,
-`--name` (of its worktree), `--chat` and `--notes FILE` (what the leader should know) say more.
-
-| Preset | Agents at the same time | Levels below the leader | Checking | Effort |
-|---|---|---|---|---|
-| Quick fix | 2 | 1 | by the leader | medium |
-| Everyday | 6 | 2 | one review for each branch of work | as you have set it |
-| Big feature | 10 | 3 | every result by another agent | high |
-
-A helper is a member below another member, and levels count how far below the leader a member can be. A branch of
-work is a member directly below the leader with all below it. A member rests when it is idle although its task is not
-over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
-
-You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
-another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
-(Claude Code, `sonnet`), "Design" (Codex, `gpt-6.3-astra`) and "Small, fast tasks" (Antigravity, `gemini-helium`).
-A member needs the program of its agent, installed and signed in.
-
-While a proposal waits, the leader counts as one that needs you. "See the team" above its pane shows each member with
-its task and model. "Start this team" agrees, and "Not yet" tells the leader why not. If the leader suggests another
-model for a member, yours counts unless you press the button that takes its suggestion. In a terminal:
-
-```text
-> vein team new --cwd C:\work\shop
-t1
-> vein team show t1                 # once the leader has proposed a team
-t1 leads, 0 of 6 agents run, set up as Everyday
-Proposal 1 waits for the person:
-page    -     not started codex gpt-6.3-astra (edits)  Add a total row to the table
-report  -     not started agy gemini-helium (edits)  Add a --csv flag
-review  -     not started claude opus, the leader suggests sonnet (reads)  Read both changes
-   Why sonnet: Two small changes
-> vein team decide t1 1 yes         # or: no "why not"
-```
-
-`--model review=claude/sonnet` after `yes` takes that model, for any member, of Claude Code, Codex or Antigravity. To
-a model of Antigravity, Vein adds `-medium` or `-high` unless its name ends in `-low`, `-medium`, `-high` or `-xhigh`.
-The leader then starts the members with `vein team start NAME` and waits with `vein team wait`. A member tells the one
-above it something with `vein team report`. Later the same team looks like this:
-
-```text
-> vein team show t1
-t1 leads, 2 of 6 agents run, set up as Everyday
-page    t2    working     codex gpt-6.3-astra (edits, vein/team-page)  Add a total row to the table
-report  t3    working     agy gemini-helium (edits, vein/team-report)  Add a --csv flag
-review  -     not started claude opus, the leader suggests sonnet (reads)  Read both changes
-   Why sonnet: Two small changes
-```
-
-In a git repository with a commit, the leader works in a worktree of its own. So does each member directly below it
-that changes files, and a helper shares the one of the member above it unless the proposal says `own`. One that only
-reads works in the folder of the one above it, and no member that changes files can be below it. The leader merges
-finished branches into its own, and merging that into yours is up to you. What you have not committed is not there.
-Without git, or before the first commit, all work in the folder itself.
-
-What runs without a question:
-
-- With worktrees, the leader and the members that change files are started so that they can do that there: Claude
-  Code accepts edits and may `git add` and `git commit` (the leader also `git merge`), Codex gets the sandbox
-  `workspace-write`, and Antigravity accepts edits. You cannot switch this off yet. Without git, each asks as you
-  have it set.
-- Claude Code may also run the commands of Vein that its part needs, such as `vein team`, `vein plan`, `vein send` and
-  `vein diff`.
-- A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
-  in plan mode (Antigravity).
-
-Everything else goes by your own settings. Requests for permission and questions of members are for you: Vein does not
-pass them to the leader, and the leader is told to answer none. It can still read a member's screen.
-
-Limits, which Vein holds:
-
-- No more members run at the same time than the preset says, not counting the leader. One that is idle counts, so a
-  larger team takes turns. A team has at most 64 members, and no more levels than the preset says.
-- Only members that you agreed to can be started. One that has ended can be started again without asking.
-- An agent of a team cannot use `vein run`, and can send messages and change plans only within its team. It can still
-  look at other plans. It cannot start a team or agree to one. What is refused because of a team ends with code 3.
-
-What Vein cannot hold back:
-
-- Subagents that an agent starts inside its own program do not count, and any program can run any command. From an
-  agent of a team Vein does not refuse `vein answer`, `vein keys`, `vein kill` or `vein push`, for example.
-- Vein knows an agent by `VEIN_THREAD`. A program without it counts as you.
-- A member of Claude Code that only reads gets no permission mode from Vein, so your own setting decides, also when
-  that is `auto`. It can then change files through commands, if your setting lets it.
-
-A team was tried with real agents in two runs, both with "Quick fix" (2 agents, 1 level): Claude Code as the leader in
-a terminal and as a reviewer, Codex and Antigravity as members. "Everyday" and "Big feature" were not tried, nor a
-chat as leader.
-
-- The leader, Codex and Antigravity asked first whether to trust their folder. Answer that in the pane.
-- Claude Code did what Vein allows without a question when it ran each command of Vein on its own in Bash. In the
-  first run the leader used PowerShell and asked for each of its 19 commands there.
-- Codex could not commit its own work, because its sandbox lets it change files and not `.git`. The leader commits it
-  with `vein commit`.
-- Antigravity asked before each command, also before those of Vein.
-- Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
-  about a command.
-
-The leader is not yet told what a member asks in its text, or that it ran into an error: it hears what members report,
-which tasks of its plan are done or failed, and which member has ended or rests. If you have stopped one, it hears
-that too.
-
-`vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
-with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread" in the
-"…" menu of its pane, or with `vein kill ID`.
-
-`vein team end ID`, with the id of the leader, ends the whole team at once. It is for you: an agent cannot run it,
-and there is no button for it yet. It does not ask first. It ends the programs of the leader and of all members, and
-names them and the branches of the team, without looking whether they are merged. Threads and worktrees stay, but the
-team cannot go on.
-
-```text
-> vein team end t1
-ended t1  leader
-ended t2  page
-ended t3  report
-Their threads and worktrees stay.
-Branch vein/team: the leader, where merged work is
-Branch vein/team-page: page
-Branch vein/team-report: report
-```
-
-A branch does not have what was never committed, such as the work of Codex until somebody commits it: that is only in
-the worktree. The list has only members whose threads are still there.
-
-You can remove the thread of a member that has ended also while others go on. A worktree that others of the team have too
-stays until the last of them is removed. A member that starts again without its old worktree gets a new one, and if the old
-branch has commits that are not in it, `vein team start` names that branch.
-
-If the leader's program ends, the members go on and nobody can start more. While one of them runs, Vein does not remove
-the leader's thread, also not with `--force`, because the limits of the team would go with it: `vein team end` ends them
-first. Once the thread is removed, Vein forgets the team. A team is only in memory and is gone when the server stops.
-
-## Chats
-
-Choose "Chat" when you start an agent, or use `vein run --chat`. The window then shows the messages,
-what each tool was given and said, and a card with buttons when the agent asks for something.
-Everything else about a thread stays the same: it keeps running when you close the window, it can have
-its own worktree, and other agents can write to it.
-
-| Agent | Program | Sign in with |
-|---|---|---|
-| Claude Code | `claude` | `claude` |
-| Codex | `codex` | `codex login` |
-| Antigravity | `agy` | `agy login` |
-| Grok Build | `grok` | `grok login` |
-| Cursor | `cursor-agent`, under "Other command" | `cursor-agent login` |
-| OpenCode | `opencode` | `opencode auth login` |
-
-Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
-
-- The agent uses the login and the settings of its own command line. Vein passes no approval mode,
-  sandbox or model; give them as arguments if you want others.
-- Vein shows the whole request before you allow it. Characters that you would not see, or that could
-  hide others, are written out, such as `␛` or `\u{200b}`. If it is over 64,000 bytes, the card says how much
-  is missing, and from an agent other than Claude Code and Codex it can only be declined. One that is too
-  long to be shown is refused. A click in the half second after a question
-  appears does nothing, so that a double click cannot allow the next one.
-- Vein only ever allows something once. An agent that offers no way to do that can only be told no.
-  Codex keeps extra permissions for one turn, and the button says so. The conversation notes what you
-  allowed or declined.
-- A question stands where you write your messages. What you had typed is there again after you answer.
-- Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
-  Antigravity does not ask either, and may change files in the folder without asking, depending on its
-  settings.
-- A message that you send while the agent works waits until it is done. Interrupting the agent drops
-  the messages that wait, and the conversation says so.
-- The text is plain: no bold, no links to click, and no selecting with the mouse. The button beside a message
-  copies all of it. It shows when the pointer is there.
-- A conversation is kept as long as the server runs and its thread is there.
-
-### Going on with another agent
-
-The button with the agent's name beside the message lets a chat go on with another agent, and so does
-`vein switch t1 codex`. The thread, its folder, its worktree and the conversation stay. It works while the agent is
-idle, and only in chats: a terminal has no conversation that could go along. The menu offers Grok Build and
-not Cursor, for which there is `vein switch t1 cursor-agent`.
-
-- The new agent starts first. The old one only ends once the new one is ready, and stays if that does
-  not happen within a minute. The conversation then says why.
-- What the old agent still does in the background ends with it. If Vein knows of subagents at work, the menu
-  says how many, and `vein switch` refuses without `--force`. It cannot know of commands in the background.
-  If you allow the old agent something while the new one starts, the old one stays.
-- The new agent gets the conversation with your next message, so what was said before goes to its provider then.
-  That is what everyone said, and for each tool its title and how it ended, but not what it printed. Of
-  more than 60,000 bytes it gets your first message and the newest part, and is told that the rest is missing.
-- What you allowed one agent does not count for the next one, which asks for itself.
-- Going back starts a new session, which gets the conversation too. The arguments that you started the
-  thread with were for the first agent and are not used again.
-- A command such as `/review` only works from the second message on, because the conversation stands before
-  the first one.
-
-## One setup for all agents
-
-`vein sync` gives Claude Code, Codex and Antigravity the same skills, plugins and MCP servers. Set
-something up in one of them, run it, and it offers the rest:
-
-```
-> vein sync
-  new       tidy (skill)             Claude Code -> Codex and Antigravity
-  new       superpowers (plugin)     Claude Code -> Antigravity
-            brings skills, hooks that run by themselves
-  changed   blender (MCP)            Codex -> Claude Code, Antigravity
-  conflict  notes (MCP)              differs in Claude Code, Codex
-```
-
-It asks about everything that is new, gone or different on both sides, then once more before it writes.
-`vein sync --show` only shows this, `--yes` only passes on changes to what is shared already, and
-`--undo` takes back the last sync, except for what has changed since. `--again` also asks about what you
-kept out of some agents before. It needs no server, and only looks
-at your own setup, not at that of a project.
-
-The window has the same behind the sign with two arrows, above the list of threads, or Ctrl+Shift+Y. The
-number beside the sign says how many things differ. The box lists every skill, MCP server and plugin with
-what Claude Code, Codex and Antigravity have of it. "Sync" asks about what differs, shows the changes, and
-writes them when you press "Write". "Later" leaves something as it is and asks again next time. If you
-close the box or the window while it is writing, it goes on. "Undo it" takes back the last sync.
-
-- Skills are copied to `~/.claude/skills` and to `~/.agents/skills`, which Codex and Antigravity read.
-  Once you say yes, Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A
-  skill that is a link to another folder can become a real copy. What the link points to stays as it is.
-- A skill that is a git clone is shared without its history, and Vein never replaces or removes the clone
-  itself. Bring that up to date with git.
-- Each agent installs plugins itself, from the same marketplace. Vein never agrees to a command that a
-  marketplace wants to run. Claude Code and Codex then update a plugin on their own. Antigravity gets a
-  copy, which Vein brings up to date. It asks first if that copy was changed or is not from Vein, and
-  `--undo` leaves a changed one alone. Vein names the parts of a plugin that Antigravity does not use.
-- Plugins that come with an agent or an account are left out, and so are those of one project. A plugin
-  from a marketplace on your own computer, or from one branch of a repository, only goes to Antigravity.
-  `--undo` removes a plugin again, but not its marketplace. What you entered in the settings of a plugin,
-  such as a key, is not carried over.
-- Servers of Claude Code are changed with its own command, which does not work inside one of its
-  sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
-  to sign in to a remote server again.
-- A server that an agent cannot take as it is, for example because it fills in no variables, is left out
-  there, and the plan says why.
-- If a key is written into a server, it is copied with it. The plan shows its name and never its value.
-- What only one agent knows, such as a timeout or that a server is off, stays as it is there. The plan
-  names it, because the server is on and without that setting in the others.
-- An agent that was away, or whose settings could not be read, is asked about when it is back if it still
-  has another version.
-- Only `~/.claude/skills` and `~/.agents/skills` are compared. A skill that is only in `~/.codex/skills`, or
-  a real folder in Antigravity's own folder, is not noticed.
-- Claude Code's command drops settings that it does not know, so they do not come back with `--undo` either.
-- If a sync or an undo is stopped halfway, the next `vein sync` asks what to do about it before anything else.
-- The old and the new version of everything are kept for the last 20 syncs in `sync` in Vein's own
-  folder. With servers, that includes the keys written into them.
-
-## Worktrees and reviews
-
-Tick "In its own git worktree" when you start a thread, or use `vein run --worktree NAME`, and the
-agent gets a second checkout of the repository on a new branch, `vein/NAME`. Several agents can then
-work on one repository without touching each other's files or yours.
-
-- A worktree starts from your last commit. What you have not committed is not in it, and neither are
-  files that git ignores, such as `.env` or `node_modules`.
-- Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
-- "Review" shows everything the thread has changed since it left its branch, committed or not. For a
-  thread without a worktree it shows what is not committed in the thread's folder.
-- "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
-  you see the new state first.
-- A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
-  "left out" with git's reason. The other files can still be reviewed and committed.
-- "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
-  came from. If there is one already, you get its link.
-- Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
-  that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
-- After the server has been stopped, its threads are gone but their worktrees are not.
-  `git worktree list` shows them, `vein run --cwd DIR` starts an agent in one, and
-  `git worktree remove DIR` deletes one.
-
-## The command line
-
-```text
-vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
-vein run --worktree NAME [--base REF] ... <program> [args...]
-vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
-vein ls [--json]
-vein read <id> [--lines N]
-vein ask <id> [<text>] [--timeout SECONDS]
-vein send <id> <text>
-vein keys <id> <key>...
-vein answer <id> <question> <answer>...
-vein interrupt <id>
-vein switch <id> <agent> [--force]
-vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
-vein diff <id> [--json | --stat | FILE...]
-vein sync [--show [--json] | --again | --yes | --undo]
-vein commit <id> -m TEXT [--snapshot ID]
-vein push <id>
-vein pr <id> [--title T] [--body B] [--draft]
-vein kill <id>
-vein rm <id> [--force | --keep]
-vein plan set [FILE]
-vein plan [show] [--json]
-vein plan start TASK [--by ID]
-vein plan done TASK [RESULT]
-vein plan fail TASK [REASON]
-vein plan wait [TASK...] [--any] [--timeout SECONDS]
-vein plan drop
-vein guide
-vein team presets
-vein team new [--preset NAME] [--cwd DIR] [--name JOB] [--chat] [--notes FILE]
-vein team decide <id> <proposal> yes [--model NAME=AGENT/MODEL]...
-vein team decide <id> <proposal> no [WHY]
-vein team propose [FILE] [--timeout SECONDS]
-vein team start NAME [TEXT]
-vein team wait [--timeout SECONDS]
-vein team report TEXT
-vein team stop NAME
-vein team end <id>
-vein team show [<id>] [--json]
-vein team brief
-vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
-            [--task T] [--result R]
-vein report <key> --to <id> <text>
-vein report <key> --gone
-vein report --lines
-vein server status | stop [--force]
-```
-
-```powershell
-$id = vein run claude             # starts the server if needed and prints the thread's id
-vein ask $id "Fix the failing test" --timeout 600
-```
-
-`vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
-an agent that asks another one two commands and most of the text it would have to read. Claude Code tells
-Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
-after the message, which can include parts of their screen such as the line where you type.
-
-If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
-as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
-`vein answer`, for example `vein answer t1 s3f09c2a7b815 allow`. That is refused if the question has changed
-or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
-`vein ask t1`. `vein send`, `vein wait` and
-`vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
-would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
-and `vein wait` says `blocked`.
-
-```powershell
-$id = vein run --worktree fix-login claude
-vein diff $id --stat              # names the files it has changed
-vein diff $id src/login.ts        # the patch of one file or folder; without a name, of all
-vein commit $id -m "Fix the login"
-vein pr $id                       # pushes and prints the link
-```
-
-```powershell
-$id = vein run --chat codex
-vein ask $id "Run the tests"      # code 4: a question, its id and what can be answered
-vein answer $id q1 allow
-vein ask $id                      # waits for the answer
-```
-
-Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work or because of a team, 4 the agent
-that was asked has a question itself, 124 the time ran out.
-
-`vein help COMMAND` says more about one command. Inside a thread, `vein ls` marks which thread you are in, which
-ones you started, and who started the others.
-
-A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
-from, that this is not the user, and how to reply. Programs that are no agents get only the text, and so do texts
-that start with `/`, unless an agent of a team sends them. Such an agent can also leave out the text of `vein send`
-and give it on stdin, which is safe from quoting; it gives up if nothing comes there within 5 seconds. Windows PowerShell needs `$OutputEncoding=[Text.Encoding]::UTF8`
-first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
-type anything.
-
-`skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
-`~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
-
-## How it works
-
-- One server process owns every agent. It listens on `127.0.0.1` only, contacts no other host, and
-  wants a random token that it keeps in `%LOCALAPPDATA%\vein\server.json`. Set `VEIN_HOME` to use
-  another folder.
-- Agents get the environment of the server, which Windows starts afresh, plus `VEIN_THREAD` and
-  `VEIN_HOME`, and the folder of `vein` at the end of their `PATH`. Variables that you set in the terminal you
-  call `vein run` from do not reach them. Set them for your Windows user, or run the agent through a script that
-  sets them.
-- An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
-  line break. Start it without them and use `vein send`.
-- Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
-  ends them.
-- A chat is `claude -p` with JSON over its pipes, `codex app-server`, or for the other agents the
-  [Agent Client Protocol](https://agentclientprotocol.com), version 1. These can change with an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
-- In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
-  update to either can change those. Any other program counts as idle after two quiet seconds.
 
 ## Test
 
@@ -689,3 +169,5 @@ the drawings in `docs/design/icons-and-panes` by the script there.
 
 The logos in `fonts/agents.png` are marks of their owners and only say which agent runs. They come from
 Lobe Icons, under the MIT License; see `NOTICE`.
+
+The pictures show a made-up project, with scripted stand-ins in place of the real agents.
