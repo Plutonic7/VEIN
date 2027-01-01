@@ -1,0 +1,157 @@
+namespace app
+
+/// The message for a commit that is kept for thread `id`.
+fn written_for(a: App, id: str) -> str { a.kept(id).message }
+
+/// `reviewing`, where "Fix it" is being committed.
+priv fn committing() -> App {
+    let a = reviewing()
+    a.update(.Review(.Message("Fix it")), 0)
+    a.update(.Review(.Commit), 0)
+    let _ = done(mut a)
+    a
+}
+
+priv fn committed() -> Done { done_with(0, "abc1234\n", "") }
+
+test "a slow commit takes away only the message that it has committed" {
+    // Another one is written meanwhile, or nothing.
+    for (more, want) in [("Fix the cart", "Fix the cart"), ("Fix it", ""), ("", "")] {
+        // The review is still open, was closed, or is about another agent and then about this one again.
+        for way in 0..3 {
+            let a = committing()
+            a.update(.Review(.Message(more.clone())), 0)
+            if way == 1 { a.update(.Edge(.Press { tool: .Changes }), 0) }
+            if way == 2 { a.update(.Review(.Open { id: "t1" }), 0); a.update(.Review(.Message("of t1")), 0) }
+            a.finished(.Commit { id: "t2" }, committed(), 0)
+            assert ("$way", written_for(a, "t2")) == ("$way", want.clone())
+            a.update(.Review(.Open { id: "t2" }), 0)
+            assert ("$way", review_of(a).id, written_for(a, "t2")) == ("$way", "t2", want.clone())
+            if way == 2 { assert written_for(a, "t1") == "of t1" }
+        }
+    }
+}
+
+test "a commit that is under way is known when its review is there again" {
+    for code in [0u8, 1] {
+        let a = committing()
+        a.update(.Review(.Open { id: "t1" }), 0)
+        a.update(.Review(.Open { id: "t2" }), 0)
+        assert review_of(a).busy == "Committing…"
+        a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+        assert review_of(a).busy == "Committing…" && (review_of(a).changes is .Some(_))
+        let _ = done(mut a)
+        // There is no second one meanwhile, and nothing is pushed.
+        a.update(.Review(.Message("Fix the cart")), 0)
+        for m in [ReviewMsg.Commit, .Push, .AskPr, .Look] { a.update(.Review(m.clone()), 0) }
+        assert done(mut a).is_empty() && a.dialog == .None
+        a.finished(.Commit { id: "t2" }, done_with(code, "abc1234\n", if code == 0 { "" } else { "no tabs please" }), 0)
+        assert written_for(a, "t2") == "Fix the cart" && review_of(a).busy == (if code == 0 { "Looking…" } else { "" })
+    }
+}
+
+test "an answer about the files before a commit is dropped, and git is asked again" {
+    for closed in [false, true] {
+        let a = committing()
+        a.update(.Edge(.Press { tool: .Changes }), 0)
+        a.update(.Review(.Open { id: "t2" }), 0)
+        let _ = done(mut a)
+        if closed { a.update(.Review(.Open { id: "t1" }), 0); let _ = done(mut a) }
+        a.finished(.Commit { id: "t2" }, committed(), 0)
+        assert done(mut a).is_empty()
+        if closed { a.update(.Review(.Open { id: "t2" }), 0) }
+        a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+        assert (review_of(a).changes is .None) && done(mut a) == ["${Job.Look { id: "t2" }}: ${rm(["diff", "t2", "--json"])}"]
+        a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+        assert (review_of(a).changes is .Some(_)) && review_of(a).busy == "" && done(mut a).is_empty()
+    }
+}
+
+test "what is committed next is what was written last" {
+    let a = committing()
+    a.update(.Review(.Message("Fix the cart")), 0)
+    a.finished(.Commit { id: "t2" }, committed(), 0)
+    a.finished(.Look { id: "t2" }, answer(two_files()), 0)
+    let _ = done(mut a)
+    a.update(.Review(.Commit), 0)
+    assert done(mut a) == ["${Job.Commit { id: "t2" }}: ${rm(["commit", "t2", "-m", "Fix the cart", "--snapshot", "s1"])}"]
+    a.finished(.Commit { id: "t2" }, committed(), 0)
+    assert written_for(a, "t2") == "" && a.kept("t2").sent == ""
+}
+
+priv fn long_file() -> work.Changes {
+    let c = two_files()
+    c.files[1] = change("sub/b.txt", "@@ -1 +1,500 @@${"\n+x".repeat(500)}")
+    c
+}
+
+test "the message and the place in the file are kept when a review closes, looks again or goes to another agent and back" {
+    for way in 0..3 {
+        let a = reviewing()
+        a.finished(.Look { id: "t2" }, answer(long_file()), 0)
+        a.update(.Review(.Message("Fix it")), 0)
+        a.update(.Review(.Pick { at: 1 }), 0)
+        a.update(.Review(.Page { down: true }), 0)
+        let top = review_of(a).top
+        assert top > 5
+        match way {
+            0 => { a.update(.Edge(.Press { tool: .Changes }), 0); a.update(.Review(.Open { id: "t2" }), 0) }
+            1 => a.update(.Review(.Look), 0)
+            _ => {
+                a.update(.Review(.Open { id: "t1" }), 0)
+                a.finished(.Look { id: "t1" }, answer(two_files()), 0)
+                assert review_of(a).file == 0 && review_of(a).top == 0
+                a.update(.Review(.Open { id: "t2" }), 0)
+                // Nothing of this is lost when it goes on before git has answered.
+                a.update(.Review(.Open { id: "t1" }), 0)
+                a.update(.Review(.Open { id: "t2" }), 0)
+            }
+        }
+        let c = long_file()
+        c.files = [change("0.txt", "@@ -1 +1 @@\n+z"), c.files[0].clone(), c.files[1].clone()]
+        while a.running.contains(Job.Look { id: "t2" }) { a.finished(.Look { id: "t2" }, answer(c), 0) }
+        let r = review_of(a)
+        assert ("$way", r.file, r.top, written_for(a, "t2")) == ("$way", 2, top, "Fix it")
+    }
+}
+
+test "the place in a file that is gone is not that of another one" {
+    let a = reviewing()
+    a.finished(.Look { id: "t2" }, answer(long_file()), 0)
+    a.update(.Review(.Pick { at: 1 }), 0)
+    a.update(.Review(.Page { down: true }), 0)
+    a.update(.Edge(.Press { tool: .Changes }), 0)
+    a.update(.Review(.Open { id: "t2" }), 0)
+    let c = long_file()
+    c.files = [change("c.txt", "@@ -1 +1,500 @@${"\n+x".repeat(500)}")]
+    a.finished(.Look { id: "t2" }, answer(c), 0)
+    assert review_of(a).file == 0 && review_of(a).top == 0
+}
+
+test "what was kept goes with its thread, and with the server" {
+    let a = reviewing()
+    a.update(.Review(.Message("Fix it")), 0)
+    a.update(.Review(.Pick { at: 1 }), 0)
+    a.update(.Review(.Commit), 0)
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 0)
+    assert a.kept("t2") == (Kept {}) && a.reviews.is_empty()
+    // Another agent has its id now, and the commit of the old one ends.
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Idle))), 0)
+    a.dialog = .None
+    a.update(.Review(.Open { id: "t2" }), 0)
+    a.update(.Review(.Message("Something else")), 0)
+    a.finished(.Commit { id: "t2" }, committed(), 0)
+    assert written_for(a, "t2") == "Something else"
+    a.meet_server("s2", 0)
+    assert a.reviews.is_empty()
+}
+
+test "nothing is kept of a thread of which there is nothing to keep" {
+    let a = reviewing()
+    a.update(.Edge(.Press { tool: .Changes }), 0)
+    a.update(.Review(.Open { id: "t1" }), 0)
+    a.update(.Review(.Message("x")), 0)
+    a.update(.Review(.Message("")), 0)
+    a.update(.Edge(.Press { tool: .Changes }), 0)
+    assert !a.reviews.contains("t1")
+}

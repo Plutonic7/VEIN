@@ -1,0 +1,111 @@
+/// Draws the strip at the right edge of the window, and the view that is open beside it.
+namespace app
+
+/// A sign in the strip, and the room that it has.
+priv const STRIP_SIGN: f32 = 18.0
+priv const STRIP_CELL: f32 = 34.0
+/// The number at a sign.
+priv const COUNT_H: f32 = 14.0
+priv const MOST_COUNTED: u64 = 99
+
+/// What a view is called, its sign, and the key that opens it if it has one.
+fn Tool.called(t: Tool) -> Called {
+    match t {
+        .Agents => Called { label: "Agents", sign: SIGN_TREE, keys: shortcut_keys(.Tree) }
+        .Questions => Called { label: "Questions", sign: SIGN_QUESTION }
+        .Plan => Called { label: "Plan", sign: SIGN_PLAN }
+        .Changes => Called { label: "Changes", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
+    }
+}
+
+/// The number at the sign of `t` in words, or nothing.
+priv fn App.count_words(a: App, t: Tool) -> str {
+    let n = a.tool_count(t)
+    if n == 0 { "" } else if t == .Questions { needing(n) } else { counted(n, "file") }
+}
+
+/// What the pointer reads at the signs and at the two buttons that each view has.
+fn App.edge_tips(a: App) -> Vec<(ui.Id, str)> {
+    let out: Vec<(ui.Id, str)> = []
+    for t in TOOLS {
+        let (c, n) = (t.called(), a.count_words(t))
+        out.push((strip_part(t), "${c.label}${if n.is_empty() { "" } else { " · $n" }}${if c.keys.is_empty() { "" } else { " · ${c.keys}" }}"))
+    }
+    let .Some(open) = a.edge.tool else { return out }
+    let keys = open.called().keys
+    out.push((view_part("head").child("large"), if a.edge.large { "Small again · Esc" } else { "All the room" }))
+    out.push((view_part("head").child("close"), if keys.is_empty() { "Close" } else { "Close · $keys" }))
+    out
+}
+
+fn draw_tools(a: App, mut v: ui.View<Msg>) {
+    v.col("strip", ui.Box { w: .Fixed { pt: STRIP_W }, h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { top: TOP_H + 2.0 }, style: v.style(ui.Style { bg: .Some(color(SIDE_BG)), clip_children: true }) }) { mut v =>
+        for t in TOOLS { draw_tool_sign(a, t, mut v) }
+    }
+}
+
+priv fn draw_tool_sign(a: App, t: Tool, mut v: ui.View<Msg>) {
+    let (c, open, n) = (t.called(), a.shows(t), a.tool_count(t))
+    v.stack(t.word(), ui.Box { w: .Fixed { pt: STRIP_CELL }, h: .Fixed { pt: STRIP_CELL } }) { mut v =>
+        let back = v.style(ui.Style { bg: .Some(if open { color(ACTIVE_BG) } else { ui.Color.clear() }), hover_bg: .Some(color(if open { ACTIVE_BG } else { HEAD_BG })), radius: 4.0, focus_for: v.scope_id().child("press") })
+        v.button_box("press", "", .Fill, .Fill, back, Msg.Edge(.Press { tool: t }))
+        let words = a.count_words(t)
+        v.describe_label("${c.label}${if words.is_empty() { "" } else { ", $words" }}${if open { ", open" } else { "" }}")
+        let waits = t == .Questions && n > 0
+        let ink = if waits { AMBER } else if open || v.hover_within(v.scope_id()) { TEXT } else { a.grey() }
+        v.col("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => draw_letter(mut v, "sign", c.sign, STRIP_SIGN, ink) }
+        if n == 0 { return }
+        let text = if n > MOST_COUNTED { "$MOST_COUNTED+" } else { "$n" }
+        v.col("count", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start }) { mut v =>
+            v.decorative()
+            let look = v.style(ui.Style { bg: .Some(color(if waits { AMBER } else { FAINT })), radius: COUNT_H / 2.0, pad: ui.Insets.xy(4.0, 0.0) })
+            v.row("chip", ui.Box { style: look, w: .Hug, h: .Fixed { pt: COUNT_H }, align: .Center }) { mut v => v.text("n", text, written(mut v, 10.0, SANS_BOLD, if waits { MAIN_BG } else { TEXT })) }
+        }
+    }
+}
+
+/// The view that is open, where `App.edge_rect` says.
+fn draw_view(a: App, t: Tool, mut v: ui.View<Msg>) {
+    let r = a.edge_rect()
+    let over = a.edge_lies_over() && !a.is_large()
+    v.col("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - SIDE_W } }) { mut v =>
+        // What it lies over must not get what is pressed on it.
+        let look = v.style(ui.Style { bg: .Some(color(MAIN_BG)), radius: CORNER, clip_children: true, overlay: over, border_w: if over { 1.0 } else { 0.0 }, border: .Some(color(EDGE)) })
+        v.col("side", ui.Box { style: look, w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+            if a.edge_takes_escape() { v.key(.Escape, ui.Mods {}, Msg.Edge(.Back)) }
+            match t {
+                .Agents => draw_tree(a, r, mut v)
+                .Questions => { draw_plain_head(a, t, r.w, needing(a.needs().len()), mut v); draw_asks(a, mut v, r.w) }
+                .Plan => {
+                    let id = a.plan_shown()
+                    draw_plain_head(a, t, r.w, if id.is_empty() { "" } else { one_line(a.name_of(id)) }, mut v)
+                    draw_plan(a, id, r.w, mut v)
+                }
+                .Changes => draw_review(a, r, mut v)
+            }
+        }
+    }
+}
+
+/// The row at the top of a view, `w` points wide: what it shows, and then the two buttons that each view has.
+fn draw_view_head(a: App, t: Tool, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("head", ui.Box { style: head_look(mut v, HEAD_BG), w: .Fill, h: .Fixed { pt: HEAD_H }, gap: 2.0, align: .Center, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+        body(mut v)
+        // In a narrow window there is no smaller size.
+        if !a.is_narrow() { head_button(mut v, "large", Sign { label: if a.edge.large { "Make ${t.called().label} small" } else { "Make ${t.called().label} large" }, sign: if a.edge.large { SIGN_UNZOOM } else { SIGN_ZOOM } }, Msg.Edge(.Large)) }
+        head_button(mut v, "close", Sign { label: "Close ${t.called().label}", sign: SIGN_CLOSE }, Msg.Edge(.Press { tool: t }))
+    }
+}
+
+/// The head of a view of which there is only `more` to say.
+priv fn draw_plain_head(a: App, t: Tool, w: f32, more: str, mut v: ui.View<Msg>) {
+    draw_view_head(a, t, mut v) { mut v =>
+        let name = t.called().label
+        v.text("name", name, written(mut v, 13.0, SANS_BOLD, TEXT))
+        v.spacer("between", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        let font = ui.Font.sized(12.0, SANS)
+        let room = std.num.max<f32>(w - 100.0 - v.measure_text(name, ui.Font.sized(13.0, SANS_BOLD)), 0.0)
+        if !more.is_empty() { v.text("more", shortened(mut v, more, font, room, false), words(mut v, 12.0, a.grey())); v.describe_label(more) }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+    }
+}

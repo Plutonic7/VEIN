@@ -1,29 +1,160 @@
-/// What closes by itself while somebody types in it, because its agent was removed elsewhere (see also `App.house`). The next key was not meant for the pane
-/// that takes its place, and could say yes to another agent.
+/// Who gets the next letter. Only what the person does changes that. If anything else does, such as an agent that is removed elsewhere or a
+/// lost connection, a box has the letters until the person has closed it: the next one was not meant for whoever is there now, and could
+/// say yes to another agent.
+///
+/// All that happens by itself stands between `App.watch_hand` and `App.keep_hand`, and what the person does ends with `App.chose_hand`.
 namespace app
 
-/// What gets the keys now: the pane or the review of agent `id`, or nothing if that is empty.
-struct Typing { id: str, name: str = "", review: bool = false }
+/// What gets a letter: a box or the field for a name, the view at the right edge, where the changes are those of agent `id`, or the pane of
+/// an agent.
+@derive(Eq, Show) enum Hand { Nobody, Box, View { tool: Tool, id: str }, Pane { id: str } }
 
-fn App.typing_to(a: App) -> Typing {
-    let none = Typing { id: "" }
-    if !a.active || a.dialog != .None || a.types_name() { return none }
-    if a.review is .Some(r) { return Typing { id: r.id.clone(), name: a.name_of(r.id), review: true } }
-    if a.keys_elsewhere() || a.focus >= a.panes.len() || (a.panes[a.focus].empty is .Some(_)) { return none }
-    let id = a.panes[a.focus].id
-    Typing { id: id.clone(), name: a.name_of(id) }
+/// Who had the letters before something happened. Another server has other agents with the same ids.
+@derive(Eq, Show) struct Had { hand: Hand = Hand.Nobody, name: str = "", server: str = "" }
+
+@derive(Eq, Show)
+struct Letters {
+    /// Something happens by itself now.
+    watched: bool = false,
+    /// It leads to where the person wanted to go.
+    asked: bool = false,
+    /// Whether the person has typed or pressed something since they have asked for what opens later.
+    typed: bool = false,
+    /// Who had the letters before there was no pane any more.
+    had: Had = Had {},
+    /// What is to be said once the box that is open has closed or the name is written, and who would get the letters then.
+    then: Option<(str, Hand)> = .None,
 }
 
-/// Agent `gone` was removed. If what got the keys as `was` says has closed with it, a box has them until it is closed, as in
-/// `App.lose_menu`. Not if the person has removed the agent here.
-fn App.keep_typing(mut a: App, was: Typing, gone: str) {
-    let own = a.taken_off.contains(gone)
-    a.taken_off.retain { id => id != gone }
-    if was.id.is_empty() || own || a.dialog != .None || a.panes.is_empty() { return }
-    if if was.review { a.review is .Some(_) } else { a.pane_of(was.id) is .Some(_) } { return }
-    a.dialog = .Notice { why: "${was.name} was removed, so its ${if was.review { "review" } else { "pane" }} has closed." }
+/// Who gets the next letter.
+fn App.hand(a: App) -> Hand { if a.is_asked() { .Box } else { a.hand_behind() } }
+
+/// Whether a box or the field for a name is open.
+fn App.is_asked(a: App) -> bool { a.dialog != .None || a.types_name() }
+
+/// Who would get it if none was open. Whether the window is in front does not matter.
+fn App.hand_behind(a: App) -> Hand {
+    if a.edge_has_keys() && a.edge.tool is .Some(t) { return .View { tool: t, id: if t == .Changes && a.review is .Some(r) { r.id.clone() } else { "" } } }
+    if a.keys_elsewhere() || a.focus >= a.panes.len() || (a.panes[a.focus].empty is .Some(_)) { return .Nobody }
+    let id = a.panes[a.focus].id.clone()
+    // Nobody can write to a subagent.
+    if a.sub(id) is .Some(_) { .Nobody } else { .Pane { id } }
+}
+
+fn Hand.agent(h: Hand) -> str { match h { .View { id, .. } | .Pane { id } => id.clone(), .Nobody | .Box => "" } }
+
+/// Whether that is still the same for the person: a view that had nobody's changes yet has some now.
+fn Hand.stays(h: Hand, now: Hand) -> bool { h == now || (h is .View { tool, id } && id.is_empty() && now is .View { tool: t, .. } && t == tool) }
+
+priv fn App.had_now(a: App) -> Had {
+    let hand = a.hand_behind()
+    let id = hand.agent()
+    Had { hand, name: if id.is_empty() { "" } else { a.name_of(id) }, server: a.server_id.clone() }
+}
+
+/// How it was before something happened by itself. `inner` if that is a part of something else that does.
+struct Watch { was: Had, box: bool, told: bool, inner: bool }
+
+/// Comes before what the person does not do at this moment: news from the server, an answer, or time that goes by.
+fn App.watch_hand(mut a: App) -> Watch {
+    let w = Watch { was: a.had_now(), box: a.is_asked(), told: a.tells_of(""), inner: a.letters.watched }
+    if !w.inner { a.letters.asked = false }
+    a.letters.watched = true
+    w
+}
+
+/// Comes after it. If the letters would go to somebody else now, a box has them first, after the one that is open.
+fn App.keep_hand(mut a: App, w: Watch) {
+    if w.inner { return }
+    a.letters.watched = false
+    let Watch { was, box, told, .. } = w
+    let now = a.hand_behind()
+    // Whoever comes after a time without any pane is compared with the last one before it.
+    let had = if was.hand == .Nobody && a.letters.had.hand != .Nobody { a.letters.had.clone() } else { was.clone() }
+    if now != .Nobody { a.letters.had = Had {} }
+    let moved = had.hand != .Nobody && (!had.hand.stays(now) || had.server != a.server_id)
+    if moved && now == .Nobody && a.panes.is_empty() && had.hand is .Pane { .. } { a.letters.had = had.clone() }
+    // A box that says for another reason that this agent has gone is enough. And who comes back to the window and finds the panes in front
+    // sees which one it is, unlike somebody who was writing in the view or has to close a box first.
+    else if moved && !a.letters.asked && (told || !a.tells_of(had.name)) && (a.active || a.is_asked() || !(had.hand is .Pane { .. })) { a.say_then(a.says_moved(had, now)) }
+    else if box && !a.is_asked() && !a.letters.asked && now != .Nobody { a.say_then("What the box was about is gone, so it has closed.") }
+    // What is still to be said is as true for whoever it is now.
+    if a.letters.then is .Some((why, _)) && now != was.hand { a.letters.then = .Some((why.clone(), now)) }
+    a.say_moved()
+}
+
+/// Whether a box says something about `name`.
+priv fn App.tells_of(a: App, name: str) -> bool { match a.dialog { .Notice { why } => why.contains(name), .Send(b) => !b.gone.is_empty() && b.gone.contains(name), _ => false } }
+
+/// Says `why` once no box is open. What was to be said before that is said instead.
+priv fn App.say_then(mut a: App, why: str) { a.letters.then = .Some((if a.letters.then is .Some((first, _)) { first.clone() } else { why.clone() }, a.hand_behind())) }
+
+priv fn App.says_moved(a: App, had: Had, now: Hand) -> str {
+    let id = had.hand.agent()
+    let gone = !id.is_empty() && (had.server != a.server_id || a.thread(id) is .None)
+    match had.hand {
+        .Pane { .. } => if gone { "${had.name} was removed, so its pane has closed." } else if now is .Pane { id: new } { "${a.name_of(new)} has opened, and what you type goes there from now on." } else { "What you type does not go to ${had.name} any more." }
+        .View { .. } => if gone { "${had.name} was removed, so its review has closed." } else { "The view at the right has closed." }
+        .Nobody | .Box => "What you wrote in has closed."
+    }
+}
+
+/// Says what is still to be said, if no box is open. Not if the person has chosen somebody else for the letters by then.
+priv fn App.say_moved(mut a: App) {
+    let hand = a.hand()
+    if hand == .Box { return }
+    let .Some((why, now)) = std.mem.replace(mut a.letters.then, .None) else { return }
+    if hand != now { return }
+    a.dialog = .Notice { why }
     a.stale = true
 }
+
+/// The person has done something. Where the letters go now is as they want it.
+fn App.chose_hand(mut a: App) {
+    if a.letters.watched { return }
+    if a.hand_behind() != .Nobody { a.letters.had = Had {} }
+    a.say_moved()
+}
+
+/// What of the window closes when the connection is lost, as far as the next letter was for it.
+struct Closing { had: Had, view: Option<Tool>, dialog: Dialog, named: str }
+
+fn App.closing(a: App) -> Closing {
+    Closing {
+        had: a.had_now(), view: if a.edge_has_keys() { a.edge.tool } else { .None }, dialog: a.dialog.clone()
+        named: if a.naming is .Some(n) { n.was.clone() } else if a.renaming is .Some(_) { "the tab" } else { "" }
+    }
+}
+
+/// The connection is lost. The panes come back with it, and the view and the boxes do not, so that the rest of what is typed would go to
+/// an agent. The server can be back before the person has stopped typing.
+fn App.say_closed(mut a: App, c: Closing) {
+    a.letters.then = .None
+    if c.dialog is .Pr(p) { a.keep(p.id, Kept { pr: .Some(p.clone()), ..a.kept(p.id) }) }
+    if c.had.hand is .Pane { .. } { a.letters.had = c.had.clone() }
+    if (c.view is .None) && a.was_menu(c.dialog) { a.lose_menu(); return }
+    let view = if c.view is .Some(t) { if t == .Changes { "the review" } else { "the view at the right" } } else { "" }
+    let box = match c.dialog {
+        // These stay, and say themselves what is the matter.
+        .None | .Peek | .Notice { .. } | .Naming => ""
+        .Send(b) => if b.gone.is_empty() { "the box with your notes" } else { "the box that was open" }
+        .Pr(_) => "the box for the pull request"
+        .Agree(_) => "the box about the team"
+        _ => "the box that was open"
+    }
+    let kept = if view == "the review" || (c.dialog is .Pr(_)) || holds_task(c.dialog) { " What you wrote there is kept." } else if c.dialog is .Send(_) { " They are kept." } else { "" }
+    let what = if view.is_empty() { "$box has" } else if box.is_empty() { "$view has" } else { "$view and $box have" }
+    let why = if view.is_empty() && box.is_empty() { "" } else { "The connection to Vein's server was lost, so $what closed.$kept" }
+    if !c.named.is_empty() { a.end_names("The connection to Vein's server was lost, so ${c.named} was not renamed.") }
+    else if (c.dialog is .Peek) || (c.dialog is .Notice { .. }) { a.dialog = c.dialog.clone() }
+    else if !why.is_empty() { a.dialog = .Notice { why }; return }
+    if !why.is_empty() { a.say_then(why) }
+}
+
+/// Whether the form had something for its agent to do, which `App.keep_draft` keeps.
+priv fn holds_task(d: Dialog) -> bool { match d { .New(f) => !f.task.is_blank(), .Presets(b) => b.form is .Some(f) && !f.task.is_blank(), _ => false } }
+
+priv fn App.was_menu(a: App, d: Dialog) -> bool { (d is .Menu(_)) || (d is .MoveMenu(_)) || (d is .FolderMenu(_)) }
 
 /// The person removes agent `id`. It is no news to them then.
 fn App.take_off(mut a: App, id: str) { if !a.taken_off.contains(id) { a.taken_off.push(id.clone()) } }

@@ -1,0 +1,417 @@
+/// The right edge of the window: a strip with a sign for each view, and the one that is open between it and the panes. How wide that
+/// is, what it leaves for the panes, when it has the keyboard, and whose changes it follows.
+namespace app
+
+/// What can be open there, one at a time.
+@derive(Copy, Eq, Show) enum Tool { Agents, Questions, Plan, Changes }
+
+const TOOLS: [Tool; 4] = [.Agents, .Questions, .Plan, .Changes]
+
+/// The strip, which is always there.
+const STRIP_W: f32 = 40.0
+/// How wide a view is at first, and how narrow it can get.
+const VIEW_W: f32 = 420.0
+const LEAST_VIEW_W: f32 = 280.0
+/// More than any screen has.
+const MOST_VIEW_W: f32 = 10000.0
+/// In a window narrower than this, changes have all the room of the panes.
+const CHANGES_BESIDE_FROM: f32 = 900.0
+/// How long an agent has to have the focus before its changes are looked at.
+const FOLLOW_NS: u64 = 300_000_000
+/// How soon after Escape has given the keyboard back a second one closes the view. Later ones are for the program in the pane.
+const SECOND_ESCAPE_NS: u64 = 1_500_000_000
+
+@derive(Eq, Show)
+struct Edge {
+    tool: Option<Tool> = .None,
+    /// Whether the person gave it all the room of the panes.
+    large: bool = false,
+    width: f32 = VIEW_W,
+    /// The agent whose changes stay, whoever has the focus.
+    pin: str = "",
+    /// The agent whose plan was asked for. Without one it is that of the agent with the focus.
+    plan: str = "",
+    /// Whether what is typed goes to the view, and whether a key led there, so that its first control gets it.
+    keys: bool = false,
+    led: bool = false,
+    /// Whether what happens now was asked for by nobody, so that the keyboard stays where it is.
+    stays: bool = false,
+    /// When Escape gave the keyboard back to the pane, if nothing else has happened since.
+    left_ns: Option<u64> = .None,
+    /// The agent with the focus, and since when it has that.
+    rests: str = "",
+    since_ns: u64 = 0,
+}
+
+@derive(Eq, Show)
+enum EdgeMsg {
+    /// Opens a view, or closes it if it is the one that is open.
+    Press { tool: Tool },
+    /// Gives the view all the room of the panes, or takes that back.
+    Large,
+    /// Lets the changes stay with the agent that they are of, or follow the focus again.
+    Pin,
+    /// Shows the plan of this agent.
+    Plan { id: str },
+    /// What Escape does.
+    Back,
+}
+
+fn App.edge_msg(mut a: App, m: EdgeMsg, now_ns: u64) {
+    match m {
+        .Press { tool } => a.press_tool(tool, now_ns)
+        .Large => a.set_large(!a.edge.large, now_ns)
+        .Pin => { a.edge.pin = if a.edge.pin.is_empty() && a.review is .Some(r) { r.id.clone() } else { "" }; a.stale = true }
+        .Plan { id } => { a.open_tool(.Plan, now_ns); a.edge.plan = id.clone(); a.stale = true }
+        .Back => a.edge_back(now_ns)
+    }
+}
+
+/// What a view is called in the file that the window keeps.
+fn Tool.word(t: Tool) -> str { match t { .Agents => "agents", .Questions => "questions", .Plan => "plan", .Changes => "changes" } }
+
+fn tool_named(word: str) -> Option<Tool> {
+    for t in TOOLS { if t.word() == word { return .Some(t) } }
+    .None
+}
+
+fn App.shows(a: App, t: Tool) -> bool { a.edge.tool == .Some(t) }
+
+/// Whether the changes that are open have all the room because the window is narrow.
+fn App.is_narrow(a: App) -> bool { a.shows(.Changes) && a.w < CHANGES_BESIDE_FROM }
+
+/// Whether the view that is open covers the panes.
+fn App.is_large(a: App) -> bool { (a.edge.tool is .Some(_)) && (a.edge.large || a.is_narrow()) }
+
+/// What the strip leaves for the panes and a view.
+fn App.room(a: App) -> f32 { std.num.max<f32>(a.w - SIDE_W - STRIP_W, 0.0) }
+
+/// The least width that the panes need.
+priv fn App.least_w(a: App) -> f32 { if a.alone is .None && a.layout is .Some(l) { l.least(false) } else { MIN_PANE_W } }
+
+/// What the panes can spare, if each keeps its smallest size.
+priv fn App.spare(a: App) -> f32 { a.spare_beside(a.least_w()) }
+
+/// The same for panes that need at least `least` points.
+priv fn App.spare_beside(a: App, least: f32) -> f32 { (a.room() - GAP - least).floor() }
+
+/// Whether the panes have no room beside the view, so that it lies over them.
+fn App.edge_lies_over(a: App) -> bool { (a.edge.tool is .Some(_)) && a.spare() < LEAST_VIEW_W }
+
+/// The width that it was given, but no more than `most`.
+priv fn App.view_w_within(a: App, most: f32) -> f32 { std.num.min<f32>(std.num.max<f32>(a.edge.width, LEAST_VIEW_W), most) }
+
+/// What it takes from the panes. A large one covers them, and they stay as they are.
+fn App.taken_by_edge(a: App) -> f32 { a.taken_beside(a.least_w()) }
+
+/// What it takes from panes that need at least `least` points.
+fn App.taken_beside(a: App, least: f32) -> f32 {
+    let spare = a.spare_beside(least)
+    if (a.edge.tool is .None) || a.is_narrow() || spare < LEAST_VIEW_W { 0.0 } else { a.view_w_within(spare) + GAP }
+}
+
+/// Where the view is. Without one it has no width.
+fn App.edge_rect(a: App) -> ui.Rect {
+    let w = if a.edge.tool is .None { 0.0 } else if a.is_large() { a.room() } else { a.view_w_within(if a.edge_lies_over() { a.room() } else { a.spare() }) }
+    ui.Rect { x: std.num.max<f32>(a.w - STRIP_W, SIDE_W) - w, y: TOP_H, w, h: a.main_area().h }
+}
+
+/// The room for the panes if a view may get as narrow as it can, or nothing if none is open.
+fn App.room_beside_narrowest(a: App) -> Option<ui.Rect> {
+    let all = a.whole_room()
+    if a.edge.tool is .Some(_) { .Some(ui.Rect { w: all.w - LEAST_VIEW_W - GAP, ..all }) } else { .None }
+}
+
+/// What of the strip and the view is at a point, if anything of them is.
+fn App.edge_under(a: App, x: f32, y: f32, pressed: bool) -> Option<Under> {
+    if y < TOP_H { return .None }
+    if x >= a.w - STRIP_W { return .Some(.Controls) }
+    if a.edge.tool is .None { return .None }
+    let r = a.edge_rect()
+    // The line that is dragged is the gap beside the panes, or else the first points of the view.
+    let (from, to): (f32, f32) = if a.edge_lies_over() { (r.x - 2.0, r.x + 4.0) } else { (r.x - GAP - 2.0, r.x + 2.0) }
+    if !a.is_large() && x >= from && x < to { return .Some(.Edge) }
+    if x < r.x { return .None }
+    if pressed && a.is_on_board(x, y) { .Some(.Board) } else { .Some(.Controls) }
+}
+
+/// The left edge of the view has been dragged to `x`.
+fn App.drag_edge(mut a: App, x: f32, now_ns: u64) {
+    let most = if a.edge_lies_over() { a.room() } else { a.spare() }
+    a.edge.width = std.num.min<f32>(std.num.max<f32>((a.w - STRIP_W - x).round(), LEAST_VIEW_W), most)
+    a.settle_edge(now_ns)
+}
+
+/// Whether something covers the panes.
+fn App.is_covered(a: App) -> bool { a.is_large() }
+
+/// Whether what is typed goes elsewhere than to the panes.
+fn App.keys_elsewhere(a: App) -> bool { a.is_covered() || a.edge_has_keys() || a.edge_hides_focus() }
+
+/// Whether what is typed goes to the view.
+fn App.edge_has_keys(a: App) -> bool { (a.edge.tool is .Some(_)) && a.edge.keys }
+
+/// Whether the view lies over most of pane `at`.
+fn App.edge_hides(a: App, at: u64) -> bool {
+    if !a.edge_lies_over() { return false }
+    let (t, r) = (a.edge_rect(), a.areas()[at])
+    r.x + r.w - std.num.max<f32>(t.x, r.x) > r.w / 2.0
+}
+
+/// Whether that is so for the pane with the focus. Then nobody sees what is typed there.
+fn App.edge_hides_focus(a: App) -> bool { a.focus < a.panes.len() && a.edge_hides(a.focus) }
+
+/// Does what nobody asks for at this moment: something comes or goes by itself. If the keyboard is in the view, that stays as it is,
+/// with the keyboard, also when it covers the panes.
+fn App.unasked(mut a: App, change: |mut App| -> ()) {
+    let was = a.edge.stays
+    a.edge.stays = was || a.edge_has_keys()
+    change(mut a)
+    a.edge.stays = was
+}
+
+/// Gives the keyboard to the view because a key asked for that, or back to the panes.
+fn App.give_edge_keys(mut a: App, on: bool) {
+    if (a.edge.tool is .None) || a.edge.keys == on || (!on && a.edge.stays) { return }
+    a.edge.keys = on
+    a.edge.led = on
+    a.edge.left_ns = .None
+    a.tree.first = a.focused_agent()
+    a.stale = true
+}
+
+/// The pointer has pressed something in the view. Only the changes have a field, so only they take the keyboard then.
+fn App.press_in_view(mut a: App) { if a.shows(.Changes) && !a.edge.keys { a.edge.keys = true; a.edge.led = false; a.stale = true } }
+
+/// A key has led to the control `focused` at `r`. If that is in the view, so is the keyboard, whichever view it is: Escape is for that
+/// then, and not for the agent.
+fn App.reach_view(mut a: App, focused: ui.Id, r: ui.Rect) { if focused != a.key_at && a.dialog == .None && !a.edge.keys && a.is_in_view(r) { a.edge.keys = true; a.edge.led = false; a.edge.left_ns = .None; a.stale = true } }
+
+/// Whether a control at `r` is in the view, also when it is scrolled out of sight there.
+fn App.is_in_view(a: App, r: ui.Rect) -> bool {
+    let (e, middle) = (a.edge_rect(), r.x + r.w / 2.0)
+    (a.edge.tool is .Some(_)) && middle >= e.x && middle < e.x + e.w && !(r.y >= 0.0 && r.y + r.h <= TOP_H)
+}
+
+/// Whether the message for a commit is what somebody goes to the changes for. Who has begun to write is not sent away.
+priv fn App.wants_message(a: App) -> bool { a.review is .Some(r) && ((r.changes is .None) || r.to_commit() > 0 || !a.kept(r.id).message.is_empty()) }
+
+/// What gets the keyboard when a key has led to the view, and when nothing has it there any more.
+fn App.edge_key(a: App) -> Option<ui.Id> {
+    if a.dialog != .None || !a.edge_has_keys() || !a.edge.led { return .None }
+    if a.shows(.Agents) { return a.tree_key() }
+    if !a.shows(.Changes) { return .Some(view_part("head").child("large").child("press")) }
+    if a.writing is .Some(_) { return .Some(note_field()) }
+    if a.wants_message() { return .Some(commit_field()) }
+    .Some(if a.review is .Some(r) && r.changes is .Some(c) && !c.files.is_empty() { file_row(std.num.min(r.file, MOST_FILES - 1)).child("open") } else { view_part("head").child("close").child("press") })
+}
+
+/// The person has gone to the control `focused` of the view. What a key had led to is over then, but the message keeps the keyboard.
+fn App.leave_lead(mut a: App, focused: ui.Id) {
+    if !a.edge_has_keys() || a.dialog != .None || a.shows(.Agents) || focused.is_none() || focused == a.given { return }
+    if focused == note_field() { a.edge.led = a.writing is .Some(_) } else if focused == commit_field() { a.edge.led = a.wants_message() && a.writing is .None } else if a.edge.led && a.edge_key() != .Some(focused) { a.edge.led = false }
+}
+
+/// A part of the view that is open.
+fn view_part(key: str) -> ui.Id { ui.key("all").child("window").child("panes").child("edge").child("side").child(key) }
+
+/// The sign of a view in the strip.
+fn strip_part(t: Tool) -> ui.Id { ui.key("all").child("window").child("strip").child(t.word()) }
+
+/// Does what a press on a sign of the strip does.
+fn App.press_tool(mut a: App, t: Tool, now_ns: u64) { if a.shows(t) { a.close_edge(now_ns) } else { a.open_tool(t, now_ns) } }
+
+/// Opens a view as it was when it was closed. One that is open makes room for it, which has the same place then.
+fn App.open_tool(mut a: App, t: Tool, now_ns: u64) {
+    if a.shows(t) { return }
+    let large = (a.edge.tool is .Some(_)) && a.edge.large
+    a.leave_view()
+    a.edge.tool = .Some(t)
+    a.edge.large = large
+    match t {
+        .Agents => a.tree = TreeView { side: .Nothing, first: "", about: "", follows: "", held: 0.0, ..a.tree.clone() }
+        .Changes => {
+            a.edge.keys = a.is_large()
+            let id = a.followed()
+            if !id.is_empty() { a.start_review(id) }
+        }
+        .Questions | .Plan => {}
+    }
+    a.settle_edge(now_ns)
+}
+
+/// Closes the view that is open. The panes have its room again.
+fn App.close_edge(mut a: App, now_ns: u64) {
+    if a.edge.tool is .None { return }
+    a.leave_view()
+    a.edge.tool = .None
+    a.edge.large = false
+    a.settle_edge(now_ns)
+}
+
+/// What is only for the view that was open until now.
+priv fn App.leave_view(mut a: App) {
+    a.end_review()
+    a.edge.pin = ""
+    a.edge.plan = ""
+    a.edge.keys = false
+    a.edge.led = false
+    a.edge.left_ns = .None
+    a.on_view = false
+    if a.pressed is .Some(.Border { .. } | .Edge | .Board) { a.pressed = .None }
+}
+
+/// The panes and the view can have another width now.
+priv fn App.settle_edge(mut a: App, now_ns: u64) {
+    a.moved = true
+    a.stale = true
+    a.fit(now_ns)
+    a.fit_lines()
+}
+
+fn App.set_large(mut a: App, on: bool, now_ns: u64) {
+    if (a.edge.tool is .None) || a.edge.large == on { return }
+    a.edge.large = on
+    // Nobody is to type into a pane behind the changes, nor into one that was behind them while a message is being written.
+    if on && a.shows(.Changes) && !a.edge.keys { a.edge.keys = true; a.edge.led = false }
+    a.settle_edge(now_ns)
+}
+
+/// Whether there is anything for Escape to do here.
+fn App.edge_takes_escape(a: App) -> bool {
+    (a.edge.tool is .Some(_)) && ((a.shows(.Agents) && a.tree.side != .Nothing) || a.is_large() || a.edge.keys || (a.edge.left_ns is .Some(_)) || a.edge_hides_focus())
+}
+
+/// What Escape does: it closes the lower part of the tree, makes a large view small, gives the keyboard back to the pane, and closes
+/// the view.
+fn App.edge_back(mut a: App, now_ns: u64) {
+    if a.edge.tool is .None { return }
+    if a.shows(.Agents) && a.tree.side != .Nothing { a.show_beside(.Nothing); return }
+    let had = a.edge.keys || a.edge.large
+    if a.is_narrow() || !had { a.close_edge(now_ns); return }
+    a.set_large(false, now_ns)
+    a.give_edge_keys(false)
+    if a.edge_hides_focus() { a.close_edge(now_ns) } else { a.edge.left_ns = .Some(now_ns) }
+}
+
+/// Whether `ev` is the second Escape, which closes the view although the keyboard is in a pane again.
+fn App.is_second_escape(a: App, ev: ui.engine.HostEvent) -> bool {
+    ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE && ev.mods & ui.engine.MOD_REPEAT == 0 && a.dialog == .None && (a.edge.left_ns is .Some(_))
+}
+
+/// Anything else that the person does comes between two presses of Escape.
+fn App.heed_escape(mut a: App, ev: ui.engine.HostEvent) {
+    // Who types something meanwhile does not wait for the new agent any more.
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_KEY {
+        a.opens_next = false
+        // What is typed in a box is for nobody behind it.
+        if !a.is_asked() { a.letters.typed = true }
+    }
+    if (a.edge.left_ns is .Some(_)) && (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || (ev.kind == ui.engine.EV_KEY && ev.a != ui.engine.HOST_KEY_ESCAPE)) { a.edge.left_ns = .None; a.stale = true }
+}
+
+/// Puts the panes in front, if something covers them.
+fn App.uncover(mut a: App, now_ns: u64) {
+    if !a.is_large() || a.edge.stays { return }
+    if a.is_narrow() { a.close_edge(now_ns); return }
+    a.set_large(false, now_ns)
+    a.give_edge_keys(false)
+}
+
+/// An agent has been opened, and is to be seen.
+fn App.show_opened(mut a: App, id: str, now_ns: u64) { if a.pane_of(id) is .Some(_) { a.show_panes(now_ns) } }
+
+/// Puts the panes in front, and gives them the keyboard: a large view makes room for them, and one that lies over
+/// them goes. Their tab is scrolled into view.
+fn App.show_panes(mut a: App, now_ns: u64) {
+    a.row_follows = true
+    if a.edge.stays { return }
+    a.uncover(now_ns)
+    a.give_edge_keys(false)
+    if a.edge_lies_over() { a.close_edge(now_ns) }
+}
+
+/// The thread in the focused pane, also for a subagent there, which works in the same folder.
+priv fn App.followed(a: App) -> str {
+    let id = a.focused_agent().split("/")[0].clone()
+    if a.thread(id) is .Some(_) { id } else { "" }
+}
+
+/// Lets the changes follow the focus once that has rested, so that git is not asked about everybody on the way. Not while somebody
+/// writes there.
+fn App.follow(mut a: App, now_ns: u64) {
+    if a.edge.left_ns is .Some(at) && now_ns >= at + SECOND_ESCAPE_NS { a.edge.left_ns = .None; a.stale = true }
+    let id = a.followed()
+    if a.edge.rests != id {
+        // Whoever does a task of the plan is opened from there, and the plan is still to be seen then.
+        let own = a.plan_over(id)
+        if !a.edge.plan.is_empty() && !own.is_empty() && own != a.edge.plan { a.edge.plan = ""; a.stale = true }
+        a.edge.rests = id.clone()
+        a.edge.since_ns = now_ns
+    }
+    if !a.shows(.Changes) { return }
+    a.fit_lines()
+    if !a.edge.pin.is_empty() { return }
+    if a.review is .Some(r) && (r.id == id || a.edge.keys || a.is_large()) { return }
+    if id.is_empty() || now_ns < a.edge.since_ns + FOLLOW_NS { return }
+    a.start_review(id)
+    a.stale = true
+}
+
+/// Thread `id` is gone, and so are its changes.
+fn App.forget_changes(mut a: App, id: str, now_ns: u64) {
+    if a.edge.pin == id { a.edge.pin = "" }
+    if a.review is .Some(r) && r.id == id {
+        a.review = .None
+        a.stale = true
+        // There is nothing left to see in front of the panes.
+        if a.is_large() { a.close_edge(now_ns) } else { a.give_edge_keys(false) }
+    }
+    a.leave_notes(id)
+    let _ = a.reviews.remove(id)
+}
+
+/// Opens the changes of thread `id`. If that has not got the focus, they stay with it.
+fn App.open_changes(mut a: App, id: str, now_ns: u64) {
+    if a.thread(id) is .None { return }
+    a.open_tool(.Changes, now_ns)
+    a.edge.pin = if a.followed() == id { "" } else { id.clone() }
+    if !(a.review is .Some(r) && r.id == id) { a.start_review(id) }
+    a.stale = true
+}
+
+/// What the key of the changes does: it opens them, brings the keyboard there, or closes them if it is there already.
+fn App.press_changes(mut a: App, now_ns: u64) {
+    if a.shows(.Changes) { if a.edge.keys || a.is_large() { a.close_edge(now_ns); return } } else if a.followed().is_empty() { return }
+    a.open_tool(.Changes, now_ns)
+    if a.edge.keys { a.edge.led = true } else { a.give_edge_keys(true) }
+}
+
+/// The agent with a plan that agent `id` works by: itself, or the nearest of those that lead it. Empty if there is none.
+priv fn App.plan_over(a: App, id: str) -> str {
+    let by = id.clone()
+    for _ in 0..a.threads.len() {
+        if a.plan_of(by) is .Some(_) { return by }
+        let .Some(at) = a.thread(by) else { return "" }
+        let .Some(lead) = a.threads[at].parent else { return "" }
+        by = lead.clone()
+    }
+    ""
+}
+
+/// The agent whose plan is shown: the one that was asked for, else the one that the agent with the focus works by, else the first
+/// that has one. Empty if nobody has a plan.
+fn App.plan_shown(a: App) -> str {
+    if !a.edge.plan.is_empty() { return a.edge.plan.clone() }
+    let id = a.plan_over(a.followed())
+    if !id.is_empty() || a.plans.is_empty() { id } else { a.plans[0].id.clone() }
+}
+
+/// The number at the sign of a view: how many need the person, or how many files have changed. 0 for none.
+fn App.tool_count(a: App, t: Tool) -> u64 {
+    match t {
+        .Questions => a.needs().len()
+        .Changes => if a.review is .Some(r) && r.changes is .Some(c) { c.files.len() } else { 0 }
+        .Agents | .Plan => 0
+    }
+}
