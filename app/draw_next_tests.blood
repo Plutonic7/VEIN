@@ -1,0 +1,357 @@
+namespace app
+
+priv fn next_part(key: str) -> ui.Id { side_id().child("next").child(key) }
+priv fn go_button(a: App) -> ui.Id { next_part("head").child("go ${a.next ?? ""}") }
+priv fn answers_of(id: str, ask: str) -> ui.Id { next_part("ask $id $ask").child("answers") }
+priv fn yes_of(id: str, ask: str) -> ui.Id { answers_of(id, ask).child("allow").child("press") }
+
+/// A turn of the window at `now_ns`.
+priv fn turn_at(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64) {
+    a.tick(now_ns)
+    a.watch_next(w.focused(), w.focus_visible())
+    let field = a.key_target()
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    a.take_row(w)
+    if a.next_focus(field, w.focused(), w.focus_visible()) is .Some(id) && (id.is_none() || (w.rect_of(id) is .Some(_))) {
+        w.input_with(mut a, .Focus { id }, draw, on)
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.take_row(w)
+    }
+}
+
+/// `t2` has waited longest and then `t3`, each with a question, in a window of this size.
+priv fn two_wait(w: f32, h: f32) -> App {
+    let a = three()
+    a.resized(w, h, 0)
+    for (id, ask, ago) in [("t2", "q2", 240_000u64), ("t3", "q3", 120_000u64)] {
+        needs_you(mut a, id, approve(ask, "rm $id"), 1000 * SECOND)
+        a.know_about(proto.About { id: id.clone(), since_ms: ago }, 1000 * SECOND)
+    }
+    a
+}
+
+priv fn next_scene(mut a: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    turn_at(mut a, mut w, mut sh, 1000 * SECOND)
+    turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+    w
+}
+
+priv fn no_longer_asks(mut a: App, id: str) { if a.thread(id) is .Some(at) { a.threads[at].status = .Working }; a.receive(note("agents.ask", "{\"id\":\"$id\"}"), a.now_ns) }
+
+test "a question is answered with a click, and the next one takes nothing for half a second" {
+    let a = two_wait(1240.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    let box = rect_of(w, side_id().child("next"))
+    assert box.h > 100.0 && box.h <= NEXT_H && box.y + box.h == 700.0 && box.x == 0.0 && box.w == SIDE_W
+    let (yes, no) = (rect_of(w, yes_of("t2", "q2")), rect_of(w, answers_of("t2", "q2").child("decline")))
+    assert yes.w > 20.0 && no.x > yes.x + yes.w && no.x + no.w <= SIDE_W - 8.0 && yes.y + yes.h < 700.0
+    press(mut w, mut a, yes_of("t2", "q2"))
+    assert done(mut a) == ["answer t2 q2 [allow]"]
+    no_longer_asks(mut a, "t2")
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    // The pointer is still where the button was, and the same one of the next question is there.
+    for _ in 0..3 {
+        w.input_with(mut a, .Down { x: yes.x + 5.0, y: yes.y + 5.0 }, draw, on)
+        w.input_with(mut a, .Up { x: yes.x + 5.0, y: yes.y + 5.0 }, draw, on)
+    }
+    assert done(mut a).is_empty() && w.rect_of(yes_of("t3", "q3")) is .None
+    turn_at(mut a, mut w, mut sh, 1003 * SECOND)
+    assert rect_of(w, yes_of("t3", "q3")) == yes
+    press(mut w, mut a, answers_of("t3", "q3").child("decline"))
+    assert done(mut a) == ["answer t3 q3 [decline]"]
+}
+
+priv fn press_by_key(mut a: App, mut w: ui.Scene<Msg>, space: bool) { w.input_with(mut a, .Key { key: if space { ui.KeyIn.Space } else { ui.KeyIn.Enter } }, draw, on) }
+
+test "Enter and Space answer one question and not the one after it" {
+    for space in [false, true] {
+        let a = two_wait(1240.0, 700.0)
+        let sh = ui.Window.headless(.Dark)
+        let w = next_scene(mut a, mut sh)
+        // Tab leads there from the button before it.
+        w.input_with(mut a, .Focus { id: go_button(a) }, draw, on)
+        w.input_with(mut a, .Key { key: .Tab }, draw, on)
+        assert w.focused() == yes_of("t2", "q2") && w.focus_visible()
+        turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+        assert w.focused() == yes_of("t2", "q2")
+        press_by_key(mut a, mut w, space)
+        assert done(mut a) == ["answer t2 q2 [allow]"]
+        // The keyboard stays in the box, where a second press at once does nothing.
+        turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+        assert w.focused() == go_button(a)
+        press_by_key(mut a, mut w, space)
+        no_longer_asks(mut a, "t2")
+        turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+        press_by_key(mut a, mut w, space)
+        assert done(mut a).is_empty() && a.panes.is_empty() && w.focused() == go_button(a)
+        turn_at(mut a, mut w, mut sh, 1003 * SECOND)
+        assert w.focused() == go_button(a) && done(mut a).is_empty()
+        press_by_key(mut a, mut w, space)
+        assert a.panes[a.focus].id == "t3"
+    }
+}
+
+test "a question that goes while its button has the keyboard leaves that to go there" {
+    let a = two_wait(1240.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    w.input_with(mut a, .Focus { id: go_button(a) }, draw, on)
+    w.input_with(mut a, .Key { key: .Tab }, draw, on)
+    turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+    no_longer_asks(mut a, "t2")
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert w.focused() == go_button(a) && done(mut a).is_empty() && a.panes.is_empty()
+    // A key that is held down from before presses nothing, and neither does one that the pointer left there.
+    let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: ui.engine.MOD_REPEAT, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 0 }
+    assert !a.goes_on(enter, go_button(a)) && a.in_next(go_button(a)) && a.in_next(yes_of("t3", "q3")) && !a.in_next(yes_of("t2", "q2")) && !a.in_next(ui.NO_KEY)
+    assert a.row_is_done(go_button(a), false) && !a.row_is_done(go_button(a), true)
+}
+
+priv fn spoken(w: ui.Scene<Msg>, id: ui.Id) -> str { w.a11y.speak(id) }
+
+/// Who waits longest in `a`, drawn in a window `h` points high.
+priv fn next_at(mut a: App, h: f32) -> ui.Scene<Msg> {
+    a.resized(1240.0, h, 0)
+    next_scene(mut a, mut ui.Window.headless(.Dark))
+}
+
+test "what it has no room for is only begun there, and go there always works" {
+    let yes = approve("q9", "rm a")
+    let three_more: Vec<proto.Choice> = [proto.Choice { id: "$n", label: "$n" } for n in 1..5]
+    let many: Vec<(str, proto.Ask)> = [
+        ("long", proto.Ask { text: "echo ${"word ".repeat(60)}", ..yes.clone() })
+        ("lines", proto.Ask { text: "rm a\nrm b\nrm c", ..yes.clone() })
+        ("no spaces", proto.Ask { text: "x".repeat(5000), ..yes.clone() })
+        ("four", proto.Ask { choices: three_more, ..yes.clone() })
+        ("many", proto.Ask { many: true, ..yes.clone() })
+        ("free", proto.Ask { free: true, ..yes.clone() })
+        ("none", proto.Ask { choices: [], ..yes.clone() })
+        ("detail", proto.Ask { choices: [proto.Choice { id: "1", label: "Yes", detail: "And never ask again" }], ..yes.clone() })
+        ("wide", proto.Ask { choices: [proto.Choice { id: "1", label: "Yes, and do not ask again for this" }, proto.Choice { id: "2", label: "No" }], ..yes.clone() })
+        ("card", proto.Ask { card: .Some(proto.Card { does: "Claude wants to run a command", what: "rm a", why: "To clean up" }), ..yes.clone() })
+    ]
+    for (what, q) in many { for h in [639.0f32, 640.0f32] {
+        let a = three()
+        needs_you(mut a, "t2", q, 1000 * SECOND)
+        let w = next_at(mut a, h)
+        let box = rect_of(w, side_id().child("next"))
+        // A command with its reason has room in a window that is high enough.
+        let whole = h == 640.0 && (what == "lines" || what == "card")
+        assert (if (w.rect_of(answers_of("t2", "q9")) is .Some(_)) == whole { "" } else { "$what $h" }) == ""
+        assert box.h > 60.0 && box.h <= (if h == 640.0 { NEXT_TALL_H } else { NEXT_H }) && box.y + box.h == h
+        assert w.rect_of(next_part("ask t2 q9").child("line${if h == 640.0 { 5u64 } else { 2u64 }}")) is .None
+        for n in 0..5 { if w.rect_of(next_part("ask t2 q9").child("line$n")) is .Some(r) { assert r.x >= 12.0 && r.x + r.w <= SIDE_W - 8.0 && r.h > 10.0 } }
+        press(mut w, mut a, go_button(a))
+        assert a.panes[0].id == "t2"
+    } }
+    // What fits into two lines has its buttons, also if it came in parts.
+    for q in [proto.Ask { card: .Some(proto.Card { does: "Claude wants to run this", what: "npm test" }), ..yes.clone() }, proto.Ask { title: "", text: "May it run npm test?", ..yes.clone() }] {
+        let a = three()
+        needs_you(mut a, "t2", q, 1000 * SECOND)
+        let w = next_at(mut a, 639.0)
+        assert rect_of(w, yes_of("t2", "q9")).w > 20.0 && rect_of(w, side_id().child("next")).h <= NEXT_H
+    }
+}
+
+test "in a high window a question of five lines has its buttons, and one of six does not" {
+    for (n, whole) in [(1u64, true), (5, true), (6, false)] {
+        let a = three()
+        needs_you(mut a, "t2", proto.Ask { title: "", text: std.text.join(["rm $i" for i in 0..n], "\n"), ..approve("q9", "") }, 1000 * SECOND)
+        let w = next_at(mut a, 640.0)
+        let box = rect_of(w, side_id().child("next"))
+        assert (w.rect_of(answers_of("t2", "q9")) is .Some(_)) == whole && box.h <= NEXT_TALL_H && box.y + box.h == 640.0
+        for i in 0..5 { assert (w.rect_of(next_part("ask t2 q9").child("line$i")) is .Some(_)) == (i < n) }
+        // It takes only as much as it needs.
+        if n == 1 { assert box.h < 120.0 }
+        if whole { press(mut w, mut a, yes_of("t2", "q9")); assert done(mut a) == ["answer t2 q9 [allow]"] }
+    }
+}
+
+test "a window that gets higher moves the buttons, and they take nothing for half a second again" {
+    let a = two_wait(1240.0, 639.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = next_scene(mut a, mut sh)
+    let m = Msg.Next(.Reply { id: "t2", ask: "q2", answer: "allow" })
+    a.resized(1240.0, 640.0, a.now_ns)
+    a.update(m.clone(), a.now_ns)
+    assert done(mut a).is_empty()
+    a.tick(1002 * SECOND)
+    a.tick(1003 * SECOND)
+    a.update(m, a.now_ns)
+    assert done(mut a) == ["answer t2 q2 [allow]"]
+}
+
+test "one that asks at the end of its answer, a guest and an unknown question have no answers" {
+    let a = three()
+    is_now(mut a, 0, .Idle, .Asks, "Shall I also change the tests, or only the code that they are for?")
+    a.threads[0].name = "a name that is much too long for this box ".repeat(3)
+    a.know_about(proto.About { id: "t1", since_ms: 240_000 }, 1000 * SECOND)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    let lines = next_part("ask t1 ")
+    assert rect_of(w, lines.child("line0")).h > 10.0 && rect_of(w, lines.child("line1")).h > 10.0
+    let (name, time) = (rect_of(w, next_part("who").child("name")), rect_of(w, next_part("who").child("time")))
+    assert name.w > 40.0 && time.x >= name.x + name.w && time.x + time.w <= SIDE_W - 8.0
+    assert spoken(w, next_part("who").child("name")).contains("asks you something") && spoken(w, go_button(a)).contains("Go there")
+    a.know_guest(visitor("one", .Blocked), 1001 * SECOND)
+    is_now(mut a, 0, .Idle, .Plain, "")
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    turn_at(mut a, mut w, mut sh, 1003 * SECOND)
+    assert rect_of(w, next_part("ask x:one ").child("line0")).h > 10.0
+    press(mut w, mut a, go_button(a))
+    turn_at(mut a, mut w, mut sh, 1004 * SECOND)
+    assert a.tree is .Some(t) && t.about == "x:one" && rect_of(w, spot_id("x:one")).w > 100.0 && w.focused() == spot_id("x:one").child("open")
+    // Blocked, and nobody knows with what.
+    a.forget_known_of("x:one")
+    is_now(mut a, 1, .Blocked, .Plain, "")
+    turn_at(mut a, mut w, mut sh, 1005 * SECOND)
+    assert rect_of(w, next_part("ask t2 ").child("line0")).h > 10.0
+}
+
+test "after a refusal a question can be answered again if there is room for the reason and the buttons" {
+    for h in [639.0f32, 640.0f32] {
+    let a = two_wait(1240.0, h)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    press(mut w, mut a, yes_of("t2", "q2"))
+    let _ = done(mut a)
+    a.said("t2", .Answer { ask: "q2" }, .Err("the agent did not take it, because it is not there any more and never was"))
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    a.update(.Next(.Reply { id: "t2", ask: "q2", answer: "allow" }), a.now_ns)
+    assert done(mut a).is_empty()
+    turn_at(mut a, mut w, mut sh, 1003 * SECOND)
+    let problem = rect_of(w, next_part("ask t2 q2").child("problem"))
+    assert problem.h > 10.0 && problem.x + problem.w <= SIDE_W - 8.0 && rect_of(w, side_id().child("next")).h <= if h < 640.0 { NEXT_H } else { NEXT_TALL_H }
+    if h < 640.0 { assert w.rect_of(answers_of("t2", "q2")) is .None; continue }
+    assert rect_of(w, yes_of("t2", "q2")).y >= problem.y + problem.h
+    press(mut w, mut a, yes_of("t2", "q2"))
+    assert done(mut a) == ["answer t2 q2 [allow]"]
+    // Another question has nothing of that.
+    a.said("t2", .Answer { ask: "q2" }, .Err("no"))
+    needs_you(mut a, "t2", approve("q5", "rm t2"), 1003 * SECOND)
+    turn_at(mut a, mut w, mut sh, 1003 * SECOND)
+    turn_at(mut a, mut w, mut sh, 1004 * SECOND)
+    assert w.rect_of(next_part("ask t2 q5").child("problem")) is .None && rect_of(w, yes_of("t2", "q5")).w > 20.0
+    }
+}
+
+test "if nobody waits there is nothing, and the list has all of its height" {
+    let a = two_wait(1240.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    let rows = rect_of(w, list_id())
+    for id in ["t2", "t3"] { no_longer_asks(mut a, id) }
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    let all = rect_of(w, list_id())
+    assert rows.y == all.y && rows.y + rows.h < 700.0 - 100.0 && all.y + all.h == 700.0 && w.rect_of(side_id().child("next")) is .None
+}
+
+test "in a low window it is one line with the name, the time and go there" {
+    for (w0, h0, low) in [(1240.0f32, 420.0f32, false), (1240.0, 419.0, true), (886.0, 500.0, false), (700.0, 300.0, true)] {
+        let a = two_wait(w0, h0)
+        let sh = ui.Window.headless(.Dark)
+        let w = next_scene(mut a, mut sh)
+        let (box, rows) = (rect_of(w, side_id().child("next")), rect_of(w, list_id()))
+        assert box.y + box.h == h0 && box.h <= if low { 40.0 } else { NEXT_H }
+        assert rows.y + rows.h <= box.y && rows.h >= ROW_H
+        assert (w.rect_of(answers_of("t2", "q2")) is .None) == low && (w.rect_of(next_part("who")) is .None) == low
+        let at = next_part(if low { "head" } else { "who" })
+        let (name, time, go) = (rect_of(w, at.child("name")), rect_of(w, at.child("time")), rect_of(w, go_button(a)))
+        assert name.w > 20.0 && time.x >= name.x + name.w && time.w > 10.0 && go.x + go.w <= SIDE_W && (!low || time.x + time.w <= go.x)
+        press(mut w, mut a, go_button(a))
+        assert a.panes[0].id == "t2"
+    }
+}
+
+test "the list above it scrolls to its last row" {
+    let a = App.new(1240.0, 500.0)
+    a.spaces = [Space { folder: "C:\\code", tabs: [] }]
+    a.link = .Live
+    let all = [info("t$n", .Working) for n in 1..41]
+    a.homes = [Home { thread: t.id.clone(), folder: "C:\\code" } for t in all]
+    one_project(mut a)
+    for n in 10..41 { a.roots.push(("c:\\code\\t$n", .Some(Root { repo: "C:\\code", top: "C:\\code" }))) }
+    a.set_threads(all, 0)
+    a.update(.Space { at: 0 }, 0)
+    needs_you(mut a, "t7", approve("q7", "rm a"), 1000 * SECOND)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    let list = rect_of(w, list_id())
+    for _ in 0..40 { w.input_with(mut a, .Wheel { x: list.x + 50.0, y: list.y + 20.0, dy: 100.0, precise: true }, draw, on) }
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    let rows = a.rows()
+    let last = rect_of(w, list_id().child(rows[rows.len() - 1].id))
+    assert last.h > 20.0 && last.y >= list.y && last.y + last.h <= list.y + list.h && list.y + list.h <= rect_of(w, side_id().child("next")).y
+}
+
+test "the tip of a name has all of it and where the agent is" {
+    let a = two_wait(1240.0, 700.0)
+    a.threads[1].name = "a name that is much too long for this box ".repeat(3)
+    a.tick(1000 * SECOND)
+    assert a.next_tips().len() == 1 && a.next_tips()[0].0 == next_part("who") && a.next_tips()[0].1.starts_with(a.threads[1].name.trim()) && a.next_tips()[0].1.contains("t2 · waits 4 min")
+    assert a.tips().any({ t => t.0 == next_part("who") })
+    assert App.new(900.0, 700.0).next_tips().is_empty()
+}
+
+test "the keyboard alone comes there from a terminal, and goes to the agent" {
+    let a = two_wait(1240.0, 700.0)
+    needs_you(mut a, "t2", proto.Ask { free: true, ..approve("q2", "rm a") }, 1000 * SECOND)
+    a.update(.Open { id: "t1" }, 1000 * SECOND)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    assert a.typing_in() == .Some(0)
+    a.update(.Tree(.Toggle), a.now_ns)
+    a.give_tree_keys(true)
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    for _ in 0..100 {
+        if w.focused() == go_button(a) { break }
+        w.input_with(mut a, .Key { key: .Tab }, draw, on)
+        turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    }
+    assert w.focused() == go_button(a) && a.typing_in() is .None
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.panes[a.focus].id == "t2"
+    turn_at(mut a, mut w, mut sh, 1002 * SECOND)
+    assert w.focused().is_none() && a.typing_in() == .Some(a.focus)
+}
+
+test "a click elsewhere takes the keyboard out of it, also where nothing is that could have it" {
+    let a = idle_chat()
+    a.resized(1240.0, 700.0, 0)
+    needs_you(mut a, "t3", approve("q3", "rm a"), 1000 * SECOND)
+    let sh = ui.Window.headless(.Dark)
+    let w = next_scene(mut a, mut sh)
+    w.input_with(mut a, .Focus { id: yes_of("t3", "q3") }, draw, on)
+    w.input_with(mut a, .Key { key: .Tab }, draw, on)
+    w.input_with(mut a, .Key { key: .Tab, mods: ui.Mods { shift: true } }, draw, on)
+    turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+    assert a.next_key == yes_of("t3", "q3") && w.focused() == a.next_key
+    // Beside the controls of the conversation.
+    let (x, y): (f32, f32) = (700.0, 200.0)
+    assert a.pointer(ui.engine.EV_DOWN, x, y, 1001 * SECOND) == .Controls
+    w.input_with(mut a, .Down { x, y }, draw, on)
+    let _ = a.pointer(ui.engine.EV_UP, x, y, 1001 * SECOND)
+    w.input_with(mut a, .Up { x, y }, draw, on)
+    turn_at(mut a, mut w, mut sh, 1001 * SECOND)
+    assert a.message_field() == .Some(w.focused())
+    w.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert done(mut a).is_empty() && a.panes[a.focus].id == "t2"
+}
+
+test "one that has waited for less than a minute says so, whatever room its name leaves" {
+    for name in ["ab", "a name that is much too long for this box"] {
+        let a = two_wait(1240.0, 700.0)
+        for id in ["t2", "t3"] { a.know_about(proto.About { id: id.clone(), since_ms: 1000 }, 1000 * SECOND) }
+        a.threads[1].name = name.clone()
+        let sh = ui.Window.headless(.Dark)
+        let w = next_scene(mut a, mut sh)
+        let (who, time) = (rect_of(w, next_part("who").child("name")), rect_of(w, next_part("who").child("time")))
+        assert time.w > 20.0 && time.x + time.w <= SIDE_W - 8.0 && who.x + who.w <= time.x && who.w > 8.0
+        assert spoken(w, next_part("who").child("name")).contains("waits less than a minute")
+    }
+}

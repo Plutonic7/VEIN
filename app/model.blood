@@ -110,6 +110,8 @@ enum Msg {
     NextBlocked,
     Review(ReviewMsg),
     Tree(TreeMsg),
+    Next(NextMsg),
+    Peek(PeekMsg),
     Pr(PrMsg),
     Settings(SettingsMsg),
     Sync(SyncMsg),
@@ -135,6 +137,10 @@ enum Effect {
     Follow { id: str },
     Detach { id: str },
     Say { id: str, text: str },
+    /// The same from the card of an agent, which can be one in a terminal.
+    Tell { id: str, text: str },
+    /// Ask for the last lines of an agent, and give `App.glanced` the answer.
+    Glance { id: str, lines: u64 },
     Answer { id: str, ask: str, answer: Vec<str> },
     Interrupt { id: str },
     /// `force` is set if the person knows that subagents stop.
@@ -172,8 +178,8 @@ enum Effect {
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
-/// when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox) }
+/// when `why` it was kept is lost work. `Peek` is the card of an agent, which is in `App.peek`.
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -274,6 +280,8 @@ struct App {
     box: SyncBox = SyncBox {},
     /// What `vein` is running for at the moment.
     running: Vec<Job>,
+    /// The agents that the person has removed here, until the server says that they are gone.
+    taken_off: Vec<str>,
     /// How many threads with a worktree and leaders of teams this window has started.
     starts: u64 = 0,
     /// What covers the panes, if anything does.
@@ -300,6 +308,21 @@ struct App {
     /// How the list in a box about a team has to scroll.
     team_scroll: Option<TeamScroll> = .None,
     asking: AskList = AskList {},
+    /// The thread or guest that stands below the list because it waits for the person, and the control there that a key has
+    /// led to, see next.blood.
+    next: Option<str> = .None,
+    next_key: ui.Id = ui.NO_KEY,
+    /// "Go there" for whoever stood there a turn before.
+    next_go: ui.Id = ui.NO_KEY,
+    /// The card of an agent, and when the server was last asked for what one shows.
+    peek: Option<Peek> = .None,
+    peeked_ns: u64 = 0,
+    /// What was written on a card to each agent and not sent, why the server has not taken it, and what is on its way.
+    unsent: Map<str, str> = Map.new(),
+    untaken: Map<str, str> = Map.new(),
+    telling: Vec<Telling> = [],
+    /// The rows of the tree while it is arranged by turn.
+    turned: Turned = Turned {},
     /// Why the server says nothing about subagents and messages.
     tree_problem: str = "",
     /// The time of the last `tick`, what the tree said about messages then, and whether that has changed since
@@ -320,6 +343,10 @@ struct App {
     drafts: Vec<Draft>,
     /// Threads with an alert that the person has not looked at yet.
     unseen: Vec<str>,
+    /// Those that rest with an answer that nobody has looked at, see `App.note_answers`.
+    answered: Vec<str>,
+    /// What the heads of the panes and the questions said about times.
+    head_ages: u64 = 0,
     w: f32,
     h: f32,
     /// The size of a character in the terminals, and in code that the window shows itself.
@@ -348,8 +375,9 @@ struct App {
     /// What is asked of the disk or of git for a folder, and how much was asked so far.
     looks: Vec<Looking>,
     asked_disk: u64 = 0,
-    /// Whether the window has the keyboard.
+    /// Whether the window has the keyboard, and whether nobody can see it, as when it is minimized.
     active: bool = true,
+    is_away: bool = false,
     /// The buttons of the window.
     corner: WindowCorner = WindowCorner {},
     /// The pane that the pointer is over.
@@ -403,7 +431,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], taken_off: [], unseen: [], answered: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -418,6 +446,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // Whatever is chosen, the menu has done its work, and so has the tip of an entry.
     let spot: Option<Anchor> = match a.menu_shown() { .Some(menu) => menu.spot, .None => .None }
     a.close_menu()
+    // The box of a team opens in place of the card.
+    if a.dialog == .Peek && (m is .Team(_)) { a.leave_peek() }
     // And so has the name of a tab, unless this is about it.
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
@@ -470,16 +500,17 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .KeepRunning { id } => a.save_stopped(id)
         .StopNow => a.stop_now(now_ns)
         .Remove { id } => {
+            a.take_off(id)
             // The server can refuse the thread of a leader, and only `vein` passes on why.
             if a.has_tree(id) || (a.team_at(id) is .Some(_)) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
         }
         .PutAway { id } => if a.can_put_away(id) { a.effects.push(.Dismiss { id: id.clone() }) }
         .Discard { keep } => {
-            if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
+            if a.dialog is .Discard { id, .. } { a.take_off(id); a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
-        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else { a.dialog = .None }
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else { a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
@@ -500,6 +531,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .NextBlocked => a.step_blocked(now_ns)
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub, now_ns)
+        .Next(sub) => a.next_msg(sub, now_ns)
+        .Peek(sub) => a.peek_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
         .Sync(sub) => a.sync_msg(sub, now_ns)
@@ -588,6 +621,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
         .Remove { id } => {
+            if done.code != 0 { a.stays_on(id) }
             // The advice after the last semicolon is for the command line. Only work that would be lost has some on
             // what to `use`; what a team does not allow stays so.
             let last: Option<u64> = try done.problem.rfind("; use ")
@@ -644,6 +678,7 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
+    let card = a.peek_cut_off()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
@@ -656,17 +691,21 @@ fn App.lost(mut a: App, why: str) {
     a.threads.clear()
     a.empty_spaces()
     a.unseen.clear()
+    a.answered.clear()
     a.later.clear()
     a.end_review()
+    a.tree_kept = TreeView { by_turn: a.tree_view().by_turn, here: a.tree_view().here }
     a.tree = .None
-    a.tree_kept = TreeView {}
+    a.turned = Turned {}
     a.subs.clear()
     a.messages.clear()
     a.forget_known()
     a.asking = AskList {}
+    a.next = .None
     a.tree_problem = ""
     a.drafts.clear()
     a.running.clear()
+    a.taken_off.clear()
     a.box = SyncBox {}
     a.focus = 0
     a.dialog = .None
@@ -677,7 +716,7 @@ fn App.lost(mut a: App, why: str) {
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
     // The server can be back before the person has stopped typing.
-    if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: TEAM_GONE } }
+    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } }
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -711,9 +750,12 @@ fn sentence(problem: str) -> str {
 priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     // An agent can have changed what it has.
     if info.status == .Exited { a.box.wants_look = true }
+    // The server has refused to remove one that still runs.
+    if info.status != .Exited && !a.running.contains(Job.Remove { id: info.id.clone() }) { a.stays_on(info.id) }
     let was = a.name_of(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     a.heard_of(info.id, now_ns)
+    a.peek_news(info.id)
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.
@@ -748,6 +790,8 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
+            let typing = a.typing_to()
+            let name = a.name_of(id)
             a.threads.retain { t => t.id != id }
             a.homes.retain { h => h.thread != id }
             a.forget_stopping(id)
@@ -762,7 +806,9 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
             if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             a.drafts.retain { d => d.id != id }
+            a.peek_lost(id, name, "It was removed.")
             a.forget_message(id)
+            a.keep_typing(typing, id)
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
         "agents.about" => a.know_about(n.decode_params<proto.About>()?, now_ns)
@@ -838,8 +884,12 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.keep_held()
     a.look_for_sync(now_ns)
     a.fade(now_ns)
+    a.step_next(now_ns)
+    a.step_turns(now_ns)
+    a.step_heads(now_ns)
     a.follow_focus(now_ns)
     a.step_asking(now_ns)
+    a.step_peek(now_ns)
     if a.find_waits(now_ns) { a.stale = true }
     a.keep_outline()
     a.end_remark(now_ns)
@@ -909,6 +959,8 @@ fn App.pointer(mut a: App, kind: u32, x: f32, y: f32, now_ns: u64) -> Under {
     if kind == ui.engine.EV_MOVE || kind == ui.engine.EV_DOWN { a.point_at(x, y); a.point_in_tree(x, y, now_ns); a.leave_rest(x, y) }
     if kind == ui.engine.EV_DOWN {
         a.down = .Some(Press { x, y, t_ns: now_ns })
+        // Whoever presses elsewhere goes on there, and not at the button that a key had led to.
+        a.next_key = ui.NO_KEY
         a.pressed = .Some(target)
         a.press_beside_settings(x, y)
         a.press_beside_sync(x, y)

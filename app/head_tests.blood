@@ -1,0 +1,237 @@
+namespace app
+
+/// `t1` above `t2`, in panes `w` points wide, both working for four minutes at `4 * MINUTE_NS`.
+priv fn two_heads(w: f32) -> App {
+    let a = three()
+    a.now_ns = 4 * MINUTE_NS
+    a.resized(SIDE_W + w, 700.0, 0)
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.Split { at: 0, down: true }, 0)
+    a.update(.Open { id: "t2" }, 0)
+    for id in ["t1", "t2"] { a.know_about(proto.About { id: id.clone(), since_ms: 0 }, 0) }
+    let _ = done(mut a)
+    a
+}
+
+priv fn title_in(id: str) -> ui.Id { body_id(id).child("head").child("title") }
+
+test "the words of a head, from the longest to the shortest" {
+    let a = two_heads(900.0)
+    for (status, detail, words) in [
+        (proto.Status.Working, proto.Detail.Plain, "working 4 min|working")
+        (.Blocked, .Plain, "needs you 4 min|needs you")
+        (.Idle, .Asks, "asks you something|asks you")
+        (.Idle, .Failed, "failed")
+        (.Idle, .Background, "busy in the background|background")
+        (.Idle, .Plain, "idle")
+        (.Exited, .Plain, "ended")
+        (.Exited, .Failed, "ended")
+    ] {
+        is_now(mut a, 0, status, detail, "")
+        assert std.text.join(a.head_word("t1"), "|") == words
+    }
+    a.threads[0].exit_code = .Some(3)
+    assert a.head_word("t1") == ["ended (3)"]
+    // The time comes with the first full minute.
+    is_now(mut a, 0, .Working, .Plain, "")
+    a.now_ns = MINUTE_NS - 1
+    assert a.head_word("t1") == ["working"]
+    a.now_ns = MINUTE_NS
+    assert a.head_word("t1")[0] == "working 1 min"
+    a.now_ns = 130 * MINUTE_NS
+    assert a.head_word("t1")[0] == "working 2 h"
+    a.forget_known()
+    assert a.head_word("t1") == ["working"]
+    a.stop_later("t1", 0)
+    assert a.head_word("t1") == ["is about to be stopped", "stopping"]
+    is_now(mut a, 0, .Blocked, .Plain, "")
+    assert a.head_word("t1") == ["needs you, is about to be stopped", "is about to be stopped", "stopping"]
+}
+
+test "a program that is no agent says only what is out of the ordinary, and has no line" {
+    let a = two_heads(900.0)
+    a.threads[0].agent = "powershell"
+    for (status, detail, words) in [(proto.Status.Working, proto.Detail.Plain, ""), (.Idle, .Plain, ""), (.Idle, .Background, ""), (.Blocked, .Plain, "needs you"), (.Idle, .Failed, "failed"), (.Exited, .Plain, "ended")] {
+        is_now(mut a, 0, status, detail, "")
+        let all = a.head_word("t1")
+        assert (if all.is_empty() { "" } else { all[all.len() - 1].clone() }) == words && a.head_line("t1") is .None
+    }
+    // A chat is one with an agent, whatever that is called.
+    a.threads[0].chat = true
+    is_now(mut a, 0, .Working, .Plain, "")
+    assert a.head_word("t1")[0] == "working 4 min" && (a.head_line("t1") is .Some(_))
+    assert a.head_word("t9").is_empty() && a.head_line("t9") is .None
+}
+
+test "a subagent says that it works, and then that it has finished" {
+    let a = two_heads(900.0)
+    a.subs.push(proto.SubInfo { id: "t1/a", thread: "t1", parent: "t1", kind: "", task: "look", done: false })
+    a.know_about(proto.About { id: "t1/a", since_ms: 0 }, 0)
+    assert a.head_word("t1/a") == ["working 4 min", "working"] && a.head_line("t1/a") == .Some(HeadLine { rgb: TEXT })
+    a.subs[0].done = true
+    assert a.head_word("t1/a") == ["finished"] && a.head_line("t1/a") == .Some(HeadLine { rgb: DIM })
+}
+
+test "the line has the colour of the state" {
+    let a = two_heads(900.0)
+    for (status, detail, line) in [
+        (proto.Status.Blocked, proto.Detail.Plain, HeadLine { rgb: AMBER })
+        (.Idle, .Asks, HeadLine { rgb: AMBER })
+        (.Idle, .Failed, HeadLine { rgb: RED })
+        (.Exited, .Failed, HeadLine { rgb: RED })
+        (.Working, .Plain, HeadLine { rgb: TEXT })
+        (.Idle, .Background, HeadLine { rgb: DIM })
+        (.Idle, .Plain, HeadLine { rgb: DIM, broken: true })
+        (.Exited, .Plain, HeadLine { rgb: DIM })
+    ] {
+        is_now(mut a, 0, status, detail, "")
+        assert a.head_line("t1") == .Some(line)
+    }
+}
+
+test "done is an answer that nobody has looked at, until its pane has the focus and the window is in front" {
+    let a = two_heads(900.0)
+    let al = Alerts.new()
+    let _ = al.step(a.threads.view_of(), [], 0)
+    // Both can be seen, and `t2` has the focus.
+    is_now(mut a, 0, .Idle, .Plain, "")
+    is_now(mut a, 1, .Idle, .Plain, "")
+    let _ = al.step(a.threads.view_of(), a.in_view().view_of(), 20 * S)
+    a.note_answers(al.rested.view_of(), true)
+    assert a.head_word("t1") == ["done"] && a.head_word("t2") == ["idle"] && a.head_line("t1") == .Some(HeadLine { rgb: DIM })
+    a.update(.Focus { at: 0 }, 0)
+    a.stale = false
+    a.note_answers([], false)
+    assert a.head_word("t1") == ["done"] && !a.stale
+    a.note_answers([], true)
+    assert a.head_word("t1") == ["idle"] && a.stale && a.head_line("t1") == .Some(HeadLine { rgb: DIM, broken: true })
+    // Behind other windows, also the one with the focus is done.
+    a.stale = false
+    a.note_answers(["t1"], false)
+    assert a.head_word("t1") == ["done"] && a.stale
+    // It works again, and after that only a new answer counts.
+    is_now(mut a, 0, .Working, .Plain, "")
+    a.note_answers([], false)
+    is_now(mut a, 0, .Idle, .Plain, "")
+    a.note_answers([], false)
+    assert a.head_word("t1") == ["idle"]
+    // What it asks or that it has failed matters more.
+    a.note_answers(["t1"], false)
+    is_now(mut a, 0, .Idle, .Asks, "Go on?")
+    assert a.head_word("t1")[0] == "asks you something"
+    a.lost("gone")
+    assert a.answered.is_empty()
+}
+
+test "an agent rests with an answer only after work, and at once" {
+    let al = Alerts.new()
+    let _ = al.step([info("t1", .Working)], [], 0)
+    let _ = al.step([info("t1", .Idle)], ["t1"], S)
+    assert al.rested == ["t1"]
+    let _ = al.step([info("t1", .Idle)], ["t1"], 4 * S)
+    assert al.rested.is_empty()
+    // A new one has only shown its prompt, and a shell is quiet most of the time.
+    let _ = al.step([info("t1", .Idle), info("t2", .Working), proto.ThreadInfo { agent: "powershell", ..info("t3", .Working) }], [], 5 * S)
+    let _ = al.step([info("t1", .Idle), info("t2", .Idle), info("t3", .Idle)], [], 6 * S)
+    assert !al.rested.contains("t2")
+}
+
+priv const EACH: [(proto.Status, proto.Detail); 8] = [(.Working, .Plain), (.Blocked, .Plain), (.Idle, .Asks), (.Idle, .Failed), (.Idle, .Background), (.Idle, .Plain), (.Exited, .Plain), (.Exited, .Failed)]
+priv const LONG: str = "a name that is much too long for a header of nine hundred points, because it goes on and on and on, and then goes on a little more, and more"
+
+/// `t1` in a head `width` points wide: its name and its words as they are drawn. All of it has to be inside the head.
+priv fn head_at(width: f32, name: str, status: proto.Status, detail: proto.Detail) -> (f32, f32) {
+    let a = two_heads(width)
+    a.threads[0].name = name.clone()
+    is_now(mut a, 0, status, detail, "")
+    let (w, _) = row_scene(mut a)
+    let (title, left, word) = (rect_of(w, title_in("t1")), rect_of(w, title_in("t1").child("name")), rect_of(w, title_in("t1").child("word")))
+    assert left.x + left.w <= title.x + title.w + 0.5 && word.x + word.w <= title.x + title.w + 0.5 && (word.w == 0.0 || word.x >= left.x + left.w)
+    // Who hears it is told all of it, whatever is shown.
+    let heard = "${w.a11y.speak(title_in("t1").child("name"))} ${if word.w > 0.0 { w.a11y.speak(title_in("t1").child("word")) } else { "" }}"
+    assert heard.contains(a.head_word("t1")[0]) || (state_of(a.threads[0]).needs_words() && heard.contains(state_of(a.threads[0]).words()))
+    (left.w, word.w)
+}
+
+test "every state has its words in wide and narrow heads, and the name keeps its room" {
+    for (status, detail) in EACH {
+        for name in ["login", LONG] {
+            let whole = head_at(900.0, name, status, detail)
+            let last = whole.1
+            assert last > 20.0
+            for width in [420.0f32, 300.0, 220.0] {
+                let (left, word) = head_at(width, name, status, detail)
+                assert word <= last && (if name == LONG { left > 80.0 || word == 0.0 } else { left == whole.0 })
+                last = word
+            }
+        }
+    }
+}
+
+test "in a head the time goes first, then the words get short, and then they go" {
+    for (status, detail) in EACH {
+        let a = two_heads(900.0)
+        is_now(mut a, 0, status, detail, "")
+        // The widths of the words, from a wide head to one without room.
+        let widths: Vec<f32> = []
+        for i in 0..40 {
+            let word = head_at(460.0 - 10.0 * i.to_f32(), LONG, status, detail).1
+            if widths.is_empty() || widths[widths.len() - 1] != word { widths.push(word) }
+        }
+        assert widths.len() == a.head_word("t1").len() + 1 && widths[widths.len() - 1] == 0.0
+        for i in 1..widths.len() { assert widths[i] < widths[i - 1] }
+    }
+}
+
+test "the line stands at the lower edge of the head, and one that rests is broken in the middle" {
+    let a = two_heads(900.0)
+    is_now(mut a, 0, .Idle, .Plain, "")
+    let (w, sh) = row_scene(mut a)
+    let head = rect_of(w, body_id("t1").child("head"))
+    let parts = [rect_of(w, head_line_id("t1").child("row").child(key)) for key in ["left", "right"]]
+    for r in parts { assert r.h == 2.0 && r.y == head.y + head.h - 2.0 && r.w > 300.0 }
+    let middle = head.x + head.w / 2.0
+    assert parts[0].x + parts[0].w < middle - 5.0 && parts[1].x > middle + 5.0
+    let whole = rect_of(w, head_line_id("t2").child("row").child("whole"))
+    let other = rect_of(w, body_id("t2").child("head"))
+    assert whole.h == 2.0 && whole.y == other.y + other.h - 2.0 && whole.w > other.w - 6.0 && whole.x >= other.x && whole.x + whole.w <= other.x + other.w
+    // A program has none, nor has a pane that is alone in its tab.
+    a.threads[0].agent = "cmd"
+    row_again(mut a, mut w, mut sh)
+    assert w.rect_of(head_line_id("t1")) is .None
+    a.update(.ClosePane { at: 1 }, 0)
+    row_again(mut a, mut w, mut sh)
+    assert w.rect_of(head_line_id("t2")) is .None && w.rect_of(head_line_id("t1")) is .None
+}
+
+/// How many pictures are drawn in `seconds` from `from` on, if the window looks at the clock every 5 milliseconds.
+priv fn pictures(mut a: App, from: u64, seconds: u64) -> u64 {
+    a.tick(from)
+    let n: u64 = 0
+    for i in 1..seconds * 200 + 1 {
+        a.stale = false
+        a.tick(from + i * 5_000_000)
+        if a.stale { n += 1 }
+    }
+    n
+}
+
+test "the line stands still, and nothing is drawn anew for it" {
+    let a = two_heads(900.0)
+    let from = 5 * MINUTE_NS
+    for (status, detail) in EACH {
+        for i in 0..2 { is_now(mut a, i, status, detail, "") }
+        // In front with motion, without motion, and behind other windows.
+        for (calm, front) in [(false, true), (true, true), (false, false)] {
+            a.calm = calm
+            a.activate(front, from)
+            assert pictures(mut a, from, 10) == 0
+        }
+    }
+}
+
+test "the minutes in a head go on, and draw one picture each" {
+    let a = two_heads(900.0)
+    is_now(mut a, 1, .Idle, .Plain, "")
+    assert pictures(mut a, 5 * MINUTE_NS + S, 118) == 1 && a.head_word("t1")[0] == "working 6 min"
+}

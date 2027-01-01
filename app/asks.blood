@@ -7,18 +7,37 @@ const MOST_ASK: u64 = 6000
 /// An agent that needs the person. Its question is not always known.
 struct Need { id: str, ask: Option<proto.Ask>, since_ns: u64, guest: bool }
 
-/// What has become of the list of questions since it was opened.
-struct AskList {
-    /// The agents and questions that it shows, and since when it has been the same. When one goes, the next one
-    /// takes its place below the pointer.
+/// The agents and questions that stand in one place of the window, and since when they have been the same. When one goes,
+/// the next one takes its place below the pointer.
+struct Stood {
     shown: Vec<str> = [],
     since_ns: u64 = 0,
     /// Whether that is long enough for a click to be meant for what is there, as the buttons show it.
     ready: bool = false,
+}
+
+/// `shown` is what stands there now. Returns whether the place looks different.
+fn Stood.step(mut s: Stood, move shown: Vec<str>, now_ns: u64) -> bool {
+    let (new, was) = (shown != s.shown, s.ready)
+    if new { s.shown = move shown; s.since_ns = now_ns; s.ready = false }
+    if !s.ready && now_ns >= s.since_ns + TOO_SOON_NS { s.ready = true }
+    new || s.ready != was
+}
+
+/// Where questions are answered: in the list of them all, in "Next" below the agents, and on the card of one agent.
+@derive(Copy, Eq) enum AskPlace { List, Next, Peek }
+
+/// What has become of the questions and the answers that were given to them outside of panes.
+struct AskList {
+    list: Stood = Stood {},
+    next: Stood = Stood {},
+    peek: Stood = Stood {},
+    /// Whom "Go there" in "Next" leads to.
+    go: Stood = Stood {},
     /// Answers that are on their way, as the agent and its question.
     sent: Vec<(str, str)> = [],
-    /// Why the server did not take the last answer to an agent.
-    refused: Vec<(str, str)> = [],
+    /// Why the server did not take the last answer, as the agent, its question and the reason.
+    refused: Vec<(str, str, str)> = [],
 }
 
 /// Whether the list of questions is on screen.
@@ -32,7 +51,11 @@ fn App.needs(a: App) -> Vec<Need> {
         if t.status != .Exited && (a.needs_person(t) || (ask is .Some(_))) { all.push(Need { id: t.id.clone(), ask, since_ns: a.waits_since(t.id), guest: false }) }
     }
     for g in a.guests { if g.guest.status == .Blocked && !a.is_unheard(g) { all.push(Need { id: g.guest.id.clone(), ask: .None, since_ns: a.waits_since(g.guest.id), guest: true }) } }
-    // Those that began together stay in the order of the tree.
+    longest_first(move all)
+}
+
+/// Those that began together stay in their order.
+fn longest_first(move all: Vec<Need>) -> Vec<Need> {
     let out: Vec<Need> = []
     while !all.is_empty() {
         let first: u64 = 0
@@ -42,43 +65,58 @@ fn App.needs(a: App) -> Vec<Need> {
     out
 }
 
-priv fn App.waits_since(a: App, id: str) -> u64 { if a.proposed_ns(id) is .Some(since) { return since }; match a.about(id) { .Some(at) => a.abouts[at].since_ns, .None => std.u64.MAX } }
+/// Since when agent `id` has waited, or its proposal has been open.
+fn App.waits_since(a: App, id: str) -> u64 { if a.proposed_ns(id) is .Some(since) { return since }; match a.about(id) { .Some(at) => a.abouts[at].since_ns, .None => std.u64.MAX } }
 
 /// Whether the list has all that it takes to answer `q`: its whole text, and choices of which one is the answer.
 fn is_simple(q: proto.Ask) -> bool { !q.many && !q.free && !q.choices.is_empty() && q.text.len() <= MOST_ASK }
 
-fn App.is_answering(a: App, id: str) -> bool { a.asking.sent.any({ s => s.0 == id }) }
+/// The question that agent `id` asks now, by its id, or nothing.
+fn App.asks_now(a: App, id: str) -> str { match a.ask_of(id) { .Some(at) => id_of(a.asks[at].ask), .None => "" } }
 
-/// Why the last answer to agent `id` was not taken, or nothing.
-fn App.refusal(a: App, id: str) -> str { match a.asking.refused.find_index({ r => r.0 == id }) { .Some(at) => a.asking.refused[at].1.clone(), .None => "" } }
+/// Whether an answer to what agent `id` asks now is on its way.
+fn App.is_answering(a: App, id: str) -> bool { let ask = a.asks_now(id); a.asking.sent.any({ s => s.0 == id && s.1 == ask }) }
+
+/// Why the last answer to what agent `id` asks now was not taken, or nothing.
+fn App.refusal(a: App, id: str) -> str { let ask = a.asks_now(id); match a.asking.refused.find_index({ r => r.0 == id && r.1 == ask }) { .Some(at) => a.asking.refused[at].2.clone(), .None => "" } }
+
+/// What stands for need `n` in a place. Words about an answer move what is below them.
+fn App.ask_shown(a: App, n: Need) -> str { "${n.id} ${match n.ask { .Some(q) => q.id.clone(), .None => "" }} ${a.refusal(n.id)}" }
+
+/// What stands in the list. It is never empty while that is open, so that one that has just opened is always news.
+priv fn App.list_shown(a: App, needs: [Need]) -> Vec<str> {
+    let out: Vec<str> = ["open"]
+    for n in needs { out.push(a.ask_shown(n)) }
+    out
+}
 
 /// Notices what has changed in the list, and when it has been the same for long enough.
 fn App.step_asking(mut a: App, now_ns: u64) {
-    if !a.shows_asks() {
-        a.asking.shown.clear()
-        a.asking.ready = false
-        a.asking.refused.clear()
-        return
-    }
     let needs = a.needs()
+    let listed = a.shows_asks()
     let open: Vec<(str, str)> = [(n.id.clone(), match n.ask { .Some(q) => q.id.clone(), .None => "" }) for n in needs]
+    let next = a.next ?? ""
+    let peek = match a.peek_shown() { .Some(p) => p.id.clone(), .None => "" }
     a.asking.sent.retain { s => open.any({ o => o == s }) }
-    a.asking.refused.retain { r => open.any({ o => o.0 == r.0 && !o.1.is_empty() }) }
-    // It is never empty while the list is open, so that one that has just opened is always news.
-    let shown: Vec<str> = ["open"]
-    for o in open { shown.push("${o.0} ${o.1} ${a.refusal(o.0)}") }
-    if shown != a.asking.shown {
-        a.asking.shown = move shown
-        a.asking.since_ns = now_ns
-        a.asking.ready = false
-        a.stale = true
-    }
-    if !a.asking.ready && now_ns >= a.asking.since_ns + TOO_SOON_NS { a.asking.ready = true; a.stale = true }
+    a.asking.refused.retain { r => (listed || r.0 == next || r.0 == peek) && open.any({ o => o.0 == r.0 && o.1 == r.1 }) }
+    if !listed { a.asking.list = Stood {}; return }
+    let shown = a.list_shown(needs.view_of())
+    if a.asking.list.step(move shown, now_ns) { a.stale = true }
 }
+
+/// Whether the buttons for what agent `id` asks can be pressed in `place`.
+fn App.takes_answer(a: App, place: AskPlace, id: str) -> bool { (match place { .List => a.asking.list.ready, .Next => a.asking.next.ready, .Peek => a.asking.peek.ready }) && !a.is_answering(id) }
 
 /// Answers question `ask` of agent `id` from the tree, unless that is not what the person can have meant.
 fn App.reply_from_tree(mut a: App, id: str, ask: str, answer: [str]) {
-    if !a.shows_asks() || !a.asking.ready || a.is_answering(id) || answer.len != 1 { return }
+    // News can have been drawn since the last look at the list.
+    if a.shows_asks() && a.takes_answer(.List, id) && a.asking.list.shown == a.list_shown(a.needs().view_of()) { a.reply_to(id, ask, answer) }
+}
+
+/// Answers question `ask` of agent `id`, if it is open and can be answered with one button. Where it was shown has to have
+/// made sure that the person has seen it.
+fn App.reply_to(mut a: App, id: str, ask: str, answer: [str]) {
+    if a.is_answering(id) || answer.len != 1 { return }
     let .Some(at) = a.ask_of(id) else { return }
     let .Some(q) = a.asks[at].ask else { return }
     if q.id != ask || !is_simple(q) || !q.choices.any({ c => c.id == answer[0] }) { return }
@@ -87,14 +125,22 @@ fn App.reply_from_tree(mut a: App, id: str, ask: str, answer: [str]) {
     a.effects.push(.Answer { id: id.clone(), ask: ask.clone(), answer: answer.to_vec() })
 }
 
-/// The server has taken an answer to agent `id`, or says why not. False if it was not given in the list.
-fn App.answer_told(mut a: App, id: str, r: std.Result<(), str>) -> bool {
-    if !a.is_answering(id) { return false }
+/// The server has taken an answer to question `ask` of agent `id`, or says why not. False if it was given in a pane, or if that
+/// question is gone.
+fn App.answer_told(mut a: App, id: str, ask: str, r: std.Result<(), str>) -> bool {
+    if !a.asking.sent.any({ s => s.0 == id && s.1 == ask }) { return false }
     // One that was taken is under way until its question is gone.
     if r is .Err(why) {
-        a.asking.sent.retain { s => s.0 != id }
-        a.asking.refused.push((id.clone(), why.clone()))
+        a.asking.sent.retain { s => s.0 != id || s.1 != ask }
+        a.asking.refused.retain { r => r.0 != id }
+        a.asking.refused.push((id.clone(), ask.clone(), why.clone()))
         a.stale = true
     }
     true
+}
+
+/// Whether the window is out of sight now. Once it is back, the person sees the questions anew, and the half second begins again.
+fn App.set_away(mut a: App, away: bool) {
+    if a.is_away && !away { a.asking.list = Stood {}; a.asking.next = Stood {}; a.asking.peek = Stood {}; a.stale = true }
+    a.is_away = away
 }

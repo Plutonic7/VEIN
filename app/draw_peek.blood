@@ -1,0 +1,196 @@
+/// Draws the card of an agent, and says where it stands.
+namespace app
+
+/// The card is no wider than this, which has room for 80 columns of a terminal, and not narrower than the second number if it can lie over something.
+priv const CARD_W: f32 = 640.0
+priv const LEAST_CARD_W: f32 = 320.0
+/// How far it stays from the row and from the edges of the window.
+priv const CARD_GAP: f32 = 6.0
+priv const CARD_PAD: f32 = 12.0
+/// What its head and everything below its body take at most of its height, without the lines above the field. And how high
+/// it can get at least, if the window is high enough.
+priv const CARD_REST: f32 = 172.0
+priv const CARD_NEED: f32 = 320.0
+
+priv const LINE_OF_SCREEN: f32 = 16.0
+
+fn peek_id() -> ui.Id { ui.key("all").child("peek").child("place").child("card") }
+priv fn peek_foot() -> ui.Id { peek_id().child("foot") }
+/// Another one for each agent, so that nothing that was typed for one goes on with the next.
+priv fn field_of_peek(id: str) -> ui.Id { peek_foot().child("message").child("box").child("field $id") }
+
+/// Where a text to the agent on the card is typed, if there is a field.
+fn App.peek_field(a: App) -> Option<ui.Id> { if a.peek_shown() is .Some(p) && a.has_peek_field(p) { .Some(field_of_peek(p.id)) } else { .None } }
+
+priv fn body_key(a: App, p: Peek) -> str { "body ${p.id} ${a.asks_now(p.id)}" }
+
+/// Whether `id` is a control of the card as it is now.
+fn App.on_peek(a: App, id: ui.Id) -> bool {
+    let .Some(p) = a.peek_shown() else { return false }
+    if id.is_none() { return false }
+    let head = peek_id().child("head")
+    if id == head.child("open ${p.id}") || id == head.child("close") || id == peek_foot().child("copy").child("press") || id == peek_foot().child("message").child("send").child("press") || a.peek_field() == .Some(id) { return true }
+    let body = peek_id().child(body_key(a, p))
+    if id == body.child("team").child("see") { return true }
+    let .Some(at) = a.ask_of(p.id) else { return false }
+    let .Some(q) = a.asks[at].ask else { return false }
+    // As many stand in a row as fit, and that has the name of the first.
+    q.choices.any { first => q.choices.any { c => answer_id(body.child("buttons").child("choice ${first.id}").child("row"), c) == id } }
+}
+
+/// Where the card is: its left edge, its width, its upper edge or else the lower one, and how high it can get.
+@derive(Copy, Show) struct CardPlace { x: f32, w: f32, top: f32, bottom: Option<f32>, most: f32 }
+
+/// Beside the row `spot`, on the side with more room. It grows away from the nearer end of the window.
+fn card_place(spot: Option<ui.Rect>, w: f32, h: f32) -> CardPlace {
+    // The top row has the buttons of the window, and Windows takes the presses there.
+    let least = TOP_H + 2.0
+    let .Some(s) = spot else {
+        let wide = std.num.min<f32>(CARD_W, w - 2.0 * CARD_GAP)
+        let top = std.num.max<f32>(h / 6.0, least)
+        return CardPlace { x: ((w - wide) / 2.0).floor(), w: wide, top, bottom: .None, most: h - top - CARD_GAP }
+    }
+    let (right, left) = (w - s.x - s.w - 2.0 * CARD_GAP, s.x - 2.0 * CARD_GAP)
+    let wide = std.num.min<f32>(std.num.min<f32>(CARD_W, std.num.max<f32>(std.num.max<f32>(right, left), LEAST_CARD_W)), w - 2.0 * CARD_GAP)
+    let x = std.num.clamp<f32>(if right >= left { s.x + s.w + CARD_GAP } else { s.x - CARD_GAP - wide }, CARD_GAP, w - CARD_GAP - wide)
+    if s.y + s.h / 2.0 <= h / 2.0 {
+        let top = std.num.max<f32>(std.num.min<f32>(s.y, h - CARD_GAP - CARD_NEED), least)
+        return CardPlace { x, w: wide, top, bottom: .None, most: h - top - CARD_GAP }
+    }
+    let bottom = std.num.min<f32>(std.num.max<f32>(s.y + s.h, least + CARD_NEED), h - CARD_GAP)
+    CardPlace { x, w: wide, top: least, bottom: .Some(bottom), most: bottom - least }
+}
+
+/// Looks up once where the row of the card is. The card stays there when the rows move.
+fn App.place_peek(mut a: App, w: ui.Scene<Msg>) {
+    let .Some(p) = a.peek_shown() else { return }
+    if p.placed { return }
+    let side = a.tree_rect() ?? ui.Rect { x: a.w, y: TOP_H, w: 0.0, h: 0.0 }
+    let found: Option<ui.Rect> = match p.from {
+        .Next => w.rect_of(next_id())
+        .Turns => if w.rect_of(turn_place(p.id)) is .Some(r) { .Some(ui.Rect { x: side.x, w: side.w, ..r }) } else { .None }
+        // In a large tree there is room beside the box itself.
+        .Tree => if w.rect_of(spot_id(p.id)) is .Some(r) { .Some(if a.is_large() { r } else { ui.Rect { x: side.x, w: side.w, ..r } }) } else { .None }
+        _ => if w.rect_of(list_id().child(p.id)) is .Some(r) && w.rect_of(list_id()) is .Some(l) && r.y + r.h > l.y && r.y < l.y + l.h { .Some(ui.Rect { x: 0.0, w: SIDE_W, ..r }) } else { .None }
+    }
+    a.peek = .Some(Peek { spot: found, placed: true, ..p })
+}
+
+fn draw_peek(a: App, p: Peek, mut v: ui.View<Msg>) {
+    let c = card_place(p.spot, a.w, a.h)
+    v.stack("peek", ui.Box { style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.CloseDialog)
+        for (key, back) in [(ui.KeyIn.Up, true), (ui.KeyIn.Down, false)] { v.key(key, ui.Mods {}, Msg.Peek(.Step { back })) }
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), w: .Fill, h: .Fill })
+        v.on_click(Msg.CloseDialog)
+        v.decorative()
+        let (pad, justify) = match c.bottom { .Some(y) => (ui.Insets { left: c.x, bottom: std.num.max<f32>(a.h - y, 0.0) }, ui.Justify.End), .None => (ui.Insets { left: c.x, top: c.top }, ui.Justify.Start) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad, justify }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(color(HEAD_BG)), border_w: 1.0, border: .Some(color(EDGE)), radius: 5.0, pad: ui.Insets.all(CARD_PAD), clip_children: true })
+            v.col("card", ui.Box { style: look, w: .Fixed { pt: c.w }, h: .Hug, gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                // How high the lines above the field get.
+                let above = std.num.clamp<f32>(c.most / 6.0, 24.0, 64.0)
+                let room = c.w - 2.0 * CARD_PAD - 2.0
+                draw_peek_head(a, p, room, mut v)
+                let most = std.num.clamp<f32>(c.most - CARD_REST - above, 24.0, 420.0)
+                v.scroll(body_key(a, p), ui.Box { w: .Fill, h: .Hug, max_h: most, gap: 8.0 }) { mut v => draw_peek_body(a, p, room, most, mut v) }
+                draw_peek_foot(a, p, above, mut v)
+            }
+        }
+    }
+}
+
+priv fn name_on_card(a: App, r: TurnRow, room: f32, mut v: ui.View<Msg>) -> str { a.name_among(r.id, r.name, { t => v.measure_text(t, ui.Font.sized(13.0, SANS_MEDIUM)) <= room }) }
+
+priv fn draw_peek_head(a: App, p: Peek, room: f32, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if p.gone is .Some(_) { v.text_box("name", p.name, .Fill, .Hug, written(mut v, 13.0, SANS_MEDIUM, TEXT)) } else {
+            let r = a.turn_row(p.id)
+            if a.sub(p.id) is .Some(_) { draw_letter(mut v, "mark", SIGN_SUBAGENT, 16.0, a.grey()) } else { draw_mark(mut v, r.state, r.stops) }
+            v.text("name", name_on_card(a, r, room - 24.0 - 130.0, mut v), written(mut v, 13.0, SANS_MEDIUM, TEXT))
+            v.describe_label("${r.name}, ${r.state.words()}${if r.stops { ", $STOPS_SAID" } else { "" }}")
+            v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+            if !r.guest { button(mut v, "open ${p.id}", "Open", .Quiet, true, Msg.Peek(.To { id: p.id.clone(), act: .Go })) }
+        }
+        button(mut v, "close", "Close", .Quiet, true, Msg.CloseDialog)
+    }
+    if p.gone is .None { draw_place(a, p.id, room, mut v) }
+}
+
+/// What it asks, or else what it says, in `most` points of height before it scrolls.
+priv fn draw_peek_body(a: App, p: Peek, room: f32, most: f32, mut v: ui.View<Msg>) {
+    if a.peek_need(p) is .Some(n) { if n.guest { said_below(a, mut v, "It needs you. Answer it where it runs.") } else { draw_need_asks(a, n, .Peek, room, mut v) }; return }
+    let chat = a.thread(p.id) is .Some(at) && a.threads[at].chat
+    if p.lines.is_empty() {
+        let known = match a.about(p.id) { .Some(k) => if a.abouts[k].about.result.is_empty() { a.abouts[k].about.task.clone() } else { a.abouts[k].about.result.clone() }, .None => if a.sub(p.id) is .Some(s) { a.subs[s].task.clone() } else { "" } }
+        if !known.is_empty() { v.text_box("known", clean(known), .Fill, .Hug, words(mut v, 13.0, TEXT)) } else if !p.waits && p.asked_ns is .Some(_) { said_below(a, mut v, "It has shown nothing yet.") }
+    } else if chat {
+        let parts = pieces(clean(std.text.join(p.lines, "\n")))
+        for i in 0..parts.len() { v.text_box("answer$i", parts[i], .Fill, .Hug, words(mut v, 13.0, TEXT)) }
+    } else {
+        v.col("screen", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let font = ui.Font.sized(12.0, TERM)
+            // Of a screen the end counts, so a low window leaves out the lines before it.
+            let n = std.num.min(p.lines.len(), std.num.max<f32>((most / LINE_OF_SCREEN).floor(), 1.0).to_u64())
+            for i in p.lines.len() - n..p.lines.len() { v.row("line$i", ui.Box { w: .Fill, h: .Fixed { pt: LINE_OF_SCREEN }, align: .Center }) { mut v => let text = clean(p.lines[i]); if !text.is_empty() { v.text("text", cut_short(mut v, text, font, room), written(mut v, 12.0, TERM, TEXT)) } } }
+        }
+    }
+}
+
+/// What stands at the lower end of the card: why there is no field, or what has become of a text. The colour goes with it.
+fn App.peek_says(a: App, p: Peek) -> (str, u32) {
+    let text = a.peek_text()
+    if p.gone is .Some((why, _)) { return (why.clone(), RED) }
+    let never = a.takes_no_text(p.id)
+    if !never.is_empty() { return (never, a.grey()) }
+    if a.asks_first(p.id) { return (if text.is_empty() { "It reads nothing else until its question is answered." } else { "It asks something now. Your text stays here until that is answered." }, if text.is_empty() { a.grey() } else { AMBER }) }
+    if a.untaken.lookup(p.id) is .Some(why) { return (why.clone(), RED) }
+    if a.is_telling(p.id) { return ("Sending…", a.grey()) }
+    if p.sent { return ("Sent", GREEN) }
+    if a.thread(p.id) is .Some(at) && a.threads[at].status == .Working { return ("It reads this when it is ready.", a.grey()) }
+    ("", a.grey())
+}
+
+/// What a screen reader says about it, and whose card it is: what has become of a text, and that nothing is read any more.
+fn App.peek_heard(a: App) -> (str, str) {
+    let .Some(p) = a.peek_shown() else { return ("", "") }
+    let line = if p.gone is .None && a.takes_no_text(p.id).is_empty() && a.asks_first(p.id) && a.peek_text().is_empty() { "It asks something now." } else if p.gone is .Some(_) || a.asks_first(p.id) || (a.untaken.lookup(p.id) is .Some(_)) || (p.sent && !a.is_telling(p.id)) { a.peek_says(p).0 } else { "" }
+    (p.id.clone(), line)
+}
+
+priv fn draw_peek_foot(a: App, p: Peek, above: f32, mut v: ui.View<Msg>) {
+    let text = a.peek_text()
+    let field = a.has_peek_field(p)
+    v.col("foot", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if field { draw_peek_field(a, p, text, above, mut v) } else if !text.is_empty() {
+            v.scroll("left", ui.Box { w: .Fill, h: .Hug, max_h: above }) { mut v => let parts = pieces(clean(text)); for i in 0..parts.len() { v.text_box("text$i", parts[i], .Fill, .Hug, words(mut v, 13.0, TEXT)) } }
+            sign_button(mut v, "copy", Sign { label: "Copy what you wrote", sign: SIGN_COPY, kind: .Plain }, Msg.Peek(.To { id: p.id.clone(), act: .Copy }))
+        }
+        let (says, ink) = a.peek_says(p)
+        if !says.is_empty() { v.text_box("says", clean(says), .Fill, .Hug, words(mut v, 12.0, ink)) }
+    }
+}
+
+/// The last line of what is written, and the others above it, as in a conversation.
+priv fn draw_peek_field(a: App, p: Peek, text: str, above: f32, mut v: ui.View<Msg>) {
+    let id = p.id.clone()
+    let from = last_line_from(text)
+    if from > 0 {
+        v.scroll("lines", ui.Box { w: .Fill, h: .Hug, max_h: above }) { mut v => let parts = pieces(clean(text[0..from - 1].clone())); for i in 0..parts.len() { v.text_box("text$i", parts[i], .Fill, .Hug, words(mut v, 13.0, TEXT)) } }
+    }
+    let edge = v.style(ui.Style { bg: .Some(color(MAIN_BG)), border_w: 1.0, border: .Some(color(if text.is_empty() { FAINT } else { TEXT })), radius: 4.0, pad: ui.Insets.xy(4.0, 0.0) })
+    v.row("message", ui.Box { style: edge, w: .Fill, h: .Fixed { pt: 40.0 }, gap: 4.0, align: .Center }) { mut v =>
+        v.stack("box", ui.Box { w: .Fill, h: .Fixed { pt: BUTTON_H } }) { mut v =>
+            let look = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(color(TEXT)), pad: ui.Insets.xy(6.0, 6.0) })
+            v.field("field $id", "", text[from..text.len()], ui.FieldSpec { h: .Fixed { pt: BUTTON_H }, font: .Some(ui.Font.sized(14.0, SANS)), style: look }) { move s => Msg.Peek(.To { id: id.clone(), act: .Line(s) }) }
+            v.on_key(.Enter, ui.Mods {}, Msg.Peek(.To { id: id.clone(), act: .Send }))
+            v.on_key(.Enter, ui.Mods { shift: true }, Msg.Peek(.To { id: id.clone(), act: .Break }))
+            if from > 0 && from == text.len() { v.on_key(.Backspace, ui.Mods {}, Msg.Peek(.To { id: id.clone(), act: .Back })) }
+            v.describe_label("Write to ${p.name}")
+            if text.is_empty() { v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v => v.decorative(); v.text("text", "Write to ${p.name}", words(mut v, 14.0, a.dim())) } }
+        }
+        let ready = !text.trim().is_empty() && !a.is_telling(p.id) && !a.asks_first(p.id)
+        sign_button(mut v, "send", Sign { label: "Send", sign: SIGN_SEND, kind: if ready { .Main } else { .Plain }, on: ready }, Msg.Peek(.To { id: id.clone(), act: .Send }))
+    }
+}

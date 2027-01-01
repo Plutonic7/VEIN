@@ -17,7 +17,8 @@ and when it has finished you review the changes, commit them and open the pull r
 A pulse is working, an amber drop needs you, an empty drop is idle and a coffin has ended. An amber question mark means
 that an agent ended its answer with a question, a red sign that it has failed, and a half-full drop that it waits for
 what it runs in the background. `Ctrl+Shift+J` goes to the next agent that needs you, and the taskbar button flashes when
-one that you are not looking at does.
+one that you are not looking at does. "Next", below the agents, shows who has waited longest, with the buttons for the answer,
+and Space on an agent shows what it says and lets you write to it without opening it.
 
 - **Spaces** keep projects apart. Each has its own agents and tabs, and says how many agents need you.
 - **Tabs and panes** put agents next to each other. They are there again when you open the window.
@@ -154,6 +155,7 @@ powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vei
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\spaces-smoke.ps1    # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\find-smoke.ps1      # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\needs-smoke.ps1     # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
