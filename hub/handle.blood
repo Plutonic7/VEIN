@@ -49,7 +49,11 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     }
     match r.method {
         "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid() }))
-        "thread.run" => .Now(result_line(r.id, h.run(r.decode_params<proto.RunParams>()?, now_ns)?))
+        "thread.run" => {
+            let p = r.decode_params<proto.RunParams>()?
+            if p.parent is .Some(id) { h.check_outside(id)? }
+            .Now(result_line(r.id, h.run(p, now_ns)?))
+        }
         "thread.list" => .Now(result_line(r.id, h.infos()))
         "thread.watch" => .Now(result_line(r.id, h.watch(c.key)))
         "thread.attach" => {
@@ -89,11 +93,10 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
         "thread.send" => {
             let p = r.decode_params<proto.SendParams>()?
             let at = h.running(p.id)?
+            h.check_reach(p.from, p.id)?
             // The question may have come up a moment ago, and Enter would answer it.
             let _ = h.threads[at].pump(now_ns)
-            if h.threads[at].is_asking() {
-                fail jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread ${p.id} is asking something; see vein read ${p.id}, then answer with vein keys")
-            }
+            if h.threads[at].is_asking() { fail h.asking(p.id, "vein keys", p.from) }
             let text = h.signed(p)
             let bytes = h.threads[at].term.encode_paste(text)
             h.threads[at].awaited.was_sent(c.key, text)
@@ -125,7 +128,9 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             .Later
         }
         "thread.kill" => {
-            let at = h.index(r.decode_params<proto.IdParams>()?.id)?
+            let p = r.decode_params<proto.KillParams>()?
+            let at = h.index(p.id)?
+            if p.from is .Some(by) { h.see_kill(p.id, by) }
             h.threads[at].kill()
             .Now(done)
         }
@@ -137,6 +142,8 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             let id = r.decode_params<proto.IdParams>()?.id.clone()
             let at = h.index(id)?
             if h.threads[at].info.status != .Exited { fail still_running(id) }
+            h.check_remove(id)?
+            h.see_end_of(id)
             if h.threads.try_remove(at) is .Some(t) { Thread.close(move t) }
             h.viewers.retain { v => v.thread != id }
             h.forget_agents(id)
@@ -151,10 +158,32 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             h.report_guest(r.decode_params<proto.GuestReport>()?, now_ns)?
             .Now(done)
         }
-        "plan.set" => .Now(result_line(r.id, h.set_plan(r.decode_params<proto.Plan>()?, now_ns)?))
+        "plan.set" => .Now(result_line(r.id, h.set_plan(r.decode_params<proto.PlanSet>()?, now_ns)?))
         "plan.change" => .Now(result_line(r.id, h.change_plan(r.decode_params<proto.PlanChange>()?, now_ns)?))
         "plan.show" => .Now(result_line(r.id, h.plan_of(r.decode_params<proto.IdParams>()?.id)?))
         "plan.wait" => h.wait_for_plan(c.key, r, now_ns)?
+        "team.new" => .Now(result_line(r.id, h.new_team(r.decode_params<proto.TeamNew>()?, now_ns)?))
+        "team.show" => .Now(result_line(r.id, h.show_team(r.decode_params<proto.IdParams>()?.id)?))
+        "team.propose" => h.propose(c.key, r, now_ns)?
+        "team.decide" => {
+            h.decide(r.decode_params<proto.TeamDecide>()?)?
+            .Now(done)
+        }
+        "team.reserve" => .Now(result_line(r.id, h.reserve(c.key, r.decode_params<proto.TeamStart>()?)?))
+        "team.start" => .Now(result_line(r.id, h.start_member(c.key, r.decode_params<proto.TeamStarted>()?, now_ns)?))
+        "team.wait" => h.wait_for_news(c.key, r, now_ns)?
+        "team.report" => {
+            h.report_up(r.decode_params<proto.TeamReport>()?)?
+            .Now(done)
+        }
+        "team.stop" => {
+            h.stop_member(r.decode_params<proto.TeamStop>()?)?
+            .Now(done)
+        }
+        "team.end" => {
+            h.end_team(r.decode_params<proto.IdParams>()?.id)?
+            .Now(done)
+        }
         "server.stop" => {
             let p = r.decode_params<proto.StopParams>()?
             let running: u64 = 0
@@ -181,23 +210,24 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
 /// The chat that `r` is about, if it is about one. Waiting is the same for both kinds, and letting go
 /// of one that is not followed is no mistake.
 priv fn Hub.chat_in(h: Hub, r: jsonrpc.Request) -> Option<u64> {
-    if r.method == "thread.wait" || r.method == "thread.detach" || r.method.starts_with("plan.") || h.chats.is_empty() { return .None }
+    if r.method == "thread.wait" || r.method == "thread.detach" || r.method.starts_with("plan.") || r.method.starts_with("team.") || h.chats.is_empty() { return .None }
     let p = try { r.decode_params<proto.IdParams>()? } catch { jsonrpc.RpcError { .. } => return .None }
     h.find_chat(p.id)
 }
 
-priv fn Hub.run(mut h: Hub, p: proto.RunParams, now_ns: u64) -> proto.ThreadInfo
+/// Starts what `p` says. Only a team gives a `role`, which nobody can ask for over the wire.
+fn Hub.run(mut h: Hub, p: proto.RunParams, now_ns: u64, role: Role = .None, access: proto.Access = .Ask) -> proto.ThreadInfo
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     if p.chat {
         if chat.agent_of(proto.agent_name(p.program)) is .None { fail not_a_chat() }
-        let c = try { Chat.spawn("t${h.next_id}", p, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
+        let c = try { Chat.spawn("t${h.next_id}", p, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
         let info = c.info.clone()
         h.next_id += 1
         h.chats.push_linear(move c)
         return info
     }
     check_size(p.rows, p.cols)?
-    let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
+    let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
     let info = t.info.clone()
     h.next_id += 1
     h.threads.push_linear(move t)

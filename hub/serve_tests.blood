@@ -162,6 +162,45 @@ test "a browser request is dropped" {
     }
 }
 
+/// Leads a team with a plan. Before each of its tasks is done, someone asks for the news and hangs up. Returns what
+/// the next one who asks and stays gets, and then what is left for the one after that.
+priv fn news_after_hanging_up(home: str) -> (Vec<str>, Vec<str>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
+    try {
+        let c = connect_soon(home)?
+        defer proto.Client.close(move c)
+        let id = c.call<proto.TeamNew, proto.ThreadInfo>("team.new", proto.TeamNew { setup: everyday(6), program: CMD, cwd: "C:\\" })?.id
+        let _ = c.call<proto.Plan, proto.Plan>("plan.set", proto.Plan { id: id.clone(), tasks: [a_task("n$i") for i in 0..5] })?
+        let token = match proto.Endpoint.load(home) { .Some(e) => e.token.clone(), .None => "" }
+        for i in 0..5 {
+            let fd = dial(home)?
+            let asked = try std.sys.Net.send(fd, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"token\":\"$token\"}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"team.wait\",\"params\":{\"id\":\"$id\"}}\n"))
+            std.sys.Net.close_quiet(move fd)
+            let _ = asked?
+            // Only now, so that the server cannot answer someone whose end it has yet to see.
+            let _ = c.call<proto.PlanChange, proto.Plan>("plan.change", proto.PlanChange { id: id.clone(), task: "n$i", state: .Some(.Done) })?
+        }
+        let other = proto.Client.connect(home)?
+        let got = try other.call<proto.TeamWait, proto.TeamNews>("team.wait", proto.TeamWait { id: id.clone(), timeout_ms: 5000 })
+        proto.Client.close(move other)
+        (got?.lines, c.call<proto.TeamWait, proto.TeamNews>("team.wait", proto.TeamWait { id, timeout_ms: 300 })?.lines)
+    } catch { std.sys.IoError { .. } => fail .Broken { detail: "a raw connection failed" }, _ => ? }
+}
+
+test "news that nobody was there to take are for the next one who asks" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-news")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        scope {
+            let client = fork { then_stop(home, try news_after_hanging_up(home))? }
+            let code = provide { InBin } { try serve(dir.path(), "0.1.0") }
+            let (first, second) = std.tasks.Task.join(move client)?
+            assert first == ["n$i: done" for i in 0..5] && second.is_empty()
+            assert code? == 0
+        }
+    }
+}
+
 /// Attaches to a thread that prints far more than fits in the connection, does not read until
 /// all of it is printed, and returns the window's last rows and how many bytes it was sent.
 priv fn neglected_window(home: str, big_file: str) -> (str, u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { proto.ClientError } {
