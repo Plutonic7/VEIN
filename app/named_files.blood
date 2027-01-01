@@ -116,8 +116,20 @@ priv fn spot_at(text: str, at: u64) -> Option<(Option<u64>, Option<u64>, u64)> {
 priv fn has_drive(text: str) -> bool { text.len() > 2 && is_latin(text.byte(0).to_u32()) && text.byte(1) == ':' && is_slash(text.byte(2)) }
 priv fn is_slash(c: u8) -> bool { c == '\\' || c == '/' }
 
-/// What `text` is, read as one name with the place behind it.
-priv fn judged(text: str) -> Judged {
+/// A path such as "/c/code/x.txt", as a shell from Unix writes it on Windows, with its drive: "C:/code/x.txt". It is as long as before.
+/// Nothing for any other text.
+priv fn with_drive(text: str) -> Option<str> {
+    if text.len() < 4 || text.byte(0) != '/' || !is_latin(text.byte(1).to_u32()) || text.byte(2) != '/' { return .None }
+    .Some("${text[1..2].upper()}:${text[2..text.len()]}")
+}
+
+/// What `text` is, read as one name with the place behind it. A text that does not `begin` there is the rest of a longer one, and its
+/// slash at the front says nothing about a drive.
+priv fn judged(text: str, begins: bool) -> Judged {
+    if begins && with_drive(text) is .Some(path) { read_name(path) } else { read_name(text) }
+}
+
+priv fn read_name(text: str) -> Judged {
     if text.is_empty() { return .Nothing }
     if is_slash(text.byte(0)) { return .Away }
     for c in text.chars() { if is_unseen(c) { return .Away } }
@@ -203,6 +215,15 @@ priv fn Around.within(l: Around, ends: |u32| -> bool) -> (u64, u64) {
     (from, to)
 }
 
+/// Whether a path can begin at letter `i`: not behind a sign that no name can have, and not behind what has just ended.
+priv fn Around.can_begin(l: Around, i: u64) -> bool {
+    if i == 0 { return l.left }
+    let c = l.all[i - 1].c
+    if c == '*' || c == '?' || c == 0x2026 || is_closing(c) { return false }
+    // A quote right behind a word closes something, and the path goes on from that.
+    !QUOTES.any({ q => q.0 == c || q.1 == c }) || i < 2 || ends_piece(l.all[i - 2].c)
+}
+
 /// Where the bracket at `i` is closed before `to`, or `to`.
 priv fn Around.closed_at(l: Around, i: u64, to: u64) -> u64 {
     let (open, close) = (l.all[i].c, closes(l.all[i].c))
@@ -275,7 +296,7 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
             if text.starts_with(" ") || text.ends_with(" ") { continue }
             let inside = !behind && b > l.here
             if inside && text.contains("://") { return [] }
-            match judged(text) {
+            match judged(text, l.can_begin(a)) {
                 .Name { path, line: n, column, len } => {
                     let tail = l.part(b + 1, l.all.len())
                     if n is .None && len == text.len() && spot_at(tail, 0) is .Some((n2, c2, end)) { found.push(Named { path, line: n2, column: c2, from: l.at(a), to: l.at(b + 1) + end }) }
@@ -289,7 +310,7 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
     if !ends_word(here) {
         let (a, b) = l.within({ c => ends_word(c) })
         let (from, to) = l.bare(a, b)
-        match judged(l.part(from, to)) {
+        match judged(l.part(from, to), l.can_begin(from)) {
             .Name { path, line: n, column, len } => if is_even(path) { found.push(Named { path, line: n, column, from: l.at(from), to: l.at(from) + len }) }
             .Away => return []
             .Nothing => {}
@@ -299,7 +320,7 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
             let (a, b) = l.within({ c => ends_piece(c) })
             if a == 0 || !is_closing(l.all[a - 1].c) {
                 let (from, to) = l.bare(a, b)
-                match judged(l.part(from, to)) {
+                match judged(l.part(from, to), l.can_begin(from)) {
                     .Name { path, line: n, column, len } => found.push(Named { path, line: n, column, from: l.at(from), to: l.at(from) + len })
                     .Away => return []
                     .Nothing => {}
@@ -313,9 +334,19 @@ fn named_at(line: str, at: u64) -> Vec<Named> {
         let best: u64 = 0
         for i in 1..found.len() { if found[i].path.len() > found[best].path.len() { best = i } }
         let .Some(n) = found.try_remove(best) else { break }
+        let short = without_side(n)
         if !out.any({ o => o.path == n.path }) { out.push(move n) }
+        if short is .Some(s) && !out.any({ o => o.path == s.path }) { out.push(s.clone()) }
     }
     out
+}
+
+/// The same file without the "a/" or "b/" that a diff puts in front of it, if what is left is a name too.
+priv fn without_side(n: Named) -> Option<Named> {
+    if !n.path.starts_with("a/") && !n.path.starts_with("b/") { return .None }
+    let rest = n.path[2..n.path.len()].clone()
+    if is_slash(rest.byte(0)) || !(file_name(rest, n.line is .Some(_)) is .Name { .. }) { return .None }
+    .Some(Named { path: rest, ..n.clone() })
 }
 
 /// Which of these paths, which `local_path` gave, are files of this computer. It ends with the first one that is.

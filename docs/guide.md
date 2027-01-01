@@ -149,8 +149,9 @@ itself.
 
 Hold Ctrl over the name of a file in a terminal or a chat, and if there is such a file it is underlined. A click opens it in
 your editor, at its line if the name has one, as in `src/app.ts:42`, `src/app.ts:42:7`, `src/app.ts(42,7)` or
-`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. One with spaces needs
-quotes around it. Vein only gives a file to the editor as something to show: it runs no script and follows no shortcut. It
+`src/app.ts#L42`. A name counts from the folder of the agent, and then from the top of its checkout. If there
+is no `a/src/app.ts` or `b/src/app.ts`, as a diff writes them, it is tried without the `a/` or `b/`, and `/c/code/app.ts` is
+`C:\code\app.ts`. A name with spaces needs quotes around it. Vein only gives a file to the editor as something to show: it runs no script and follows no shortcut. It
 does not look for files on other computers or on network drives, nor on a drive letter made with `subst`. Files that tell an
 editor which folders to open, such as `.code-workspace`, stay closed, because those folders can be on another computer. A
 program that asked for the mouse gets the click itself, as with links; there, Shift and a right click open the menu, which
@@ -169,7 +170,7 @@ The menus of an agent, a folder and a space also open the folder: "Show in Explo
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
 branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind "Folder…".
 Vein opens a folder only if it is there and on this computer, and otherwise says
-why not. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
+why not. It opens none on a network drive or on a drive letter made with `subst`, because that can lead to another computer. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
 space that the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not
 give it those.
 

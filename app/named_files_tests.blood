@@ -77,6 +77,28 @@ test "a name in the words of a tool is found by itself" {
     for line in ["Read(app/a.txt)", "Update(app/a.txt:4)", "[the file](app/a.txt)", "--file=app/a.txt", "b.txt,app/a.txt", "b.txt;app/a.txt"] { assert names_in(line, "app/a.txt").any({ n => n.starts_with("app/a.txt") }) }
 }
 
+test "a name as a diff has it is tried as it is, and then without the letter in front" {
+    for (line, want) in [
+        ("--- a/app/x.txt", "a/app/x.txt|app/x.txt"), ("+++ b/app/x.txt", "b/app/x.txt|app/x.txt"), ("see b/app/x.txt:42:7 now", "b/app/x.txt:42:7|app/x.txt:42:7"), ("\"a/my notes/x.txt\"", "a/my notes/x.txt|my notes/x.txt|notes/x.txt")
+        ("a/Makefile", "a/Makefile|Makefile"), ("a/b/x.txt", "a/b/x.txt|b/x.txt"), ("c/app/x.txt", "c/app/x.txt"), ("aa/x.txt", "aa/x.txt"), ("a\\x.txt", "a\\x.txt"), ("a/run:3", "a/run:3"), ("a/../x.txt", "a/../x.txt|../x.txt")
+    ] { assert named_at(line, line.len() - 1 - if line.contains("now") { 4 } else if line.contains("\"") { 1 } else { 0 }).map({ n => n.told() }) == want.split("|") }
+    // Both parts of it are the link, as the name stands there.
+    assert first_in("+++ b/app/x.txt", "b/app").1 == "b/app/x.txt" && named_at("+++ b/app/x.txt", 8)[1].from == 4
+    // What is behind the letter is checked like any other name.
+    for path in ["a//server/share/x.txt", "a/\\\\server\\share\\x.txt", "b/C:/x.txt", "b/C:x.txt", "a/NUL.txt", "a/x.txt:stream", "b/a\u{202e}b.txt"] { for at in 0..path.len() { assert named_at(path, at).is_empty() } }
+}
+
+test "a path as a shell from Unix writes it counts as one of the drive" {
+    for (line, want, text) in [
+        ("see /c/code/x.txt now", "C:/code/x.txt", "/c/code/x.txt"), ("see /c/code/x.txt:42:7 now", "C:/code/x.txt:42:7", "/c/code/x.txt:42:7"), ("see /D/run now", "D:/run", "/D/run")
+        ("see \"/c/my code/x.txt\" now", "C:/my code/x.txt", "/c/my code/x.txt"), ("see (/c/code/x.txt)", "C:/code/x.txt", "/c/code/x.txt"), ("--file=/c/code/x.txt", "C:/code/x.txt", "/c/code/x.txt")
+    ] {
+        let at = line.find(text)?
+        assert named_at(line, at).any({ n => n.told() == want && line[n.from..n.to] == text })
+    }
+    for path in ["/c", "/c/", "/c//server/x.txt", "//c/x.txt", "/cc/x.txt", "/1/x.txt", "\\c\\x.txt", "/c\\x.txt", "/c/NUL.txt", "/c/x.txt:stream", "/c/C:/x.txt", "//?/c/x.txt", "//./c/x.txt", "\\\\?\\c/x.txt", "https://x.y/a?/c/x.txt", "file:///c/x.txt", "…/c/x.txt", "*/c/x.txt", "\"HOME\"/c/x.txt", "/c/a\u{200b}.txt"] { for at in 0..path.len() { assert named_at(path, at).is_empty() } }
+}
+
 test "text that is no file's name is none" {
     for (line, word) in [
         ("and/or", "or"), ("1/2 of it", "1/2"), ("on 2026-12-31", "2026"), ("on 31.12.2026", "31"), ("on 12/31/2026", "12"), ("2026/12/31", "12"), ("at 10:42:07", "10"), ("version 0.21.0", "0.21"), ("v1.2.3", "v1"), ("3.14", "3")
@@ -129,10 +151,19 @@ test "a letter of a drive counts only if it stands for a disk of this computer" 
     for name in ["\\Device\\HarddiskVolume3", "\\Device\\CdRom0", "\\Device\\Volume{4801f12f-e838-412d-897b-e1b5703cbf18}"] { assert is_own_device(name) }
     // What `subst` and a network drive make of it.
     for name in ["", "\\??\\C:\\code", "\\??\\UNC\\server\\share", "\\Device\\LanmanRedirector\\;Z:0000000000012345\\server\\share", "\\Device\\Mup\\server\\share", "\\Device\\Mup", "\\Device\\WebDavRedirector\\;Y:1\\x", "\\Device\\VBoxMiniRdr\\;E:\\vboxsvr\\x"] { assert !is_own_device(name) }
+    // A folder is asked for with the same: the root says no, and nothing behind it is looked at.
+    assert unfit_device("\\Device\\HarddiskVolume3") == .None && unfit_device("") == .Some(.Elsewhere) && unfit_device("\\Device\\Mup\\server\\share") == .Some(.Elsewhere)
+    assert unfit_device("\\??\\C:\\code") == .Some(.Letter) && unfit_device("\\??\\UNC\\server\\share") == .Some(.Letter)
+    assert Unfit.Letter.said("S:\\app") == "Vein does not open S:\\app, because its letter stands for a folder, which could be on another computer."
+    for (device, want) in [("\\Device\\HarddiskVolume3", true), ("\\??\\UNC\\server\\share", false), ("\\Device\\LanmanRedirector\\;N:1\\server\\share", false), ("", false)] {
+        let asked: u64 = 0
+        let got = root_of_drive("N:\\", device, { _ => asked += 1; true })
+        assert (got == .Ok(.Folder)) == want && asked == if want { 1 } else { 0 }
+    }
     provide { std.sys.Host, Win32 } {
         assert is_own_device(drive_device("C:")) && drive_device("C:\\").is_empty()
         let free: Vec<str> = [d.clone() for d in ["B", "Q", "X", "Y", "W"] if drive_device("$d:").is_empty()]
-        assert !free.is_empty() && look_for_file("${free[0]}:\\") == .Err(.Elsewhere) && look_for_file("C:\\") == .Ok(.Folder)
+        assert !free.is_empty() && look_named("${free[0]}:\\") == .Err(.Elsewhere) && look_named("C:\\") == .Ok(.Folder)
     }
 }
 
@@ -244,6 +275,13 @@ test "a name counts from the folder of the agent, then from the top of its check
     let d = Disk { files: ["C:\\code\\app\\a.txt", "C:\\code\\t1\\app\\a.txt"] }
     points(mut a, w, 8)
     assert answers(mut a, mut d, w) == 1 && linked(a) == "C:\\code\\t1\\app\\a.txt"
+    // The name as it is counts before the one without the letter of a diff, in both places.
+    for (files, want) in [(["C:\\code\\b\\x.txt", "C:\\code\\t1\\x.txt"], "C:\\code\\b\\x.txt"), (["C:\\code\\t1\\x.txt", "C:\\code\\x.txt"], "C:\\code\\t1\\x.txt"), (["C:\\code\\x.txt", "C:\\x.txt"], "C:\\code\\x.txt")] {
+        let (c, u) = shows_text("+++ b/x.txt")
+        let f = Disk { files: [files[0].clone(), files[1].clone()] }
+        points(mut c, u, 6)
+        assert answers(mut c, mut f, u) == 1 && linked(c) == want
+    }
     // A worktree of its own is its checkout.
     let (b, v) = shows_text("see app/a.txt")
     b.roots.clear()
