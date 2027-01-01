@@ -1,0 +1,138 @@
+namespace app
+
+
+priv fn cart(waits_ns: Option<u64>) -> Place { Place { project: "shop", branch: "cart-fix", on_branch: true, id: "t7", path: "C:\\trees\\cart-fix", waits_ns } }
+
+/// The line where `n` letters fit.
+priv fn cut_to(p: Place, n: u64) -> str { p.line { s => std.text.char_count(s) <= n } }
+
+test "the line says the project, the branch, the id and how long it waits" {
+    assert cart(.Some(4 * MINUTE_NS)).line({ _ => true }) == "shop / cart-fix · t7 · waits 4 min"
+    assert cart(.Some(0)).line({ _ => true }) == "shop / cart-fix · t7 · waits less than a minute"
+    assert cart(.Some(MINUTE_NS - 1)).line({ _ => true }).ends_with("less than a minute") && cart(.Some(MINUTE_NS)).line({ _ => true }).ends_with("waits 1 min")
+    assert cart(.Some(150 * MINUTE_NS)).line({ _ => true }).ends_with("waits 2 h")
+    // One that does not wait, or of which nobody knows since when.
+    assert cart(.None).line({ _ => true }) == "shop / cart-fix · t7"
+    assert cart(.None).tip() == "Started in C:\\trees\\cart-fix · branch cart-fix"
+}
+
+test "with little room the project goes first, then the branch, and never the time" {
+    let p = cart(.Some(4 * MINUTE_NS))
+    assert [cut_to(p, n) for n in [34u64, 33, 32, 31, 27, 26, 25, 24, 20, 19, 13, 3]] == [
+        "shop / cart-fix · t7 · waits 4 min", "sh… / cart-fix · t7 · waits 4 min", "cart-fix · t7 · waits 4 min", "cart-fix · t7 · waits 4 min", "cart-fix · t7 · waits 4 min"
+        "cart-f… · t7 · waits 4 min", "cart-… · t7 · waits 4 min", "cart… · t7 · waits 4 min", "t7 · waits 4 min", "t7 · waits 4 min", "waits 4 min", "waits 4 min"
+    ]
+    // What it says is as long as it can be, and always ends with the time.
+    let long = Place { branch: "a-branch-ö-with-a-very-long-name".repeat(6), ..cart(.Some(4 * MINUTE_NS)) }
+    for n in 11..240 {
+        let s = cut_to(long, n)
+        assert std.text.char_count(s) <= n && s.ends_with("waits 4 min") && std.text.char_count(cut_to(long, n + 1)) >= std.text.char_count(s)
+    }
+}
+
+/// What is said of where thread `id` is, in full.
+priv fn where_is(a: App, id: str) -> str { a.place_of(id).line { _ => true } }
+
+test "two agents with one name in two worktrees can be told apart" {
+    let a = shop()
+    for id in ["t1", "t3"] { a.threads[a.thread(id) ?? 9].name = "tests" }
+    needs_you(mut a, "t1", approve("q1", "bun test"), 0)
+    needs_you(mut a, "t3", approve("q2", "bun test"), 0)
+    // Vein made the first one. The branch of the other one is not known, but its folder is.
+    assert where_is(a, "t1") == "app / x · t1" && where_is(a, "t3") == "app / search · t3"
+    assert a.place_of("t1").tip() == "Started in C:\\trees\\dark-mode · branch vein/x" && a.place_of("t3").tip() == "Started in C:\\trees\\search"
+    // One that only works in the worktree of another one has the same branch.
+    assert where_is(a, "t5") == "app / x · t5"
+}
+
+test "in the main folder there is only the project, or the folder in it" {
+    let a = homed_in(APP, [works_in("t1", APP), works_in("t2", "$APP\\packages\\api"), works_in("t3", "C:\\notes\\old")])
+    git_says(mut a, APP, "C:/code/app", "C:/code/app")
+    git_says(mut a, "$APP\\packages\\api", "C:/code/app", "C:/code/app")
+    git_says(mut a, "C:\\notes\\old", "", "")
+    assert where_is(a, "t1") == "app · t1" && where_is(a, "t2") == "app / packages\\api · t2"
+    // Without git there is only the folder.
+    assert where_is(a, "t3") == "old · t3" && a.place_of("t3").tip() == "Started in C:\\notes\\old"
+    assert where_is(a, "gone") == "gone" && a.place_of("gone").tip().is_empty()
+}
+
+test "who waits says since when, and nobody else" {
+    let a = shop()
+    let late = 100 * MINUTE_NS
+    a.now_ns = late
+    for id in ["t1", "t2", "t3", "t4"] { a.know_about(proto.About { id: id.clone(), since_ms: 4 * 60000 }, late) }
+    a.threads[a.thread("t1") ?? 9].status = .Blocked
+    is_now(mut a, a.thread("t2") ?? 9, .Idle, .Asks, "Go on?")
+    is_now(mut a, a.thread("t3") ?? 9, .Idle, .Plain, "")
+    assert [a.place_of(id).waits_ns for id in ["t1", "t2", "t3", "t4", "t5"]] == [.Some(4 * MINUTE_NS), .Some(4 * MINUTE_NS), .None, .None, .None]
+    // An older server does not say since when.
+    a.threads[a.thread("t5") ?? 9].status = .Blocked
+    assert where_is(a, "t5") == "app / x · t5"
+}
+
+test "a guest has its tool in place of an id, and the place of who started it" {
+    let a = shop()
+    a.now_ns = 100 * MINUTE_NS
+    a.know_guest(visitor("one", .Blocked, "t1"), a.now_ns)
+    a.know_guest(visitor("two", .Working, "x:one"), a.now_ns)
+    a.know_guest(proto.Guest { agent: "", ..visitor("lone", .Blocked) }, a.now_ns)
+    a.know_about(proto.About { id: "x:one", since_ms: 60000 }, a.now_ns)
+    assert where_is(a, "x:one") == "app / x · codex · waits 1 min" && where_is(a, "x:two") == "app / x · codex"
+    assert where_is(a, "x:lone") == "another tool"
+    // Those that name each other as parent have no place.
+    a.know_guest(visitor("a", .Working, "x:b"), a.now_ns)
+    a.know_guest(visitor("b", .Working, "x:a"), a.now_ns)
+    assert where_is(a, "x:a") == "codex"
+}
+
+test "names from the disk cannot change how the line is shown" {
+    let a = homed_in(APP, [works_in("t1", "C:\\notes\\a\u{202E}b")])
+    git_says(mut a, "C:\\notes\\a\u{202E}b", "", "")
+    assert where_is(a, "t1") == "a\u{FFFD}b · t1" && a.place_of("t1").tip().contains("\u{FFFD}")
+}
+
+/// The line above the question `ask` of agent `id`.
+priv fn place_line(id: str, ask: str) -> ui.Id { need_id(id, ask).child("place") }
+
+test "above each question stands where it comes from, and nothing moves for its tip" {
+    let a = shop()
+    let late = 100 * MINUTE_NS
+    a.know_about(proto.About { id: "t1", since_ms: 4 * 60000 }, late)
+    needs_you(mut a, "t1", approve("q1", "bun test"), late)
+    a.know_guest(visitor("one", .Blocked, "t3"), late)
+    a.update(.Tree(.Asks), late)
+    a.tick(late)
+    let (w, sh) = row_scene(mut a)
+    let line = rect_of(w, place_line("t1", "q1"))
+    let title = rect_of(w, need_id("t1", "q1").child("title"))
+    assert line.h > 10.0 && line.y + line.h <= title.y && rect_of(w, need_id("x:one", "").child("place")).w > 30.0
+    // What it speaks has two question marks for a dot in tests.
+    assert w.a11y.speak(place_line("t1", "q1")).starts_with("app / x · t1 · waits 4 min. Started in C:\\trees\\dark-mode · branch vein/x".replace("·", "??"))
+    assert tip_at(mut a, w, line.x + 5.0, line.y + 5.0) == "Started in C:\\trees\\dark-mode · branch vein/x"
+    a.point_at_signs(w, line.x + 5.0, line.y + 5.0, false, late)
+    a.tick(late + S)
+    assert a.tip is .Some(t) && t.shown
+    row_again(mut a, mut w, mut sh)
+    assert rect_of(w, place_line("t1", "q1")) == line && rect_of(w, need_id("t1", "q1").child("title")) == title
+    // A long branch stays inside the box.
+    a.threads[a.thread("t1") ?? 9].tree = .Some(proto.Tree { repo: APP, path: DARK, branch: "a-long-branch".repeat(9), base: "1", into: "main" })
+    row_again(mut a, mut w, mut sh)
+    let (cut, box) = (rect_of(w, place_line("t1", "q1")), rect_of(w, need_id("t1", "q1")))
+    assert cut.h == line.h && cut.x + cut.w <= box.x + box.w - 12.0 && cut.w > box.w * 0.7
+}
+
+test "the time above a question goes on, and draws nothing in between" {
+    let a = shop()
+    let late = 100 * MINUTE_NS
+    a.know_guest(visitor("one", .Blocked, "t1"), late)
+    a.know_about(proto.About { id: "x:one", since_ms: 0 }, late)
+    a.update(.Tree(.Asks), late)
+    for at in 0..5 { a.tick(late + at * S) }
+    let drawn: Vec<u64> = []
+    for at in 5u64..130 {
+        a.stale = false
+        a.tick(late + at * S)
+        if a.stale { drawn.push(at) }
+    }
+    assert drawn == [60, 120] && where_is(a, "x:one").ends_with("waits 2 min")
+}

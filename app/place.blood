@@ -1,0 +1,103 @@
+/// Where an agent is and how long it has waited, for every place that says so.
+namespace app
+
+/// What Vein puts before the names of the branches that it makes.
+priv const OWN_BRANCH: str = "vein/"
+/// So many letters of a folder or a branch are worth the room that they take.
+priv const LEAST_LETTERS: u64 = 2
+
+/// Where an agent was started. `branch` is that of the worktree, if Vein made it (`on_branch`), or else the folder in the
+/// project, or empty. Of a guest `id` is its tool, and `path` that of the agent which has started it. `waits_ns` is how long
+/// it has waited for a person, if it does and somebody knows.
+@derive(Eq, Show) struct Place { project: str, branch: str, id: str, path: str, waits_ns: Option<u64>, on_branch: bool = false }
+
+fn App.place_of(a: App, id: str) -> Place {
+    let name = if a.guest(id) is .Some(g) { if a.guests[g].guest.agent.is_empty() { "another tool" } else { a.guests[g].guest.agent.clone() } } else { id.clone() }
+    let waits_ns: Option<u64> = if a.waits(id) && a.about(id) is .Some(k) { .Some(a.since(a.abouts[k].since_ns)) } else { .None }
+    let .Some(at) = a.thread_above(id) else { return Place { project: "", branch: "", id: shown_name(name), path: "", waits_ns } }
+    let (project, branch, on_branch) = a.project_and_branch(a.threads[at])
+    Place { project: shown_name(project), branch: shown_name(branch), on_branch, id: shown_name(name), path: shown_name(a.threads[at].cwd), waits_ns }
+}
+
+priv fn shown_name(text: str) -> str { clean(text).replace("\n", " ") }
+
+/// The thread `id`, or the one that `id` is a part of or that has started it.
+priv fn App.thread_above(a: App, id: str) -> Option<u64> {
+    let up = id.clone()
+    // Guests can name each other as parent.
+    for _ in 0..a.guests.len() + 1 {
+        if a.guest(up) is .Some(g) { up = a.guests[g].guest.parent.clone() } else { break }
+    }
+    a.thread(up.split("/")[0])
+}
+
+/// The folder of the project of thread `t`, and the branch there or else the folder, and which of the two that is.
+priv fn App.project_and_branch(a: App, t: proto.ThreadInfo) -> (str, str, bool) {
+    let .Some(top) = a.top_of(t) else { return (a.folder_name(t.cwd), "", false) }
+    let key = folder_key(top)
+    for o in a.threads { if o.tree is .Some(tree) && folder_key(tree.path) == key { return (a.folder_name(tree.repo), tree.branch.clone(), true) } }
+    let repo = top.clone()
+    for r in a.roots { if r.0 == folder_key(t.cwd) && r.1 is .Some(root) { repo = root.repo.clone() } }
+    if folder_key(repo) != key { return (a.folder_name(repo), last_part(top), false) }
+    let inner = parts_of(t.cwd)
+    let above = std.num.min(parts_of(top).len(), inner.len())
+    (a.folder_name(repo), std.text.join(inner.slice(above, inner.len()), "\\"), false)
+}
+
+priv fn App.folder_name(a: App, folder: str) -> str { short_names([folder.clone()], a.home)[0].clone() }
+
+/// Whether agent `id` cannot go on without the person, or has asked them something.
+fn App.waits(a: App, id: str) -> bool {
+    if a.guest(id) is .Some(g) { return a.guests[g].guest.status == .Blocked && !a.is_unheard(a.guests[g]) }
+    let .Some(at) = a.thread(id) else { return false }
+    let s = state_of(a.threads[at])
+    s == .NeedsYou || s == .Asks || (a.threads[at].status != .Exited && (a.ask_of(id) is .Some(_)))
+}
+
+/// How long somebody has waited, in words.
+fn waited(ns: u64) -> str { if ns < MINUTE_NS { "waits less than a minute" } else { "waits ${lasted(ns)}" } }
+
+/// The longest line about it for which `fits` holds. With little room the project gets shorter and goes, then the branch, and
+/// then the id. The time always stays.
+fn Place.line(p: Place, fits: |str| -> bool) -> str {
+    let time = match p.waits_ns { .Some(ns) => waited(ns), .None => "" }
+    let end = if time.is_empty() { p.id.clone() } else { "${p.id} · $time" }
+    let branch = if p.on_branch && p.branch.starts_with(OWN_BRANCH) && p.branch.len() > OWN_BRANCH.len() { p.branch[OWN_BRANCH.len()..].clone() } else { p.branch.clone() }
+    let rest = if branch.is_empty() { end.clone() } else { "$branch · $end" }
+    if !p.project.is_empty() {
+        for name in shorter(p.project) {
+            let s = if branch.is_empty() { "$name · $end" } else { "$name / $rest" }
+            if fits(s) { return s }
+        }
+    }
+    if fits(rest) { return rest }
+    for name in shorter(branch) { let s = "$name · $end"; if fits(s) { return s } }
+    if fits(end) || time.is_empty() { end } else { time }
+}
+
+/// `text`, and then with ever fewer letters.
+priv fn shorter(text: str) -> Vec<str> {
+    let out: Vec<str> = [text.clone()]
+    let ends: Vec<u64> = []
+    for i in 1..text.len() { if text.is_char_boundary(i) { ends.push(i) } }
+    // Dots in place of a single letter save nothing.
+    let n = ends.len() - std.num.min(ends.len(), 1)
+    while n >= LEAST_LETTERS {
+        out.push("${text[0..ends[n - 1]]}…")
+        n -= 1
+    }
+    out
+}
+
+/// What the line leaves out: the whole folder, and the branch.
+fn Place.tip(p: Place) -> str { if p.path.is_empty() { "" } else if p.on_branch { "Started in ${p.path} · branch ${p.branch}" } else { "Started in ${p.path}" } }
+
+/// The line in `room` points, in grey. A screen reader hears all of it.
+fn draw_place(a: App, id: str, room: f32, mut v: ui.View<Msg>) {
+    let p = a.place_of(id)
+    let font = ui.Font.sized(12.0, SANS)
+    let line = p.line { s => v.measure_text(s, font) <= room }
+    v.text("place", line, words(mut v, 12.0, a.grey()))
+    let all = p.line { _ => true }
+    v.describe_label(if p.tip().is_empty() { all } else { "$all. ${p.tip()}" })
+}

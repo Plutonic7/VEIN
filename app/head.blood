@@ -1,0 +1,100 @@
+/// What the head of a pane says about its agent: the words for its state, and the line below them.
+namespace app
+
+/// How high the line is, and how wide the gap is in that of one that rests.
+priv const LINE_H: f32 = 2.0
+priv const LINE_GAP: f32 = 24.0
+/// How strong the line is: what rests is quiet, what works can be seen, and what is for a person stands out.
+priv const LINE_QUIET: f32 = 0.2
+priv const LINE_BUSY: f32 = 0.45
+priv const LINE_LOUD: f32 = 0.85
+
+/// The line at the lower edge of a head, `broken` in the middle for one that rests. It never moves: each step of a light in it
+/// would draw the whole window, and that costs too much for a sign.
+@derive(Copy, Eq, Show) struct HeadLine { rgb: u32, broken: bool = false }
+
+/// Whether thread `t` is an agent, and not any other program.
+fn is_coder(t: proto.ThreadInfo) -> bool { t.chat || (logo_of(t.agent) is .Some(_)) }
+
+/// The state of the agent in pane `id`, or nothing if it is another program or there is none.
+priv fn App.agent_state(a: App, id: str) -> Option<State> {
+    if a.thread(id) is .Some(at) && !is_coder(a.threads[at]) { return .None }
+    match a.state_at(id) { .Some((s, _)) => .Some(s), .None => .None }
+}
+
+/// How long the agent in pane `id` has been at what it does, if its head says that.
+priv fn App.head_time(a: App, id: str) -> Option<u64> {
+    let s = a.agent_state(id)
+    if (s == .Some(.Working) || s == .Some(.NeedsYou)) && !a.is_stopping(id) && a.about(id) is .Some(k) { .Some(a.since(a.abouts[k].since_ns)) } else { .None }
+}
+
+/// What the head of pane `id` says beside the name, from the longest words to the shortest. A program that is no agent says
+/// only what is out of the ordinary.
+fn App.head_word(a: App, id: str) -> Vec<str> {
+    let time = a.head_time(id)
+    let out: Vec<str> = []
+    if a.sub(id) is .Some(s) { out.push(if a.subs[s].done { "finished" } else { State.Working.words() }) } else {
+        let .Some(at) = a.thread(id) else { return out }
+        let t = a.threads[at]
+        let s = state_of(t)
+        if a.is_stopping(id) {
+            for w in [lowered(a.word_for(t)), STOPS_SAID.clone(), lowered(STOPS_SHORT)] { if !out.contains(w) { out.push(w.clone()) } }
+            return out
+        }
+        if !is_coder(t) && !s.stands_out() && s != .Ended { return out }
+        if s == .Idle && a.answered.contains(id) { return ["done"] }
+        for w in [lowered(word_of(t)), lowered(short_of(t))] { if !out.contains(w) { out.push(w.clone()) } }
+    }
+    if time is .Some(ns) && ns >= MINUTE_NS { let all: Vec<str> = ["${out[0]} ${lasted(ns)}"]; for w in out { all.push(w.clone()) }; return all }
+    out
+}
+
+/// The line below the head of pane `id`. A program that is no agent has none.
+fn App.head_line(a: App, id: str) -> Option<HeadLine> {
+    let .Some(s) = a.agent_state(id) else { return .None }
+    .Some(HeadLine { rgb: s.mark().1, broken: s == .Idle && !a.answered.contains(id) })
+}
+
+/// Takes who has just begun to rest with an answer. It is new until the pane of that agent has the focus while the window is
+/// `in_front` of the others, or until the agent does something else.
+fn App.note_answers(mut a: App, new: [str], in_front: bool) {
+    let was = a.answered.clone()
+    for id in new { if !a.answered.contains(id) { a.answered.push(id.clone()) } }
+    if a.answered.is_empty() { return }
+    let seen = if in_front && a.focus < a.panes.len() && a.in_view().contains(a.panes[a.focus].id) { a.panes[a.focus].id.clone() } else { "" }
+    let rests = [t.id.clone() for t in a.threads if t.status == .Idle]
+    a.answered.retain { id => id != seen && rests.contains(id) }
+    if a.answered != was { a.stale = true }
+}
+
+/// Asks for another frame when a time that heads or questions show has changed.
+fn App.step_heads(mut a: App, now_ns: u64) {
+    let ages: u64 = 0
+    if a.head_h() > 0.0 { for p in a.panes { if a.head_time(p.id) is .Some(ns) { ages += step_of(ns) } } }
+    if a.shows_asks() { for k in a.abouts { if a.waits(k.about.id) { ages += step_of(a.since(k.since_ns)) } } }
+    if ages != a.head_ages { a.head_ages = ages; a.stale = true }
+}
+
+priv fn head_line_id(id: str) -> ui.Id { ui.key("all").child("window").child("panes").child("line $id") }
+
+/// The lines of all heads, over the panes at `rects`.
+fn draw_head_lines(a: App, rects: [ui.Rect], mut v: ui.View<Msg>) {
+    if a.head_h() == 0.0 { return }
+    for i in 0..rects.len {
+        let r = rects[i]
+        if !a.is_shown(i) || r.h < HEAD_H { continue }
+        let .Some(l) = a.head_line(a.panes[i].id) else { continue }
+        // The pane with the focus has an edge of one point.
+        let w = r.w - 2.0
+        v.col("line ${a.panes[i].id}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - SIDE_W + 1.0, top: r.y - TOP_H + HEAD_H - LINE_H } }) { mut v =>
+            v.decorative()
+            v.row("row", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LINE_H }, gap: if l.broken { LINE_GAP } else { 0.0 } }) { mut v =>
+                if l.broken { for key in ["left", "right"] { draw_piece(mut v, key, (w - LINE_GAP) / 2.0, l.rgb, LINE_QUIET) } } else {
+                    draw_piece(mut v, "whole", w, l.rgb, if l.rgb == DIM { LINE_QUIET } else if l.rgb == TEXT { LINE_BUSY } else { LINE_LOUD })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_piece(mut v: ui.View<Msg>, key: str, w: f32, rgb: u32, alpha: f32) { v.rect(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LINE_H }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb, alpha)) }) }) }

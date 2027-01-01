@@ -112,6 +112,13 @@ sign. Its menu is in the top row, beside minimize. Panes next to each other have
 its menu there, and the others when the pointer is over them, together with buttons to review the thread, to show only that
 pane and to close it.
 
+Beside the name, the header of an agent says what it does, such as "working 4 min", "needs you 2 min", "failed" or "idle".
+"Done" means that it has answered and you have not looked yet; once its pane has the focus and Vein is in front, it is idle.
+In a narrow header the time goes first, then the words get shorter, and then only the sign is left. The line below the header
+has the colour of the state: amber needs you or asks you something, red has failed, light is working, and the others are grey.
+That of an idle agent is open in the middle. A program that is no agent has no line, and words only if it needs you, has failed
+or has ended.
+
 A right click opens a menu for what is under the pointer: an agent in the list or in the tree, a tab, a folder, a space, the
 header of a pane, or the text in a terminal. It chooses nothing. What you see and where you type stay as they are until you
 choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu closes. A program
@@ -249,15 +256,18 @@ a button for all messages of an agent with another one. They come from `vein sen
 Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
-"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with
-its whole question and buttons for the answer. An answer counts once the list has been the same for half a
-second, so that a click never lands on a question that has just come up. For Claude Code and Codex in a
-terminal, Vein reads the question from the screen. It offers buttons only when it is certain that all of the
-question is there, and presses the key only while that very question is still on the screen. It offers none
-while the program has not reacted to a key that was typed before, by you or by Vein, or has not drawn the
-question again after the terminal got another size; the list says so then. A request for
-permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
-files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
+"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with its whole
+question and buttons for the answer. Above each question stands where it comes from and for how long, such as "shop /
+cart-fix · t7 · waits 4 min": the project, the branch if Vein made the worktree or else the folder in the project, and
+the id. Rest the pointer on it for the whole folder that the agent was started in. An agent that another tool started
+has the name of its program in place of an id. An answer counts once the list has been the same for half a second, so
+that a click never lands on a question that has just come up. For Claude Code and Codex in a terminal, Vein reads the
+question from the screen. It offers buttons only when it is certain that all of the question is there, and presses the
+key only while that very question is still on the screen. It offers none while the program has not reacted to a key
+that was typed before, by you or by Vein, or has not drawn the question again after the terminal got another size; the
+list says so then. A request for permission can only be allowed once or declined here. Everything else, such as "don't
+ask again", a change to files by Codex, or a question that does not fit on the screen, is answered in the terminal
+itself.
 
 To hear of subagents and commands in the background, of what an agent was asked, of what it said at the end and of
 errors, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own folder. They run `vein hook`
