@@ -3,7 +3,7 @@ namespace app
 
 priv const START_W: f32 = 1240.0
 priv const START_H: f32 = 760.0
-priv const MIN_W: f32 = SIDE_W + LEAST_TOP_W
+priv const MIN_W: f32 = SIDE_W + LEAST_TOP_W + STRIP_W
 priv const MIN_H: f32 = 300.0
 /// What the library calls a size of one percent. The usual size is a tenth larger than the library's.
 priv const UI_SCALE: u64 = 11
@@ -178,7 +178,9 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
         let ended = jobs.step()
         for l in jobs.sync_lines() { w.app.sync_told(l) }
         for e in ended {
-            w.app.finished(e.0, e.1, std.perf.now_ns())
+            // A lot of changes takes longer to read than the window may stand still.
+            if e.0 is .Look { id } && e.1.code == 0 && w.app.awaits_changes(id) { w.ask(.Changes { id: id.clone(), done: e.1.clone() }); continue }
+            w.app.finished(e.0, e.1.clone(), std.perf.now_ns())
             if e.0 == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
         }
         if !events.is_empty() || !ended.is_empty() { w.dirty = true }
@@ -301,9 +303,10 @@ priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.s
 priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
+    let about: Option<str> = if q is .Changes { id, .. } { .Some(id.clone()) } else { .None }
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -318,6 +321,7 @@ priv fn Win.hear(mut w: Win) {
             .Files { n, seen } => w.app.files_seen(n, seen.view_of(), std.perf.now_ns())
             .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
             .Program { program, problem } => w.app.program_said(program, problem)
+            .Changes { id, done } => w.app.finished(.Look { id: id.clone() }, done.clone(), std.perf.now_ns())
         }
         w.dirty = true
     }
@@ -455,7 +459,9 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
-    w.app.watch_tree(w.scene.focused(), w.scene.focus_visible())
+    // The key that goes from one control to the next leads into the view too.
+    if w.scene.focus_visible() && w.scene.rect_of(w.scene.focused()) is .Some(r) { w.app.reach_view(w.scene.focused(), r) }
+    w.app.watch_keys(w.scene.focused(), w.scene.focus_visible())
     w.app.watch_next(w.scene.focused(), w.scene.focus_visible())
     if w.app.watch_sizes(size_at(w.scene.focused())) { w.app.stale = true }
     if n > 0 || w.wants_frame() { w.aim(); w.show_cursor() }
@@ -574,6 +580,7 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, W
     let now = std.perf.now_ns()
     let ev = ui.engine.HostEvent { t_ns: now, ..raw }
     w.app.heed(ev)
+    w.app.heed_escape(ev)
     if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
         ui.engine.EV_QUIT => w.quit = true
@@ -618,7 +625,7 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     if ev.kind == ui.engine.EV_SCROLL {
         if w.sh.event_input(ev, w.x, w.y) is .Some(.Wheel { dy, dx, .. }) {
             // With Shift the wheel goes sideways, where that is of use.
-            let across = ui.terminal.mods_from_host(ev.mods).shift && dx == 0.0 && w.app.on_tree
+            let across = ui.terminal.mods_from_host(ev.mods).shift && dx == 0.0 && w.app.on_view
             if across { w.app.wheel(w.x, w.y, 0.0, dy) } else { w.app.wheel(w.x, w.y, dy, dx) }
         }
     }
@@ -701,7 +708,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
     w.ready_name()
     w.end_step()
     w.app.leave_from(w.scene.focused())
-    let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
+    let panes = w.app.panes.len() > 1 || (w.app.edge.tool is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let goes_on = w.app.goes_on(ev, w.scene.focused())
     if w.app.is_held_for_menu(ev) || (asks_menu(ev) && w.toggle_menu(false)) { return }
@@ -729,6 +736,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.press_shortcut(ev, s, now_ns); w.dirty = true }
         return
     }
+    if w.app.is_second_escape(ev) { w.app.edge_back(now_ns); w.dirty = true; return }
     let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
     if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes, spaces }) is .Some(s) {
         // The scene has the same key, and also puts the caret in the form.
@@ -754,7 +762,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let opens_menu = (does is .Menu { .. }) || (does is .MoveMenu { .. }) || (does is .FolderMenu { .. })
     let opens_team = does is .Team(.New)
     // After a button of a conversation, what is typed is the message again.
-    let types = match does { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let types = match does { .Tree(_) | .Edge(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
     let names = (does is .Rename { .. }) || (does is .ShowTab { .. })
     let names_agent = does is .RenameAgent { .. }
     // Enter on the tab or the agent that is shown changes nothing else, so nothing else would bring the keyboard into its

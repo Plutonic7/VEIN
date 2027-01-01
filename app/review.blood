@@ -4,7 +4,17 @@ namespace app
 /// Below the lines of the file: the message and the buttons, and above them what came of the last one.
 const FOOT_H: f32 = 54.0
 const RESULT_H: f32 = 32.0
+/// From this width on the files stand beside the lines, and in less room above them: how wide they are then, or how much of the height
+/// they have at most.
+priv const SIDE_BY_SIDE_FROM: f32 = 700.0
 priv const FILES_W: f32 = 240.0
+priv const FILES_SHARE: f32 = 0.35
+/// The row of a file, between two of them, and around all of them.
+const FILE_H: f32 = 40.0
+const FILE_GAP: f32 = 2.0
+const FILES_PAD: f32 = 8.0
+/// More files than this are only counted. The scene has room for so many controls.
+const MOST_FILES: u64 = 200
 /// About as many bytes as fit in one line of the foot in a small window.
 priv const ONE_LINE: u64 = 90
 /// Left and right of the lines.
@@ -13,7 +23,6 @@ const LINE_PAD: f32 = 10.0
 @derive(Eq, Show)
 enum ReviewMsg {
     Open { id: str },
-    Close,
     Pick { at: u64 },
     Message(str),
     Page { down: bool },
@@ -37,6 +46,8 @@ enum ReviewMsg {
     text: str,
     /// Which line of the file this is, or of the file as it was for one that is removed. 0 for none.
     n: u64 = 0,
+    /// Which line of the patch it is a part of.
+    at: u64 = 0,
 }
 
 struct Review {
@@ -47,16 +58,15 @@ struct Review {
     file: u64 = 0,
     rows: Vec<Line> = [],
     top: u64 = 0,
+    /// The line of the patch that is to be the first one as long as there are no `rows`, and how wide there is room for those.
+    from: u64 = 0,
+    w: f32 = 0.0,
     /// The part of a line that the wheel has turned so far.
     rest: f32 = 0.0,
     /// What is going on, or empty.
     busy: str = "",
     /// What went wrong, in one line.
     problem: str = "",
-    /// What the last button did.
-    note: str = "",
-    /// The pull request.
-    link: str = "",
 }
 
 fn App.can_commit(a: App, r: Review) -> bool { r.busy.is_empty() && !a.kept(r.id).message.trim().is_empty() && (r.changes is .Some(c) && c.unsaved > c.left_out()) }
@@ -65,7 +75,7 @@ fn App.can_commit(a: App, r: Review) -> bool { r.busy.is_empty() && !a.kept(r.id
 fn Review.to_commit(r: Review) -> u64 { match r.changes { .Some(c) => c.unsaved - std.num.min(c.unsaved, c.left_out()), .None => 0 } }
 
 /// Whether the last button has something to say.
-fn Review.has_result(r: Review) -> bool { !r.note.is_empty() || !r.link.is_empty() || !r.problem.is_empty() }
+fn App.has_result(a: App, r: Review) -> bool { let k = a.kept(r.id); !k.note.is_empty() || !k.link.is_empty() || !r.problem.is_empty() }
 
 /// The room for the numbers of the lines, in characters.
 fn Review.digits(r: Review) -> u64 {
@@ -78,53 +88,71 @@ fn Review.can_push(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some
 
 fn Review.can_open_pr(r: Review) -> bool { r.busy.is_empty() && (r.changes is .Some(c) && c.commits > 0 && !c.branch.is_empty() && c.branch != c.into) }
 
-/// Where the lines of the file are.
-fn App.diff_rect(a: App) -> ui.Rect {
-    let files = files_width(a.w)
-    let foot = if a.review is .Some(r) && r.has_result() { FOOT_H + RESULT_H } else { FOOT_H }
-    ui.Rect { x: SIDE_W + files, y: TOP_H + HEAD_H, w: std.num.max<f32>(a.w - SIDE_W - files, 0.0), h: std.num.max<f32>(a.h - TOP_H - HEAD_H - foot, 0.0) }
+/// What the head and the foot leave for the files and the lines.
+priv fn App.middle_rect(a: App) -> ui.Rect {
+    let r = a.edge_rect()
+    let foot = if a.review is .Some(c) && a.has_result(c) { FOOT_H + RESULT_H } else { FOOT_H }
+    ui.Rect { y: r.y + HEAD_H, h: std.num.max<f32>(r.h - HEAD_H - foot, 0.0), ..r }
 }
 
-fn files_width(w: f32) -> f32 { std.num.min<f32>(FILES_W, std.num.max<f32>(w - SIDE_W, 0.0) * 0.4) }
+/// Whether the files stand beside the lines and not above them.
+fn App.is_side_by_side(a: App) -> bool { a.edge_rect().w >= SIDE_BY_SIDE_FROM }
+
+/// Where the files are. There is a line between them and those of the file.
+fn App.files_rect(a: App) -> ui.Rect {
+    let r = a.middle_rect()
+    if a.is_side_by_side() { return ui.Rect { w: std.num.min<f32>(FILES_W, r.w * 0.4), ..r } }
+    let n = if a.review is .Some(v) && v.changes is .Some(c) { std.num.min(c.files.len(), MOST_FILES) } else { 0 }
+    ui.Rect { h: if n == 0 { 0.0 } else { std.num.min<f32>(n.to_f32() * (FILE_H + FILE_GAP) - FILE_GAP + 2.0 * FILES_PAD + 1.0, (r.h * FILES_SHARE).floor()) }, ..r }
+}
+
+/// Where the lines of the file are.
+fn App.diff_rect(a: App) -> ui.Rect {
+    let (all, files) = (a.middle_rect(), a.files_rect())
+    if a.is_side_by_side() { ui.Rect { x: all.x + files.w, w: all.w - files.w, ..all } } else { ui.Rect { y: all.y + files.h, h: all.h - files.h, ..all } }
+}
+
+/// Changes the review that is open. It can have a lot in it, so there is no copy of it.
+priv fn App.on_review(mut a: App, change: |mut Review| -> ()) {
+    if std.mem.replace(mut a.review, .None) is .Some(r) {
+        change(mut r)
+        a.review = .Some(move r)
+    }
+}
 
 fn App.review_msg(mut a: App, m: ReviewMsg, now_ns: u64) {
-    if m is .Open { id } { a.start_review(id); return }
-    let .Some(old) = a.review else { return }
-    let r = old.clone()
+    if m is .Open { id } { a.open_changes(id, now_ns); return }
+    let id = match a.review { .Some(r) => r.id.clone(), .None => "" }
+    if id.is_empty() { return }
+    let kept = a.kept(id)
     match m {
         .Open { .. } => {}
-        .Close => { a.end_review(); return }
-        .Pick { at } => { r.file = at; r.top = 0; r.rest = 0.0; a.review = .Some(r); a.lay_out(); return }
-        .Message(t) => a.keep(r.id, Kept { message: t.clone(), ..a.kept(r.id) })
+        .Pick { at } => { a.on_review { mut r => r.file = at; r.rows = []; r.from = 0; r.top = 0; r.rest = 0.0 }; a.lay_out() }
+        .Message(t) => a.keep(id, Kept { message: t.clone(), ..kept.clone() })
         .Page { down } => {
             let page = std.num.max(a.lines_that_fit(), 2) - 1
-            r.top = if down { r.top + page } else if r.top > page { r.top - page } else { 0 }
-            a.review = .Some(r)
-            a.keep_in_file()
-            return
+            a.on_review { mut r => r.top = if down { r.top + page } else if r.top > page { r.top - page } else { 0 } }
         }
-        .Look => if r.busy.is_empty() { a.look(mut r) }
+        .Look => if a.review is .Some(r) && r.busy.is_empty() { a.look() }
         .Commit => {
-            if !a.can_commit(r) { return }
-            let snapshot = match r.changes { .Some(c) => c.snapshot.clone(), .None => "" }
-            let k = a.kept(r.id)
-            a.keep(r.id, Kept { sent: k.message.clone(), ..k.clone() })
-            a.act(mut r, .Commit { id: r.id.clone() }, ["commit", r.id.clone(), "-m", k.message.clone(), "--snapshot", snapshot])
+            if !(a.review is .Some(r) && a.can_commit(r)) { return }
+            let snapshot = if a.review is .Some(r) && r.changes is .Some(c) { c.snapshot.clone() } else { "" }
+            a.keep(id, Kept { sent: kept.message.clone(), ..kept.clone() })
+            a.act(.Commit { id: id.clone() }, ["commit", id.clone(), "-m", kept.message.clone(), "--snapshot", snapshot])
         }
-        .Push => if r.can_push() { a.act(mut r, .Push { id: r.id.clone() }, ["push", r.id.clone()]) }
-        .AskPr => if r.can_open_pr() { a.dialog = .Pr(a.pr_form(r)) }
-        .Link => if web_link(.Url(r.link.clone())) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
+        .Push => if a.review is .Some(r) && r.can_push() { a.act(.Push { id: id.clone() }, ["push", id.clone()]) }
+        .AskPr => if a.review is .Some(r) && r.can_open_pr() { a.dialog = .Pr(a.pr_form(r)) }
+        .Link => if web_link(.Url(kept.link.clone())) is .Some(url) { a.effects.push(.OpenUrl { url: url.clone() }) }
     }
-    a.review = .Some(r)
     // The foot may have become lower.
     a.keep_in_file()
 }
 
+/// Shows the changes of thread `id`, and asks git for them.
 fn App.start_review(mut a: App, id: str) {
     a.end_review()
-    let r = Review { id: id.clone() }
-    a.look(mut r)
-    a.review = .Some(r)
+    a.review = .Some(Review { id: id.clone() })
+    a.look()
 }
 
 /// What is under way for the review of `id`, or empty. A commit goes on when its review is closed.
@@ -146,17 +174,23 @@ fn App.meet_server(mut a: App, id: str, now_ns: u64) {
 fn App.end_review(mut a: App) { a.keep_place(); a.review = .None }
 
 /// Asks git, or waits for the answer that it is giving.
-priv fn App.look(mut a: App, mut r: Review) {
-    a.cli(.Look { id: r.id.clone() }, ["diff", r.id.clone(), "--json"])
-    r.busy = a.work_on(r.id)
+priv fn App.look(mut a: App) {
+    let .Some(r) = a.review else { return }
+    let id = r.id.clone()
+    a.cli(.Look { id: id.clone() }, ["diff", id.clone(), "--json"])
+    a.say_busy(id)
 }
 
+priv fn App.say_busy(mut a: App, id: str) { let now = a.work_on(id); a.on_review { mut r => r.busy = now.clone() } }
+
 /// Does what a button says, and forgets what the last one did.
-priv fn App.act(mut a: App, mut r: Review, job: Job, args: Vec<str>) {
-    r.note = ""
-    r.problem = ""
+priv fn App.act(mut a: App, job: Job, args: Vec<str>) {
+    let .Some(r) = a.review else { return }
+    let id = r.id.clone()
+    a.keep(id, Kept { note: "", link: "", ..a.kept(id) })
+    a.on_review { mut r => r.problem = "" }
     a.cli(job, args)
-    r.busy = a.work_on(r.id)
+    a.say_busy(id)
 }
 
 priv fn App.pr_form(a: App, r: Review) -> PrForm {
@@ -180,98 +214,90 @@ fn App.pr_msg(mut a: App, m: PrMsg) {
             a.dialog = .None
             let args: Vec<str> = ["pr", p.id.clone(), "--title", p.title.clone(), "--body", p.body.clone()]
             if p.draft { args.push("--draft") }
-            if a.review is .Some(old) && old.id == p.id && old.busy.is_empty() {
-                let r = old.clone()
-                a.act(mut r, .Pr { id: p.id.clone() }, args)
-                a.review = .Some(r)
-            }
+            if a.review is .Some(r) && r.id == p.id && r.busy.is_empty() { a.act(.Pr { id: p.id.clone() }, args) }
             return
         }
     }
     a.dialog = .Pr(p)
 }
 
-/// What came of a command that a review asked for. False if that review is no longer open.
-fn App.reviewed(mut a: App, job: Job, done: Done) -> bool {
-    if job is .Commit { id } { a.was_committed(id, done) }
-    if job is .Commit { id } | .Push { id } | .Pr { id } && a.running.contains(Job.Look { id: id.clone() }) { a.keep(id, Kept { old: true, ..a.kept(id) }) }
-    let old_answer = job is .Look { id } && a.kept(id).old
-    if job is .Look { id } && old_answer { a.keep(id, Kept { old: false, ..a.kept(id) }) }
-    let .Some(old) = a.review else { return false }
-    let r = old.clone()
-    match job {
-        .Look { id } => {
-            if id != r.id { return false }
-            r.busy = a.work_on(id)
-            if old_answer { a.look(mut r) }
-            else if done.code != 0 { a.tell(mut r, done) } else {
-                let got = try std.json.decode<work.Changes>(done.out)
-                match got {
-                    .Ok(c) => { r.take(c, a.kept(id)); a.review = .Some(r); a.lay_out(); return true }
-                    .Err(_) => r.problem = "vein.exe gave an answer that this window does not understand"
-                }
-            }
-        }
-        .Commit { id } => {
-            if id != r.id { return false }
-            r.busy = a.work_on(id)
-            if done.code == PROTECTED {
-                r.problem = "The files have changed since you looked. This is how they are now."
-                a.look(mut r)
-            } else if done.code != 0 { a.tell(mut r, done) } else {
-                r.note = "Committed as ${done.out.trim()}."
-                a.look(mut r)
-            }
-        }
-        .Push { id } => {
-            if id != r.id { return false }
-            r.busy = a.work_on(id)
-            if done.code != 0 { a.tell(mut r, done) } else { r.note = "Pushed ${done.out.trim()}."; a.look(mut r) }
-        }
-        .Pr { id } => {
-            if id != r.id { return false }
-            r.busy = a.work_on(id)
-            // It can have worked and still have something to say.
-            if done.code != 0 || !done.problem.is_empty() { a.tell(mut r, done) }
-            if done.code == 0 { r.note = "The pull request is open."; r.link = done.out.trim().clone() }
-            // The branch can have been pushed even if there is no pull request.
-            a.look(mut r)
-        }
-        _ => return false
+/// Whether an answer of git about `id` is for what is on screen. Any other one is not worth the time to read it.
+fn App.awaits_changes(a: App, id: str) -> bool { a.review is .Some(r) && r.id == id && !a.kept(id).old }
+
+/// What came of a command that a review asked for. False if that review is no longer on screen.
+fn App.reviewed(mut a: App, job: Job, move done: Done) -> bool {
+    let id = match job { .Look { id: of } | .Commit { id: of } | .Push { id: of } | .Pr { id: of } => of.clone(), _ => return false }
+    let was_old = a.kept(id).old
+    let here = a.review is .Some(r) && r.id == id
+    if job is .Look { .. } {
+        if was_old { a.keep(id, Kept { old: false, ..a.kept(id) }) }
+        if !here { return false }
+        a.say_busy(id)
+        if was_old { a.look(); return true }
+        if done.code != 0 { a.tell(done); return true }
+        let Done { changes, .. } = move done
+        let .Some(c) = changes else { a.on_review { mut r => r.problem = NO_CHANGES }; return true }
+        let k = a.kept(id)
+        if std.mem.replace(mut a.review, .None) is .Some(r) { r.take(move c, k); a.review = .Some(move r) }
+        a.lay_out()
+        return true
     }
-    a.review = .Some(r)
+    if job is .Commit { .. } { a.was_committed(id, done) }
+    if a.running.contains(Job.Look { id: id.clone() }) { a.keep(id, Kept { old: true, ..a.kept(id) }) }
+    // What it did is to be read also when somebody else was on screen then.
+    if done.code == 0 {
+        let said = done.out.trim().clone()
+        let k = a.kept(id)
+        a.keep(id, match job { .Commit { .. } => Kept { note: "Committed as $said.", ..k.clone() }, .Push { .. } => Kept { note: "Pushed $said.", ..k.clone() }, _ => Kept { note: "The pull request is open.", link: said, ..k.clone() } })
+    }
+    if !here { return false }
+    a.say_busy(id)
+    if job is .Commit { .. } && done.code == PROTECTED { a.on_review { mut r => r.problem = "The files have changed since you looked. This is how they are now." }; a.look(); return true }
+    // A pull request can have worked and still have something to say, and its branch can have been pushed even if there is none.
+    let is_pr = job is .Pr { .. }
+    if done.code != 0 || (is_pr && !done.problem.is_empty()) { a.tell(done) }
+    if done.code == 0 || is_pr { a.look() }
+    a.keep_in_file()
     true
 }
 
+priv const NO_CHANGES: str = "vein.exe gave an answer that this window does not understand"
+
 /// Says what went wrong. There is room for one line, so more than that also gets a dialog.
-priv fn App.tell(mut a: App, mut r: Review, done: Done) {
+priv fn App.tell(mut a: App, done: Done) {
     let all = failure(done)
-    r.problem = all.trim().split("\n")[0].clone()
+    let line = all.trim().split("\n")[0].clone()
+    a.on_review { mut r => r.problem = line.clone() }
     if all.trim().contains("\n") || all.len() > ONE_LINE { a.later.push(.Notice { why: all }) }
 }
 
 /// Shows new changes, and the same place as before if its file is still among them. At the first answer that is where the review
 /// was when it was closed.
-priv fn Review.take(mut r: Review, c: work.Changes, k: Kept) {
+priv fn Review.take(mut r: Review, move c: work.Changes, k: Kept) {
     let path = k.path.clone()
-    if r.changes is .Some(old) { path = if r.file < old.files.len() { old.files[r.file].path.clone() } else { "" } } else { r.top = k.top }
+    if r.changes is .Some(old) { path = if r.file < old.files.len() { old.files[r.file].path.clone() } else { "" } } else { r.from = k.top }
     let same = c.files.find_index { f => f.path == path }
-    if same is .None { r.top = 0 }
+    if same is .None { r.rows = []; r.from = 0; r.top = 0; r.rest = 0.0 }
     r.file = same ?? 0
-    r.changes = .Some(c.clone())
+    r.changes = .Some(move c)
 }
 
-/// Puts the lines of the file on screen, as wide as the window has room for.
+/// Puts the lines of the file on screen, as wide as there is room for, and the same one first as before.
 fn App.lay_out(mut a: App) {
-    let .Some(old) = a.review else { return }
-    let r = old.clone()
-    let room = a.diff_rect().w - 2.0 * LINE_PAD
-    r.rows = match r.changes { .Some(c) => if r.file < c.files.len() { lines_of(c.files[r.file]) } else { [] }, .None => [] }
-    let cols = std.num.max<f32>((room - number_width(r, a.code)) / a.code.cell_w, 10.0).to_u64()
-    r.rows = wrapped(r.rows, cols)
-    a.review = .Some(r)
+    let (w, code) = (a.diff_rect().w, a.code)
+    a.on_review { mut r =>
+        let first = if r.top < r.rows.len() { r.rows[r.top].at } else { r.from }
+        r.rows = match r.changes { .Some(c) => if r.file < c.files.len() { lines_of(c.files[r.file]) } else { [] }, .None => [] }
+        let cols = std.num.max<f32>((w - 2.0 * LINE_PAD - number_width(r, code)) / code.cell_w, 10.0).to_u64()
+        r.rows = wrapped(r.rows, cols)
+        r.top = r.rows.find_index({ l => l.at >= first }) ?? r.rows.len()
+        r.w = w
+    }
     a.keep_in_file()
 }
+
+/// Does that if there is more or less room beside the numbers now, or fewer lines fit.
+fn App.fit_lines(mut a: App) { if a.review is .Some(r) && r.w != a.diff_rect().w && (r.changes is .Some(_)) { a.lay_out() } else { a.keep_in_file() } }
 
 /// The numbers of the lines, and the room after them.
 fn number_width(r: Review, m: ui.terminal.CellMetrics) -> f32 { (r.digits() + 2).to_f32() * m.cell_w }
@@ -280,11 +306,10 @@ fn App.lines_that_fit(a: App) -> u64 { (a.diff_rect().h / a.code.cell_h).to_u64(
 
 priv fn App.keep_in_file(mut a: App) {
     let fit = a.lines_that_fit()
-    if a.review is .Some(old) {
-        let r = old.clone()
+    a.on_review { mut r =>
         let last = if r.rows.len() > fit { r.rows.len() - fit } else { 0 }
+        // Before git has answered there is nothing to be at the end of.
         if r.top > last { r.top = last; r.rest = 0.0 }
-        a.review = .Some(r)
     }
 }
 
@@ -294,34 +319,33 @@ fn App.wheel(mut a: App, x: f32, y: f32, dy: f32, dx: f32 = 0.0) {
     if a.on_stop_line(x, y) { return }
     if a.dialog is .Find(_) { a.scroll_find(dy); return }
     if a.on_top(x, y) { a.scroll_tabs(if dx == 0.0 { dy } else { dx }); return }
-    if a.dialog == .None && a.tree_rect() is .Some(r) && holds(r, x, y) {
-        // Its lower part moves by itself.
+    if a.dialog == .None && !a.shows(.Changes) && holds(a.edge_rect(), x, y) {
+        // All but the board moves by itself.
         if holds(a.board_rect(), x, y) { a.scroll_tree(dx, dy) }
         return
     }
-    if a.dialog == .None && !a.is_covered() && under(x, y, a.screens().view_of(), []) is .Pane { at } {
+    if a.dialog == .None && !a.is_covered() && !holds(a.edge_rect(), x, y) && under(x, y, a.screens().view_of(), []) is .Pane { at } {
         let top = a.screens()[at].y
         let id = a.panes[at].id.clone()
         // Below the rows, a long question moves by itself.
         a.talk_with(id) { mut t => if y < top + t.h { t.wheel(dy) } }
         return
     }
-    let area = a.diff_rect()
-    if a.dialog != .None || x < area.x || y < area.y || y >= area.y + area.h { return }
-    let .Some(old) = a.review else { return }
-    let r = old.clone()
-    let lines = (r.rest + dy) / a.code.cell_h
-    // Ten lines can come out as a little less than ten.
-    if lines < 0.0 {
-        let up = (0.01 - lines).to_u64()
-        r.rest = if r.top > up { (lines + up.to_f32()) * a.code.cell_h } else { 0.0 }
-        r.top = if r.top > up { r.top - up } else { 0 }
-    } else {
-        let down = (lines + 0.01).to_u64()
-        r.top += down
-        r.rest = (lines - down.to_f32()) * a.code.cell_h
+    if a.dialog != .None || !holds(a.diff_rect(), x, y) { return }
+    let high = a.code.cell_h
+    a.on_review { mut r =>
+        let lines = (r.rest + dy) / high
+        // Ten lines can come out as a little less than ten.
+        if lines < 0.0 {
+            let up = (0.01 - lines).to_u64()
+            r.rest = if r.top > up { (lines + up.to_f32()) * high } else { 0.0 }
+            r.top = if r.top > up { r.top - up } else { 0 }
+        } else {
+            let down = (lines + 0.01).to_u64()
+            r.top += down
+            r.rest = (lines - down.to_f32()) * high
+        }
     }
-    a.review = .Some(r)
     a.keep_in_file()
 }
 
@@ -372,19 +396,20 @@ priv fn note_line(text: str) -> Line { Line { kind: .Note, text: text.clone() } 
 /// The same lines, with those longer than `cols` characters going on in the next row.
 fn wrapped(lines: Vec<Line>, cols: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    for l in lines {
+    for at in 0..lines.len() {
+        let l = lines[at]
         let text = l.text.replace("\r", "").replace("\t", "    ")
-        if text.len() <= cols { out.push(Line { kind: l.kind, text, n: l.n }); continue }
+        if text.len() <= cols { out.push(Line { kind: l.kind, text, n: l.n, at }); continue }
         let row = std.text.Builder.new()
         let n: u64 = 0
         // Only the first of the rows has the number.
         let number = l.n
         for c in text.chars() {
-            if n == cols { out.push(Line { kind: l.kind, text: row.to_str(), n: number }); row = std.text.Builder.new(); n = 0; number = 0 }
+            if n == cols { out.push(Line { kind: l.kind, text: row.to_str(), n: number, at }); row = std.text.Builder.new(); n = 0; number = 0 }
             row.push_str(std.text.from_scalar(c))
             n += 1
         }
-        out.push(Line { kind: l.kind, text: row.to_str(), n: number })
+        out.push(Line { kind: l.kind, text: row.to_str(), n: number, at })
     }
     out
 }

@@ -8,19 +8,10 @@ const TALK_NS: u64 = 60_000_000_000
 
 @derive(Eq, Show)
 enum TreeMsg {
-    /// Opens the tree, or closes it.
-    Toggle,
-    /// Gives it all the room of the panes, or takes that back.
-    Zoom,
     /// Shows the messages between two agents.
     Between { a: str, b: str },
-    /// Shows the questions of all agents, or the plan of one.
-    Asks,
-    Plan { id: str },
     /// Shows only the tree.
     Hide,
-    /// What Escape does.
-    Back,
     /// Hides what hangs below an agent, or shows it again.
     Fold { id: str },
     /// Shows the helpers of an agent that are done, or puts them into one box again.
@@ -40,23 +31,20 @@ enum TreeMsg {
 
 /// What is open in the lower part of the tree.
 @derive(Eq)
-enum TreeSide { Nothing, Between { a: str, b: str }, Asks, Plan { id: str } }
+enum TreeSide { Nothing, Between { a: str, b: str } }
 
-/// The tree, while it is open.
+/// The tree, as it is or as it was when it was closed.
 struct TreeView {
     side: TreeSide = .Nothing,
     /// The agents whose helpers are hidden, and those whose finished ones are shown.
     folded: Vec<str> = [],
     shown: Vec<str> = [],
-    /// Whether it has all the room of the panes.
-    large: bool = false,
     /// How far it was scrolled.
     x: f32 = 0.0,
     y: f32 = 0.0,
     /// How far it can stay scrolled, although the board has become shorter.
     held: f32 = 0.0,
-    /// Whether it has the keyboard, and the box that got it first.
-    keys: bool = false,
+    /// The box that gets the keyboard first.
     first: str = "",
     /// The box that the lower part tells about, if it is not that of the focused pane.
     about: str = "",
@@ -132,44 +120,20 @@ fn App.name_of(a: App, id: str) -> str {
     clean(if !s.task.is_empty() { s.task } else if !s.kind.is_empty() { s.kind } else { "Subagent" }).replace("\n", " ")
 }
 
-/// Whether something covers the panes.
-fn App.is_covered(a: App) -> bool { (a.review is .Some(_)) || a.is_large() }
-
-/// Whether what is typed goes elsewhere than to the panes.
-fn App.keys_elsewhere(a: App) -> bool { a.is_covered() || a.tree_has_keys() || a.tree_hides_focus() }
-
 fn App.tree_msg(mut a: App, m: TreeMsg, now_ns: u64) {
     match m {
-        .Toggle => {
-            // Behind a review nobody sees it.
-            let seen = (a.tree is .Some(_)) && a.review is .None
-            a.end_review()
-            if seen { a.close_tree(now_ns) } else { a.open_tree(now_ns) }
-        }
-        .Zoom => { a.open_tree(now_ns); let on = !a.is_large(); a.set_large(on) }
-        .Between { a: one, b: two } => { a.open_tree(now_ns); a.show_beside(.Between { a: one.clone(), b: two.clone() }) }
-        .Asks => { a.open_tree(now_ns); a.show_beside(.Asks) }
-        .Plan { id } => { a.open_tree(now_ns); a.show_beside(.Plan { id: id.clone() }) }
+        .Between { a: one, b: two } => { a.open_tool(.Agents, now_ns); a.show_beside(.Between { a: one.clone(), b: two.clone() }) }
         .Hide => a.show_beside(.Nothing)
-        .Back => a.tree_back(now_ns)
         .Fold { id } => {
-            a.open_tree(now_ns)
+            a.open_tool(.Agents, now_ns)
             a.hold_board()
-            if a.tree is .Some(old) {
-                let t = old.clone()
-                flip(mut t.folded, id)
-                a.tree = .Some(move t)
-            }
+            flip(mut a.tree.folded, id)
             // Its messages were those of the ones that were hidden.
-            if a.tree is .Some(now) && now.side is .Between { .. } && a.between().is_empty() { a.show_beside(.Nothing) }
+            if a.tree.side is .Between { .. } && a.between().is_empty() { a.show_beside(.Nothing) }
         }
         .Done { id } => {
             a.hold_board()
-            if a.tree is .Some(old) {
-                let t = old.clone()
-                flip(mut t.shown, id)
-                a.tree = .Some(move t)
-            }
+            flip(mut a.tree.shown, id)
         }
         .About { id } => a.tell_about(id)
         .Reply { id, ask, answer } => a.reply_from_tree(id, ask, answer.view_of())
@@ -179,13 +143,10 @@ fn App.tree_msg(mut a: App, m: TreeMsg, now_ns: u64) {
 
 priv fn flip(mut all: Vec<str>, id: str) { if all.contains(id) { all.retain { f => f != id } } else { all.push(id.clone()) } }
 
-/// Shows `side` in the lower part of the tree, if that is open.
-fn App.show_beside(mut a: App, side: TreeSide) { if a.tree is .Some(t) { a.tree = .Some(TreeView { side: side.clone(), ..t.clone() }); a.stale = true } }
+/// Shows `side` in the lower part of the tree.
+fn App.show_beside(mut a: App, side: TreeSide) { a.tree.side = side.clone(); a.stale = true }
 
-fn App.tell_about(mut a: App, id: str) { if a.tree is .Some(t) && t.about != id { a.tree = .Some(TreeView { about: id.clone(), ..t.clone() }); a.stale = true } }
-
-/// Closes the review, or makes the tree small.
-fn App.uncover(mut a: App) { if a.review is .Some(_) { a.end_review() } else { a.set_large(false) } }
+fn App.tell_about(mut a: App, id: str) { if a.tree.about != id { a.tree.about = id.clone(); a.stale = true } }
 
 /// The box that stands for each agent that has none of its own.
 priv fn App.stand_ins(a: App) -> Map<str, str> {
@@ -198,8 +159,7 @@ priv fn App.stand_ins(a: App) -> Map<str, str> {
 /// The messages that are to be shown. A box stands for all that are hidden in it.
 fn App.between(a: App) -> Vec<Heard> {
     let out: Vec<Heard> = []
-    let .Some(t) = a.tree else { return out }
-    let .Between { a: one, b: two } = t.side else { return out }
+    let .Between { a: one, b: two } = a.tree.side else { return out }
     let shown = (one.clone(), two.clone())
     let folded = a.stand_ins()
     for m in a.messages {
@@ -263,15 +223,15 @@ fn App.forget_agents(mut a: App, id: str, now_ns: u64) {
     a.subs.retain { s => s.thread != id }
     a.messages.retain { m => !proto.is_part_of(m.message.from, id) && !proto.is_part_of(m.message.to, id) }
     a.forget_known_of(id)
-    if a.tree is .Some(t) && (match t.side { .Between { a: one, b: two } => proto.is_part_of(one, id) || proto.is_part_of(two, id), .Plan { id: of } => of == id, _ => false }) { a.show_beside(.Nothing) }
+    if a.tree.side is .Between { a: one, b: two } && (proto.is_part_of(one, id) || proto.is_part_of(two, id)) { a.show_beside(.Nothing) }
 }
 
 /// Asks for another frame when two agents have not talked for so long that nothing shows it any more, or when a time
 /// on screen has changed.
 fn App.fade(mut a: App, now_ns: u64) {
     a.now_ns = now_ns
-    let .Some(t) = a.tree else { return }
-    if a.review is .Some(_) { return }
+    if !a.shows(.Agents) { return }
+    let t = a.tree.clone()
     // Those that are arranged by turn have no time and no lines between them, see `step_heads` for the waits.
     if !t.by_turn && a.has_aged() { a.stale = true }
     let all: u64 = if t.side is .Between { .. } { now_ns / MINUTE_NS * 100000 } else { 0 }

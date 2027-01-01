@@ -172,8 +172,8 @@ try {
     [VeinNeeds.Win]::Shortcut($window.MainWindowHandle, 0x47, $Ctrl + $Shift)
     Start-Sleep -Milliseconds 700
     if ((Get-Content $file -Raw | ConvertFrom-Json).by_turn) { throw 'the agents were by turn before that' }
-    # "By turn" is 105 points to the right of where the sidebar begins, which is 400 points wide.
-    Press ((Get-Size)[0] - 400 + 135) 54
+    # "By turn" is 135 points to the right of where the view begins, which is 420 points wide and beside a strip of 40.
+    Press ((Get-Size)[0] - 460 + 135) 54
     Wait-Until { (Get-Content $file -Raw | ConvertFrom-Json).by_turn } 'the agents by turn' | Out-Null
 
     # Down to the last row: that is the agent in the terminal, because it is the only one that is idle.

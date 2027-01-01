@@ -4,6 +4,7 @@ Everything that Vein does, in detail, with its limits. For a short tour with pic
 [README](../README.md).
 
 - [The window](#the-window)
+- [The right edge](#the-right-edge)
 - [The agent tree](#the-agent-tree)
 - [Plans](#plans)
 - [Teams](#teams)
@@ -164,7 +165,7 @@ width of the pane has cut become one line again, and those that the agent itself
 as it is, and so does a rectangle, which you select with Alt held. "Copy exactly" in the menu of a right click copies what
 stands there with its indentation and its frame.
 
-If an agent is removed elsewhere while you type in its pane or in its review, that closes, and a box says so. It has the
+If an agent is removed elsewhere while you type in its pane or in its review, that goes, and a box says so. It has the
 keyboard until you close it, so that the next key is for no other agent.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
@@ -225,13 +226,14 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, or the panes as they were before they were arranged, and with more presses what was before that |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
-| Ctrl+Shift+R | Review what the thread changed |
+| Ctrl+Shift+R | Review what the thread changed: opens the review, leads to it, and closes it from there |
 | Ctrl+Shift+G | All agents as a tree, and back |
+| Esc | In a view at the right edge: back to the pane, and a second time right after that closes the view |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+E | Arrange the panes: once more goes to the next arrangement and at the end to the one that is there, and letting go takes it |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
-| Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
+| Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to what is open at the right edge |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
 | Shift+F10, or the menu key | The menu of what has the keyboard |
 | Space | On an agent in the list or in the agent tree: look at it and write to it without opening it |
@@ -286,16 +288,39 @@ Limits:
   at the end of its answer is noticed. A chat tells all that its agent does, but commands in the background only of
   Claude Code.
 
+## The right edge
+
+The strip at the right edge of the window has a sign for each of four views. A click opens the view between the panes and the
+strip, and a second click gives the panes their room back. One of them is open at a time.
+
+- "Agents" has the agents of all spaces, as a tree or by whose turn it is.
+- "Questions" lists all agents that wait for you. How many they are stands at the sign, also while the view is closed.
+- "Plan" shows the plan that the agent with the focus works by, or else the first one that there is.
+- "Changes" is the review: what the agent with the focus has changed, and the buttons to commit, push and open a pull request.
+
+Drag the left edge of a view to make it wider; all of them have the same width. The sign in its head gives it all the room of
+the panes. It gets narrower when the panes need the room, and in a small window it lies over them until you open an agent or
+choose a space. In a window narrower than 900 points "Changes" always has all the room of the panes.
+
+"Changes" follows the focus: once an agent has had it for a moment, its changes are there. The pin in the head keeps them at one
+agent, and so does "Review" in the menu of an agent without the focus. A subagent has the changes of its thread. What you have
+written for a commit, the file that you were reading and your place in it stay with their agent until it is removed from the list,
+also if you close the view. While you write there, nothing follows.
+
+A click on the strip leaves the keyboard in the pane. A click into the review or Ctrl+Shift+R brings it there, and Ctrl+Alt+Right
+from the last pane leads into every view. Esc first makes a large view small and gives the keyboard back to the pane. A second Esc
+within a second and a half closes the view. Any later one is for the program in the pane.
+
 ## The agent tree
 
-The tree button above the spaces opens a sidebar at the right of the panes with the agents of all spaces. It has a
+"Agents" at the right edge has the agents of all spaces. It has a
 column for each level: a lead, its helpers beside it, their helpers beside those. Agents on their own come last. Click
-a box to open its agent in its space; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
+a box to open its agent in its space; the view stays. A subagent of Claude Code opens as a conversation that you can follow but not
 write to.
 
 A box has the name of its agent and what it does and since when, or for one with helpers how many are
 done. In wide boxes there is also what it was asked, what came of it once it rests or has finished, or
-what it wants to know from you, or why it failed. The lower part of the sidebar says more about the box
+what it wants to know from you, or why it failed. The lower part of the view says more about the box
 under the pointer. Boxes stay where they are when an agent only changes what it does.
 
 - The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
@@ -306,13 +331,10 @@ under the pointer. Boxes stay where they are when an agent only changes what it 
 - Tasks of a plan that nobody does yet have a dashed edge and say what they wait for. An agent that does one shows it
   as its task.
 
-Drag the left edge of the sidebar to make it wider, or give it all the room of the panes with the sign in its head. It
-gets narrower when the panes need the room, and in a small window it lies over them until you open an agent or choose a
-space.
 `Ctrl+Alt+Right` from the last pane brings the keyboard there, and `Ctrl+Alt+Left` or `Esc` back. `Esc` first closes
-what is open in the lower part, and then makes the sidebar small.
+what is open in the lower part.
 
-"By turn" in the head of the sidebar arranges the same agents by whose turn it is, and "Tree" goes back to the boxes:
+"By turn" in the head of the view arranges the same agents by whose turn it is, and "Tree" goes back to the boxes:
 
 - "Needs you" has those that need you, ask you something, have failed or have ended with an error, unless you have put
   that away. Who has waited longest is the first.
@@ -326,12 +348,12 @@ subagents. The last line, such as "3 ended", shows those that have ended. "This 
 spaces. Vein remembers both switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
 something has changed, and only their signs and words change at once.
 
-A red line joins two agents that have sent each other something in the last minute. The lower part of the sidebar has
+A red line joins two agents that have sent each other something in the last minute. The lower part of the view has
 a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
 Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
 writes none to disk.
 
-"2 need you" opens a list of all agents that wait for you, the one that has waited longest first, each with its whole
+"Questions" at the right edge is a list of all agents that wait for you, the one that has waited longest first, each with its whole
 question and buttons for the answer. Above each question stands where it comes from and for how long, such as "shop /
 cart-fix · t7 · waits 4 min": the project, the branch if Vein made the worktree or else the folder in the project, and
 the id. Rest the pointer on it for the whole folder that the agent was started in. An agent that another tool started
@@ -708,7 +730,8 @@ work on one repository without touching each other's files or yours.
   files that git ignores, such as `.env` or `node_modules`.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
-  thread without a worktree it shows what is not committed in the thread's folder.
+  thread without a worktree it shows what is not committed in the thread's folder. It opens
+  beside the agent, see [The right edge](#the-right-edge).
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
