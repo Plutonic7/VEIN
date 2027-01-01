@@ -941,6 +941,9 @@ A text of several lines goes to an agent as one paste. Until the agent has told 
 it starts, each line break would press Enter, so such a text is refused. Send it in one line, or with `--force`. A program that is
 no agent, such as PowerShell, gets the lines one by one, as you would type them.
 
+Vein knows an agent by the program that it has started. One that you start inside another, as with `ssh` or `wsl` or by typing its
+name in PowerShell, is not protected in this way: a text goes to it whatever it asks.
+
 ```powershell
 $id = vein run --worktree fix-login claude
 vein diff $id --stat              # names the files it has changed
