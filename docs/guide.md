@@ -131,10 +131,18 @@ and can ask or fail again.
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
-one. Drag the gaps between panes to change the sizes.
+one. Drag the gaps between panes to change the sizes. "New pane", in the menu of the free part of the row of tabs and in the
+field that finds things, splits the largest pane along its longer side.
+
+Ctrl+Shift+E arranges the panes of a tab: in columns, in a grid, or with the pane that has the keyboard large at the left and
+the others in a column beside it. Hold Ctrl and Shift, and each press of E shows the outline of the next one. Let go to take it.
+Any other key leaves everything as it is, and so does going to another window. The order of the panes stays, from the left to the
+right and then down, and every program gets its new size only once. An arrangement in which a pane would be too small is left
+out. The same menu and the field have each arrangement by itself. "Undo" in the line that appears then, or Ctrl+Shift+U, brings
+the old places and sizes back.
 
 Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
-It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of
+It also undoes "Move to a tab of its own" and arranging the panes. Press it again for what was closed before that: Vein remembers the last 20 of
 each space until you close the window, and the tabs that "Close the other tabs" closed count as one of them. "Bring back" is
 also in the menu that a press with the right button on the row of tabs opens. An agent that is in another tab or space by
 then stays there, and its old place beside the others says so, with "Go there". Agents that have no room in a small window
@@ -146,11 +154,11 @@ restarted; the size of the window itself does not.
 | Right click on | What the menu offers |
 | --- | --- |
 | An agent, in the list or in the tree | Open it here, in a new tab or beside the others. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
-| A tab | Rename the tab, split, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
+| A tab | Rename the tab, split or arrange the panes, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
 | The header of a pane, or its "…" | All that you can do with the pane and its agent, with the keys for it |
 | A folder | A new thread there, and what opens or copies the folder |
 | A space | What opens or copies the folder, and taking the space off the list |
-| The free part of the row of tabs | A new tab, and bringing back what was closed |
+| The free part of the row of tabs | A new tab, bringing back what was closed, a new pane, and arranging the panes |
 | The text in a terminal | Copy, copy exactly, paste, and open or copy the link under the pointer |
 
 | Keys | What they do |
@@ -160,13 +168,14 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
-| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, and with more presses those before it |
+| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, or the panes as they were before they were arranged, and with more presses what was before that |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
 | Ctrl+Shift+R | Review what the thread changed |
 | Ctrl+Shift+G | All agents as a tree, and back |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
+| Ctrl+Shift+E | Arrange the panes: once more goes to the next arrangement, and letting go takes it |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |

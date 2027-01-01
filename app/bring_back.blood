@@ -1,5 +1,5 @@
-/// What was closed comes back: for each space the last tabs and panes that went out of sight, and how they looked. It is
-/// only in memory. Nothing here ends or starts an agent, and nothing but an empty pane gives way. Empty panes are not
+/// What was closed comes back: for each space the last tabs and panes that went out of sight, and how they looked. So does how a tab
+/// was before its panes were arranged. It is only in memory. Nothing here ends or starts an agent, and nothing but an empty pane gives way. Empty panes are not
 /// remembered.
 namespace app
 
@@ -10,8 +10,9 @@ priv const MOST_CLOSED: u64 = 20
 /// Something that was closed in the space with this folder. `tab` is all of its tab as it was before, and `at` is where that
 /// stood in the row. Without `was` the whole tab was closed. It is known by its `step`, which all have in common that were closed
 /// at once. `others` says that those were the other tabs, which come back together. `w` and `h` are the room that the panes had. The
-/// tab only `held` places for these agents, which were not in it.
-struct Closed { folder: str, tab: Tab, at: u64, was: Option<Out> = .None, step: u64 = 0, others: bool = false, w: f32 = 0.0, h: f32 = 0.0, held: Vec<str> = [] }
+/// tab only `held` places for these agents, which were not in it. With `before` nothing was closed: the panes of that tab stood like that
+/// before they were arranged.
+struct Closed { folder: str, tab: Tab, at: u64, was: Option<Out> = .None, step: u64 = 0, others: bool = false, w: f32 = 0.0, h: f32 = 0.0, held: Vec<str> = [], before: Option<Tiles> = .None }
 
 /// Which panes went out of a tab, and what was left there. `own` is the mark of the tab that one was moved to.
 struct Out { gone: Vec<str>, left: Option<Tiles>, own: str = "" }
@@ -26,11 +27,14 @@ struct Coming { n: u64, into: Option<u64>, layout: Tiles, comers: Vec<Comer>, sh
 
 /// What there is to bring back in this space, by its `step`: one tab or some panes that are `coming`, or the other `tabs` with their
 /// places in the row, from the left. `short` are those from before it that have no room, and `dead` the places in `bygone` of
-/// which nothing is left.
-struct Found { step: u64 = 0, coming: Option<Coming> = .None, tabs: Vec<(u64, Tab)>, short: Vec<str>, dead: Vec<u64> }
+/// which nothing is left. Or it is how a tab was before it was `arranged`. `narrow` says that one of those has no room.
+struct Found { step: u64 = 0, coming: Option<Coming> = .None, arranged: Option<Older> = .None, narrow: bool = false, tabs: Vec<(u64, Tab)>, short: Vec<str>, dead: Vec<u64> }
+
+/// The arrangement that tab `at` had before, with who is there now. `bygone[n]` has the rest.
+struct Older { n: u64, at: u64, layout: Tiles }
 
 /// Who is in an arrangement, from the left and the top.
-priv fn Tiles.ids(p: Tiles) -> Vec<str> { [e.0.clone() for e in p.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })] }
+fn Tiles.ids(p: Tiles) -> Vec<str> { [e.0.clone() for e in p.areas(ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })] }
 priv fn ids_in(l: Option<Tiles>) -> Vec<str> { match l { .Some(p) => p.ids(), .None => [] } }
 
 /// The others around `id`, the one that would get its place first.
@@ -49,7 +53,7 @@ priv fn Tiles.parts_down(p: Tiles, one: str, other: str) -> bool {
 }
 
 /// Whether both are the same arrangement, except for what rounding does to the shares.
-priv fn Tiles.is_like(p: Tiles, q: Tiles) -> bool {
+fn Tiles.is_like(p: Tiles, q: Tiles) -> bool {
     match p {
         .One { id } => q == .One { id: id.clone() }
         .Split { down, parts } => {
@@ -119,6 +123,56 @@ priv fn App.remember(mut a: App, at: u64, was: Option<Out>) {
     a.forget_oldest(folder)
 }
 
+/// Remembers how the panes of the tab that is shown stand, before they are arranged.
+fn App.remember_shape(mut a: App) {
+    let (.Some(space), .Some(at)) = (a.chosen, a.shown_tab()) else { return }
+    a.mark_tab(space, at)
+    a.entries += 1
+    let (folder, all) = (a.spaces[space].folder.clone(), a.whole_room())
+    let tab = Tab { mark: a.spaces[space].tabs[at].mark.clone(), alone: (a.alone ?? "").clone() }
+    a.bygone.push(Closed { folder: folder.clone(), tab, at, step: a.entries, w: all.w, h: all.h, before: a.layout.clone() })
+    a.forget_oldest(folder)
+}
+
+/// How the tab of `bygone[n]` stood before it was arranged, with those that are in it now. Nothing if it has gone or stands like that,
+/// and no arrangement if that has no room.
+priv fn App.look_at_arranged(a: App, s: Space, n: u64) -> Option<(u64, Option<Tiles>)> {
+    let c = a.bygone[n]
+    let .Some(old) = c.before else { return .None }
+    let .Some(at) = s.tabs.find_index({ t => t.mark == c.tab.mark }) else { return .None }
+    let .Some(now) = a.now_in(s, at) else { return .None }
+    let ids = now.ids()
+    let .Some(out) = old.only(ids.view_of()) else { return .None }
+    let all = a.whole_room()
+    let stood = all.w >= c.w && all.h >= c.h
+    for id in ids {
+        if out.ids().contains(id) { continue }
+        // One that has come since then stays beside its neighbour.
+        let .Some(more) = a.beside_old(out, now, id) else { return .Some((at, .None)) }
+        out = more.clone()
+        stood = false
+    }
+    if out.is_like(now) && a.alone_then(c, ids) == s.tabs[at].alone { return .None }
+    .Some((at, if stood { .Some(out) } else { a.fitted(out) }))
+}
+
+/// Who was shown alone before the panes were arranged, if they are still one of several.
+priv fn App.alone_then(a: App, c: Closed, ids: Vec<str>) -> str { if ids.len() > 1 && ids.contains(c.tab.alone) { c.tab.alone.clone() } else { "" } }
+
+/// The panes of a tab stand again as before they were arranged.
+priv fn App.put_back_shape(mut a: App, o: Older, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let .Some(old) = a.bygone.try_remove(o.n) else { return }
+    let alone = a.alone_then(old, o.layout.ids())
+    if o.at == a.spaces[space].shown && !a.panes.is_empty() { a.end_review(); a.use_layout(o.layout, alone, now_ns) } else {
+        a.spaces[space].tabs[o.at].layout = .Some(o.layout.clone())
+        a.spaces[space].tabs[o.at].alone = alone.clone()
+        if !alone.is_empty() { a.spaces[space].tabs[o.at].focus = alone.clone() }
+        a.moved = true
+    }
+    a.show_tab(o.at, now_ns)
+}
+
 /// Forgets what was closed first in the space with this folder, as long as there is too much.
 priv fn App.forget_oldest(mut a: App, folder: str) {
     let steps: Vec<u64> = []
@@ -152,7 +206,7 @@ priv fn App.old_tab(a: App, s: Space, c: Closed) -> Option<u64> {
 }
 
 /// The arrangement `l` in the room that there is now, beside the tree if that is possible.
-priv fn App.fitted(a: App, l: Tiles) -> Option<Tiles> {
+fn App.fitted(a: App, l: Tiles) -> Option<Tiles> {
     let all = a.whole_room()
     if a.tree is .Some(_) && l.fitted(ui.Rect { w: all.w - LEAST_TREE_W - GAP, ..all }) is .Some(p) { return .Some(p.clone()) }
     l.fitted(all)
@@ -267,6 +321,12 @@ fn App.next_back(a: App, step: u64) -> Found {
             out.tabs.push((c.at, t.clone()))
             continue
         }
+        if c.before is .Some(_) {
+            let .Some((at, was)) = a.look_at_arranged(s, n) else { out.dead.push(n); continue }
+            if was is .Some(l) { out.arranged = .Some(Older { n, at, layout: l.clone() }); out.step = c.step; return out }
+            out.narrow = true
+            continue
+        }
         let .Some(x) = a.look_at_closed(s, space, n) else { out.dead.push(n); continue }
         if !x.comers.is_empty() { out.coming = .Some(x.clone()); out.step = c.step; return out }
         for id in x.short { a.add_name(id, mut out.short) }
@@ -317,6 +377,8 @@ fn App.back_action(a: App, away: str) -> Action {
         return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back · ${if t.named { t.name.clone() } else { usual_name(ids.view_of(), named.view_of()) }}", own: out.label.clone(), ..out }
     }
     if found.coming is .Some(c) { return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back · ${a.coming_name(c)}", own: if a.bygone[c.n].was is .None { out.label.clone() } else { "Bring back the closed pane" }, ..out } }
+    if found.arranged is .Some(_) { return Action { m: Msg.BringBack { entry: found.step }, label: "Bring back the old arrangement", ..out } }
+    if found.narrow && found.short.is_empty() { return Action { why: "The window is too small for it", label: "Bring back the old arrangement", ..out } }
     Action { why: if found.short.is_empty() && entry != 0 { "It is no longer there" } else if found.short.is_empty() { "Nothing was closed here" } else { "The window is too small for ${named_all(found.short.view_of())}" }, ..out }
 }
 
@@ -337,7 +399,7 @@ priv fn named_all(names: [str]) -> str {
 fn App.bring_back(mut a: App, entry: u64, now_ns: u64) {
     if !a.makes_tabs() { return }
     let found = a.next_back(entry)
-    if entry != 0 && found.step == 0 && found.short.is_empty() { return }
+    if entry != 0 && found.step == 0 && found.short.is_empty() && !found.narrow { return }
     a.remark = .None
     a.stale = true
     // From the last one on, so that the others keep their places. Those of the same step still tell where that is.
@@ -346,7 +408,7 @@ fn App.bring_back(mut a: App, entry: u64, now_ns: u64) {
     if !found.tabs.is_empty() { a.put_back_others(found, now_ns) } else if found.coming is .Some(c) {
         for id in c.short { a.add_name(id, mut short) }
         a.put_back_in(c, now_ns)
-    } else if short.is_empty() { a.say("There is nothing to bring back here.", now_ns); return }
+    } else if found.arranged is .Some(o) { a.put_back_shape(o, now_ns) } else if short.is_empty() && found.narrow { a.say("The window is too small for the arrangement from before.", now_ns) } else if short.is_empty() { a.say("There is nothing to bring back here.", now_ns); return }
     if !short.is_empty() { a.say("No room for ${named_all(short.view_of())}. ${shortcut_keys(.BringBack)} brings ${if short.len() == 1 { "it" } else { "them" }} back once the window is larger.", now_ns) }
 }
 
