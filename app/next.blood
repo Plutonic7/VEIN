@@ -46,7 +46,8 @@ fn App.step_next(mut a: App, now_ns: u64) {
     let id: Option<str> = match need { .Some(n) => .Some(n.id.clone()), .None => .None }
     if a.next != id { a.next = id; a.stale = true }
     // What is behind a dialog begins anew when that closes.
-    let .Some(n) = need else { a.asking.next = Stood {}; return }
+    let .Some(n) = need else { a.asking.next = Stood {}; a.asking.go = Stood {}; return }
+    let _ = a.asking.go.step([a.next_told()], now_ns)
     if a.dialog != .None { if a.asking.next.ready { a.stale = true }; a.asking.next = Stood {}; return }
     let shown = a.next_shown(n)
     // Without a question there are no buttons that could look different.
@@ -56,11 +57,18 @@ fn App.step_next(mut a: App, now_ns: u64) {
 /// Whether a press there is meant for what is there now. News can have been drawn since the last look at it.
 fn App.is_next_ready(a: App) -> bool { a.asking.next.ready && a.next_need() is .Some(n) && a.asking.next.shown == a.next_shown(n) }
 
+/// Whether a press on "Go there" is meant for agent `id`. It only opens something, so it does not wait for the question, but
+/// somebody else or another question can have come there just now.
+fn App.can_go_there(a: App, id: str) -> bool { a.asking.go.ready && a.asking.go.shown == [a.next_told()] && a.next_need() is .Some(n) && n.id == id }
+
 fn App.next_msg(mut a: App, m: NextMsg, now_ns: u64) {
-    if !a.is_next_ready() { return }
     match m {
-        .Reply { id, ask, answer } => if a.next == .Some(id.clone()) { a.reply_to(id, ask, [answer.clone()]) }
-        .Go { id } => if a.guest(id) is .Some(_) { a.show_in_tree(id, now_ns) } else { a.update(.Open { id: id.clone() }, now_ns) }
+        .Reply { id, ask, answer } => if a.is_next_ready() && a.next == .Some(id.clone()) {
+            a.reply_to(id, ask, [answer.clone()])
+            // "Go there" has the keyboard then, and a second press of the same key is not for it.
+            a.asking.go = Stood {}
+        }
+        .Go { id } => if !a.can_go_there(id) { return } else if a.guest(id) is .Some(_) { a.show_in_tree(id, now_ns) } else { a.update(.Open { id: id.clone() }, now_ns) }
     }
 }
 
@@ -85,11 +93,11 @@ fn App.show_in_tree(mut a: App, id: str, now_ns: u64) {
     a.bring_in_sight(id)
 }
 
-/// What a screen reader says about it, after what tells one question from another with the same words.
-fn App.next_says(a: App) -> (str, str) {
-    let .Some(n) = a.next_need() else { return ("", "") }
-    ("${n.id} ${match n.ask { .Some(q) => q.id.clone(), .None => "" }}", "Next: ${a.next_name(n)} ${a.next_state(n).words()}. ${a.asked_line(n)}")
-}
+/// What tells one question there from another, also with the same words.
+fn App.next_told(a: App) -> str { match a.next_need() { .Some(n) => "${n.id} ${id_of(n.ask)}", .None => "" } }
+
+/// What a screen reader says about it.
+fn App.next_says(a: App) -> str { match a.next_need() { .Some(n) => "Next: ${a.next_name(n)} ${a.next_state(n).words()}. ${a.asked_line(n)}", .None => "" } }
 
 /// What it asks, in one line.
 fn App.asked_line(a: App, n: Need) -> str {
@@ -99,6 +107,15 @@ fn App.asked_line(a: App, n: Need) -> str {
 
 /// So much of a question is read out without being asked for, or stands in one line.
 priv const MOST_READ_OUT: u64 = 300
+
+/// More of a question than this has no room in any window.
+priv const MOST_OF_ASK: u64 = 2000
+
+/// It is cut before it is made fit to show, so that a very long one costs no more than others.
+priv fn start_of(text: str) -> str { text[0..std.text.floor_char_boundary(text, MOST_OF_ASK)].clone() }
+
+/// Whether `App.next_parts` has all of `q`.
+fn is_all_there(q: proto.Ask) -> bool { q.text.len() <= MOST_OF_ASK && q.title.len() <= MOST_OF_ASK && (match q.card { .Some(c) => [c.does.len(), c.what.len(), c.why.len(), c.rest.len()].all({ n => n <= MOST_OF_ASK }), .None => true }) }
 
 fn App.next_name(a: App, n: Need) -> str { one_line(match a.guest(n.id) { .Some(g) => a.guests[g].guest.name.clone(), .None => a.name_of(n.id) }) }
 
@@ -110,7 +127,7 @@ fn App.next_parts(a: App, n: Need) -> Vec<(str, bool)> {
     if n.guest { return [("Answer it where it runs.", false)] }
     if n.ask is .Some(q) {
         let all: Vec<(str, bool)> = match q.card { .Some(c) => [(c.does.clone(), false), (c.what.clone(), true), (c.why.clone(), false), (c.rest.clone(), true)], .None => [(q.title.clone(), false), (if q.text == q.title { "" } else { q.text.clone() }, true)] }
-        for (text, code) in all { for l in clean(text).split("\n") { if !l.trim().is_empty() { out.push((l.clone(), code)) } } }
+        for (text, code) in all { for l in clean(start_of(text)).split("\n") { if !l.trim().is_empty() { out.push((l.clone(), code)) } } }
         if !out.is_empty() { return out }
     }
     if a.has_proposal(n.id) { return [("${a.proposes(n.id)}.", false)] }

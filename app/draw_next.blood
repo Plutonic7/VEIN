@@ -14,7 +14,8 @@ priv const NEXT_BUTTONS: u64 = 3
 priv const MOST_IN_LINE: u64 = 200
 
 priv fn next_id() -> ui.Id { ui.key("all").child("window").child("side").child("next") }
-priv fn go_id() -> ui.Id { next_id().child("head").child("go") }
+/// That of agent `id`. It is another button for each, so that no press goes on with the next one.
+fn go_id(id: str) -> ui.Id { next_id().child("head").child("go $id") }
 priv fn ask_key(n: Need) -> str { "ask ${n.id} ${match n.ask { .Some(q) => q.id.clone(), .None => "" }}" }
 
 /// Nothing if nobody waits.
@@ -30,7 +31,7 @@ fn draw_next(a: App, mut v: ui.View<Msg>) {
                 if all.len() > 1 { v.text("more", "${all.len() - 1} more", words(mut v, 12.0, a.grey())) }
             }
             v.spacer("space", .Fill, .Fixed { pt: 1.0 })
-            button(mut v, "go", GO_THERE, .Quiet, true, Msg.Next(.Go { id: n.id.clone() }))
+            button(mut v, "go ${n.id}", GO_THERE, .Quiet, true, Msg.Next(.Go { id: n.id.clone() }))
             v.describe_label("$GO_THERE, to ${a.next_name(n)}")
         }
         if low { return }
@@ -48,18 +49,18 @@ priv fn go_w(mut v: ui.View<Msg>) -> f32 { v.measure_text(GO_THERE, ui.Font.size
 /// The sign, the name and the time in `room` points. The time always stays.
 priv fn draw_who(a: App, n: Need, room: f32, mut v: ui.View<Msg>) {
     let (name, state, stops) = (a.next_name(n), a.next_state(n), a.is_stopping(n.id))
-    let time = match a.place_of(n.id).waits_ns { .Some(ns) => lasted(ns), .None => "" }
+    let (all, time): (str, str) = match a.place_of(n.id).waits_ns { .Some(ns) => (waited(ns), if ns < MINUTE_NS { "< 1 min" } else { lasted(ns) }), .None => ("", "") }
     let font = ui.Font.sized(13.0, SANS_MEDIUM)
     let left = room - 16.0 - 8.0
     let small = ui.Font.sized(12.0, SANS)
-    let said = if time.is_empty() { "" } else if time == "just now" { "· $time" } else { "· waits $time" }
+    let said = if all.is_empty() { "" } else { "· $all" }
     // With little room the sign says that it waits.
-    if left - v.measure_text(said, small).ceil() - 5.0 < 90.0 && !time.is_empty() { said = "· $time" }
+    if left - v.measure_text(said, small).ceil() - 5.0 < std.num.min<f32>(v.measure_text(name, font).ceil() + 1.0, 90.0) && !all.is_empty() { said = "· $time" }
     let time_w: f32 = if said.is_empty() { 0.0 } else { v.measure_text(said, small).ceil() + 5.0 }
     draw_mark(mut v, state, stops)
     let shown = shortened(mut v, name, font, left - time_w - 1.0, false)
     v.text("name", shown, written(mut v, 13.0, SANS_MEDIUM, TEXT))
-    v.describe_label("$name ${state.words()}${if stops { ", $STOPS_SAID" } else { "" }}${if time.is_empty() { "" } else { ", $time" }}")
+    v.describe_label("$name ${state.words()}${if stops { ", $STOPS_SAID" } else { "" }}${if all.is_empty() { "" } else { ", $all" }}")
     if said.is_empty() { return }
     v.text("time", said, words(mut v, 12.0, a.grey()))
     v.decorative()
@@ -68,18 +69,20 @@ priv fn draw_who(a: App, n: Need, room: f32, mut v: ui.View<Msg>) {
 /// What it asks. All of it and the buttons if there is room for that, or else only how it begins.
 priv fn draw_next_ask(a: App, n: Need, mut v: ui.View<Msg>) {
     let parts = a.next_parts(n)
-    let (lines, whole) = next_lines(mut v, parts, if a.h >= NEXT_TALL_FROM { NEXT_TALL_LINES } else { NEXT_LINES })
+    let most = if a.h >= NEXT_TALL_FROM { NEXT_TALL_LINES } else { NEXT_LINES }
+    let (lines, whole) = next_lines(mut v, parts, most)
     for i in 0..lines.len() {
         v.row("line$i", ui.Box { w: .Fill, h: .Fixed { pt: NEXT_LINE_H }, align: .Center }) { mut v => v.text("text", lines[i].0, if lines[i].1 { written(mut v, 12.0, MONO, TEXT) } else { words(mut v, 13.0, TEXT) }) }
     }
     let why = a.refusal(n.id)
     if !why.is_empty() {
         let text = one_line(sentence(why))
-        v.row("problem", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+        v.row("problem", ui.Box { w: .Fill, h: .Fixed { pt: NEXT_LINE_H }, align: .Center }) { mut v =>
             v.text("text", shortened(mut v, text, ui.Font.sized(12.0, SANS), NEXT_ROOM, false), words(mut v, 12.0, RED))
             v.describe_label(text)
         }
-        return
+        // It can be answered again if there is room for both.
+        if lines.len() == most { return }
     }
     let .Some(q) = n.ask else { return }
     if !whole || !fits_beside(mut v, q) { return }
@@ -90,7 +93,7 @@ priv fn draw_next_ask(a: App, n: Need, mut v: ui.View<Msg>) {
 
 /// Whether all that can be said to `q` has room in one row.
 priv fn fits_beside(mut v: ui.View<Msg>, q: proto.Ask) -> bool {
-    if !is_simple(q) || q.choices.len() > NEXT_BUTTONS || q.choices.any({ c => !c.detail.is_empty() }) { return false }
+    if !is_simple(q) || !is_all_there(q) || q.choices.len() > NEXT_BUTTONS || q.choices.any({ c => !c.detail.is_empty() }) { return false }
     let w: f32 = 0.0 - 8.0
     for c in q.choices { w += 8.0 + answer_w(mut v, c, one_line(c.label)) }
     w <= NEXT_ROOM
@@ -148,7 +151,7 @@ fn cut_short(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
 fn App.in_next(a: App, id: ui.Id) -> bool {
     if id.is_none() { return false }
     let .Some(n) = a.next_need() else { return false }
-    if id == go_id() { return true }
+    if id == go_id(n.id) { return true }
     let .Some(q) = n.ask else { return false }
     let row = next_id().child(ask_key(n)).child("answers")
     q.choices.any { c => answer_id(row, c) == id }
@@ -157,15 +160,17 @@ fn App.in_next(a: App, id: ui.Id) -> bool {
 /// Remembers which of its controls has the keyboard, if a key led there.
 fn App.watch_next(mut a: App, focused: ui.Id, by_key: bool) {
     if (a.next is .None) || (a.typing_in() is .Some(_)) { a.next_key = ui.NO_KEY; return }
-    if a.in_next(focused) { a.next_key = if by_key { focused } else { ui.NO_KEY } } else if !focused.is_none() && focused != a.next_key { a.next_key = ui.NO_KEY }
+    let was = std.mem.replace(mut a.next_go, match a.next_need() { .Some(n) => go_id(n.id), .None => ui.NO_KEY })
+    if a.in_next(focused) || (!focused.is_none() && focused == was) { a.next_key = if by_key { focused } else { ui.NO_KEY } } else if !focused.is_none() && focused != a.next_key { a.next_key = ui.NO_KEY }
 }
 
 /// What gets the keyboard when the button that had it, at `focused`, has gone with its question or takes nothing any more.
 /// Whatever else had the keyboard then could take a key that was meant for an answer.
 fn App.next_keeps(a: App, focused: ui.Id) -> Option<ui.Id> {
-    if a.next_key.is_none() || a.next_key == go_id() || (!focused.is_none() && focused != a.next_key) || a.dialog != .None || (a.typing_in() is .Some(_)) { return .None }
+    if a.next_key.is_none() || (!focused.is_none() && focused != a.next_key) || a.dialog != .None || (a.typing_in() is .Some(_)) { return .None }
     let .Some(n) = a.next_need() else { return .None }
-    if a.in_next(focused) && a.is_next_ready() && a.takes_answer(.Next, n.id) { .None } else { .Some(go_id()) }
+    if a.next_key == go_id(n.id) { return .None }
+    if a.in_next(focused) && a.is_next_ready() && a.takes_answer(.Next, n.id) { .None } else { .Some(go_id(n.id)) }
 }
 
 /// The line with the name says all of it, and where the agent is.

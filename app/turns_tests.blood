@@ -243,3 +243,84 @@ test "a hundred agents are in their groups in less than five milliseconds" {
         assert (if best < 5_000_000 { "" } else { "${best / 1000} us" }) == ""
     }
 }
+
+priv fn every_turn() -> Vec<Option<WhoseTurn>> { [.Some(.You), .Some(.Finished), .Some(.Working), .Some(.Idle), .None] }
+
+/// Takes the one that has to come next, again and again.
+priv fn slowly(all: Vec<(Option<WhoseTurn>, str, u64)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = all.clone()
+    for turn in every_turn() {
+        while true {
+            let best: Option<u64> = .None
+            for i in 0..left.len() {
+                if left[i].0 != turn { continue }
+                let .Some(b) = best else { best = .Some(i); continue }
+                let (one, two) = (left[i].2, left[b].2)
+                let first = if turn == .Some(.You) { one < two } else if two == std.u64.MAX { one != std.u64.MAX } else { one != std.u64.MAX && one > two }
+                if first { best = .Some(i) }
+            }
+            let .Some(at) = best else { break }
+            out.push("${left[at].0} ${left[at].2}")
+            let _ = left.try_remove(at)
+        }
+    }
+    out
+}
+
+test "any mix of agents is in the order of their groups and of their time there" {
+    let seed: u64 = 5
+    for n in 0..300 {
+        let all: Vec<(Option<WhoseTurn>, str, u64)> = []
+        for i in 0..n % 24 {
+            let turn = every_turn()[dice(mut seed, 5)]
+            all.push((turn, "t$i", if dice(mut seed, 5) == 0 { std.u64.MAX } else { dice(mut seed, 9) * SECOND }))
+        }
+        let want = slowly(all)
+        all.sort_by { x, y => by_turn(x, y) }
+        assert ["${e.0} ${e.2}" for e in all] == want
+    }
+}
+
+test "one that runs again and one that needs you have their row at once, and no other moves for that" {
+    let a = all_states()
+    let t = 1000 * SECOND
+    opened_by_turn(mut a, t)
+    a.turned.over = true
+    assert turns_said(a.shown_turns()) == "You t4 t2 t3 t1, Working t6 t5, Idle t7 t8" && a.turn_ended() == ["t9"]
+    is_now(mut a, 8, .Working, .Plain, "")
+    a.tick(t + SECOND)
+    assert turns_said(a.shown_turns()) == "You t4 t2 t3 t1, Working t6 t5 t9, Idle t7 t8"
+    // A new one waits for its place, but not if it needs the person.
+    a.receive(note("thread.changed", std.json.encode(info("n1", .Working))), t + SECOND)
+    a.receive(note("thread.changed", std.json.encode(info("n2", .Blocked))), t + SECOND)
+    a.tick(t + 2 * SECOND)
+    assert turns_said(a.shown_turns()) == "You t4 t2 t3 t1 n2, Working t6 t5 t9, Idle t7 t8"
+    // The others go to their places when the first has waited long enough.
+    a.tick(t + 7 * SECOND)
+    assert a.shown_turns() == a.turns() && a.is_in_turns("n1")
+}
+
+test "a row has its group at once also if there is no other in it" {
+    let a = three()
+    opened_by_turn(mut a, SECOND)
+    a.turned.over = true
+    assert turns_said(a.shown_turns()) == "Working t1 t2 t3"
+    a.receive(note("thread.changed", std.json.encode(info("n2", .Blocked))), 2 * SECOND)
+    a.tick(2 * SECOND)
+    assert turns_said(a.shown_turns()) == "You n2, Working t1 t2 t3"
+}
+
+test "with this space, another space has its own agents at once" {
+    let a = two_projects()
+    a.set_threads([works_in("t2", APP), works_in("t3", WEB), works_in("t4", WEB)], S)
+    a.update(.Space { at: 0 }, S)
+    opened_by_turn(mut a, S)
+    a.update(.Tree(.Here { on: true }), S)
+    a.tick(S)
+    a.turned.over = true
+    let first = a.shown_turns()
+    a.update(.Space { at: 1 }, S)
+    a.tick(S + 1)
+    assert a.shown_turns() != first && a.shown_turns() == a.turns() && a.turned.over
+}
