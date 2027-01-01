@@ -728,8 +728,8 @@ vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
 vein ls [--json]
 vein read <id> [--lines N]
-vein ask <id> [<text>] [--timeout SECONDS]
-vein send <id> <text>
+vein ask [--force] <id> [<text>] [--timeout SECONDS]
+vein send [--force] <id> <text>
 vein keys <id> <key>...
 vein answer <id> <question> <answer>...
 vein interrupt <id>
@@ -797,8 +797,22 @@ as it does in a chat, and for Claude Code and Codex in a terminal when Vein can 
 or was answered before. Otherwise use `vein keys`, for example `vein keys t1 down enter`. Wait on with
 `vein ask t1`. `vein send`, `vein wait` and
 `vein read` do the steps one by one. `vein send` refuses while an agent is asking, because its Enter
-would pick an answer. If a question comes up in the moment before that Enter, the message is dropped
-and `vein wait` says `blocked`.
+would pick an answer. It ends once Enter is pressed. If a question comes up in the moment before that, Enter is not
+pressed: `vein send` says that the text stands in the agent's field, and ends with code 1. Do not send it again then, or
+it stands there twice. Once the question is answered, `vein keys t1 enter` sends it. A menu that the agent draws in the few
+milliseconds between Vein's last look and the typing can still get the text, but never Enter, unless you use `--force`. A
+menu that takes single keys, such as `y`, can find one in the text. If two messages go to the same agent
+within half a second of each other, and its menu repeats the words of the first, Vein cannot tell that menu from the first
+message, and the second one can answer it.
+
+In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
+Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
+a number or a sign such as `❯`, keys side by side such as `[a]` and `[q]` or `enter submit` and `esc dismiss`, or words such
+as `y/n`, `allow` or `esc to` near the cursor. The choices of Grok Build, such as `1 (●) Yes`, count anywhere on the screen. A
+list in an answer with an empty field below it is none. Cursor is known as `cursor-agent` and as `agent`. What it asks before
+it uses an MCP server has never been tried here, so look at it yourself when you send to Cursor. This is a guess on the safe side, and the agent is not shown as one that needs you. Look with
+`vein read t4`; if it asks nothing, `vein send --force t4 "..."` sends the text all the same, and so does
+`vein ask --force`. Into a question that Vein knows, nothing is sent with `--force` either.
 
 ```powershell
 $id = vein run --worktree fix-login claude
