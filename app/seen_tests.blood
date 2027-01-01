@@ -20,7 +20,12 @@ fn ticks(a: App) -> str {
     out
 }
 
-fn ticks_file(mut a: App, at: u64) { a.update(.Review(.Tick { at }), a.now_ns) }
+fn ticks_file(mut a: App, at: u64) {
+    let r = if a.review is .Some(v) { v.clone() } else { return }
+    let path = ""
+    if r.changes is .Some(c) && at < c.files.len() { path = c.files[at].path.clone() }
+    a.update(.Review(.Tick { path, shown: if at < r.prints.len() { r.prints[at] } else { 0 } }), a.now_ns)
+}
 
 test "a fingerprint is that of what was shown, and of git's names where not all of it was" {
     let f = change("a.txt", "@@ -1 +1 @@\n-old\n+new")
@@ -50,13 +55,13 @@ test "a file that is cut or not text has another fingerprint once anything in it
 
 test "a press ticks a file and takes the tick away, and the number of them is told" {
     let a = reviews_three()
-    assert ticks(a) == "---" && review_of(a).seen_says() == "0 of 3 seen"
+    assert ticks(a) == "---" && a.seen_says(review_of(a)) == "0 of 3 seen"
     ticks_file(mut a, 1)
     ticks_file(mut a, 2)
-    assert ticks(a) == "-++" && review_of(a).seen_says() == "2 of 3 seen"
+    assert ticks(a) == "-++" && a.seen_says(review_of(a)) == "2 of 3 seen"
     ticks_file(mut a, 2)
     ticks_file(mut a, 9)
-    assert ticks(a) == "-+-" && review_of(a).seen_says() == "1 of 3 seen" && review_of(a).file == 0
+    assert ticks(a) == "-+-" && a.seen_says(review_of(a)) == "1 of 3 seen" && review_of(a).file == 0
 }
 
 test "a tick stays when git says the same again, and goes when the file changes" {
@@ -67,7 +72,7 @@ test "a tick stays when git says the same again, and goes when the file changes"
     let c = three_files()
     c.files[1] = change("sub/b.txt", "@@ -1 +1 @@\n-old\n+newer")
     git_shows(mut a, "t2", c)
-    assert ticks(a) == "+!+" && review_of(a).seen_says() == "2 of 3 seen"
+    assert ticks(a) == "+!+" && a.seen_says(review_of(a)) == "2 of 3 seen"
     // It is as it was when it was ticked, and then it is ticked as it is now.
     git_shows(mut a, "t2", three_files())
     assert ticks(a) == "+++"
@@ -196,7 +201,7 @@ test "ticks are written once they have changed, one write after the other" {
     assert a.seen_to_keep(9 * S) is .None
     assert a.seen_to_keep(10 * S) is .Some(k) && k.places[0].files.len() == 2
     // One that did not work is tried again, but not at once.
-    a.seen_shelf.wrote(.Failed, 10 * S)
+    a.seen_shelf.wrote(.Failed("x"), 10 * S)
     assert a.seen_to_keep(11 * S) is .None && (a.seen_to_keep(60 * S) is .Some(_))
     a.seen_shelf.wrote(.Done, 60 * S)
     assert a.seen_to_keep(99 * S) is .None
@@ -306,4 +311,52 @@ test "the fingerprints of a change are taken where it is read, and not while it 
     a.finished(.Look { id: "t2" }, d, 0)
     ticks_file(mut a, 1)
     assert a.ticks[0].files[0].shown == 5
+}
+
+test "a press ticks what it was made for, also if git has said something else since" {
+    let a = reviews_three()
+    let was = review_of(a)
+    // A file has come before it, and the same press would hit another one by its place.
+    let c = three_files()
+    c.files.insert(0, change("0.txt", "@@ -1 +1,2 @@\n one\n+zero")) ?? ()
+    git_shows(mut a, "t2", c)
+    let path = if was.changes is .Some(o) { o.files[1].path.clone() } else { "" }
+    a.update(.Review(.Tick { path: path.clone(), shown: was.prints[1] }), a.now_ns)
+    assert ticks(a) == "--+-"
+    // Nobody has seen this change yet.
+    a.update(.Review(.Tick { path, shown: was.prints[1] + 1 }), a.now_ns)
+    a.update(.Review(.Tick { path: "gone.txt", shown: was.prints[1] }), a.now_ns)
+    assert ticks(a) == "--+-"
+}
+
+test "of more files than the list shows the next one without a tick is only looked for there" {
+    let a = reviewing()
+    a.take_seen(.Nothing)
+    let c = three_files()
+    c.files = [change("f$i.txt", "@@ -1 +1,2 @@\n one\n+$i") for i in 0..MOST_FILES + 2]
+    git_shows(mut a, "t2", c)
+    for i in 0..MOST_FILES - 1 { ticks_file(mut a, i) }
+    assert a.seen_says(review_of(a)) == "199 of 202 seen" && a.next_unseen() == .Some(MOST_FILES - 1)
+    ticks_file(mut a, MOST_FILES - 1)
+    assert a.seen_says(review_of(a)) == "200 of 202 seen · more than 200 files" && a.next_unseen() is .None
+}
+
+test "a file of ticks that cannot be read now is no foreign one, and is read later" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-seen")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), SEEN_FILE)
+        std.sys.Fs.make_dir_all(file)?
+        let a = reviews_three()
+        a.seen_shelf = Shelf {}
+        a.seen_shelf.ask(S)
+        assert a.seen_shelf.looks(S)
+        a.take_seen(read_kept<SeenFile>(dir.path(), SEEN_FILE), S)
+        ticks_file(mut a, 0)
+        assert !a.seen_shelf.foreign && (a.seen_to_keep(9 * S) is .None) && a.review_tips().any({ t => t.1.contains("could not be read") })
+        assert !a.seen_shelf.looks(S + 1) && a.seen_shelf.looks(3 * S)
+        std.sys.Fs.remove_tree(file)?
+        a.take_seen(read_kept<SeenFile>(dir.path(), SEEN_FILE), 3 * S)
+        assert ticks(a) == "+--" && (a.seen_to_keep(4 * S) is .Some(_)) && a.review_tips().all({ t => !t.1.contains(SEEN_FILE) })
+    }
 }

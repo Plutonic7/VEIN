@@ -9,6 +9,8 @@ namespace app
 @derive(Eq, Show)
 struct Note {
     id: u64 = 0,
+    /// By this all windows know it. One without a word has none yet.
+    key: u64 = 0,
     path: str,
     old: bool = false,
     from: u64,
@@ -16,13 +18,18 @@ struct Note {
     /// Those lines with their signs, but no more than five and each cut if it is long, and how many lines of the patch it is about.
     quoted: Vec<str>,
     lines: u64 = 1,
+    around: Beside = Beside {},
     text: str,
     state: NoteState = .Written,
-    /// Where they are in the patch now. They are not there any more if it is `lost`.
+    /// Where they are in the patch now, and the number of the first. They are not there any more if it is `lost`.
     at: u64 = 0,
     end: u64 = 0,
+    now: u64 = 0,
     lost: bool = false,
 }
+
+/// By what a note finds its lines again: the fingerprint of all of them, and those of the nearest two before and after that have a word.
+@derive(Eq, Show, std.Json) struct Beside { print: u64 = 0, before: Vec<u64> = [], after: Vec<u64> = [] }
 
 @derive(Eq, Show)
 enum NoteMsg {
@@ -47,6 +54,8 @@ enum NoteMsg {
     Send,
     Copy,
     Forget,
+    /// Closes the window although notes could not be saved.
+    Leave,
 }
 
 /// The note of agent `id` that is being written.
@@ -55,6 +64,11 @@ struct Writing { id: str, note: u64, pad: Pad }
 /// How many lines a note quotes, and how many bytes of each.
 priv const MOST_QUOTED: u64 = 5
 priv const QUOTE_BYTES: u64 = 500
+/// How many lines on each side a note remembers, and how far away they still tell where it is.
+priv const MOST_BESIDE: u64 = 2
+priv const NEAR: u64 = 8
+/// A line that stands in more places than this tells nothing.
+priv const MOST_ALIKE: u64 = 500
 /// How many notes an agent has at most, and how long one is. Two of the longest fit in one message.
 priv const MOST_NOTES: u64 = 200
 priv const NOTE_BYTES: u64 = 200_000
@@ -84,11 +98,100 @@ priv fn Note.stands_at(mut n: Note, part: [Line]) {
     n.lost = false
 }
 
-/// A note about these lines.
-priv fn about_lines(path: str, part: [Line]) -> Note {
-    let n = Note { path: path.clone(), from: 0, to: 0, quoted: [quote(part[i].text) for i in 0..std.num.min(part.len, MOST_QUOTED)], lines: part.len, text: "" }
+/// A note about these lines of its file.
+priv fn about_lines(path: str, part: [Line], around: Beside) -> Note {
+    let n = Note { path: path.clone(), from: 0, to: 0, quoted: [quote(part[i].text) for i in 0..std.num.min(part.len, MOST_QUOTED)], lines: part.len, around: around.clone(), text: "" }
     n.stands_at(part)
+    n.now = n.from
     n
+}
+
+/// Fingerprints of the lines of a file in its patch: of each without its sign, and sums by which those of many lines are compared at once.
+/// `places` are where the lines stand that notes remember from beside them.
+priv struct Marks { all: Vec<Line>, body: Vec<u64>, sums: Vec<u64>, places: Map<u64, Vec<u64>> }
+
+priv const MARK_BASE: u64 = 1099511628211
+
+priv fn marks_of(all: Vec<Line>) -> Marks {
+    let m = Marks { all: all.clone(), body: [], sums: [0], places: Map.new() }
+    for i in 0..all.len() {
+        let text = std.bytes.of_str(all[i].text)
+        m.body.push(std.hash.xxh64(text.view_of()[std.num.min(1, text.len())..text.len()], 1))
+        m.sums.push(m.sums[i].wrapping_mul(MARK_BASE).wrapping_add(std.hash.xxh64(text.view_of(), 0)))
+    }
+    m
+}
+
+/// Looks where the lines are that these notes remember. There can be many of both, so it looks at each line once.
+priv fn Marks.find_beside(mut m: Marks, notes: [Note]) {
+    for n in notes { for p in n.around.before { m.places.insert(p, []) }; for p in n.around.after { m.places.insert(p, []) } }
+    if m.places.len() == 0 { return }
+    for i in 0..m.body.len() { if m.places.lookup(m.body[i]) is .Some(at) && at.len() <= MOST_ALIKE { let more = at.clone(); more.push(i); m.places.insert(m.body[i], more) } }
+}
+
+/// Where the note can be by what is beside it, and what of that tells anything. A line that is everywhere does not.
+priv fn Marks.near(m: Marks, n: Note) -> (Beside, Vec<u64>) {
+    let (out, tried) = (Vec.new<u64>(), Set.new<u64>())
+    let told = Beside { print: n.around.print }
+    for after in [false, true] { for p in if after { n.around.after } else { n.around.before } {
+        let at = m.places.lookup(p) ?? []
+        if at.len() > MOST_ALIKE { continue }
+        if after { told.after.push(p) } else { told.before.push(p) }
+        for i in at { for far in 1..NEAR + 1 {
+            if after && i + 1 < n.lines + far { break }
+            let from = if after { i + 1 - n.lines - far } else { i + far }
+            if tried.insert(from) { out.push(from) }
+        } }
+    } }
+    (told, out)
+}
+
+/// The fingerprint of `n` lines from number `i` on, with their signs.
+priv fn Marks.over(m: Marks, i: u64, n: u64) -> u64 {
+    let (power, base, left) = (1u64, MARK_BASE, n)
+    while left > 0 { if left % 2 == 1 { power = power.wrapping_mul(base) }; base = base.wrapping_mul(base); left /= 2 }
+    m.sums[i + n].wrapping_sub(m.sums[i].wrapping_mul(power))
+}
+
+/// Calls `see` with each line before or after the lines from `i` to `to`, the nearest first, as far as the patch goes on without a gap.
+priv fn Marks.beside(m: Marks, i: u64, to: u64, after: bool, see: |u64, u64| -> bool) {
+    let (at, far) = (if after { to } else { i }, 1u64)
+    while far <= NEAR && (if after { at + 1 < m.all.len() && m.all[at + 1].at == m.all[at].at + 1 } else { at > 0 && m.all[at].at == m.all[at - 1].at + 1 }) {
+        at = if after { at + 1 } else { at - 1 }
+        if !see(at, far) { return }
+        far += 1
+    }
+}
+
+/// What tells the `n` lines from number `i` on from others that say the same.
+priv fn Marks.around(m: Marks, i: u64, n: u64) -> Beside {
+    let out = Beside { print: m.over(i, n) }
+    for after in [false, true] {
+        let found: Vec<u64> = []
+        m.beside(i, i + n - 1, after) { at, _ =>
+            // An empty line or a bracket stands everywhere.
+            if has_word(m.all[at].text) { found.push(m.body[at]) }
+            found.len() < MOST_BESIDE
+        }
+        if after { out.after = found } else { out.before = found }
+    }
+    out
+}
+
+priv fn has_word(text: str) -> bool { std.bytes.of_str(text).any({ b => b >= 128 || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }) }
+
+/// How well the lines beside these fit to `want`: the nearer one of them is, the better.
+priv fn Marks.fits(m: Marks, i: u64, n: u64, want: Beside) -> u64 {
+    let sum: u64 = 0
+    for after in [false, true] {
+        let left = if after { want.after.clone() } else { want.before.clone() }
+        if left.is_empty() { continue }
+        m.beside(i, i + n - 1, after) { at, far =>
+            if left.find_index({ p => p == m.body[at] }) is .Some(k) { let _ = left.try_remove(k); sum += NEAR + 1 - far }
+            !left.is_empty()
+        }
+    }
+    sum
 }
 
 /// Where in `all` lines stand that begin what one of these notes quotes. There can be many of both, so it looks at each line once.
@@ -105,21 +208,32 @@ priv fn starts_of(notes: [Note], all: Vec<Line>) -> Map<str, Vec<u64>> {
     out
 }
 
-/// Looks for the lines that the note quotes, which begin at one of `starts`, near where they were first. One that was sent keeps the
-/// numbers that the agent was told.
-priv fn Note.look_for(mut n: Note, all: Vec<Line>, starts: Vec<u64>) {
-    let (best, far) = (Option<u64>.None, 0u64)
-    for i in starts {
-        if !n.is_quoted_at(all, i) { continue }
-        // Its number is that of the first line on its side.
-        let first = i
-        while first + 1 < std.num.min(i + n.lines, all.len()) && (all[first].kind == .Removed) != n.old { first += 1 }
-        let d = if all[first].n > n.from { all[first].n - n.from } else { n.from - all[first].n }
-        if best is .None || d < far { best = .Some(i); far = d }
+/// Looks for the lines that the note is about, which begin at one of `starts`. Of several places it is the one whose lines beside it are
+/// most like those that it had, and if two are alike in that the one that has not moved. Else nobody can say which it is. One that was
+/// sent keeps the numbers that the agent was told.
+priv fn Note.look_for(mut n: Note, m: Marks, starts: Vec<u64>) {
+    let (best, most) = (Vec.new<u64>(), 0u64)
+    let (told, near) = m.near(n)
+    let knows = !told.before.is_empty() || !told.after.is_empty()
+    for i in if knows { near } else { starts } {
+        if i + n.lines > m.all.len() || !n.is_quoted_at(m.all, i) || m.over(i, n.lines) != n.around.print { continue }
+        let fits = m.fits(i, n.lines, told)
+        if best.is_empty() || fits > most { best = [i]; most = fits } else if fits == most { best.push(i) }
     }
-    let .Some(i) = best else { n.lost = true; return }
-    let part = all.slice(i, std.num.min(i + n.lines, all.len()))
+    if best.len() > 1 { best.retain { i => m.number_at(i, n) == n.now } }
+    // Where nothing around it is as it was there is only another line that looks the same, and that is not among these.
+    if best.len() != 1 { n.lost = true; return }
+    let part = m.all.slice(best[0], best[0] + n.lines)
+    n.now = m.number_at(best[0], n)
     if n.state == .Sent { n.at = part[0].at; n.end = part[part.len() - 1].at; n.lost = false } else { n.stands_at(part.view_of()) }
+    n.around = m.around(best[0], n.lines)
+}
+
+/// The number that the note would have at line `i`: that of the first line on its side.
+priv fn Marks.number_at(m: Marks, i: u64, n: Note) -> u64 {
+    let first = i
+    while first + 1 < std.num.min(i + n.lines, m.all.len()) && (m.all[first].kind == .Removed) != n.old { first += 1 }
+    m.all[first].n
 }
 
 priv fn Note.is_quoted_at(n: Note, all: Vec<Line>, i: u64) -> bool {
@@ -149,7 +263,7 @@ fn App.note_msg(mut a: App, m: NoteMsg, now_ns: u64) {
         }
         .List => { a.on_review { mut r => r.lists = !r.lists }; a.fit_lines() }
         .Ask { only } => a.ask_to_send(only)
-        .Change | .Over | .Send | .Copy | .Forget => {}
+        .Change | .Over | .Send | .Copy | .Forget | .Leave => {}
     }
 }
 
@@ -158,7 +272,6 @@ fn App.set_notes(mut a: App, id: str, notes: Vec<Note>) {
     let k = a.kept(id)
     let name = if notes.is_empty() { "" } else { one_line(a.name_of(id)) }
     a.keep(id, Kept { notes: notes.clone(), name, ..k })
-    a.notes_shelf.changed = true
 }
 
 /// Changes the note `n` of agent `id`.
@@ -213,8 +326,10 @@ priv fn App.type_note(mut a: App, m: PadMsg) {
     let was = a.note_here(n)
     a.writing = .Some(Writing { id: id.clone(), note: n, pad })
     if was is .Some(o) && o.text != text {
-        // It is another one than the agent has got, so it goes again with the next message.
-        a.on_note(id, n) { mut it => it.text = text.clone(); it.state = .Written }
+        // It is another one than the agent has got, so it goes again with the next message. And once it was without a word, other
+        // windows have forgotten it.
+        let key = if o.state != .Written || o.is_blank() { a.new_key() } else { o.key }
+        a.on_note(id, n) { mut it => it.text = text.clone(); it.state = .Written; it.key = key }
         if o.state != .Written { a.place_notes() }
     }
     if !(m is .Typed(_)) { a.lay_notes() }
@@ -228,10 +343,7 @@ priv fn App.remove_note(mut a: App, n: u64) {
     if a.writing is .Some(w) && w.note == n { a.writing = .None; a.edge.led = false }
     let k = a.kept(id)
     k.notes.retain { o => o.id != n }
-    for i in 0..k.reworded.len() { k.reworded[i].ids.retain { o => o != n } }
-    k.reworded.retain { d => !d.ids.is_empty() }
-    a.keep(id, k)
-    a.set_notes(id, a.kept(id).notes)
+    a.set_notes(id, k.notes)
     a.lay_notes()
     a.fit_lines()
 }
@@ -261,8 +373,10 @@ priv fn App.write_note(mut a: App, from: u64, to: u64) {
 /// A note about what there is of the file between these two lines of its patch.
 priv fn note_about(f: work.FileChange, from: u64, to: u64) -> Option<Note> {
     let (lo, hi) = (std.num.min(from, to), std.num.max(from, to))
-    let part = [l.clone() for l in code_of(f) if l.at >= lo && l.at <= hi]
-    if part.is_empty() { .None } else { .Some(about_lines(f.path, part.view_of())) }
+    let all = code_of(f)
+    let .Some(i) = all.find_index({ l => l.at >= lo && l.at <= hi }) else { return .None }
+    let n = all.count { l => l.at >= lo && l.at <= hi }
+    .Some(about_lines(f.path, all.slice(i, i + n).view_of(), marks_of(all).around(i, n)))
 }
 
 /// Whether the keys of the lines are for them: the view has the keyboard, and no field there.
@@ -323,7 +437,7 @@ fn App.press_line(mut a: App, x: f32, y: f32, shift: bool, box: Option<ui.Rect> 
         let row = b.top + ((y - r.y) / cell.cell_h).to_u64()
         if row >= b.rows.len() || b.rows[row].kind != .Pad { return false }
         let (l, to) = (b.rows[row].clone(), b.clone())
-        to.pad.go(l.sub, l.n + (std.num.max<f32>(x - r.x - LINE_PAD, 0.0) / cell.cell_w + 0.5).to_u64())
+        to.pad.go(l.sub, l.n + col_at(l.text, (x - r.x - LINE_PAD) / cell.cell_w))
         to.on = true
         a.set_box(to)
         return true
@@ -341,7 +455,7 @@ fn App.press_line(mut a: App, x: f32, y: f32, shift: bool, box: Option<ui.Rect> 
         .Pad => {
             if a.writing is .Some(w) {
                 let pad = w.pad.clone()
-                pad.go(l.sub, l.n + (std.num.max<f32>(x - numbers, 0.0) / cell.cell_w + 0.5).to_u64())
+                pad.go(l.sub, l.n + col_at(l.text, (x - numbers) / cell.cell_w))
                 a.writing = .Some(Writing { id: w.id.clone(), note: w.note, pad })
                 a.edge.led = true
                 a.lay_notes()
@@ -368,7 +482,7 @@ priv fn App.takes_more(mut a: App, from: u64, to: u64) -> bool {
     if it.state != .Written || it.lost || r.file >= c.files.len() || c.files[r.file].path != it.path { return false }
     let .Some(now) = note_about(c.files[r.file], from, to) else { return false }
     let id = w.id.clone()
-    a.on_note(id, it.id) { mut n => n.from = now.from; n.to = now.to; n.old = now.old; n.at = now.at; n.end = now.end; n.lines = now.lines; n.quoted = now.quoted.clone() }
+    a.on_note(id, it.id) { mut n => n.from = now.from; n.to = now.to; n.old = now.old; n.at = now.at; n.end = now.end; n.now = now.now; n.lines = now.lines; n.quoted = now.quoted.clone(); n.around = now.around.clone() }
     a.edge.led = true
     a.lay_notes()
     a.bring_note()
@@ -400,8 +514,11 @@ fn App.place_notes(mut a: App) {
         if now is .None { now = c.files.find_index { f => f.was == path } }
         let lines = match now { .Some(at) => code_of(c.files[at]), .None => [] }
         let name = match now { .Some(at) => c.files[at].path.clone(), .None => path.clone() }
-        let starts = starts_of([n.clone() for n in all if n.path == path].view_of(), lines)
-        for j in i..all.len() { if all[j].path == path { all[j].look_for(lines, starts.lookup(all[j].quoted[0]) ?? []); all[j].path = name.clone() } }
+        let here = [n.clone() for n in all if n.path == path]
+        let starts = starts_of(here.view_of(), lines)
+        let marks = marks_of(lines)
+        marks.find_beside(here.view_of())
+        for j in i..all.len() { if all[j].path == path { all[j].look_for(marks, starts.lookup(all[j].quoted[0]) ?? []); all[j].path = name.clone() } }
         if name != path { done.push(name) }
     }
     a.set_notes(id, all)
@@ -435,7 +552,7 @@ fn App.lay_notes(mut a: App) {
             rows.push(Line { kind: .Below, text: "" })
         } else { for l in wrapped([Line { kind: .Said, text: t.clone() } for t in n.text.trim().split("\n")], cols) { rows.push(l.clone()) } }
         // What has become of it has a row of its own if the first line has no room for that.
-        let beside = !open && !n.lost && n.state != .Unsure && (rows.is_empty() || rows[0].text.len() + STATE_COLS <= cols)
+        let beside = !open && !n.lost && n.state != .Unsure && (rows.is_empty() || std.text.str_width(rows[0].text) + STATE_COLS <= cols)
         let all: Vec<Line> = if beside { [] } else { [Line { kind: .Head, text: a.note_head(n) }] }
         for l in rows { all.push(l.clone()) }
         let end = if n.lost || n.path != path { 0 } else { n.end }

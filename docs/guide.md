@@ -746,13 +746,20 @@ work on one repository without touching each other's files or yours.
   shows the whole message, with the file, the lines and what stands there. You can change it, and "Send" sends just that. This works
   for chats and for Claude Code and Codex in a terminal, but not while the agent asks something; for others there is "Copy".
 - A note says whether it was sent. If the connection was lost on the way, it "may not have arrived", and only "Send again" sends it
-  again. If you change a note that was sent, it goes with the next message. After a refresh a note moves with its line, or says that
-  this line has changed.
+  again. If you change a note that was sent, it goes with the next message. After a refresh a note moves with its line. Vein knows the
+  line by what stands on it and around it. If that leaves no place or more than one, the note says "this line has changed" and goes to
+  no other line that only looks the same. If you change the message and then cancel, your words are kept for the next time, until one
+  of its notes changes, goes or a new one comes. The box says so then.
 - Notes that were not sent are kept in `%LOCALAPPDATA%\vein\notes.json`. They quote lines of your code, so the file holds code. It is on
   this computer only, in plain text. A note leaves the file when it was sent or you delete it, and there is no time limit before
   that; one that "may not have arrived" stays too. Sent notes stay in the list until you close the window. If the agent of a note is
   removed, a box shows the note once more, to copy or to delete, and again at the next start until you delete it. An agent has at
   most 200 notes.
+- Several windows share these notes. A window takes over what was written, sent or deleted in the others when you come to it and before
+  it shows a message, so nothing goes twice. If you have changed the same note in both, you have two notes. Of ticks the window that
+  writes last has the say.
+- If the file of notes cannot be read or written, "not kept" stands beside "Notes", and the reason if you point at that. Vein tries again
+  after a while. If you close the window before that has worked, it asks once whether to close anyway, and you can copy the notes.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked

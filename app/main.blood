@@ -67,7 +67,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn run() -> u8 needs { std.sys.Threads, std.sys.Random, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
@@ -81,7 +81,10 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     w.app.windows = windows_folder()
-    if !w.home.is_empty() { w.ask(.ReadSeen { home: w.home.clone() }); w.ask(.ReadNotes { home: w.home.clone() }) }
+    w.app.keeps_files = !w.home.is_empty()
+    w.app.note_seed = try { proto.new_token()? } catch { std.os.Errno { .. } => "${std.perf.now_ns()} ${w.home}" }
+    w.app.seen_shelf.ask(std.perf.now_ns())
+    w.app.notes_shelf.ask(std.perf.now_ns())
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -296,7 +299,7 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
 
 /// Asks which editors are there, also one that was installed since the settings were open last, and whether the program is
 /// there that the person has typed.
-priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, Win32 } {
+priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, Win32 } {
     let open = w.app.dialog is .Settings(_)
     if (w.looked is .None) || open && w.looked == .Some(false) { w.app.seeks_editors = w.app.editors.is_empty(); w.app.ask_program_again(); w.ask(.Editors(installed_here())) }
     w.looked = .Some(open)
@@ -304,14 +307,14 @@ priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.s
 }
 
 /// Has the disk asked beside the window, and `hear` takes the answer.
-priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, Win32 } {
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
     let about: Option<str> = if q is .Changes { id, .. } { .Some(id.clone()) } else { .None }
     let (ticks, notes) = ((q is .ReadSeen { .. }) || (q is .KeepSeen { .. }), (q is .ReadNotes { .. }) || (q is .KeepNotes { .. }))
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if ticks { w.app.seen_shelf.wrote(.Failed, std.perf.now_ns()); return }; if notes { w.app.notes_shelf.wrote(.Failed, std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if ticks { w.app.seen_shelf.failed(std.perf.now_ns()); return }; if notes { w.app.notes_shelf.failed(std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -327,20 +330,22 @@ priv fn Win.hear(mut w: Win) {
             .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
             .Program { program, problem } => w.app.program_said(program, problem)
             .Changes { id, done } => w.app.finished(.Look { id: id.clone() }, move done, std.perf.now_ns())
-            .SeenRead(f) => w.app.take_seen(f)
+            .SeenRead(f) => w.app.take_seen(f, std.perf.now_ns())
             .SeenKept(how) => w.app.seen_shelf.wrote(how, std.perf.now_ns())
-            .NotesRead(f) => w.app.take_notes(f)
-            .NotesKept(how) => w.app.notes_shelf.wrote(how, std.perf.now_ns())
+            .NotesRead(f) => w.app.take_notes(f, std.perf.now_ns())
+            .NotesKept { how, now } => w.app.notes_kept(how, now, std.perf.now_ns())
         }
         w.dirty = true
     }
 }
 
-/// Writes what has changed of what is kept for the next time, beside the window.
-priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+/// Reads and writes what is kept for the next time, beside the window.
+priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, Win32 } {
     if w.home.is_empty() { return }
+    if w.app.seen_shelf.looks(std.perf.now_ns()) { w.ask(.ReadSeen { home: w.home.clone() }) }
+    if w.app.notes_shelf.looks(std.perf.now_ns()) { w.ask(.ReadNotes { home: w.home.clone() }) }
     if w.app.seen_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepSeen { home: w.home.clone(), what: move what }) }
-    if w.app.notes_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepNotes { home: w.home.clone(), what: move what }) }
+    if w.app.notes_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepNotes { home: w.home.clone(), what: move what, known: w.app.known_notes() }) }
 }
 
 /// The same when the window has closed, for what has not been written by then. A disk that does not answer is not waited for.
@@ -348,7 +353,7 @@ priv fn Win.keep_last(mut w: Win) needs { std.sys.Fs, std.sys.Clock } {
     let until = std.perf.now_ns() + LAST_WORDS_NS
     while (w.app.seen_shelf.busy || w.app.notes_shelf.busy) && std.perf.now_ns() < until { w.hear(); std.sys.Clock.sleep(std.time.millis(5)) }
     if w.app.seen_to_keep(18446744073709551615) is .Some(what) { let _ = write_kept(w.home, SEEN_FILE, what) }
-    if w.app.notes_to_keep(18446744073709551615) is .Some(what) { let _ = write_kept(w.home, NOTES_FILE, what) }
+    if w.app.notes_to_keep(18446744073709551615) is .Some(what) { let _ = keep_notes(w.home, what.agents, w.app.known_notes()) }
 }
 
 /// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
@@ -437,7 +442,7 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
 }
 
 /// Does what the window can do alone, and returns the effects that need the server.
-fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let out: Vec<Effect> = []
     while !w.app.effects.is_empty() {
         let now = std.mem.replace(mut w.app.effects, [])
@@ -461,7 +466,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
 }
 
 /// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
-fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let wait = if w.wants_frame() { 0 } else { ms }
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let n: u64 = {
@@ -495,6 +500,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     w.ready_editors()
     w.hear()
     w.keep_files()
+    if w.app.quits { w.quit = true }
     if w.app.aim.due { w.aim(); w.show_cursor() }
     if w.wants_frame() && !w.quit { w.draw_frame(); if w.app.aim.ctrl { w.aim(); w.show_cursor() }; w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
     w.select_number()
@@ -618,8 +624,8 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, W
     w.app.heed_escape(ev)
     if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
-        ui.engine.EV_QUIT => w.quit = true
-        ui.engine.EV_FOCUS => { w.app.activate(true, now); w.dirty = true }
+        ui.engine.EV_QUIT => w.app.close_window(now)
+        ui.engine.EV_FOCUS => { w.app.activate(true, now); w.app.notes_shelf.ask(now); w.dirty = true }
         ui.engine.EV_BLUR => { w.app.activate(false, now); w.to_pane(ev, w.app.focus, now); w.dirty = true }
         ui.engine.EV_RESIZE => {
             w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)

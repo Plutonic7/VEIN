@@ -2,8 +2,8 @@
 /// refusals as what is written on the card of an agent (peek.blood).
 namespace app
 
-/// A message that the person has changed. It was `made` of these notes.
-@derive(Eq, Show) struct Reworded { ids: Vec<u64>, made: str, text: str }
+/// A message that the person has changed. It was `made` of these notes, which had these fingerprints.
+@derive(Eq, Show) struct Reworded { ids: Vec<u64>, prints: Vec<u64>, made: str, text: str }
 
 /// The box that shows a message before it goes to agent `id`. With a reason why that one has `gone` it can only be copied.
 @derive(Eq, Show)
@@ -11,6 +11,9 @@ struct SendBox {
     id: str,
     name: str,
     ids: Vec<u64>,
+    prints: Vec<u64> = [],
+    /// Why what the person had written there has given way to the notes as they are now.
+    anew: str = "",
     /// What the notes say, and how many of them have no room in it.
     made: str,
     left: u64 = 0,
@@ -20,8 +23,10 @@ struct SendBox {
     top: u64 = 0,
     problem: str = "",
     gone: str = "",
-    /// Which of `App.left_notes` it is about.
+    /// Which of `App.left_notes` it is about, if that is why.
     of: u64 = 0,
+    /// The window is about to close, and these notes could not be saved.
+    closes: bool = false,
 }
 
 /// What the message says about this note. A line of a file stands between fences that are longer than any in it, and after its sign, so
@@ -35,6 +40,9 @@ priv fn Note.part(n: Note) -> str {
     let more = n.lines - std.num.min(n.lines, n.quoted.len())
     "${one_line(unhidden(n.path))}, ${if n.from == n.to { "line ${n.from}" } else { "lines ${n.from}-${n.to}" }} of the $side version${if n.lost { ", changed since" } else { "" }}:\n$fence\n${std.text.join(quoted, "\n")}\n$fence\n${if more > 0 { "(and ${counted(more, "more line")})\n" } else { "" }}${unhidden(n.text).trim()}"
 }
+
+/// What of a note the person has made: its words, and which lines it is about. It stays while those only move.
+priv fn Note.print(n: Note) -> u64 { print_of([n.text.clone(), n.path.clone(), "${n.old} ${n.lines} ${n.around.print}"]) }
 
 priv const FIRST_WORDS: str = "Notes on your changes. What stands between fences is quoted from the files."
 
@@ -78,26 +86,59 @@ fn App.ask_to_send(mut a: App, only: u64) {
     let want = [n.id for n in a.kept(id).notes if if only == 0 { n.state == .Written } else { n.id == only && n.state != .Sending }]
     if want.is_empty() || a.dialog != .None { return }
     a.tip = .None
+    // Another window may have sent some of them.
+    a.notes_shelf.ask(a.now_ns)
     a.set_box(a.box_for(id, want, only == 0))
 }
 
-/// The box for these notes of agent `id`. A message of them that the person has changed is there as it was left.
-priv fn App.box_for(a: App, id: str, want: Vec<u64>, all: bool) -> SendBox {
+/// Whether what other windows have done to the notes is still being looked for. Nothing is sent before that is known.
+fn App.waits_for_notes(a: App) -> bool { a.keeps_files && (a.notes_shelf.news_ns is .Some(_)) }
+
+priv const ANEW: str = "Your changes to this message are gone, because its notes have changed since."
+
+/// The box for these notes of agent `id`. A message of them that the person has changed is there as it was left, if they are still what it
+/// was made of, and no more should go with it.
+priv fn App.box_for(mut a: App, id: str, want: Vec<u64>, all: bool) -> SendBox {
     let k = a.kept(id)
     let b = SendBox { id: id.clone(), name: one_line(a.name_of(id)), ids: [], made: "", pad: pad_of("") }
-    if k.reworded.find_index({ d => d.ids.any({ i => want.contains(i) }) }) is .Some(i) {
-        b.ids = k.reworded[i].ids.clone()
-        b.made = k.reworded[i].made.clone()
-        b.pad = pad_of(k.reworded[i].text)
+    let notes = that_fit([n.clone() for n in k.notes if want.contains(n.id)].view_of())
+    let old = [d.clone() for d in k.reworded if d.ids.any({ i => want.contains(i) })]
+    if old.len() == 1 && k.still_has(old[0]) && notes.all({ n => old[0].ids.contains(n.id) }) {
+        b.ids = old[0].ids.clone()
+        b.prints = old[0].prints.clone()
+        b.made = old[0].made.clone()
+        b.pad = pad_of(old[0].text)
     } else {
-        let notes = that_fit([n.clone() for n in k.notes if want.contains(n.id)].view_of())
         b.ids = [n.id for n in notes]
+        b.prints = [n.print() for n in notes]
         b.made = message_of(notes.view_of())
         b.pad = pad_of(b.made)
+        if !old.is_empty() { b.anew = ANEW; k.reworded.retain { d => !old.contains(d) }; a.keep(id, k) }
     }
     if all { b.left = k.notes.count { n => n.state == .Written && !b.ids.contains(n.id) } }
     b
 }
+
+/// Whether the notes of this message are all there and were not changed or sent.
+priv fn Kept.still_has(k: Kept, d: Reworded) -> bool {
+    for i in 0..d.ids.len() { if !k.notes.any({ n => n.id == d.ids[i] && n.print() == d.prints[i] && (n.state == .Written || n.state == .Unsure) }) { return false } }
+    true
+}
+
+/// Another window has changed notes. The box shows those that there are now, or goes if there is none of them any more.
+fn App.meet_box(mut a: App) {
+    let .Send(b) = a.dialog else { return }
+    if !b.gone.is_empty() || a.kept(b.id).still_has(Reworded { ids: b.ids.clone(), prints: b.prints.clone(), made: "", text: "" }) { return }
+    let k = a.kept(b.id)
+    let want = [n.id for n in k.notes if b.ids.contains(n.id) && (n.state == .Written || n.state == .Unsure)]
+    k.reworded.retain { d => !d.ids.any({ i => b.ids.contains(i) }) }
+    a.keep(b.id, k)
+    if want.is_empty() { a.lose_box(); return }
+    a.set_box(SendBox { anew: "These notes were changed, sent or deleted in another window. This is what there is of them now.", ..a.box_for(b.id, want, b.left > 0) })
+}
+
+/// What the box is about was sent or deleted in another window.
+fn App.lose_box(mut a: App) { a.dialog = .Notice { why: "These notes were sent or deleted in another window." }; a.stale = true }
 
 /// How wide the box is, and how many rows of the text it shows.
 fn App.box_w(a: App) -> f32 { std.num.min<f32>(a.w - 60.0, 720.0) }
@@ -144,7 +185,8 @@ fn App.box_msg(mut a: App, b: SendBox, m: NoteMsg) {
         }
         .Send => a.send_notes(b)
         .Copy => a.effects.push(.Copy { text: b.pad.text() })
-        .Forget => if !b.gone.is_empty() { a.left_notes.retain { l => l.n != b.of }; a.notes_shelf.changed = true; a.dialog = .None }
+        .Leave => if b.closes { a.quits = true }
+        .Forget => if b.of != 0 { a.left_notes.retain { l => l.n != b.of }; a.notes_shelf.changed = true; a.dialog = .None }
         .Open { .. } | .Remove { .. } | .Choose { .. } | .Write | .List | .Ask { .. } => {}
     }
 }
@@ -153,23 +195,26 @@ fn App.box_msg(mut a: App, b: SendBox, m: NoteMsg) {
 priv fn App.reword(mut a: App, b: SendBox, text: str) {
     let k = a.kept(b.id)
     k.reworded.retain { d => !d.ids.any({ i => b.ids.contains(i) }) }
-    if text != b.made { k.reworded.push(Reworded { ids: b.ids.clone(), made: b.made.clone(), text: text.clone() }) }
+    if text != b.made { k.reworded.push(Reworded { ids: b.ids.clone(), prints: b.prints.clone(), made: b.made.clone(), text: text.clone() }) }
     a.keep(b.id, k)
 }
 
 /// Sends what the box shows, all of it and nothing else.
 priv fn App.send_notes(mut a: App, b: SendBox) {
     let text = b.pad.text()
-    if !b.gone.is_empty() || text.trim().is_empty() || !a.holds_notes(b.id).is_empty() { return }
+    if !b.gone.is_empty() || text.trim().is_empty() || !a.holds_notes(b.id).is_empty() || a.waits_for_notes() { return }
     if std.json.encode(text).len() > MAX_MESSAGE { a.set_box(SendBox { problem: "The message is too long to be sent.", ..b.clone() }); return }
     let k = a.kept(b.id)
     let ids = [n.id for n in k.notes if b.ids.contains(n.id)]
     if ids.is_empty() { return }
+    let unsure = [n.id for n in k.notes if ids.contains(n.id) && n.state == .Unsure]
     for i in 0..k.notes.len() { if ids.contains(k.notes[i].id) { k.notes[i].state = .Sending } }
     a.keep(b.id, Kept { note: "", link: "", problem: "", ..k.clone() })
     a.set_notes(b.id, k.notes)
     a.dialog = .None
-    a.send_text(b.id, text, ids)
+    a.send_text(b.id, text, ids, unsure)
+    // Other windows are to know it at once.
+    a.notes_shelf.from_ns = 0
     a.lay_notes()
     a.fit_lines()
 }
@@ -181,7 +226,9 @@ fn App.notes_told(mut a: App, was: Telling, r: std.Result<(), str>) {
     let k = a.kept(was.id)
     let n = was.notes.len()
     let now = match r { .Ok(_) => NoteState.Sent, .Err(why) => if is_entered_late(why) { NoteState.Unsure } else { NoteState.Written } }
-    for i in 0..k.notes.len() { if was.notes.contains(k.notes[i].id) { k.notes[i].state = now } }
+    // Of one that may have arrived before nobody knows more now.
+    for i in 0..k.notes.len() { let id = k.notes[i].id; if was.notes.contains(id) { k.notes[i].state = if now == .Written && was.unsure.contains(id) { .Unsure } else { now } } }
+    a.notes_shelf.from_ns = 0
     match r {
         .Ok(_) => { k.reworded.retain { d => !d.ids.any({ i => was.notes.contains(i) }) }; k.note = "${counted(n, "note")} ${if n == 1 { "was" } else { "were" }} sent."; k.problem = "" }
         .Err(why) => { k.problem = why.clone(); k.note = "" }

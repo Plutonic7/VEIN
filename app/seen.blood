@@ -69,11 +69,13 @@ fn App.look_at_ticks(mut a: App) {
     a.on_review { mut r => r.seen = seen.clone() }
 }
 
-/// Marks file `at` as seen, or takes that back. One that has changed since is marked as it is now.
-fn App.tick_file(mut a: App, at: u64) {
+/// Marks the file `path` as seen, or takes that back. One that has changed since is marked as it is now. What was pressed is the change
+/// with the fingerprint `shown`: if git has said something else since, nobody has seen that.
+fn App.tick_file(mut a: App, path: str, shown: u64) {
     let .Some(r) = a.review else { return }
     let .Some(c) = r.changes else { return }
-    if at >= r.seen.len() { return }
+    let .Some(at) = c.files.find_index({ f => f.path == path }) else { return }
+    if at >= r.seen.len() || r.prints[at] != shown { return }
     let (place, tick, on) = (a.place_of_changes(r.id), Tick { file: print_of([c.files[at].path.clone()]), shown: r.prints[at] }, r.seen[at] != .Yes)
     a.put_tick(place, tick, on)
     a.seen_shelf.changed = true
@@ -106,17 +108,20 @@ fn App.next_unseen(a: App) -> Option<u64> {
     .None
 }
 
-fn Review.seen_says(r: Review) -> str { "${r.seen.count({ s => s == .Yes })} of ${r.seen.len()} seen" }
+/// How many were seen. The list and "Next not seen" end with the first `MOST_FILES`.
+fn App.seen_says(a: App, r: Review) -> str {
+    let rest = r.seen.len() > MOST_FILES && a.next_unseen() is .None
+    "${r.seen.count({ s => s == .Yes })} of ${r.seen.len()} seen${if rest { " · more than $MOST_FILES files" } else { "" }}"
+}
 
 /// What to write into the file of ticks now, if anything.
 fn App.seen_to_keep(mut a: App, now_ns: u64) -> Option<SeenFile> { if a.seen_shelf.begins(now_ns) { .Some(SeenFile { places: a.ticks.clone() }) } else { .None } }
 
 /// That file was read. What was ticked before that is newer.
-fn App.take_seen(mut a: App, f: OnDisk<SeenFile>) {
-    a.seen_shelf.read = true
+fn App.take_seen(mut a: App, f: OnDisk<SeenFile>, now_ns: u64 = 0) {
+    a.seen_shelf.was_read(f, now_ns)
     match f {
-        .Nothing => {}
-        .Foreign => a.seen_shelf.foreign = true
+        .Nothing | .Foreign | .Failed(_) => {}
         .There(s) => {
             let own = std.mem.replace(mut a.ticks, s.places.clone())
             for p in own { for t in p.files { a.put_tick(p.place, t, true) } }
@@ -129,20 +134,20 @@ fn App.take_seen(mut a: App, f: OnDisk<SeenFile>) {
 /// The row above the files: how many were seen, and the way to the next one.
 fn draw_seen(a: App, r: Review, mut v: ui.View<Msg>) {
     v.row("seen", ui.Box { h: .Fixed { pt: SEEN_H }, gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(color(SIDE_BG)), clip_children: true }) }) { mut v =>
-        v.text("count", r.seen_says(), words(mut v, 12.0, a.grey()))
-        if a.seen_shelf.foreign { v.text("lost", "not kept", words(mut v, 12.0, AMBER)) }
+        v.text("count", a.seen_says(r), words(mut v, 12.0, a.grey()))
+        if !a.seen_shelf.lost(SEEN_FILE, "ticks").is_empty() { v.text("lost", "not kept", words(mut v, 12.0, AMBER)) }
         v.spacer("space", .Fill, .Fixed { pt: 1.0 })
-        button(mut v, "next", "Next not seen", .Quiet, r.seen.any({ s => s != .Yes }), Msg.Review(.NextUnseen))
+        button(mut v, "next", "Next not seen", .Quiet, a.next_unseen() is .Some(_), Msg.Review(.NextUnseen))
     }
 }
 
 /// The box at a file, which has all of the row's height to be hit.
-fn draw_tick(a: App, r: Review, at: u64, path: str, mut v: ui.View<Msg>) {
+fn draw_tick(r: Review, at: u64, path: str, move tick: Msg, mut v: ui.View<Msg>) {
     let on = at < r.seen.len() && r.seen[at] == .Yes
     let changed = at < r.seen.len() && r.seen[at] == .Changed
     v.stack("seen", ui.Box { w: .Fixed { pt: TICK_W }, h: .Fixed { pt: FILE_H } }) { mut v =>
         let id = v.scope_id().child("action")
-        v.button_box("action", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), focus_for: ui.NO_KEY }), Msg.Review(.Tick { at }))
+        v.button_box("action", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), focus_for: ui.NO_KEY }), move tick)
         v.describe_label("Seen: $path")
         v.describe_switch(on)
         v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>

@@ -1,0 +1,149 @@
+/// Notes after something has changed: their lines, the notes that a message was made of, and what the server has said about that.
+namespace app
+
+/// Two parts of a file that look alike, each in a function of its own.
+const TWINS: str = "@@ -0,0 +1,6 @@\n+fn a {\n+  x\n+}\n+fn b {\n+  y\n+}"
+
+priv fn on_twins(at: u64) -> App {
+    let a = noting()
+    git_shows(mut a, "t1", patched(TWINS))
+    notes_on(mut a, at, "this")
+    a
+}
+
+test "a note whose line has gone does not move to another one that looks the same" {
+    for (now, want) in [
+        // The first function has gone, and then it is there again further below.
+        ("@@ -0,0 +1,3 @@\n+fn b {\n+  y\n+}", "3-3 this Written lost"),
+        ("@@ -0,0 +1,8 @@\n+fn b {\n+  y\n+}\n+\n+\n+fn a {\n+  x\n+}", "8-8 this Written"),
+        // Something has come before it, between, or into it.
+        ("@@ -0,0 +1,8 @@\n+new\n+\n+fn a {\n+  x\n+}\n+fn b {\n+  y\n+}", "5-5 this Written"),
+        ("@@ -0,0 +1,9 @@\n+fn a {\n+  x\n+  one\n+  two\n+  three\n+}\n+fn b {\n+  y\n+}", "6-6 this Written"),
+        ("@@ -0,0 +1,6 @@\n+fn b {\n+  y\n+}\n+fn a {\n+  x\n+}", "6-6 this Written"),
+    ] {
+        let a = on_twins(3)
+        git_shows(mut a, "t1", patched(now))
+        assert ("$now", told_notes(a)) == ("$now", ["a.txt:$want"])
+        // It finds back from there.
+        git_shows(mut a, "t1", patched(TWINS))
+        assert ("$now", told_notes(a)) == ("$now", ["a.txt:3-3 this Written"])
+    }
+}
+
+test "a note stays with its line while all that is around it changes, one after the other" {
+    let a = on_twins(3)
+    for (from, to) in [("fn a", "fn first"), ("  x", "  other"), ("fn b", "fn second"), ("  y", "  more")] {
+        let was = review_of(a).changes
+        let .Some(c) = was else { assert false; return }
+        git_shows(mut a, "t1", patched(c.files[0].patch.replace(from, to)))
+        assert ("$to", told_notes(a)) == ("$to", ["a.txt:3-3 this Written"])
+    }
+}
+
+test "of places that are alike in all that is around them a note knows only its own" {
+    let same = "@@ -0,0 +1,15 @@\n${std.text.join(["+a\n+}\n+b" for _ in 0..4], "\n+-\n")}"
+    for state in [NoteState.Written, .Sent] {
+        let a = noting()
+        git_shows(mut a, "t1", patched(same))
+        notes_on(mut a, 10, "this")
+        let all = notes_of(a)
+        all[0].state = state
+        a.set_notes("t1", all)
+        // Nothing has changed, or only another file.
+        git_shows(mut a, "t1", patched(same))
+        assert !notes_of(a)[0].lost && notes_of(a)[0].at == 10
+        git_shows(mut a, "t1", patched(same.replace("@@\n", "@@\n+x\n+y\n")))
+        assert notes_of(a)[0].lost
+        // It may be there again.
+        git_shows(mut a, "t1", patched(same))
+        assert !notes_of(a)[0].lost && notes_of(a)[0].at == 10
+    }
+}
+
+test "a note on many lines, or on a long one, notices a change in any of them" {
+    let many = "@@ -0,0 +1,9 @@\n${std.text.join(["+line $i" for i in 0..9], "\n")}"
+    let long = "@@ -0,0 +1,2 @@\n+first\n+${"x".repeat(700)}END"
+    for (was, from, to, now) in [(many, 1u64, 8u64, many.replace("line 6", "line six")), (long, 2, 2, long.replace("END", "end"))] {
+        let a = noting()
+        git_shows(mut a, "t1", patched(was))
+        press_row(mut a, from)
+        if to != from { press_row(mut a, to, true) }
+        writes(mut a, "this")
+        noted(mut a, .Keep)
+        git_shows(mut a, "t1", patched(was))
+        assert !notes_of(a)[0].lost
+        git_shows(mut a, "t1", patched(now))
+        assert notes_of(a)[0].lost
+    }
+}
+
+test "a message that was changed goes only as long as its notes are those that it was made of" {
+    for (how, kept) in [("nothing", true), ("the lines move", true), ("one is changed", false), ("one is about more lines", false), ("one goes", false), ("one comes", false), ("one was sent alone", false)] {
+        let a = noting()
+        notes_on(mut a, 4, "one")
+        notes_on(mut a, 8, "two")
+        noted(mut a, .Ask { only: 0 })
+        noted(mut a, .Change)
+        writes(mut a, ", please")
+        a.update(.CloseDialog, 4 * S)
+        let first = notes_of(a)[0].id
+        match how {
+            "the lines move" => git_shows(mut a, "t1", patched(PATCH.replace("+2\n", "+2\n+more\n")))
+            "one is changed" => { noted(mut a, .Open { id: first }); writes(mut a, " more"); noted(mut a, .Keep) }
+            "one is about more lines" => { noted(mut a, .Open { id: first }); press_row(mut a, 3, true); noted(mut a, .Keep) }
+            "one goes" => noted(mut a, .Remove { id: first })
+            "one comes" => notes_on(mut a, 2, "three")
+            "one was sent alone" => { let all = notes_of(a); all[0].state = .Sent; a.set_notes("t1", all) }
+            _ => {}
+        }
+        noted(mut a, .Ask { only: 0 })
+        let b = send_box(a)
+        let fresh = message_of([n.clone() for n in notes_of(a) if n.state == .Written].view_of())
+        assert ("$how", b.pad.text().ends_with(", please"), b.pad.text() == fresh) == ("$how", kept, !kept)
+        // And the person reads why.
+        assert ("$how", b.anew.is_empty()) == ("$how", kept)
+        // What goes is what stands there, and only the notes in it count as sent.
+        noted(mut a, .Send)
+        assert ("$how", sent_texts(mut a)) == ("$how", ["tell t1 ${b.pad.text()}"])
+        assert notes_of(a).all({ n => n.state == .Sending || n.state == .Sent })
+    }
+}
+
+test "what may not have arrived may still not have arrived when it was refused the second time" {
+    let a = noting()
+    notes_on(mut a, 4, "one")
+    notes_on(mut a, 2, "two")
+    let all = notes_of(a)
+    all[0].state = .Unsure
+    a.set_notes("t1", all)
+    for (why, want) in [("no room", ["Unsure", "Written"]), (untaken_why(proto.ERR_NOT_ENTERED, "x"), ["Unsure", "Written"])] {
+        noted(mut a, .Ask { only: notes_of(a)[0].id })
+        let text = send_box(a).pad.text()
+        noted(mut a, .Send)
+        took(mut a, text, .Err(why.clone()))
+        assert ["${n.state}".replace("NoteState.", "") for n in notes_of(a)] == want
+    }
+}
+
+test "no letter that is typed hides in a text" {
+    let p = pad_of("ab")
+    p.does(types("x\u{202e}\u{feff}y\u{e0041}z", 2))
+    assert caret_in(p) == "abx\u{fffd}yz|"
+    p.does(.Step { up: true })
+    p.does(types("!", 8))
+    assert p.text() == "abx\u{fffd}yz!"
+    // Everything else stays the same field, or the next letter would be lost.
+    let q = pad_of("ab")
+    let was = q.since
+    q.does(types("ü", 2))
+    assert q.text() == "abü" && q.since == was
+}
+
+test "letters that take two places wrap by that, and a press finds them" {
+    let p = pad_of("你好世界ab👩👩")
+    p.go(0, 0)
+    assert [(l.text.clone(), l.n) for l in p.rows(5, false)] == [("你好", 0), ("世界a", 2), ("b👩👩", 5)]
+    // Without room for even one of them each has a row.
+    assert p.rows(1, false).len() == 8
+    assert [col_at("你a好", x) for x in [0.0f32, 0.9, 1.1, 2.4, 2.6, 3.9, 4.1, 9.0]] == [0, 0, 1, 1, 2, 2, 3, 3]
+}
