@@ -16,30 +16,41 @@ Everything that Vein does, in detail, with its limits. For a short tour with pic
 ## The window
 
 Start `vein-app.exe`. On the left you choose a space, and below it are the agents of that space, whether they were
-started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is going: a pulse is working, a full amber
-drop needs you, an empty drop is idle and a coffin has ended. A red star means that something has
-happened in it since you last looked. At the right is the logo of its agent. The name is white if the agent is open in a
-tab. Rest the pointer on it to read its whole name if that is cut, its folder, whether it is a terminal or a chat, and how
-it is going. Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what
-is shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
+started in the window or with `vein run`. The plus beside them starts a new one. The sign before its name says how it is
+going, and wherever one sign stands for several agents, it is the first of these that one of them has:
 
-A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An
-agent goes to the space of the folder that it works in, and one that another agent started in the same folder to the
-space of that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it
-says how many agents need you, or else how many are working. Each space has its own tabs, which are there again when you
-come back to it. The cross takes a space without agents off the list and does not touch the folder. "Move to space…" in the "…" menu
-of a pane puts an agent, with those that it started, into another space. Its folder stays the same.
+- A full amber drop with an exclamation mark needs you: the agent waits for your answer and cannot go on.
+- An amber question mark asks you something. The agent is done, but its last answer ended with a question.
+- A red drop with a slash has failed: an error stopped the turn. A red coffin with a slash has ended with an error.
+- A pulse is working.
+- A grey drop that is half full is busy in the background: the agent waits for what it has started.
+- An empty drop is idle.
+- A coffin has ended.
+
+A red star means that something has happened in it since you last looked. At the right is the logo of its agent. The
+name is white if the agent is open in a tab. Rest the pointer on it to read its whole name if that is cut, its folder,
+whether it is a terminal or a chat, and how it is going and why, such as "Asks you something: Shall I delete the old
+tests?". Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what is
+shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
+
+A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
+goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
+that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it says how
+many agents need you, or else how many ask you something, have failed or are working. Each space has its own tabs, which
+are there again when you come back to it. The cross takes a space without agents off the list and does not touch the
+folder. "Move to space…" in the "…" menu of a pane puts an agent, with those that it started, into another space. Its
+folder stays the same.
 
 The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
-repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all of
-them are in the main folder, no folder is shown. Click a folder to close it. It then has the number of its agents that are
-not shown, and one that needs you, has news or has the focus still is. The plus that appears at a folder starts a new agent
-there.
+repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all
+of them are in the main folder, no folder is shown. Click a folder to close it. It then has the number of its agents
+that are not shown, and one that needs you, asks you something, has failed, has news or has the focus still is. The plus
+that appears at a folder starts a new agent there.
 
 The top row has the tabs of the space that is shown. A tab has one agent, or several next to each other. It shows the
 name, the sign of the agent in it that matters most, and a red star if there is news. While another tab is shown, one in
-which an agent needs you is amber. If there are more tabs than fit, scroll them with the wheel or with the arrow at each
-end.
+which an agent needs you is amber. Rest the pointer on a tab to read what its sign leaves open. If there are more tabs
+than fit, scroll them with the wheel or with the arrow at each end.
 
 An agent that is not open goes into the empty pane that has the focus when you click it in the list or start it, or else
 into a new tab at the right. The plus after the tabs makes an empty tab. A subagent that you open goes next to its
@@ -54,10 +65,10 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
-An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads in
-the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you, has news
-or has the focus is shown in any case. A thread in another folder stands below its own folder, and the agent tree says
-who started it.
+An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads
+in the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you,
+asks you something, has failed, has news or has the focus is shown in any case. A thread in another folder stands below
+its own folder, and the agent tree says who started it.
 
 The window has no title bar. Its top row has minimize, maximize and close at the right, and wherever the row is free you
 can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
@@ -67,6 +78,10 @@ The "…" menu of a pane has all that you can do with it, and the keys for that.
 header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
 a header each. The one with the focus shows its menu there, and the others when the pointer is over them, together with
 buttons to review the thread, to show only that pane and to close it.
+
+"Put away" is in that menu while the agent asks you something or has failed, and when its program has ended with an
+error. The agent then has the sign of what is left: idle, or busy in the background if something that it started still
+runs. A program has only ended then. The agent is not told, and can ask or fail again.
 
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
@@ -105,7 +120,7 @@ number. The settings are kept in `settings.json`, in the same folder as Vein's o
 the window only: the agents keep their own.
 
 The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
-Code, Codex or any chat has been done for two seconds. The thread stays marked in the list, and
+Code, Codex or any chat has been done for two seconds. One that leads a team is not done while it waits in the background. The thread stays marked in the list, and
 in its tab, until you open it. Vein shows no Windows notifications. Vein never answers an agent's question for you.
 
 Limits:
@@ -118,6 +133,10 @@ Limits:
 - Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
+- In a terminal, only Claude Code tells that it has failed, asks you something or is busy in the background, and only if
+  Vein has started it itself, not in a shell. Any other program can say that it has failed or is busy, but no question
+  at the end of its answer is noticed. A chat tells all that its agent does, but commands in the background only of
+  Claude Code.
 
 ## The agent tree
 
@@ -126,13 +145,13 @@ column for each level: a lead, its helpers beside it, their helpers beside those
 a box to open its agent in its space; the sidebar stays. A subagent of Claude Code opens as a conversation that you can follow but not
 write to.
 
-A box has the name of its agent and what it does and since when, or for one with helpers how many are done. In wide
-boxes there is also what it was asked, what came of it once it rests or has finished, or what it wants to know from
-you. The lower part of the sidebar says more about the box under the pointer. Boxes stay where they are when an agent
-only changes what it does.
+A box has the name of its agent and what it does and since when, or for one with helpers how many are
+done. In wide boxes there is also what it was asked, what came of it once it rests or has finished, or
+what it wants to know from you, or why it failed. The lower part of the sidebar says more about the box
+under the pointer. Boxes stay where they are when an agent only changes what it does.
 
 - The sign at the right of a lead hides its helpers. Its box then stands for all of them, and says so if one of them
-  needs you. An idle thread is not counted as done, because it can go on.
+  needs you, asks you something or has failed. An idle thread is not counted as done, because it can go on.
 - More than two helpers of one lead that have finished are one box, "3 done". Click it to see them.
 - Agents that another tool started have nothing to open. When Vein has not heard of one for five minutes while it
   worked or waited, its box says how long ago it did, and it no longer counts as working.
@@ -160,17 +179,23 @@ question again after the terminal got another size; the list says so then. A req
 permission can only be allowed once or declined here. Everything else, such as "don't ask again", a change to
 files by Codex, or a question that does not fit on the screen, is answered in the terminal itself.
 
-To hear of subagents, of what an agent was asked and of what it said at the end, Vein starts Claude Code with
-`--settings` and a file of hooks in Vein's own folder. They run `vein hook` in the background when you send
-a prompt, when a turn ends, when a subagent starts or ends, and after Claude Code has used its tools for
-starting and writing to agents. Claude Code does not wait for them, and they add nothing to what the model
-reads. The server keeps the start of a prompt, at most 200 characters, and of an answer in memory only. Your
-own settings and hooks keep working, and starting a thread changes
-none of them. Only `vein sync` does, for what you say yes to.
+To hear of subagents and commands in the background, of what an agent was asked, of what it said at the end and of
+errors, Vein starts Claude Code with `--settings` and a file of hooks in Vein's own folder. They run `vein hook`
+in the background when you send a prompt, when a turn ends or fails, when a subagent starts or ends, and after
+Claude Code has used its tools for starting and writing to agents. Claude Code does not wait for them, and they add
+nothing to what the model reads. The server keeps the start of a prompt, at most 200 characters, and what was said
+last in memory only. It keeps a message from `vein ask` or `vein send` there until Claude Code has told of it or rests,
+and the last one of each thread until the next one comes. The last 500 between agents stay too, with at most 4000
+characters each. Your own settings and hooks keep working, and starting a thread changes none of them. Only `vein sync`
+does, for what you say yes to.
 
-- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown.
+- If you give `--settings` yourself, Vein adds nothing, and the box says that subagents are not shown. Then nothing
+  tells either that the agent has failed, asks you something or is busy in the background.
   The same goes for threads from before this version, and where an administrator has forbidden hooks
   none appear either.
+- The hooks need Claude Code 2.1.139 or later, the first that starts a hook with arguments. One before 2.1.78 does not
+  know the hook for errors and ignores the whole file because of it, so nothing at all is told there. `claude --version`
+  says which one you have.
 - Subagents of other agents in a terminal are not shown. Neither is the one with which Claude Code reads
   web pages, because it does not announce itself.
 - Agents that talk through files or other programs have no line.
@@ -264,8 +289,8 @@ the space. In a terminal of your own, `vein team new` does the same, and `--pres
 | Big feature | 10 | 3 | every result by another agent | high |
 
 A helper is a member below another member, and levels count how far below the leader a member can be. A branch of
-work is a member directly below the leader with all below it. A member rests when it is idle although its task is not
-over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
+work is a member directly below the leader with all below it. A member rests when it has nothing to do although its task
+is not over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
 
 You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
 another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
@@ -320,8 +345,9 @@ What runs without a question:
 - A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
   in plan mode (Antigravity).
 
-Everything else goes by your own settings. Requests for permission and questions of members are for you: Vein does not
-pass them to the leader, and the leader is told to answer none. It can still read a member's screen.
+Everything else goes by your own settings. Requests for permission, and questions that a member waits with for a
+decision, are for you: Vein does not pass them to the leader, and the leader is told to answer none. It can still read a
+member's screen. What a member asks at the end of its answer the leader does hear, as it says below.
 
 Limits, which Vein holds:
 
@@ -352,11 +378,16 @@ chat as leader.
 - Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
   about a command.
 
-The leader is not yet told what a member asks in its text, or that it ran into an error: it hears what members report,
-which tasks of its plan are done or failed, and which member has ended or rests. If you have stopped one, it hears
-that too.
+The leader hears what members report, which tasks of its plan are done or failed, and which member has ended or rests. If
+you have stopped one, it hears that too. It also hears, after 10 seconds, that a member has stopped with an error, or ended
+its answer with a question, as far as Vein knows that of its agent. You still see such a question as "asks you something".
+The leader answers it if it is about the work, and so can you. A question that waits for a decision stays yours alone. A
+member that is busy in the background does not rest yet. If it does no work for 3 minutes, the leader hears once that it
+rests and how much of it still runs, such as a server. A question that the leader has not read yet is dropped once the
+member works again or has ended.
 
-`vein team show` shows the team to you too, with `--json` for scripts. The leader, or a member above, ends a member
+`vein team show` shows the team to you too, with `--json` for scripts. Of an idle member it says whether it has failed,
+asks something or is busy in the background. The leader, or a member above, ends a member
 with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread" in the
 "…" menu of its pane, or with `vein kill ID`.
 
@@ -435,7 +466,7 @@ not Cursor, for which there is `vein switch t1 cursor-agent`.
 - The new agent starts first. The old one only ends once the new one is ready, and stays if that does
   not happen within a minute. The conversation then says why.
 - What the old agent still does in the background ends with it. If Vein knows of subagents at work, the menu
-  says how many, and `vein switch` refuses without `--force`. It cannot know of commands in the background.
+  says how many, and `vein switch` refuses without `--force`. It does not count commands in the background there.
   If you allow the old agent something while the new one starts, the old one stays.
 - The new agent gets the conversation with your next message, so what was said before goes to its provider then.
   That is what everyone said, and for each tool its title and how it ended, but not what it printed. Of
@@ -540,6 +571,7 @@ vein answer <id> <question> <answer>...
 vein interrupt <id>
 vein switch <id> <agent> [--force]
 vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+vein events [--agent ID]... [--kind state|question|message|end]...
 vein diff <id> [--json | --stat | FILE...]
 vein sync [--show [--json] | --again | --yes | --undo]
 vein commit <id> -m TEXT [--snapshot ID]
@@ -583,7 +615,17 @@ vein ask $id "Fix the failing test" --timeout 600
 `vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
 an agent that asks another one two commands and most of the text it would have to read. Claude Code tells
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
-after the message, which can include parts of their screen such as the line where you type.
+after the message, which can include parts of their screen such as the line where you type. If the screen can
+also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
+prints no answer, says so and ends with code 1. One case it cannot see: if several messages reach Claude Code during
+one turn, and it answers some of them there and a later one after it, all of them get the later answer.
+
+`vein ask t1` without a text prints what the agent said last. When an error stops the turn, that is the answer, with
+code 0, and `vein ls` says that the agent has failed. Questions that several callers ask one agent are taken one after
+the other.
+
+What you have typed in a terminal and not sent yet stays in front of a message that comes from `vein ask` or `vein send`,
+and goes to the agent with it.
 
 If the agent asks something, `vein ask` prints the question and ends with code 4. If the question has an id,
 as it does in a chat, and for Claude Code and Codex in a terminal when Vein can read all of it, answer with
@@ -609,11 +651,27 @@ vein answer $id q1 allow
 vein ask $id                      # waits for the answer
 ```
 
+`vein events` prints a line of JSON for each thing that happens: an agent has another state, asks something,
+sends a message or is removed. It begins with the state of every agent and goes on until you stop it or the server
+ends, which is code 1. This beeps and says who asks whenever an agent waits for a decision, or ends its answer with a question:
+
+```powershell
+vein events --kind question --kind state | ForEach-Object {
+    $e = $_ | ConvertFrom-Json
+    $asked = if ($e.kind -eq 'question') { $e.title } elseif ($e.detail -eq 'asks') { $e.why }
+    if ($asked) {
+        [console]::Beep(880, 200)
+        "$($e.name) asks: $asked"
+    }
+}
+```
+
 Exit codes: 0 done, 1 failed, 2 bad usage, 3 refused to protect work or because of a team, 4 the agent
 that was asked has a question itself, 124 the time ran out.
 
 `vein help COMMAND` says more about one command. Inside a thread, `vein ls` marks which thread you are in, which
-ones you started, and who started the others.
+ones you started, and who started the others. At the end of a line it says if an agent has failed, asks you
+something or is busy in the background.
 
 A message that an agent sends with `vein send` or `vein ask` begins with a line that says which thread it comes
 from, that this is not the user, and how to reply. Programs that are no agents get only the text, and so do texts
@@ -622,7 +680,7 @@ and give it on stdin, which is safe from quoting; it gives up if nothing comes t
 first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
 type anything.
 
-`skills/vein/SKILL.md` teaches an agent all this in about 500 words. Copy the folder `skills/vein` to
+`skills/vein/SKILL.md` teaches an agent all this in about 700 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
 
 ## How it works
@@ -641,4 +699,6 @@ type anything.
 - A chat is `claude -p` with JSON over its pipes, `codex app-server`, or for the other agents the
   [Agent Client Protocol](https://agentclientprotocol.com), version 1. These can change with an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
 - In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
-  update to either can change those. Any other program counts as idle after two quiet seconds.
+  update to either can change those. Claude Code also tells through its hooks when a turn begins and ends. A program
+  can say itself how it is going, with the Program Status Protocol (OSC 7501), and is believed. Any other counts as
+  idle after two quiet seconds.

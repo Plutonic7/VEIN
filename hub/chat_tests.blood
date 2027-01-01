@@ -10,9 +10,11 @@ while ($$null -ne ($$line = [Console]::In.ReadLine())) {
   elseif ($$line.Contains('r-behind')) { }
   elseif ($$line.Contains('\"behavior\"')) { Say '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"All done.\"}' }
   elseif ($$line.Contains('please ask')) { Say '{\"type\":\"control_request\",\"request_id\":\"r-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"dir\"},\"tool_use_id\":\"x\"}}' }
-  elseif ($$line.Contains('env')) { Say ('{\"type\":\"result\",\"is_error\":false,\"result\":\"' + $$env:VEIN_THREAD + ' [' + $$env:CLAUDECODE + $$env:CLAUDE_CODE_SESSION_ID + ']\"}') }
-  elseif ($$line.Contains('long')) { Say '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u\",\"name\":\"Bash\",\"input\":{\"command\":\"type log\"}}]}}'; Say ('{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u\",\"content\":\"' + ('yyyy\\n' * 1000000) + 'the end\"}]}}'); Say '{\"type\":\"result\",\"is_error\":false,\"result\":\"Still here.\"}' }
+  elseif ($$line.Contains('env')) { Say ('{\"type\":\"result\",\"is_error\":false,\"result\":\"' + $$env:VEIN_THREAD + ' [' + $$env:CLAUDECODE + $$env:CLAUDE_CODE_SESSION_ID + ']' + $$(if ($$line.Contains('env?')) { '?' }) + '\"}') }
+  elseif ($$line -match 'long (\\d+) (\\w+)') { Say '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u\",\"name\":\"Bash\",\"input\":{\"command\":\"type log\"}}]}}'; Say ('{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u\",\"content\":\"' + ('yyyy\\n' * [int]$$Matches[1]) + 'the end\"}]}}'); Say ('{\"type\":\"result\",\"is_error\":false,\"result\":\"Still here ' + $$Matches[2] + '.\"}') }
   elseif ($$line.Contains('endless')) { $$b = [Text.Encoding]::UTF8.GetBytes('y' * 1000000); foreach ($$i in 1..80) { $$out.Write($$b, 0, $$b.Length) } }
+  elseif ($$line.Contains('fail')) { Say '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"API Error: Overloaded\"}' }
+  elseif ($$line.Contains('crash')) { exit -1073741819 }
   elseif ($$line.Contains('leave')) { [Console]::Error.WriteLine('Out of credit'); [Console]::Out.Write('Ask your bank'); exit 3 }
 }
 "
@@ -120,17 +122,23 @@ test "a chat that cannot start says why" {
     }
 }
 
-/// Steps until the chat has said `needle`, and returns the milliseconds that the longest step took.
-priv fn slowest_step(mut h: Hub, needle: str) -> u64
+/// The milliseconds that the longest step took while the agent sent a line of `rows` rows. A busy computer can only
+/// make it longer, so the best of three counts.
+priv fn slowest_step(mut h: Hub, rows: u64) -> u64
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
-    let slowest: u64 = 0
-    let until = std.perf.now_ns() + 30_000_000_000
-    while std.perf.now_ns() < until && !ask_now(mut h, "thread.read", "{\"id\":\"t1\"}").contains(needle) {
-        let from = std.perf.now_ns()
-        if h.step(from) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
-        slowest = std.num.max(slowest, (std.perf.now_ns() - from) / MS)
+    let best = std.u64.MAX
+    for n in 0..3 {
+        let _ = say_to(mut h, "long $rows r${rows}n$n")
+        let slowest: u64 = 0
+        let until = std.perf.now_ns() + 30_000_000_000
+        while std.perf.now_ns() < until && !ask_now(mut h, "thread.read", "{\"id\":\"t1\"}").contains("Still here r${rows}n$n.") {
+            let from = std.perf.now_ns()
+            if h.step(from) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            slowest = std.num.max(slowest, (std.perf.now_ns() - from) / MS)
+        }
+        best = std.num.min(best, slowest)
     }
-    slowest
+    best
 }
 
 test "a very long line does not stop the agent" {
@@ -140,11 +148,12 @@ test "a very long line does not stop the agent" {
         let h = Hub.new("s", "0.3.0")
         defer Hub.close(move h)
         let _ = ask_now(mut h, "thread.run", chat_params(stand_in(tmp.path())?))
-        let _ = say_to(mut h, "long")
-        let slowest = slowest_step(mut h, "Still here.")
+        let (quarter, whole) = (slowest_step(mut h, 250000), slowest_step(mut h, 1000000))
         let text = ask_now(mut h, "thread.read", "{\"id\":\"t1\"}")
-        assert text.contains("Still here.") && text.contains("the end") && text.contains(" lines …")
-        assert slowest < 200
+        assert text.contains("Still here r1000000n2.") && text.contains("the end") && text.contains(" lines …")
+        // Four times the length takes four times as long, or sixteen times with an algorithm that goes over all of it again
+        // and again.
+        assert whole < quarter * 8 && whole < 2000
         let _ = say_to(mut h, "endless")
         assert step_until(mut h, "thread.read", "t1", "more at once than Vein can take") && ask_now(mut h, "thread.list", "{}").contains("Exited")
     }

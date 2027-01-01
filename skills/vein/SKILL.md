@@ -7,7 +7,7 @@ description: Use when VEIN_THREAD is set, when a message starts with "[Message f
 
 Vein runs agents and programs in threads such as `t2`. Only the `vein` command reaches them; your own tools for
 agents and sessions do not see them. Start with `vein ls`: `(you)` is yourself, and `(yours)` are those that you
-started.
+started. The end of a line says if an agent has failed, asks something or is busy in the background.
 
 Your user sees them in a window: a list of the agents by space (a project) and folder, and tabs with those that are
 open. One that you start with `vein run` is only in the list, and opens no tab. Closing a tab or a pane ends
@@ -40,8 +40,12 @@ user have open. `vein help COMMAND` says more.
 
 Give your own tool as much time as `--timeout`. Exit codes:
 
-- 0: the answer. It is a claim, so check work before you rely on it.
-- 124: it still works. `vein ask t2` without a text waits on.
+- 0: the answer, or the error that stopped the agent; `vein ls` says `failed` then. An answer is a claim, so check work
+  before you rely on it.
+- 1: it failed. If the message says that the answer cannot be told from what it has said to others, look at
+  `vein read t2`, or ask again.
+- 124: it still works. `vein ask t2` without a text waits on. Questions of several agents to one are taken one after the
+  other, so yours can also have waited for that and not been sent; the message says so.
 - 4: it asks for permission, trust or a decision. Do not answer that. Tell your user which agent asks, and the
   whole question.
 
@@ -54,6 +58,8 @@ code 3 means that work would be lost: do not use `--force`. Never stop the serve
 
 - Several agents whose tasks wait for each other: read `vein guide`. If you were given a task of a plan, end with
   `vein plan done TASK "result in a line"`.
+- `vein events --agent t2` prints a line of JSON whenever something happens to `t2`. It never ends by itself, so run
+  it only in the background. To wait for one agent, use `vein wait` or `vein ask`.
 - `vein run --chat claude` opens a conversation without a terminal.
 - In a team (`vein team`), begin with `vein team brief`: it has your task and the commands.
 - There `vein run` is refused to you.

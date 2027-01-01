@@ -14,8 +14,10 @@ and when it has finished you review the changes, commit them and open the pull r
 
 ### Shows who needs you
 
-A pulse is working, an amber drop needs you, an empty drop is idle and a coffin has ended. `Ctrl+Shift+J` goes to
-the next agent that is waiting, and the taskbar button flashes when one that you are not looking at needs you.
+A pulse is working, an amber drop needs you, an empty drop is idle and a coffin has ended. An amber question mark means
+that an agent ended its answer with a question, a red sign that it has failed, and a half-full drop that it waits for
+what it runs in the background. `Ctrl+Shift+J` goes to the next agent that needs you, and the taskbar button flashes when
+one that you are not looking at does.
 
 - **Spaces** keep projects apart. Each has its own agents and tabs, and says how many agents need you.
 - **Tabs and panes** put agents next to each other. They are there again when you open the window.
@@ -116,7 +118,7 @@ The [guide](docs/guide.md#the-window) has the rest.
   in pre-alpha.
 - Chats with Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
 - In a terminal, only Claude Code and Codex are recognised by what they show. Any other program counts as idle after
-  two quiet seconds.
+  two quiet seconds, unless it says itself how it is going.
 - Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does.
 - The server listens on `127.0.0.1` only and contacts no other host. The agents talk to their own providers, as always.
 
@@ -140,6 +142,11 @@ The guide has the limits of each feature, and [how Vein works](docs/guide.md#how
    blood build vein.main -o vein.exe
    blood build app.main -o vein-app.exe
    ```
+
+To go to a new version, let your agents finish and close the windows. Then stop the server with `vein server stop`,
+which refuses while a thread still runs (`--force` ends them all), replace both programs, and start `vein-app.exe`
+again. As long as the old server runs, new windows work with it, but what it does not know is missing: whether an agent
+asks you something, has failed or is busy in the background, "Put away", teams, and `vein events`.
 
 ## Test
 

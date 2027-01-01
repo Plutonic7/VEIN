@@ -1,0 +1,68 @@
+namespace vein
+
+priv shareable extern service TestPipes {
+    priv fn make_pipe(mut read: u64, mut write: u64, attributes: Option<Handle>, size: u32) -> i32 = "CreatePipe"
+    priv fn close_end(end: u64) -> i32 = "CloseHandle"
+}
+
+test "a pipe is unread once its reader has closed it, and not before" {
+    provide { std.sys.Host, PipeSys, TestPipes } {
+        let read: u64 = 0
+        let write: u64 = 0
+        assert TestPipes.make_pipe(mut read, mut write, .None, 0) != 0
+        let output: Option<Handle> = .Some(Handle { addr: write })
+        assert !is_unread(output)
+        assert TestPipes.close_end(read) != 0 && is_unread(output)
+        // What is no pipe is never unread.
+        assert !is_unread(.None)
+        assert TestPipes.close_end(write) != 0
+    }
+}
+
+/// Listens until `vein events` ends, with the pipe `write` as its output, and stops the server then.
+priv fn listen_quietly(home: str, write: u64) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, PipeSys } fails { proto.ClientError } {
+    let c = client_soon(home)?
+    defer proto.Client.close(move c)
+    let _ = started_in(mut c, "pause >nul")?
+    let code = told_code(proto.Client.connect(home)?, [], .Some(Handle { addr: write }))?
+    c.tell("server.stop", proto.StopParams { force: true })?
+    code
+}
+
+/// Closes `read` once nothing happens any more. If that ends nobody in 10 seconds, the server ends all the same.
+priv fn close_when_quiet(home: str, read: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio.CaptureControl, TestPipes } fails { proto.ClientError } {
+    let c = client_soon(home)?
+    defer proto.Client.close(move c)
+    let is_quiet = printed("\"state\":\"idle\"")
+    let is_closed = TestPipes.close_end(read) != 0
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        let .Ok(_) = try c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {}) else { return is_quiet && is_closed }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    c.tell("server.stop", proto.StopParams { force: true })?
+    false
+}
+
+test "a reader that goes away while nothing happens ends it" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, PipeSys, TestPipes } {
+        let dir = std.test.TempDir.with_prefix("vein-events")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let read: u64 = 0
+        let write: u64 = 0
+        assert TestPipes.make_pipe(mut read, mut write, .None, 0) != 0
+        provide { std.sys.Stdio.Capture } {
+            scope {
+                let reader = fork { listen_quietly(home, write)? }
+                let closer = fork { close_when_quiet(home, read)? }
+                let code = try hub.serve(dir.path(), "0.14.0")
+                let ended = std.tasks.Task.join(move reader)
+                let closed = std.tasks.Task.join(move closer)
+                assert ended? == 0 && closed? && code? == 0
+            }
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+        assert TestPipes.close_end(write) != 0
+    }
+}

@@ -33,12 +33,30 @@ test "a message from one agent to another" {
 
 test "the end of a turn names the subagents that still run" {
     let .Some(p) = reported("Stop", "\"background_tasks\":[{\"id\":\"b1\",\"type\":\"shell\"},{\"id\":\"a1\",\"type\":\"subagent\"}]") else { assert false; return }
-    assert p.what == .Resting && p.running == ["a1"]
+    assert p.what == .Resting && p.running == ["a1"] && p.commands == 1
     // Without the list it is only known that the turn is over.
     let .Some(q) = reported("Stop", "\"last_assistant_message\":\"All done.\"") else { assert false; return }
     assert q.what == .Answered && q.text == "All done." && q.running.is_empty()
     let .Some(r) = reported("Stop", "\"last_assistant_message\":null,\"background_tasks\":[]") else { assert false; return }
     assert r.what == .Resting && r.text == ""
+}
+
+test "all that runs in the background and is no subagent counts as a command" {
+    let .Some(p) = reported("Stop", "\"background_tasks\":[{\"id\":\"b1\",\"type\":\"shell\"},{\"id\":\"m1\",\"type\":\"monitor\"},{\"id\":\"a1\",\"type\":\"subagent\"},{\"id\":\"x\"},{\"id\":\"a2\",\"type\":\"subagent\"}]") else { assert false; return }
+    assert p.commands == 3 && p.running == ["a1", "a2"]
+    let .Some(q) = reported("Stop", "\"last_assistant_message\":\"Done.\"") else { assert false; return }
+    assert q.commands == 0
+}
+
+test "the question at the end of an answer that is too long is passed on beside its start" {
+    let .Some(p) = reported("Stop", "\"last_assistant_message\":\"${"It works. ".repeat(20000)}\\n\\nShall I go on?\"") else { assert false; return }
+    assert p.text.starts_with("It works. It") && p.text.ends_with("…") && !p.text.contains("Shall I") && p.question == "Shall I go on?"
+    // The start alone would look as if the code ended the answer.
+    let .Some(q) = reported("Stop", "\"last_assistant_message\":\"```\\n${"ls a. ".repeat(20000)}\\n```\\nShall I run it?\"") else { assert false; return }
+    assert q.question == "Shall I run it?"
+    // The server finds that of a short one itself.
+    let .Some(r) = reported("Stop", "\"last_assistant_message\":\"Shall I?\"") else { assert false; return }
+    assert r.text == "Shall I?" && r.question.is_empty()
 }
 
 test "what a person asks is passed on, but only the start of it" {
@@ -79,5 +97,31 @@ test "what a subagent is for is beside its conversation" {
         std.sys.write_text("${dir.path()}\\agent-a1.meta.json", "{\"agentType\":\"Explore\",\"description\":\"Look around\"}")?
         assert task_beside("${dir.path()}\\agent-a1.jsonl") == "Look around"
         assert task_beside("${dir.path()}\\agent-a2.jsonl") == "" && task_beside("") == ""
+    }
+}
+
+test "a turn that ends with an API error" {
+    // As Claude Code 2.1.358 tells it.
+    let .Some(p) = reported("StopFailure", "\"error\":\"server_error\",\"last_assistant_message\":\"API Error: Connection refused\"") else { assert false; return }
+    // A server that does not know `failed` takes it for an answer, and leaves the subagents as they are.
+    assert p.what == .Answered && p.failed && p.text == "API Error: Connection refused" && p.running.is_empty()
+    let .Some(q) = reported("StopFailure", "\"error\":\"rate_limit\",\"error_details\":\"429 Too Many Requests\"") else { assert false; return }
+    assert q.text == "429 Too Many Requests"
+    let .Some(r) = reported("StopFailure", "\"error\":\"rate_limit\"") else { assert false; return }
+    assert r.text == "rate_limit"
+    // That of a subagent is not the end of the thread's turn.
+    assert reported("StopFailure", "\"agent_id\":\"a1\",\"error\":\"rate_limit\"") is .None
+    let .Some(s) = reported("Stop", "\"last_assistant_message\":\"Done.\"") else { assert false; return }
+    assert !s.failed
+}
+
+test "what is told of a turn has its id" {
+    let turn = "\"prompt_id\":\"7ace4787-1c1e-4d0c-9a3e-5b1f0c7f2a11\""
+    for (event, more) in [("UserPromptSubmit", "\"prompt\":\"Also say: extra\""), ("Stop", "\"last_assistant_message\":\"Done.\""), ("StopFailure", "\"error\":\"rate_limit\"")] {
+        let .Some(p) = reported(event, "$turn,$more") else { assert false; return }
+        assert p.turn == "7ace4787-1c1e-4d0c-9a3e-5b1f0c7f2a11"
+        // Older versions give none.
+        let .Some(q) = reported(event, more) else { assert false; return }
+        assert q.turn.is_empty()
     }
 }

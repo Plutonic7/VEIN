@@ -221,6 +221,183 @@ test "a member that rests is news after ten seconds, and again only after it has
     }
 }
 
+/// How the leader hears of a question of `build`, which comes after that.
+priv const ASKS: str = "build (t2) asks in its text, which the person sees too; look with vein read t2 before you write to it, and answer with vein send t2 if that is about the work"
+
+/// Member `t2` ends a turn at `now_ns` with the question `asks`, and rests until that is news.
+priv fn ends_asking(mut h: Hub, asks: str, now_ns: u64) {
+    seems_idle(mut h, "t2", now_ns)
+    h.threads[1].turn.asks = asks.clone()
+    look(mut h, now_ns + 10 * SEC)
+}
+
+/// Member `t2` works at `now_ns`, as after an answer.
+priv fn goes_on(mut h: Hub, now_ns: u64) {
+    seems(mut h, "t2", .Working)
+    h.threads[1].turn.asks = ""
+    look(mut h, now_ns)
+}
+
+test "a question that is settled is no news any more, and a new one takes its place" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        ends_asking(mut h, "Which colour?", 0)
+        let _ = report_as(mut h, "t2", "Half")
+        goes_on(mut h, 20 * SEC)
+        assert taken(mut h, "t1")? == ["build (t2) says: Half"]
+        ends_asking(mut h, "Which colour?", 30 * SEC)
+        goes_on(mut h, 50 * SEC)
+        ends_asking(mut h, "Which size?", 60 * SEC)
+        assert taken(mut h, "t1")? == ["$ASKS: Which size?"]
+    }
+}
+
+test "a question that is settled while nobody was there to take it does not come back" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for settled in [false, true] {
+            let h = at_work()
+            defer Hub.close(move h)
+            for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+            let _ = report_as(mut h, "t2", "Half")
+            ends_asking(mut h, "Which colour?", 0)
+            assert wait_news(mut h, READER, "t1") == "later" && h.due(0).len() == 1
+            if settled { goes_on(mut h, 20 * SEC) }
+            // The answer has not left.
+            h.forget(READER)
+            let left: Vec<str> = ["build (t2) says: Half"]
+            if !settled { left.push("$ASKS: Which colour?") }
+            assert taken(mut h, "t1")? == left
+        }
+    }
+}
+
+test "a question of a member that has ended is no news any more" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        ends_asking(mut h, "Which colour?", 0)
+        seems_over(mut h, "t2")
+        look(mut h, 20 * SEC)
+        assert taken(mut h, "t1")? == ["build (t2) has ended before its task was done, exit code 1"]
+    }
+}
+
+test "a member that leaves something running in the background is news after three minutes without work, once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        h.threads[1].turn.counted = true
+        let from: u64 = 0
+        for (commands, runs) in [(1u64, "1 command of it still runs"), (2, "2 commands of it still run")] {
+            h.threads[1].turn.commands = commands
+            seems(mut h, "t2", .Working)
+            look(mut h, from)
+            seems_idle(mut h, "t2", from)
+            // Work in between starts the time anew.
+            look(mut h, from + 179 * SEC)
+            seems(mut h, "t2", .Working)
+            look(mut h, from + 179 * SEC)
+            from += 180 * SEC
+            seems_idle(mut h, "t2", from)
+            look(mut h, from + 180 * SEC - 1)
+            assert taken(mut h, "t1")?.is_empty()
+            look(mut h, from + 180 * SEC)
+            assert taken(mut h, "t1")? == ["build (t2) rests, but $runs; look with vein read t2 before you write to it"]
+            // Neither that it goes on nor that it ends is news then.
+            look(mut h, from + 600 * SEC)
+            h.threads[1].turn.commands = 0
+            look(mut h, from + 700 * SEC)
+            assert taken(mut h, "t1")?.is_empty()
+            from += 800 * SEC
+        }
+    }
+}
+
+test "a member that is busy in the background does not rest until ten seconds after that" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        seems_idle(mut h, "t2", SEC)
+        h.threads[1].turn.commands = 1
+        h.threads[1].turn.counted = true
+        assert h.shown("t2") is .Some(x) && x.detail == .Background
+        for at in [11u64, 60, 100] { look(mut h, at * SEC) }
+        assert taken(mut h, "t1")?.is_empty()
+        // Its end wakes the agent, which takes a moment.
+        h.threads[1].turn.commands = 0
+        look(mut h, 110 * SEC - 1)
+        assert taken(mut h, "t1")?.is_empty()
+        look(mut h, 110 * SEC)
+        assert taken(mut h, "t1")? == [rests("build", "t2")]
+    }
+}
+
+test "a member that has failed or asks something in its text is news with the reason, once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        for (asks, line) in [
+            (true, "$ASKS: Which colour?")
+            (false, "build (t2) has stopped with an error; look with vein read t2 before you write to it: rate limit")
+        ] {
+            seems(mut h, "t2", .Working)
+            look(mut h, 0)
+            seems_idle(mut h, "t2", SEC)
+            if asks { h.threads[1].turn.asks = "Which colour?" } else { h.threads[1].turn.problem = .Some("rate limit") }
+            look(mut h, 11 * SEC - 1)
+            assert taken(mut h, "t1")?.is_empty()
+            look(mut h, 11 * SEC)
+            assert taken(mut h, "t1")? == [line.clone()]
+            // What the person puts away is no news again.
+            h.dismiss("t2")?
+            assert h.shown("t2") is .Some(x) && x.detail == .Plain
+            look(mut h, 60 * SEC)
+            assert taken(mut h, "t1")?.is_empty()
+        }
+        // Once its task is over, nobody has to hear of it.
+        let _ = plan_as(mut h, "t1", [a_task("build")])
+        let _ = change_task(mut h, "t1", "build", "\"state\":\"Done\"")
+        seems(mut h, "t2", .Working)
+        look(mut h, 61 * SEC)
+        seems_idle(mut h, "t2", 62 * SEC)
+        h.threads[1].turn.asks = "Anything else?"
+        look(mut h, 90 * SEC)
+        assert taken(mut h, "t1")? == ["build: done"]
+    }
+}
+
+test "a question in the text of a member is only for the person if that is how the team is set up" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        h.teams.all[0].team.setup.may.answer = false
+        seems_idle(mut h, "t2", 0)
+        h.threads[1].turn.asks = "Which colour?"
+        look(mut h, 10 * SEC)
+        assert taken(mut h, "t1")? == ["build (t2) asks in its text, and that is for the person: Which colour?"]
+    }
+}
+
+test "a member whose question was put away at once still rests" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = at_work()
+        defer Hub.close(move h)
+        for id in ["t3", "t4"] { seems(mut h, id, .Working) }
+        seems_idle(mut h, "t2", SEC)
+        h.threads[1].turn.asks = "Which colour?"
+        h.dismiss("t2")?
+        look(mut h, 11 * SEC)
+        assert taken(mut h, "t1")? == [rests("build", "t2")]
+    }
+}
+
 test "a member that is written in another way now still has the task that it began" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let h = led(6, "build [Design]: Switch")
@@ -270,6 +447,7 @@ test "news go to the one above, and to the leader if that one has ended" {
         assert taken(mut h, "t1")? == ["tests (t3) says: Slow", "build (t2) has ended before its task was done, exit code 1"]
         let _ = report_as(mut h, "t3", "Nearly")
         let _ = change_task(mut h, "t3", "tests", "\"state\":\"Working\",\"by\":\"t3\"")
+        h.subs[0].info.done = true
         seems_idle(mut h, "t3", 0)
         look(mut h, 10 * SEC)
         seems_over(mut h, "t3")

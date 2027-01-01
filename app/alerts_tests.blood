@@ -105,7 +105,7 @@ test "a chat that rests is done, whatever its agent" {
 }
 
 /// What alerts at `now_ns`.
-priv fn alerts_of(a: App, mut all: Alerts, now_ns: u64) -> Vec<str> { [x.title.clone() for x in all.step(a.threads.view_of(), [], now_ns, a.open_proposals())] }
+priv fn alerts_of(a: App, mut all: Alerts, now_ns: u64) -> Vec<str> { [x.title.clone() for x in all.step(a.threads.view_of(), [], now_ns, a.open_proposals(), a.awaiting_team())] }
 
 test "each new proposal alerts one time, and so does a question while it is open" {
     let a = with_teams()
@@ -152,6 +152,44 @@ test "a leader that rests while its proposal is open is not done" {
     hear_thread(mut a, "t1", .Idle, 60 * S)
     let _ = alerts_of(a, mut all, 60 * S)
     assert alerts_of(a, mut all, 63 * S) == ["name-t1 is done"]
+}
+
+test "one that waits for its team in the background is done once that is over, and any other agent at once" {
+    for (leads, id) in [(true, "t1"), (true, "t2"), (false, "t2"), (false, "t3")] {
+        let a = with_teams()
+        let all = Alerts.new()
+        let build = proto.Member { thread: "t2", ..hand("build", "", "Theme switch") }
+        hear_team(mut a, team_now(if leads { [build, proto.Member { thread: "t3", ..hand("tests", "build", "Tests") }] } else { [build] }, 0, []), 0)
+        let _ = alerts_of(a, mut all, 0)
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { detail: .Background, why: "1 command", ..info(id, .Idle) })), 20 * S)
+        let _ = alerts_of(a, mut all, 20 * S)
+        assert alerts_of(a, mut all, 23 * S).is_empty() == leads
+        if !leads { continue }
+        assert alerts_of(a, mut all, 50 * S).is_empty()
+        // Each news from its team wakes it. At the end nothing does.
+        hear_thread(mut a, id, .Working, 51 * S)
+        assert alerts_of(a, mut all, 51 * S).is_empty()
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { detail: .Background, why: "1 command", ..info(id, .Idle) })), 70 * S)
+        assert alerts_of(a, mut all, 70 * S).is_empty() && alerts_of(a, mut all, 80 * S).is_empty()
+        hear_thread(mut a, id, .Idle, 80 * S)
+        assert alerts_of(a, mut all, 81 * S).is_empty() && alerts_of(a, mut all, 82 * S) == ["name-$id is done"]
+    }
+}
+
+test "one that leads others is done although something runs in the background once all below it have ended" {
+    // `tests` is below `build`, which is below the leader.
+    for (id, last) in [("t1", "t2"), ("t2", "t3")] {
+        let a = with_teams()
+        let all = Alerts.new()
+        hear_team(mut a, team_now([proto.Member { thread: if id == "t1" { "" } else { "t2" }, ..hand("build", "", "Theme switch") }, proto.Member { thread: last.clone(), ..hand("tests", "build", "Tests") }], 0, []), 0)
+        let _ = alerts_of(a, mut all, 0)
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { detail: .Background, why: "1 command", ..info(id, .Idle) })), 20 * S)
+        for at in [20u64, 30] { assert alerts_of(a, mut all, at * S).is_empty() }
+        hear_thread(mut a, last, .Exited, 31 * S)
+        let said = alerts_of(a, mut all, 31 * S)
+        for x in alerts_of(a, mut all, 33 * S) { said.push(x.clone()) }
+        assert said == ["name-$last ended", "name-$id is done"]
+    }
 }
 
 test "a proposal that was open before the window alerts only if it is a new one" {

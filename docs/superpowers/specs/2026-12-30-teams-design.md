@@ -447,13 +447,15 @@ Each is a pull request, and after each Vein is whole:
      new` says on stderr stays in it.
    - An open proposal makes its leader need the person, in the list, the tabs, the tree and the alerts. "See the team", above the leader and in
      the list of questions, opens the box with the team.
-   - Nothing changes the leader, the kinds or the four switches of a preset yet, so the switch for editing and committing is always on, and those
-     for answering and allowing do nothing.
+   - Nothing changes the leader, the kinds or the four switches of a preset yet, so the switch for editing and committing is always on, and that
+     for allowing does nothing.
    - A person ends a team with `vein team end ID`; the button "End the team" in the window comes later. Removing the leader's thread makes
      Vein forget the team, and is refused while a member's program runs, because the limits would go with it. There is no "Start the leader again" yet.
    - `vein answer` and `vein keys` are not refused yet to agents of a team.
-   - That `wait` tells of a member that ended its turn with a question, or that failed, and that one which is busy in the background does not
-     "rest": these three come with the agent states, later.
+   - Since the agent states are there, `wait` tells of a member that ended its turn with a question, or that failed, and one which is busy in the
+     background does not "rest" until it has done no work for 3 minutes, because what runs there can be a server. Its question is dropped
+     if it works again or ends before the leader has read it. The switch for answering only decides whether the leader is told to answer such a question. It is never only
+     with the leader: until step 4, with its two minutes, the person sees it as "asks you something" all the while.
 2. **Setup and presets** in the window, with saving, import and export.
 3. **The proposal** beside the leader.
 4. **Questions to the leader,** the net and the record.
