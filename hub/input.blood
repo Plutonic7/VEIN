@@ -7,7 +7,7 @@ priv const ENTER_DELAY_NS: u64 = 150_000_000
 /// At most this many bytes are typed at once, because a program that is slow to read them holds up
 /// every other thread.
 priv const WRITE_STEP: u64 = 16384
-/// After an Enter the next message for an agent whose questions are only guessed waits until that has printed something and
+/// After an Enter the next message for an agent whose look is not known waits until that has printed something and
 /// then nothing for `QUIET_NS`, but no longer than `SETTLE_NS`. So long a screen that is half drawn is no reason to refuse it.
 priv const QUIET_NS: u64 = 60_000_000
 priv const SETTLE_NS: u64 = 500_000_000
@@ -60,7 +60,7 @@ fn Thread.catch_up(mut t: Thread, now_ns: u64) -> bool needs { pty.PtySys, std.o
 fn Thread.is_sending(t: Thread, now_ns: u64) -> bool { t.enter_due_ns is .Some(_) || t.queue.any({ i => i.message }) || t.settles(now_ns) }
 
 /// Whether a message was sent so shortly before that the agent may not have drawn its screen again.
-priv fn Thread.settles(t: Thread, now_ns: u64) -> bool { is_guessed(t.info.agent) && t.sent is .Some(s) && now_ns < s.at_ns + SETTLE_NS }
+priv fn Thread.settles(t: Thread, now_ns: u64) -> bool { is_judged(t.info.agent) && t.sent is .Some(s) && now_ns < s.at_ns + SETTLE_NS }
 
 /// Presses Enter if it is due, then types what is waiting. If the agent has started to ask
 /// something, Enter would pick an answer nobody chose, so it and everything waiting is dropped, and the senders hear it.
@@ -84,7 +84,7 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
     while !t.queue.is_empty() {
         if t.queue[0].message && t.typing is .None {
             // The last one may have made it ask something, which takes it a moment.
-            if t.settles(now_ns) && t.sent is .Some(s) && (!s.seen || now_ns < t.last_output_ns + QUIET_NS) { return }
+            if !is_known(t.info.agent) && t.settles(now_ns) && t.sent is .Some(s) && (!s.seen || now_ns < t.last_output_ns + QUIET_NS) { return }
             if !t.catch_up(now_ns) { return }
             let force = t.queue[0].force
             let sure = t.is_asking()
@@ -92,7 +92,7 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
             if sure || (!force && t.may_be_asking(now_ns)) { t.hold_back(); return }
             // It takes several steps to type a long one, and there is one answer for it.
             let teller = std.mem.replace(mut t.queue[0].teller, .None)
-            t.typing = .Some(Typing { text: t.queue[0].text.clone(), force, teller, before: if is_guessed(t.info.agent) { t.rows() } else { [] }, is_task: t.queue[0].is_task })
+            t.typing = .Some(Typing { text: t.queue[0].text.clone(), force, teller, before: if is_judged(t.info.agent) { t.rows() } else { [] }, is_task: t.queue[0].is_task })
         }
         let n = std.num.min(room, t.queue[0].bytes.len())
         let piece = t.queue[0].bytes.view_of()[0..n].to_vec()
@@ -165,7 +165,16 @@ priv fn Thread.drop_queue(mut t: Thread, why: jsonrpc.RpcError) {
     t.queue.clear()
 }
 
-/// Why a text is not typed for agent `id`, whose questions are not known, and what sends it all the same.
+/// Whether the program of `t` would take each line break in `text` for Enter, which nobody has judged. In one that is no agent the lines
+/// are meant.
+fn Thread.breaks_lines(t: Thread, text: str) -> bool { is_judged(t.info.agent) && !t.term.modes().bracketed_paste && (text.contains("\n") || text.contains("\r")) }
+
+/// Why it is not typed then.
+fn breaks(id: str, command: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.invalid_params("a text of several lines was not sent, because $id takes each line break for Enter just now. Send it in one line; vein $command --force $id sends it all the same")
+}
+
+/// Why a text is not typed for agent `id`, which may be asking something that is not known, and what sends it all the same.
 fn may_ask(id: str, command: str = "send") -> jsonrpc.RpcError {
     jsonrpc.RpcError.new(proto.ERR_BLOCKED, "$id may be asking something. Look with vein read $id; vein $command --force $id sends it all the same")
 }
@@ -176,17 +185,17 @@ priv fn Thread.rows(t: Thread) -> Vec<str> { [t.term.row_text(i).trim_end().clon
 /// The line with the cursor, or the last one if the program hides it.
 priv fn Thread.cursor_row(t: Thread) -> u64 { let c = t.term.cursor(); if c.visible { c.row } else { t.term.rows() - 1 } }
 
-/// Whether the screen of an agent whose questions are not known looks like a choice. The text that was sent last is left out of
+/// Whether the screen of an agent looks like a choice, also one that is not known for certain. The text that was sent last is left out of
 /// it only while it can still stand in the field, because a menu can have the same words.
 fn Thread.may_be_asking(t: Thread, now_ns: u64) -> bool {
     let sent = if t.settles(now_ns) && t.sent is .Some(s) { s.text.clone() } else { "" }
-    is_guessed(t.info.agent) && may_choose_past(t.rows().view_of(), sent, t.cursor_row())
+    may_ask_now(t.info.agent, t.rows().view_of(), sent, t.cursor_row())
 }
 
 /// Whether it has begun to since the message was typed that waits for its Enter.
 priv fn Thread.may_have_begun(t: Thread) -> bool {
     let .Some(m) = t.typing else { return false }
-    !m.force && is_guessed(t.info.agent) && may_choose_since(m.before.view_of(), t.rows().view_of(), m.text, t.cursor_row())
+    !m.force && may_ask_since(t.info.agent, m.before.view_of(), t.rows().view_of(), m.text, t.cursor_row())
 }
 
 /// Whether the program asks something right now, whatever status was last worked out.
