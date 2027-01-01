@@ -3,17 +3,20 @@
 namespace app
 
 /// Why something at a path is not opened.
-@derive(Copy, Eq, Show) enum Unfit { Elsewhere, Odd, Gone, Shut, File, Long }
+@derive(Copy, Eq, Show) enum Unfit { Elsewhere, Letter, Odd, Gone, Shut, File, NoFile, Shortcut, Long }
 
 /// What the line at the bottom says about that.
 fn Unfit.said(why: Unfit, path: str) -> str {
     let name = brief_path(path)
     match why {
         .Elsewhere => "$name is not on this computer, so Vein does not open it."
+        .Letter => "Vein does not open $name, because the letter of its drive does not surely stand for a disk or a folder of this computer."
         .Odd => "Vein does not open $name, because Windows would read this name as something else."
         .Gone => "$name is not there any more."
         .Shut => "Windows does not let Vein look at $name."
         .File => "$name is not a folder."
+        .NoFile => "$name is not a file."
+        .Shortcut => "Vein does not open $name in an editor, because a shortcut can lead to another computer."
         .Long => "The path of $name is too long for that."
     }
 }
@@ -33,7 +36,10 @@ priv const PORTS: [str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹"
 
 /// Whether Windows would take a file with this name for a device. What comes after the first dot does not count for it.
 priv fn is_device(name: str) -> bool {
-    let first = name.split(".")[0].trim().upper()
+    let end: Option<u64> = try name.find(".")
+    let first = name[0..end ?? name.len()].trim().upper()
+    // No device has a shorter name, and a line can have very many of these.
+    if first.len() < 3 { return false }
     DEVICES.any({ d => d == first }) || PORTS.any({ n => first == "COM$n" || first == "LPT$n" })
 }
 
@@ -97,15 +103,30 @@ priv fn link_target(at: str, to: str) -> std.Result<str, Unfit> {
 /// How many links there may be on a way. Windows itself stops there.
 priv const MOST_LINKS: u64 = 63
 
+/// How many letters can stand for each other in a row.
+priv const MOST_LETTERS: u64 = 8
+
 /// What `path` leads to, which `local_path` gave. `see` says what is at a path, or whether a root is of this computer. It is asked
-/// folder by folder, so that no link on the way leads to another computer before that is known.
+/// folder by folder, so that no link on the way leads to another computer before that is known. A root can be a link too: then the way goes
+/// on from where that leads, because ".." in a link further on counts from there.
 priv fn walked(path: str, see: |str| -> std.Result<AtPath, Unfit>) -> std.Result<Real, Unfit> {
     let all = path.clone()
-    let links: u64 = 0
+    let (links, letters): (u64, u64) = (0, 0)
     loop {
         let n = root_len(all)
         let root = all[0..n].clone()
-        if see(root) is .Err(why) { return .Err(why) }
+        match see(root) {
+            .Err(why) => return .Err(why)
+            .Ok(.Link { to }) => {
+                links += 1
+                letters += 1
+                if letters > MOST_LETTERS { return .Err(.Letter) }
+                if links > MOST_LINKS { return .Err(.Odd) }
+                all = "$to\\${all[n..all.len()]}"
+                continue
+            }
+            .Ok(_) => letters = 0
+        }
         let at = root[0..n - 1].clone()
         let kind: AtPath = .Folder
         let next = ""
@@ -146,6 +167,43 @@ priv fn look_at(path: str) -> std.Result<AtPath, Unfit> needs { std.sys.Fs, Win3
     }
 }
 
+/// The folder that a letter made with `subst` stands for, if `device` says that of a path on a drive, written in the one way in which
+/// nothing else can be meant. What that drive is, is still to be seen.
+priv fn subst_folder(device: str) -> Option<str> {
+    if !device.starts_with("\\??\\") { return .None }
+    let to = device[4..device.len()].clone()
+    if to.len() == 2 { to.push("\\") }
+    if local_path(to) is .Ok(p) && (p == to || "$p\\" == to) { .Some(p.clone()) } else { .None }
+}
+
+/// What is at the root of a drive. Its letter is looked at first, and the drive itself is asked only if that stands for a disk of this
+/// computer, because asking could already reach another one. A letter for a folder is a link to that.
+priv fn root_of_drive(root: str, device: str, is_own: |str| -> bool) -> std.Result<AtPath, Unfit> {
+    if is_own_device(device) { return if is_own(root) { .Ok(.Folder) } else { .Err(.Elsewhere) } }
+    if device.is_empty() { return .Err(.Elsewhere) }
+    if subst_folder(device) is .Some(to) { .Ok(.Link { to }) } else { .Err(.Letter) }
+}
+
+/// The same for what an agent can have named: a folder or a file. A root with a letter is checked as above.
+priv fn look_named(path: str) -> std.Result<AtPath, Unfit> needs { std.sys.Fs, Win32 } {
+    if path.len() == 3 { root_of_drive(path, drive_device(path[0..2]), { r => is_own_drive(r) }) } else { look_at(path) }
+}
+
+/// Whether the drive with this root is a disk of this computer, or a letter for a folder on one. `device` says what a letter stands for.
+fn is_on_own_disk(root: str, device: |str| -> str, is_own: |str| -> bool) -> bool {
+    let at = root.clone()
+    for _ in 0..MOST_LETTERS {
+        if at.is_empty() { return false }
+        match root_of_drive(at, device(at[0..2].clone()), is_own) {
+            .Ok(.Link { to }) => at = drive_of(to)
+            .Ok(_) => return true
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+/// What the path of a program leads to. The person chose that one or installed it, so its drive can have any letter.
 fn real_at(path: str) -> std.Result<Real, Unfit> needs { std.sys.Fs, Win32 } { walked(path, { p => look_at(p) }) }
 
 /// Why the program at `path` is not started, or nothing. It is known by the name that it has in the end.
@@ -160,7 +218,15 @@ fn unfit_program(path: str) -> str needs { std.sys.Fs, Win32 } {
 fn unfit_folder(path: str) -> Option<Unfit> needs { std.sys.Fs, Win32 } {
     match local_path(path) {
         .Err(why) => .Some(why)
-        .Ok(p) => match real_at(p) { .Ok(r) => if r.kind == .Folder { .None } else { .Some(.File) }, .Err(why) => .Some(why) }
+        .Ok(p) => match walked(p, { q => look_named(q) }) { .Ok(r) => if r.kind == .Folder { .None } else { .Some(.File) }, .Err(why) => .Some(why) }
+    }
+}
+
+/// Why the file `path` cannot be opened now, or nothing.
+fn unfit_file(path: str) -> Option<Unfit> needs { std.sys.Fs, Win32 } {
+    match local_path(path) {
+        .Err(why) => .Some(why)
+        .Ok(p) => match walked(p, { q => look_named(q) }) { .Ok(r) => if r.kind != .File { .Some(.NoFile) } else if is_shortcut(r.path) { .Some(.Shortcut) } else { .None }, .Err(why) => .Some(why) }
     }
 }
 
@@ -197,6 +263,7 @@ fn App.in_folder(mut a: App, path: str, by: str, act: FolderAct, now_ns: u64) {
             a.ask_about(folder, act, "", .Start { program: "${a.windows}\\explorer.exe", args: [folder.clone()], folder: folder.clone() }, now_ns)
         }
         .Editor => match a.editor() {
+            .Ok(_) if is_shortcut(folder) => a.say(Unfit.Shortcut.said(folder), now_ns)
             .Ok(e) => if e.folders { a.ask_about(folder, act, e.program, .Start { program: e.program.clone(), args: e.for_folder(folder), folder: folder.clone() }, now_ns) } else { a.say("${e.name} cannot open a folder.", now_ns) }
             .Err(why) => a.say(why, now_ns)
         }
@@ -227,15 +294,20 @@ fn App.looked(mut a: App, n: u64, wrong: str, now_ns: u64) {
     let l = a.looks[at].clone()
     // Git is still to be asked for the branch, in what is left of the time.
     if !wrong.is_empty() || l.act != .Branch { let _ = a.looks.try_remove(at) }
-    if wrong.is_empty() { a.effects.push(l.then.clone()) } else { a.say(wrong, now_ns) }
+    if wrong.is_empty() { a.effects.push(l.then.clone()); return }
+    a.say(wrong, now_ns)
+    // If that was a file, it is looked for anew before it is a link again.
+    a.aim.sights.retain { s => s.path != l.folder }
+    a.aim.due = true
 }
 
-priv fn App.ask_about(mut a: App, folder: str, act: FolderAct, program: str, then: Effect, now_ns: u64) {
+/// Asks the disk about `folder`, or about the file with this path.
+fn App.ask_about(mut a: App, folder: str, act: FolderAct, program: str, then: Effect, now_ns: u64, file: bool = false) {
     let space = if then is .Shell { by, .. } && a.space_of(by) is .Some(at) { a.spaces[at].folder.clone() } else { "" }
     if a.looks.any({ l => l.act == act && l.folder == folder && l.space == space }) { return }
     a.asked_disk += 1
     a.looks.push(Looking { n: a.asked_disk, folder: folder.clone(), act, then: then.clone(), until_ns: now_ns + LOOK_NS, space })
-    a.effects.push(.Look { n: a.asked_disk, folder: folder.clone(), program: program.clone() })
+    a.effects.push(.Look { n: a.asked_disk, folder: folder.clone(), program: program.clone(), file })
 }
 
 /// Waits no longer for what has had its time, and says so.
@@ -469,9 +541,10 @@ fn start_program(program: str, args: Vec<str>) needs { std.sys.Process, std.sys.
     }
 }
 
-/// What is wrong with the disk now, so that `folder` cannot be opened, or not with `program` if there is one. Else nothing.
-fn wrong_on_disk(folder: str, program: str) -> str needs { std.sys.Fs, Win32 } {
-    if unfit_folder(folder) is .Some(why) { why.said(folder) } else if program.is_empty() { "" } else { unfit_program(program) }
+/// What is wrong with the disk now, so that `folder`, or the file with this path, cannot be opened, or not with `program` if there is
+/// one. Else nothing.
+fn wrong_on_disk(folder: str, program: str, file: bool = false) -> str needs { std.sys.Fs, Win32 } {
+    if (if file { unfit_file(folder) } else { unfit_folder(folder) }) is .Some(why) { why.said(folder) } else if program.is_empty() { "" } else { unfit_program(program) }
 }
 
 /// Starts it, and returns what went wrong, or nothing.
@@ -480,14 +553,15 @@ fn start_or_say(program: str, args: Vec<str>) -> str needs { std.sys.Process, st
 }
 
 /// What is asked of the disk, beside the window: a disk that sleeps or has gone can take long to answer.
-enum ToDisk { Folder { n: u64, folder: str, program: str }, Editors(Installed), Program(str), Include { top: str, repo: str } }
+enum ToDisk { Folder { n: u64, folder: str, program: str, file: bool = false }, Files { n: u64, paths: Vec<str> }, Editors(Installed), Program(str), Include { top: str, repo: str } }
 
-/// What the disk said. An empty problem means that there is none.
-enum FromDisk { Folder { n: u64, problem: str }, Editors(Vec<Editor>), Program { program: str, problem: str }, Include { top: str, there: bool } }
+/// What the disk said. An empty problem means that there is none. `seen` are the paths that were looked for, and whether a file is there.
+enum FromDisk { Folder { n: u64, problem: str }, Files { n: u64, seen: Vec<(str, bool)> }, Editors(Vec<Editor>), Program { program: str, problem: str }, Include { top: str, there: bool } }
 
 fn ToDisk.answer(q: ToDisk) -> FromDisk needs { std.sys.Fs, Win32 } {
     match q {
-        .Folder { n, folder, program } => .Folder { n, problem: wrong_on_disk(folder, program) }
+        .Folder { n, folder, program, file } => .Folder { n, problem: wrong_on_disk(folder, program, file) }
+        .Files { n, paths } => .Files { n, seen: seek_in(paths.view_of(), { p => look_named(p) }) }
         .Editors(d) => .Editors(find_editors(d))
         .Program(program) => .Program { program: program.clone(), problem: unfit_program(program) }
         // One that cannot be looked at is not written over either.

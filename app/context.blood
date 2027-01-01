@@ -3,9 +3,9 @@
 namespace app
 
 /// What a menu is for. `of` are the threads of a tab, and by its `mark` it is found again when it has moved; without one it is
-/// the tab with these threads. `link` is the address under the pointer, if there is one for a browser. `Row` is the plus and
-/// what is free of the row of tabs.
-@derive(Eq, Show) enum About { Thread { id: str }, Tab { at: u64, of: Vec<str>, mark: str }, Folder { path: str }, Space { folder: str }, Pane { id: str }, Text { id: str, link: str }, Row }
+/// the tab with these threads. `link` is the address under the pointer, if there is one for a browser, and `file` what could be the
+/// name of a file there. `Row` is the plus and what is free of the row of tabs.
+@derive(Eq, Show) enum About { Thread { id: str }, Tab { at: u64, of: Vec<str>, mark: str }, Folder { path: str }, Space { folder: str }, Pane { id: str }, Text { id: str, link: str, file: Vec<Named> = [] }, Row }
 
 /// The thread or the pane that it is for, if it is one.
 fn About.id(w: About) -> Option<str> {
@@ -130,12 +130,20 @@ fn App.menu_for(a: App, what: About) -> Vec<Entry> {
             in_groups([entries_of(a.folder_actions(folder, "", "")), [Entry { label: drops.own.clone(), short: "", ..entry_of(drops) }]])
         }
         .Pane { id } => if a.has_keys(id) { a.menu(id) } else { [e.without_keys() for e in a.menu(id)] }
-        .Text { id, link } => a.text_menu(id, link)
+        .Text { id, link, file } => a.text_menu(id, link, file)
         .Row => {
             let away = a.server_why()
-            entries_of([usual("new tab", away, Msg.NewTab), a.back_action(away)])
+            in_groups([entries_of([usual("new tab", away, Msg.NewTab), a.back_action(away)]), a.place_entries()])
         }
     }
+}
+
+/// A new pane, and with several of them the arrangements. Without any there is no entry.
+priv fn App.place_entries(a: App) -> Vec<Entry> {
+    if a.panes.is_empty() { return [] }
+    let out = entries_of([a.new_pane_action()])
+    if a.panes.len() > 1 { for x in a.shape_actions() { out.push(entry_of(x)) } }
+    out
 }
 
 /// Whether the shortcuts are for `id`: it is in the pane with the focus. Beside another one they would say something wrong.
@@ -192,7 +200,7 @@ priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
                 _ => {}
             }
         }
-    } else if !shown && ids.len() == 1 && a.thread(ids[0]) is .Some(_) {
+    } else if shown && a.panes.len() > 1 { splits = a.place_entries() } else if !shown && ids.len() == 1 && a.thread(ids[0]) is .Some(_) {
         names.push(entry_of(usual("review", "", Msg.Review(.Open { id: ids[0].clone() }))).without_keys())
         if a.first_task(ids[0]) is .Some(_) { names.push(entry_of(a.task_action(ids[0]))) } else if a.can_put_away(ids[0]) { names.push(entry_of(a.away_action(ids[0]))) }
         names.push(entry_of(folder_action(ids[0])))
@@ -205,16 +213,28 @@ priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
 }
 
 /// The menu of what stands in the terminal of thread `id`. The keys are those of the pane with the focus.
-priv fn App.text_menu(a: App, id: str, link: str) -> Vec<Entry> {
+priv fn App.text_menu(a: App, id: str, link: str, file: Vec<Named>) -> Vec<Entry> {
     let .Some(at) = a.pane_of(id) else { return [] }
     let own = a.has_keys(id)
-    let both = entries_of([
-        copy_action("Copy", unless(a.panes[at].term.selection is .None, "No text is selected"), Msg.CopyFrom { id: id.clone() })
+    let none = unless(a.panes[at].term.selection is .None, "No text is selected")
+    let all = entries_of([
+        copy_action("Copy", none, Msg.CopyFrom { id: id.clone() })
+        exactly_action("Copy exactly", none, Msg.CopyExactly { id: id.clone() })
         paste_action(unless(a.has_ended(id), "The program has ended"), Msg.PasteInto { id: id.clone() })
     ])
-    let text = if own { both } else { [e.without_keys() for e in both] }
-    if link.is_empty() { return text }
+    let text = if own { all } else { [e.without_keys() for e in all] }
+    if link.is_empty() { return if file.is_empty() { text } else { in_groups([text, a.file_entries(id, file)]) } }
     in_groups([text, [Entry { key: "open link", label: "Open link", sign: SIGN_WEB, m: Msg.OpenLink { url: link.clone() } }, Entry { key: "copy link", label: "Copy link", sign: SIGN_COPY, m: Msg.CopyText(link.clone()) }]])
+}
+
+/// What can be done with a file that the text names. Whether there is one is looked at once something is chosen.
+priv fn App.file_entries(a: App, id: str, names: Vec<Named>) -> Vec<Entry> {
+    let (label, why) = match a.editor() { .Ok(e) => ("Open in ${e.name}", e.why_not(names[0].path)), .Err(problem) => ("Open in the editor", if a.settings.editor == OTHER_EDITOR { "The program in the settings cannot be used" } else { problem.clone() }) }
+    [
+        Entry { key: "open file", label, sign: SIGN_FILE_EDIT, why, m: Msg.NamedFile { id: id.clone(), names: names.clone(), act: .Open } }
+        Entry { key: "file folder", label: "Show its folder in Explorer", sign: SIGN_FOLDER, m: Msg.NamedFile { id: id.clone(), names: names.clone(), act: .Folder } }
+        Entry { key: "copy file path", label: "Copy its path", sign: SIGN_COPY, m: Msg.NamedFile { id: id.clone(), names: names.clone(), act: .Copy } }
+    ]
 }
 
 /// What can be done with the folder of thread `id`.
@@ -329,7 +349,7 @@ fn App.press_right(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, shift: bool, no
 priv fn App.has_ended(a: App, id: str) -> bool { a.thread(id) is .Some(t) && a.threads[t].status == .Exited }
 
 /// The pane whose terminal is at this place.
-priv fn App.text_at(a: App, x: f32, y: f32) -> Option<u64> {
+fn App.text_at(a: App, x: f32, y: f32) -> Option<u64> {
     if y < TOP_H || a.is_covered() || (a.tree_rect() is .Some(r) && holds(r, x, y)) { return .None }
     let all = a.screens()
     if all.find_index({ r => holds(r, x, y) }) is .Some(at) && a.takes_keys(at) { .Some(at) } else { .None }
@@ -365,7 +385,11 @@ priv fn App.thing_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, now_ns: u64) 
         for i in 0..b.boxes.len() { if holds(a.spot_rect(b, i), x, y) { return if a.about_box(all[b.boxes[i].who].id) is .Some(what) { .Some((what, here)) } else { .None } } }
         return .None
     }
-    if a.text_at(x, y) is .Some(at) { return .Some((.Text { id: a.panes[at].id.clone(), link: a.link_at(at, x, y, now_ns) }, here)) }
+    if a.text_at(x, y) is .Some(at) {
+        let link = a.link_at(at, x, y, now_ns)
+        let file = if link.is_empty() { a.names_at(at, x, y) } else { [] }
+        return .Some((.Text { id: a.panes[at].id.clone(), link, file }, here))
+    }
     let (all, high) = (a.areas(), a.head_h())
     for i in 0..all.len() { if holds(ui.Rect { h: high, ..all[i] }, x, y) { return .Some((.Pane { id: a.panes[i].id.clone() }, here)) } }
     .None

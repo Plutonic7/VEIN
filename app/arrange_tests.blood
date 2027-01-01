@@ -1,0 +1,602 @@
+/// Arranging panes: each shape, the outline while the keys are held, and what undoes it.
+namespace app
+
+priv fn so_many(n: u64) -> Vec<str> { ["p$i" for i in 1..n + 1] }
+
+/// The rows of a shape of `n` panes in 1200 by 900 points: who is there, and who is below whom.
+priv fn rows_in(l: Tiles) -> Vec<str> {
+    let out: Vec<str> = []
+    let y: f32 = -1.0
+    for e in l.areas(ui.Rect { x: 0.0, y: 0.0, w: 1200.0, h: 900.0 }) {
+        if e.1.y == y { out[out.len() - 1] = "${out[out.len() - 1]} ${e.0}" } else { out.push(e.0.clone()); y = e.1.y }
+    }
+    out
+}
+
+/// A terminal waits a moment before it asks for another size. After this none of them waits. Returns what they wanted.
+priv fn settled(mut a: App) -> Vec<str> { a.tick(2 * S); asked_for(mut a) }
+
+/// A window with `t1` to `tn` in columns in one tab, `t1` with the focus.
+priv fn with_panes(n: u64, w: f32 = 2400.0, h: f32 = 1400.0) -> App {
+    let a = three()
+    a.resized(SIDE_W + 9000.0, TOP_H + 4000.0, S)
+    for i in 4..n + 1 { starts(mut a, "t$i") }
+    a.update(.Open { id: "t1" }, S)
+    for i in 2..n + 1 { a.update(.OpenBeside { id: "t$i" }, S) }
+    a.layout = .Some(arranged(["t$i" for i in 1..n + 1], .Columns, 0.6))
+    a.resized(SIDE_W + w, TOP_H + h, S)
+    a.update(.Focus { at: 0 }, S)
+    settled(mut a)
+    a
+}
+
+/// Four panes as a person could have left them: `t1` over `t2`, and beside them `t3` over `t4`, all of other sizes.
+priv fn untidy() -> App {
+    let a = with_panes(4)
+    a.layout = .Some(.Split { down: false, parts: [
+        Part { share: 0.4, what: .Split { down: true, parts: [Part { share: 0.55, what: .One { id: "t1" } }, Part { share: 0.45, what: .One { id: "t2" } }] } }
+        Part { share: 0.6, what: .Split { down: true, parts: [Part { share: 0.5, what: .One { id: "t3" } }, Part { share: 0.5, what: .One { id: "t4" } }] } }
+    ] })
+    a.fit(S)
+    settled(mut a)
+    a
+}
+
+priv fn hold(key: i32, mods: u32, kind: u32 = ui.engine.EV_KEY) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a: key, b: 0, t_ns: 0 } }
+
+priv fn clicks(x: f32, y: f32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: CTRL | SHIFT, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0 } }
+
+/// Presses Ctrl+Shift+E as the window does.
+priv fn presses_e(mut a: App, again: bool = false) {
+    let ev = hold(101, CTRL | SHIFT | if again { ui.engine.MOD_REPEAT } else { 0 })
+    if !a.outline_hears(ev, S) { a.press_shortcut(ev, .Arrange, S) }
+    a.tick(S)
+}
+
+/// Something happens to the keys, and then the window has nothing more to read.
+priv fn hears(mut a: App, ev: ui.engine.HostEvent) -> bool { let took = a.outline_hears(ev, S); a.settle_outline(S); a.tick(S); took }
+
+/// Lets go of the keys that are not in `mods`.
+priv fn lets_go(mut a: App, mods: u32 = 0) { let _ = hears(mut a, hold(0, mods, ui.engine.EV_MODS)) }
+
+priv fn outlined(a: App) -> str { match a.outline { .Some(o) => match o.shape { .Some(shape) => "$shape".replace("Shape.", ""), .None => "as now" }, .None => "" } }
+priv fn shapes_of(a: App) -> Vec<str> { ["${s.0}".replace("Shape.", "") for s in a.shapes()] }
+/// What "Undo" in the line is about, or 0.
+priv fn undo_of(a: App) -> u64 { match a.remark { .Some(r) => r.undo, .None => 0 } }
+/// Who is where, with sizes.
+priv fn placed_now(a: App) -> Vec<str> { match a.layout { .Some(l) => drawn_in(l, a.main_area()), .None => [] } }
+
+test "each arrangement has every pane once, in its order, for two to nine panes" {
+    let wants: Vec<Vec<str>> = [["p1 p2"], ["p1 p2", "p3"], ["p1 p2", "p3 p4"], ["p1 p2 p3", "p4 p5"], ["p1 p2 p3", "p4 p5 p6"], ["p1 p2 p3", "p4 p5", "p6 p7"], ["p1 p2 p3", "p4 p5 p6", "p7 p8"], ["p1 p2 p3", "p4 p5 p6", "p7 p8 p9"]]
+    for n in 2..10 {
+        let ids = so_many(n)
+        for shape in [Shape.Columns, .Grid, .Large] {
+            let l = arranged(ids.view_of(), shape, 0.6)
+            assert l.ids() == ids
+            let all = l.areas(ui.Rect { x: 0.0, y: 0.0, w: 1200.0, h: 900.0 })
+            match shape {
+                .Columns => { assert rows_in(l) == [std.text.join(ids, " ")]; for e in all { assert (e.1.w - all[0].1.w).abs() <= 1.0 && e.1.h == 900.0 } }
+                .Grid => assert rows_in(l) == wants[n - 2]
+                .Large => {
+                    assert all[0].1.h == 900.0 && (all[0].1.w - 0.6 * 1194.0).abs() <= 1.0
+                    for i in 1..n { assert all[i].1.x == all[0].1.w + GAP && (all[i].1.h - all[1].1.h).abs() <= 1.0 }
+                }
+            }
+        }
+    }
+    // A single pane is that, whatever is asked for.
+    for shape in [Shape.Columns, .Grid, .Large] { assert arranged(["p1"], shape, 0.6) == .One { id: "p1" } }
+}
+
+test "one large pane with the others in a column beside it is there for others too" {
+    let l = large_and_column("lead", ["a", "b"], 0.7)
+    let all = l.areas(ui.Rect { x: 0.0, y: 0.0, w: 1006.0, h: 606.0 })
+    assert [e.0.clone() for e in all] == ["lead", "a", "b"] && all[0].1.w == 700.0 && all[1].1.w == 300.0 && all[1].1.h == 300.0 && all[2].1.y == 306.0
+    assert large_and_column("lead", [], 0.7) == .One { id: "lead" } && large_and_column("lead", ["a"], 0.7).ids() == ["lead", "a"]
+}
+
+test "the panes are read from the left to the right and then down, also if their borders are not in line" {
+    let a = untidy()
+    let .Some(l) = a.layout else { assert false; return }
+    assert l.read_in(a.main_area()) == ["t1", "t3", "t2", "t4"]
+    // So in a grid nobody goes to another corner.
+    a.update(.Arrange { shape: .Grid }, S)
+    assert match a.layout { .Some(g) => rows_in(g), .None => [] } == ["t1 t3", "t2 t4"]
+    // A high one beside several others is read first if it is at the left, and after the uppermost one if it is not.
+    let b = with_panes(4)
+    b.update(.Arrange { shape: .Large }, S)
+    let .Some(m) = b.layout else { assert false; return }
+    assert m.read_in(b.main_area()) == ["t1", "t2", "t3", "t4"]
+}
+
+test "the large pane is the one with the focus" {
+    let a = with_panes(4)
+    a.update(.Focus { at: 2 }, S)
+    a.update(.Arrange { shape: .Large }, S)
+    assert match a.layout { .Some(l) => l.ids(), .None => [] } == ["t3", "t1", "t2", "t4"] && focused(a) == "t3"
+}
+
+test "an arrangement in which a pane would be too small is left out, and if none fits a line says why" {
+    // Four columns need 1298 points.
+    assert shapes_of(with_panes(4, 1400.0)) == ["Columns", "Grid", "Large"]
+    let a = with_panes(4, 1290.0)
+    assert shapes_of(a) == ["Grid", "Large"] && a.shape_why(.Columns) == "Needs 8 more points of width"
+    // Three panes above each other need 492 points.
+    assert shapes_of(with_panes(4, 1400.0, 480.0)) == ["Columns", "Grid"]
+    // The large one gives way before it is left out.
+    let b = with_panes(3, 660.0, 700.0)
+    assert shapes_of(b) == ["Grid", "Large"]
+    for (_, l) in b.shapes() { for e in l.areas(b.whole_room()) { assert e.1.w >= MIN_PANE_W - 1.0 && e.1.h >= MIN_PANE_H - 1.0 } }
+    // Two panes in a grid are two columns.
+    let two = with_panes(2)
+    assert shapes_of(two) == ["Columns", "Large"] && two.shape_why(.Grid) == "Here that is the same as in columns"
+
+    let none = with_panes(9, 640.0, 400.0)
+    let was = placed_now(none)
+    assert shapes_of(none) == []
+    presses_e(mut none)
+    assert outlined(none) == "" && told_now(none) == "The window is too small to arrange 9 panes: none can be narrower than 320 points or lower than 160."
+    lets_go(mut none)
+    assert placed_now(none) == was && settled(mut none) == [] && none.bygone.is_empty()
+}
+
+test "a single pane, and none, have nothing to arrange" {
+    let a = with_panes(1)
+    presses_e(mut a)
+    assert outlined(a) == "" && told_now(a) == "There is only one pane here." && a.shape_why(.Columns) == "Only one pane here"
+    lets_go(mut a)
+    assert settled(mut a) == [] && a.bygone.is_empty()
+    let b = three()
+    presses_e(mut b)
+    assert outlined(b) == "" && told_now(b) == "Nothing is open." && b.shape_why(.Large) == "Nothing is open"
+}
+
+test "the keys go through the arrangements, and letting go takes the one that is outlined, with one new size for each terminal" {
+    let a = untidy()
+    let was = placed_now(a)
+    for (want, said) in [("Columns", "In columns, 1 of 4."), ("Grid", "In a grid, 2 of 4."), ("Large", "With one large pane, 3 of 4."), ("as now", "As it is now, 4 of 4."), ("Columns", "In columns, 1 of 4."), ("Grid", "In a grid, 2 of 4.")] {
+        presses_e(mut a)
+        assert outlined(a) == want && told_now(a) == "$said E: next. ${if want == "as now" { "Let go to leave it as it is." } else { "Let go to take it." }}"
+        // Held down it stays there, and nothing has another size yet.
+        presses_e(mut a, true)
+        assert outlined(a) == want && placed_now(a) == was && settled(mut a) == []
+    }
+    // It does not go as other lines do.
+    a.tick(60 * S)
+    assert outlined(a) == "Grid" && told_now(a).starts_with("In a grid")
+    lets_go(mut a, CTRL)
+    assert outlined(a) == "" && told_now(a) == "Arranged in a grid."
+    assert match a.layout { .Some(l) => rows_in(l), .None => [] } == ["t1 t3", "t2 t4"]
+    // Each terminal hears of it, once.
+    assert settled(mut a) == ["resize t1", "resize t2", "resize t3", "resize t4"]
+    a.tick(62 * S)
+    assert asked_for(mut a) == []
+}
+
+test "a short press each time goes on from the arrangement that is there" {
+    let a = with_panes(4)
+    // They are in columns already.
+    for want in ["Arranged in a grid.", "Arranged with one large pane.", "Arranged in columns.", "Arranged in a grid."] { presses_e(mut a); lets_go(mut a); assert told_now(a) == want }
+    // The one that is there is not among them, but at the end.
+    for want in ["Large", "Columns", "as now", "Large"] { presses_e(mut a); assert outlined(a) == want }
+    lets_go(mut a)
+    assert told_now(a) == "Arranged with one large pane."
+    // If it is the only one that fits, there is nothing to choose.
+    let b = with_panes(4, 1400.0, 300.0)
+    assert shapes_of(b) == ["Columns"]
+    presses_e(mut b)
+    assert outlined(b) == "" && told_now(b) == "No other arrangement has room here."
+}
+
+test "the last step of the keys is the arrangement that is there, and letting go there changes nothing" {
+    for alone in [false, true] {
+        let a = untidy()
+        if alone { a.update(.Alone { at: 1 }, S) }
+        let _ = settled(mut a)
+        let was = (placed_now(a), a.alone.clone(), focused(a), a.entries)
+        for _ in 0..4 { presses_e(mut a) }
+        assert outlined(a) == "as now"
+        // The outline is where the panes are, or the one that is shown alone.
+        let all = a.outline_rects()
+        if alone { assert all.len() == 1 && all[0].0 == "t2" && all[0].1 == a.main_area() } else { let r = a.areas(); assert all.len() == 4 && [0u64, 1, 2, 3].all({ i => all[i].0 == a.panes[i].id && all[i].1 == r[i] }) }
+        lets_go(mut a)
+        assert outlined(a) == "" && told_now(a) == "" && (placed_now(a), a.alone.clone(), focused(a), a.entries) == was && settled(mut a) == [] && a.bygone.is_empty()
+    }
+}
+
+test "a press ends the outline and goes nowhere, neither to a pane below it nor to what is beside it" {
+    let a = untidy()
+    let was = placed_now(a)
+    for (x, y) in [(a.w - 50.0, a.h - 200.0), (50.0, 300.0), (a.w - 200.0, 10.0)] {
+        presses_e(mut a)
+        assert hears(mut a, clicks(x, y)) && outlined(a) == "" && focused(a) == "t1"
+        // Nor what comes of it until it is let go.
+        assert a.pointer(ui.engine.EV_MOVE, x - 10.0, y, S) == .Controls && a.pointer(ui.engine.EV_UP, x - 10.0, y, S) == .Controls && a.pressed is .None && focused(a) == "t1"
+        lets_go(mut a)
+        assert placed_now(a) == was && a.bygone.is_empty()
+    }
+    // The next one counts again. Windows says nothing more of the right button, so nothing waits for that.
+    assert !hears(mut a, clicks(50.0, 300.0))
+    presses_e(mut a)
+    assert hears(mut a, ui.engine.HostEvent { mods: CTRL | SHIFT | 1u32 << ui.engine.BUTTON_SHIFT, ..clicks(50.0, 300.0) }) && a.pressed is .None
+}
+
+test "the wheel turns nothing behind the outline, and the outline stays" {
+    let a = untidy()
+    let turns = hold(0, CTRL | SHIFT, ui.engine.EV_SCROLL)
+    assert !a.outline_hears(turns, S)
+    presses_e(mut a)
+    let name = outlined(a)
+    assert hears(mut a, turns) && hears(mut a, ui.engine.HostEvent { a: 1, b: -3, ..turns }) && outlined(a) == name && name != ""
+    lets_go(mut a)
+    assert !a.outline_hears(turns, S)
+    // After the keys are up it is for the panes as they are then.
+    presses_e(mut a)
+    assert !a.outline_hears(hold(0, 0, ui.engine.EV_MODS), S) && !a.outline_hears(ui.engine.HostEvent { mods: 0, ..turns }, S) && outlined(a) == ""
+}
+
+/// A key as the window hears it: first the outline, then who has the keyboard. Returns whether that gets it.
+priv fn reaches(mut a: App, ev: ui.engine.HostEvent) -> bool { !a.outline_hears(ev, S) && a.goes_on(ev, ui.NO_KEY) && shortcut(ev, AtHand {}) is .None }
+
+test "an E that is still down when Ctrl or Shift comes up is not typed, whoever has the keyboard" {
+    let (e, again) = (hold(101, CTRL | SHIFT), ui.engine.MOD_REPEAT)
+    for left in [CTRL, SHIFT, 0u32] {
+        for n in 0..4 {
+            let a = untidy()
+            assert !reaches(mut a, e)
+            a.press_shortcut(e, .Arrange, S)
+            assert outlined(a) == "Columns" && a.typing_in() is .Some(_)
+            let _ = a.outline_hears(hold(0, left, ui.engine.EV_MODS), S)
+            // The repeat can come in the same go or in the next one.
+            if n > 0 { a.settle_outline(S); a.tick(S) }
+            for kind in [ui.engine.EV_KEY, ui.engine.EV_TEXT] { assert !reaches(mut a, hold(101, left | again, kind)) }
+            assert told_now(a) == "Arranged in columns."
+            // Pressed anew it is a letter like others, and so is another key that is held down.
+            assert reaches(mut a, hold(101, 0)) && reaches(mut a, hold(101, again))
+            assert reaches(mut a, hold(120, 0)) && reaches(mut a, hold(120, again))
+        }
+    }
+    // E comes up first: nothing is left of it.
+    let a = untidy()
+    assert !reaches(mut a, e)
+    a.press_shortcut(e, .Arrange, S)
+    let _ = a.outline_hears(hold(101, CTRL | SHIFT, ui.engine.EV_KEY_UP), S)
+    lets_go(mut a)
+    assert reaches(mut a, hold(101, 0)) && reaches(mut a, hold(101, again))
+}
+
+test "what ended an outline is not typed while it is still down" {
+    let again = ui.engine.MOD_REPEAT
+    for n in 0..5 {
+        let a = untidy()
+        let e = hold(101, CTRL | SHIFT)
+        assert !reaches(mut a, e)
+        a.press_shortcut(e, .Arrange, S)
+        match n {
+            0 => { let esc = ui.engine.HOST_KEY_ESCAPE; assert !reaches(mut a, hold(esc, CTRL | SHIFT)) && !reaches(mut a, hold(esc, CTRL | SHIFT | again)) && !reaches(mut a, hold(esc, again)) && reaches(mut a, hold(esc, 0)) }
+            1 => { let _ = a.outline_hears(hold(0, 0, ui.engine.EV_BLUR), S) }
+            2 => { let _ = a.outline_hears(clicks(a.w - 50.0, 300.0), S) }
+            3 => { gone(mut a, "t4"); a.tick(S); a.dialog = .None }
+            _ => a.activate(false, S)
+        }
+        assert outlined(a) == ""
+        if n > 0 { assert !reaches(mut a, hold(101, again)) && !reaches(mut a, hold(101, SHIFT | again)) }
+    }
+    // The same where the keys had nothing to outline.
+    let b = with_panes(1)
+    assert !reaches(mut b, hold(101, CTRL | SHIFT))
+    b.press_shortcut(hold(101, CTRL | SHIFT), .Arrange, S)
+    assert outlined(b) == "" && !reaches(mut b, hold(101, SHIFT | again)) && reaches(mut b, hold(101, 0))
+}
+
+test "panes without any height are read all the same" {
+    for (w, h) in [(0.0f32, 0.0f32), (800.0, 0.0), (0.0, 600.0), (3.0, 3.0)] {
+        for shape in [Shape.Columns, .Grid, .Large] { let ids = arranged(so_many(5).view_of(), shape, 0.6).read_in(ui.Rect { x: 0.0, y: 0.0, w, h }); ids.sort(); assert ids == so_many(5) }
+    }
+}
+
+test "the line with Undo goes with the space that it is about" {
+    let a = two_projects()
+    a.resized(SIDE_W + 2400.0, TOP_H + 1400.0, S)
+    let ids = [t.id.clone() for t in a.threads]
+    a.update(.Open { id: ids[0].clone() }, S)
+    a.update(.Split { at: 0, down: true }, S)
+    a.update(.Arrange { shape: .Columns }, S)
+    assert undo_of(a) > 0 && a.spaces.len() > 1
+    a.tick(S)
+    assert undo_of(a) > 0
+    a.update(.NewTab, S)
+    a.tick(S)
+    assert undo_of(a) > 0
+    a.step_space(false, S)
+    a.tick(S)
+    assert a.remark is .None
+    // Another line stays.
+    a.say("something else", S)
+    a.step_space(false, S)
+    a.tick(S)
+    assert told_now(a) == "something else"
+}
+
+test "Escape leaves everything as it is" {
+    let a = untidy()
+    let was = placed_now(a)
+    presses_e(mut a)
+    // No program hears of it.
+    assert hears(mut a, hold(ui.engine.HOST_KEY_ESCAPE, CTRL | SHIFT)) && outlined(a) == "" && told_now(a) == ""
+    lets_go(mut a)
+    assert placed_now(a) == was && settled(mut a) == [] && a.bygone.is_empty()
+    // Without an outline it is not for this.
+    assert !hears(mut a, hold(ui.engine.HOST_KEY_ESCAPE, 0))
+}
+
+test "if the window loses the front, nothing is arranged" {
+    let a = untidy()
+    let was = placed_now(a)
+    presses_e(mut a)
+    // Windows says that no key is held any more before it says that.
+    assert !a.outline_hears(hold(0, 0, ui.engine.EV_MODS), S) && outlined(a) == "Columns"
+    assert !a.outline_hears(hold(0, 0, ui.engine.EV_BLUR), S)
+    a.activate(false, S)
+    a.settle_outline(S)
+    a.tick(S)
+    assert outlined(a) == "" && told_now(a) == "" && placed_now(a) == was && a.bygone.is_empty()
+}
+
+test "another key ends the outline, and the one that comes after letting go finds the panes arranged" {
+    let a = untidy()
+    let was = placed_now(a)
+    presses_e(mut a)
+    assert !hears(mut a, hold(112, CTRL | SHIFT)) && outlined(a) == ""
+    lets_go(mut a)
+    assert placed_now(a) == was
+    // Both can be in one go. What is typed then is for the program.
+    presses_e(mut a)
+    assert !a.outline_hears(hold(0, 0, ui.engine.EV_MODS), S) && !a.outline_hears(hold(97, 0, ui.engine.EV_TEXT), S)
+    assert outlined(a) == "" && told_now(a) == "Arranged in columns."
+    // Alt and the other keys coming up change nothing.
+    a = untidy()
+    presses_e(mut a)
+    lets_go(mut a, CTRL | SHIFT | ALT)
+    assert !hears(mut a, hold(101, CTRL | SHIFT, ui.engine.EV_KEY_UP)) && outlined(a) == "Columns"
+}
+
+test "an outline goes when a pane comes or goes, and when a tab, a dialog or a border changes what it was for" {
+    for n in 0..10 {
+        let a = untidy()
+        presses_e(mut a)
+        assert outlined(a) == "Columns"
+        match n {
+            0 => gone(mut a, "t2")
+            1 => a.update(.Split { at: 0, down: true }, S)
+            2 => a.update(.ClosePane { at: 3 }, S)
+            3 => a.update(.NewTab, S)
+            4 => a.dialog = .Notice { why: "x" }
+            5 => { let r = a.areas(); drags(mut a, r[2].x - GAP / 2.0, 900.0, 100.0) }
+            6 => a.update(.Review(.Open { id: "t1" }), S)
+            7 => { a.update(.NewThread, S); assert a.dialog is .New(_) }
+            8 => { a.update(.Presets(.Open), S); assert a.dialog is .Presets(_) }
+            _ => a.lost("gone")
+        }
+        // Also in the moment before the next look.
+        assert a.outline_rects().is_empty()
+        let now = placed_now(a)
+        lets_go(mut a)
+        assert outlined(a) == "" && !told_now(a).contains("Let go") && !told_now(a).starts_with("Arranged") && placed_now(a) == now
+    }
+    // An agent that only starts has nothing to do with it.
+    let a = untidy()
+    presses_e(mut a)
+    starts(mut a, "t9")
+    a.tick(S)
+    assert outlined(a) == "Columns"
+}
+
+test "the outline keeps to the window when that changes its size, and goes if it has no room any more" {
+    let a = untidy()
+    presses_e(mut a)
+    a.resized(SIDE_W + 1400.0, TOP_H + 900.0, S)
+    a.tick(S)
+    assert outlined(a) == "Columns" && a.outline_rects()[3].1.x + a.outline_rects()[3].1.w == a.w
+    a.resized(SIDE_W + 1200.0, TOP_H + 900.0, S)
+    a.tick(S)
+    assert outlined(a) == "" && told_now(a) == ""
+}
+
+test "Undo in the line and the keys bring the old arrangement back with its sizes, one after the other" {
+    for by_line in [true, false] {
+        let a = untidy()
+        let was = placed_now(a)
+        for shape in [Shape.Columns, .Grid, .Large] {
+            a.update(.Arrange { shape }, S)
+            let undo = undo_of(a)
+            assert undo > 0 && placed_now(a) != was
+            let _ = settled(mut a)
+            if by_line { a.update(.BringBack { entry: undo }, S) } else { a.shortcut(.BringBack, S) }
+            assert placed_now(a) == was && a.remark is .None && focused(a) == "t1"
+            assert settled(mut a) == ["resize t$n" for n in 1..5]
+        }
+        assert a.bygone.is_empty()
+    }
+    let a = untidy()
+    let all: Vec<Vec<str>> = []
+    for shape in [Shape.Columns, .Grid, .Large] { all.push(placed_now(a)); a.update(.Arrange { shape }, S) }
+    for n in 0..3 { a.shortcut(.BringBack, S); assert placed_now(a) == all[2 - n] }
+    a.shortcut(.BringBack, S)
+    assert told_now(a) == "There is nothing to bring back here."
+}
+
+test "the action that brings back says that it is the old arrangement" {
+    let a = untidy()
+    a.update(.Arrange { shape: .Grid }, S)
+    assert a.back_action("").label == "Bring back the old arrangement" && a.back_action("").why == ""
+}
+
+test "one that was shown alone is alone again" {
+    let a = untidy()
+    a.update(.Alone { at: 1 }, S)
+    let was = (placed_now(a), a.alone.clone())
+    a.update(.Arrange { shape: .Columns }, S)
+    assert a.alone is .None && focused(a) == "t2"
+    a.update(.Focus { at: 3 }, S)
+    a.shortcut(.BringBack, S)
+    assert (placed_now(a), a.alone.clone()) == was && focused(a) == "t2"
+}
+
+test "with other panes than then, those that are there stand as they stood, and nobody is replaced" {
+    // One was closed since then, and does not come back with the arrangement.
+    let a = untidy()
+    a.update(.Arrange { shape: .Columns }, S)
+    let undo = undo_of(a)
+    a.update(.ClosePane { at: a.pane_of("t2") ?? 9 }, S)
+    a.update(.BringBack { entry: undo }, S)
+    assert a.pane_of("t2") is .None && match a.layout { .Some(l) => l.read_in(a.main_area()), .None => [] } == ["t1", "t3", "t4"]
+    // One has come since then.
+    let b = untidy()
+    starts(mut b, "t5")
+    b.update(.Arrange { shape: .Columns }, S)
+    b.update(.Focus { at: b.pane_of("t4") ?? 9 }, S)
+    b.update(.OpenBeside { id: "t5" }, S)
+    b.shortcut(.BringBack, S)
+    assert b.panes.len() == 5 && b.pane_of("t5") is .Some(_) && match b.layout { .Some(l) => l.ids(), .None => [] } == ["t1", "t2", "t3", "t4", "t5"]
+    for e in b.areas() { assert e.w >= MIN_PANE_W - 1.0 && e.h >= MIN_PANE_H - 1.0 }
+}
+
+test "empty panes are arranged too, and only those that are still there come back into the old arrangement" {
+    let a = with_panes(2)
+    a.update(.Split { at: 1, down: true }, S)
+    let (was, empty) = (placed_now(a), a.panes[2].id.clone())
+    a.update(.Arrange { shape: .Columns }, S)
+    assert a.panes.len() == 3
+    a.shortcut(.BringBack, S)
+    assert placed_now(a) == was
+    a.update(.Arrange { shape: .Columns }, S)
+    a.update(.ClosePane { at: a.pane_of(empty) ?? 9 }, S)
+    a.shortcut(.BringBack, S)
+    assert a.panes.len() == 2 && open_ids(a) == ["t1", "t2"]
+}
+
+test "a tab out of sight is shown with its old arrangement, and one that is closed comes back before that" {
+    let a = untidy()
+    let was = placed_now(a)
+    a.update(.Arrange { shape: .Columns }, S)
+    a.update(.NewTab, S)
+    a.shortcut(.BringBack, S)
+    assert a.shown_tab() == .Some(0) && placed_now(a) == was
+    a.update(.Arrange { shape: .Columns }, S)
+    let columns = placed_now(a)
+    a.update(.CloseTab { at: 0 }, S)
+    a.shortcut(.BringBack, S)
+    assert placed_now(a) == columns
+    a.shortcut(.BringBack, S)
+    assert placed_now(a) == was
+}
+
+test "an arrangement that has no room now waits until the window is larger" {
+    let a = with_panes(4, 1400.0, 900.0)
+    let was = placed_now(a)
+    a.update(.Arrange { shape: .Grid }, S)
+    a.resized(SIDE_W + 900.0, TOP_H + 900.0, S)
+    a.shortcut(.BringBack, S)
+    assert told_now(a) == "The window is too small for the arrangement from before." && a.back_action("").why == "The window is too small for it"
+    a.resized(SIDE_W + 1400.0, TOP_H + 900.0, S)
+    a.shortcut(.BringBack, S)
+    assert placed_now(a) == was
+}
+
+test "a new pane without a side splits the largest along its longer side" {
+    let a = with_panes(3, 1800.0, 800.0)
+    a.update(.Arrange { shape: .Large }, S)
+    a.update(.Focus { at: 2 }, S)
+    // The large one is 1076 by 800.
+    a.update(.NewPane, S)
+    assert match a.layout { .Some(l) => l.ids(), .None => [] } == ["t1", open_ids(a)[3].clone(), "t2", "t3"] && a.is_empty(a.focus)
+    let r = a.areas()
+    assert r[0].y == r[3].y && r[0].h == r[3].h
+    // Higher than wide.
+    let b = with_panes(2, 1000.0, 1200.0)
+    b.update(.Focus { at: 1 }, S)
+    b.update(.NewPane, S)
+    let q = b.areas()
+    // Of those that are as large as each other it is the one with the focus.
+    assert q[1].x == q[2].x && q[2].y > q[1].y && q[1].x > q[0].x
+    // Without room along that side it is the other one.
+    let c = with_panes(1, 600.0, 500.0)
+    c.update(.NewPane, S)
+    assert c.panes.len() == 2 && c.areas()[1].y > c.areas()[0].y
+    let none = with_panes(1, 600.0, 300.0)
+    let act = none.new_pane_action()
+    assert act.why == "Needs 46 more points of width"
+    none.update(.NewPane, S)
+    assert none.panes.len() == 1
+    assert three().new_pane_action().why == "Nothing is open"
+}
+
+test "the field and the menus have each arrangement by itself, and the keys stand at the one that they would take" {
+    let a = with_panes(4)
+    let (row, tab) = (menu_on(a, .Row), menu_on(a, about_tab(a, 0)))
+    assert row == ["new tab", "(bring back: Nothing was closed here)", "--", "new pane", "(columns: It is arranged like that already)", "grid", "large"]
+    assert tab == ["rename tab", "--", "new pane", "(columns: It is arranged like that already)", "grid", "large", "--", "close tab", "(close others: Only one tab here)", "(bring back: Nothing was closed here)"]
+    assert [x.key.clone() for x in a.actions() if x.keys == "Ctrl+Shift+E"] == ["grid"]
+    // Taken at once.
+    chooses_grid(mut a)
+    assert outlined(a) == "" && told_now(a) == "Arranged in a grid." && [x.key.clone() for x in a.actions() if x.keys == "Ctrl+Shift+E"] == ["large"]
+    // Nothing else has their signs.
+    let all = a.actions()
+    for key in ["columns", "grid", "large"] { let sign = action(a, key).sign; assert all.count({ x => x.sign == sign }) == 1 && drawn_sign(sign) }
+    // A tab with one pane has nothing to arrange.
+    assert menu_on(with_panes(1), .Row) == ["new tab", "(bring back: Nothing was closed here)", "--", "new pane"]
+    a.update(.Review(.Open { id: "t1" }), S)
+    for key in ["columns", "grid", "large", "new pane"] { assert action(a, key).why == "The review covers it" }
+    let was = placed_now(a)
+    presses_e(mut a)
+    a.update(.Arrange { shape: .Columns }, S)
+    assert outlined(a) == "" && placed_now(a) == was
+}
+
+priv fn chooses_grid(mut a: App) { opens_for(mut a, .Row); a.update(.Chosen { key: "grid" }, S) }
+
+test "the tree gives way to an arrangement as it does to a split" {
+    let a = with_panes(3, 1400.0, 900.0)
+    a.update(.Tree(.Toggle), S)
+    a.update(.Arrange { shape: .Columns }, S)
+    for r in a.areas() { assert r.w >= MIN_PANE_W - 1.0 }
+    presses_e(mut a)
+    // The outline is where the panes will be.
+    let want = [(e.0.clone(), e.1) for e in a.outline_rects()]
+    lets_go(mut a)
+    assert match a.layout { .Some(l) => l.areas(a.main_area()), .None => [] } == want
+}
+
+test "while the card of an agent is open the keys outline nothing, and what is written there stays" {
+    let a = untidy()
+    a.threads[a.thread("t1") ?? 99].agent = "claude"
+    let was = placed_now(a)
+    writes_to(mut a, "t1", "not sent yet")
+    assert carded(a) == "t1" && a.peek_text() == "not sent yet"
+    presses_e(mut a)
+    assert outlined(a) == "" && a.outline_rects().is_empty() && carded(a) == "t1" && a.peek_text() == "not sent yet" && a.remark is .None
+    lets_go(mut a)
+    a.shortcut(.Arrange, S)
+    assert placed_now(a) == was && carded(a) == "t1" && a.peek_text() == "not sent yet"
+    // A card that opens while there is an outline takes its place.
+    a.update(.CloseDialog, S)
+    presses_e(mut a)
+    assert outlined(a) == "Columns"
+    peeks_at(mut a, "t1", .List, S)
+    assert a.outline_rects().is_empty()
+    lets_go(mut a)
+    assert outlined(a) == "" && !told_now(a).contains("Let go") && placed_now(a) == was && carded(a) == "t1" && a.peek_text() == "not sent yet"
+}
+
+test "who stands in Next stays there while the panes are arranged" {
+    let a = untidy()
+    needs_you(mut a, "t2", approve("q2", "rm x"), 1000 * S)
+    a.tick(1000 * S)
+    a.tick(1001 * S)
+    assert a.next == .Some("t2")
+    presses_e(mut a)
+    assert outlined(a) == "Columns" && a.next == .Some("t2")
+    lets_go(mut a)
+    assert told_now(a) == "Arranged in columns." && a.next == .Some("t2") && focused(a) == "t1"
+}

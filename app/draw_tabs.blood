@@ -102,21 +102,36 @@ fn App.tab_at(a: App, id: ui.Id) -> Option<u64> {
     .None
 }
 
-/// How wide each tab is, and which part of them is seen: `room` points from `from` on. `arrows` are at its ends if it scrolls.
-struct Strip { widths: Vec<f32>, all: f32, room: f32, from: f32 = 0.0, arrows: bool = false }
+/// What each tab says and how wide it is, and which part of them is seen: `room` points from `from` on. `arrows` are at its ends if
+/// it scrolls.
+struct Strip { names: Vec<str> = [], widths: Vec<f32>, all: f32, room: f32, from: f32 = 0.0, arrows: bool = false }
 
 /// What the row has for the tabs and their arrows.
 priv fn App.tabs_room(a: App) -> f32 { std.num.max<f32>((a.w - SIDE_W - BUTTONS_W - FREE_W - 2.0 * TOP_TOOL_W).floor(), 0.0) }
 
-/// What a tab has beside its name.
-priv fn TabFace.beside_name(f: TabFace) -> f32 { TAB_LEFT + if f.state is .Some(_) { 16.0 + IN_TAB_GAP } else { 0.0 } + if f.news { IN_TAB_GAP + 10.0 } else { 0.0 } + 4.0 + CROSS_W }
+/// What a tab has beside its name, and the most that it can have.
+priv fn TabFace.beside_name(f: TabFace) -> f32 { beside_name(f.state is .Some(_), f.news) }
+priv fn beside_name(sign: bool, news: bool) -> f32 { TAB_LEFT + if sign { 16.0 + IN_TAB_GAP } else { 0.0 } + if news { IN_TAB_GAP + 10.0 } else { 0.0 } + 4.0 + CROSS_W }
+
+/// The names of the tabs as they stand in the row, where none is wider than `limit`. One that is cut leaves room for a sign and for news
+/// also while there are none, so that no name jumps because of what an agent does. `wide` says how wide a text is.
+fn App.tab_names(a: App, faces: [TabFace], limit: f32, wide: |str| -> f32) -> Vec<str> {
+    let .Some(at) = a.chosen else { return [] }
+    let ids = [t.threads().get_cloned(0) ?? "" for t in a.with_shown(at).tabs]
+    let names = [f.name.clone() for f in faces]
+    let room = limit - beside_name(true, true)
+    a.cut_names(names.view_of(), ids.view_of(), { _, t => wide(t) <= room })
+}
 
 /// The font that the widths are for. That of a tab that is not shown is a little narrower, and no tab changes its width.
 priv fn tab_font() -> ui.Font { ui.Font.sized(13.0, SANS_MEDIUM) }
 
+/// The most that a tab can have where all of them have `room`.
+priv fn tab_limit(room: f32) -> f32 { std.num.clamp<f32>(room, LEAST_TAB_W, MOST_TAB_W) }
+
 /// The widths `need`, within what a tab can have and no more than `most`, and how long they are together.
 priv fn strip_of(need: [f32], most: f32) -> Strip {
-    let limit = std.num.clamp<f32>(most, LEAST_TAB_W, MOST_TAB_W)
+    let limit = tab_limit(most)
     let widths = [std.num.clamp<f32>(n, LEAST_TAB_W, limit) for n in need]
     let all = TAB_GAP * (std.num.max(widths.len(), 1) - 1).to_f32()
     for w in widths { all += w }
@@ -126,17 +141,21 @@ priv fn strip_of(need: [f32], most: f32) -> Strip {
 /// Where the tabs are. The one that is being named, or else the one that is shown, is in sight, unless the person has
 /// scrolled away from it. One that has just got the keyboard is in any case.
 priv fn App.strip(a: App, faces: [TabFace], mut v: ui.View<Msg>) -> Strip {
+    let room = a.tabs_room()
+    let names = a.tab_names(faces, tab_limit(room - TAB_GAP), { t => v.measure_text(t, tab_font()) })
     let need: Vec<f32> = []
-    for f in faces { need.push(f.beside_name() + v.measure_text(f.name, tab_font()).ceil()) }
+    // One with something behind its name is as much wider. One that is cut is as wide as if it was not.
+    for i in 0..faces.len { need.push(faces[i].beside_name() + std.num.max<f32>(v.measure_text(faces[i].name, tab_font()), v.measure_text(names[i], tab_font())).ceil()) }
     let to_see: Option<u64> = if a.row_to is .Some(_) { a.row_to } else if !a.row_follows { .None } else if a.renaming is .Some((at, _)) { .Some(at) } else { faces.find_index { f => f.shown } }
     if a.renaming is .Some((at, _)) && at < need.len() { need[at] = std.num.max<f32>(need[at], NAMING_W) }
-    let room = a.tabs_room()
-    let whole = strip_of(need.view_of(), room - TAB_GAP)
+    let whole = Strip { names: names.clone(), ..strip_of(need.view_of(), room - TAB_GAP) }
     if whole.all + TAB_GAP <= room { return whole }
     // One tab has nowhere to scroll to. On a very small screen the wheel still scrolls without them.
     let arrows = need.len() > 1 && room >= 2.0 * ARROW_W + LEAST_SEEN_W
     room = std.num.max<f32>(room - if arrows { 2.0 * ARROW_W } else { TAB_GAP }, 0.0)
-    let s = Strip { room, arrows, ..strip_of(need.view_of(), room) }
+    // Only in a very narrow row they have less room now than before.
+    if tab_limit(room) < tab_limit(a.tabs_room() - TAB_GAP) { names = a.tab_names(faces, tab_limit(room), { t => v.measure_text(t, tab_font()) }) }
+    let s = Strip { names, room, arrows, ..strip_of(need.view_of(), room) }
     s.from = a.row_x
     if to_see is .Some(at) && at < s.widths.len() {
         let start: f32 = 0.0
@@ -168,7 +187,7 @@ fn draw_top(a: App, mut v: ui.View<Msg>) {
                     for i in 0..faces.len() {
                         let end = x + s.widths[i]
                         let kept = rest is .Some(p) && p >= end - CROSS_W && p < end
-                        draw_tab(a, i, faces[i], x, s.widths[i], s.room, kept, mut v)
+                        draw_tab(a, i, faces[i], s.names[i], x, s.widths[i], s.room, kept, mut v)
                         x += s.widths[i] + TAB_GAP
                     }
                 }
@@ -223,10 +242,10 @@ priv fn draw_dart(mut c: ui.canvas.Ctx, back: bool, ink: ui.Color) {
 /// A point of an arrow in a box of 16, which points to the right unless it is the one that goes back.
 priv fn dart_at(back: bool, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x: if back { 16.0 - x } else { x }, y } }
 
-/// Tab `at`, `wide` points wide, or the field for its name. `x` is where it begins in what is seen of the tabs, which are
-/// `room` points. It takes presses over the full height of the row, and is less high to look at.
+/// Tab `at`, which says `name` and is `wide` points wide, or the field for its name. `x` is where it begins in what is seen of the
+/// tabs, which are `room` points. It takes presses over the full height of the row, and is less high to look at.
 /// It has no cross if `kept`: the row has moved after a press on a tab, and the second press would be on the cross.
-priv fn draw_tab(a: App, at: u64, f: TabFace, x: f32, wide: f32, room: f32, kept: bool, mut v: ui.View<Msg>) {
+priv fn draw_tab(a: App, at: u64, f: TabFace, name: str, x: f32, wide: f32, room: f32, kept: bool, mut v: ui.View<Msg>) {
     v.stack("at $at", ui.Box { w: .Fixed { pt: wide }, h: .Fill }) { mut v =>
         // One that nobody sees only has its place.
         if x + wide <= 0.0 || x >= room { v.spacer("tab $at", .Fill, .Fill); return }
@@ -249,7 +268,6 @@ priv fn draw_tab(a: App, at: u64, f: TabFace, x: f32, wide: f32, room: f32, kept
                 v.describe_label(f.label())
                 v.on_key(.F { n: 2 }, ui.Mods {}, Msg.Rename { at })
                 for (key, back) in [(ui.KeyIn.Left, true), (ui.KeyIn.Right, false)] { v.on_key(key, ui.Mods {}, Msg.TabBeside { at, back }) }
-                let name = shortened(mut v, f.name, tab_font(), wide - f.beside_name(), false)
                 if name != f.name || f.has_tip() {
                     // For the tip, which is below the part that is seen.
                     let hidden = std.num.max<f32>(0.0 - x, 0.0)

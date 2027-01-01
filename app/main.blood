@@ -26,6 +26,8 @@ struct Win {
     x: f32 = 0.0,
     y: f32 = 0.0,
     cursor: ui.PointerCursor = .Default,
+    /// What the pointer was over at its last event.
+    under: Under = .Controls,
     /// The last press that took hold of the window.
     held: Option<Press> = .None,
     title: str = "Vein",
@@ -341,10 +343,11 @@ priv fn Win.ready_presets(mut w: Win) needs { std.sys.Fs } {
 
 /// Has the disk asked beside the window, and `hear` takes the answer.
 priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
-    let typed = q is .Program(_)
+    let (typed, seeks) = (q is .Program(_), q is .Editors(_))
+    let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false } else { w.app.seeks_editors = false }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -356,6 +359,7 @@ priv fn Win.hear(mut w: Win) {
         let .Some(t) = w.asked.try_remove(i) else { return }
         match std.sys.Thread.join(move t) {
             .Folder { n, problem } => w.app.looked(n, problem, std.perf.now_ns())
+            .Files { n, seen } => w.app.files_seen(n, seen.view_of(), std.perf.now_ns())
             .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
             .Program { program, problem } => w.app.program_said(program, problem)
             .Include { top, there } => w.app.include_seen(top, there)
@@ -427,7 +431,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -459,7 +463,8 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
                 .Paste { id } => if w.app.pane_of(id) is .Some(at) && w.sh.clipboard_read() is .Some(text) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
-                .Look { n, folder, program } => w.ask(.Folder { n, folder, program })
+                .Look { n, folder, program, file } => w.ask(.Folder { n, folder, program, file })
+                .Seek { n, paths } => w.ask(.Files { n, paths })
                 .Include { top, repo } => w.ask(.Include { top, repo })
                 .WriteInclude { top, files } => { try { work.write_include(top, files)? } catch { p => w.app.not_written(top, p.message) } }
                 .Start { program, args, .. } => {
@@ -483,6 +488,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
         w.sh.poll(wait, mut into)
     }
     for i in 0..n { w.route(events.get(i)) }
+    if n < EVENTS && (w.app.outline is .Some(_)) { w.app.settle_outline(std.perf.now_ns()) }
     // The library does not tell of the menu key. It is looked at in front of other windows too, or one that is held down there
     // would count here. A press that is over before the next look is missed.
     if w.menu_key.look(MenuKey { down: is_menu_key_down(), active: w.app.active }) { w.app.leave_from(w.scene.focused()); let _ = w.toggle_menu(true) }
@@ -493,20 +499,22 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.En
     // Its end can be among the events that are still to come.
     if w.app.saving && n < EVENTS && !holds_left(w.sh.host_handle()) { w.app.lose_press() }
     w.app.set_away(is_out_of_sight(w.sh.host_handle()))
-    if w.app.dialog is .New(f) { w.app.own_drive = is_own_drive(drive_of(f.place())) }
+    if w.app.dialog is .New(f) { w.app.own_drive = is_on_own_disk(drive_of(f.place()), { l => drive_device(l) }, { r => is_own_drive(r) }) }
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
     w.app.watch_tree(w.scene.focused(), w.scene.focus_visible())
     w.app.watch_next(w.scene.focused(), w.scene.focus_visible())
     if w.app.watch_sizes(size_at(w.scene.focused())) { w.app.stale = true }
+    if n > 0 || w.wants_frame() { w.aim(); w.show_cursor() }
     // Before anything is drawn, because the box is drawn for the size that is set.
     w.apply()
     w.ready_fonts()
     w.ready_editors()
     w.ready_presets()
     w.hear()
-    if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
+    if w.app.aim.due { w.aim(); w.show_cursor() }
+    if w.wants_frame() && !w.quit { w.draw_frame(); if w.app.aim.ctrl { w.aim(); w.show_cursor() }; w.tell_found(); w.tell_remark(); w.tell_stopping(); w.tell_next(); w.tell_peek() }
     w.select_number()
     w.focus_sync()
     if !w.app.stale && !w.dirty && w.app.team_scrolls(mut w.scene) { w.dirty = true }
@@ -614,6 +622,8 @@ priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.app.stale || w.scene.want
 priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, Win32 } {
     let now = std.perf.now_ns()
     let ev = ui.engine.HostEvent { t_ns: now, ..raw }
+    w.app.heed(ev)
+    if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
         ui.engine.EV_QUIT => w.quit = true
         ui.engine.EV_FOCUS => { w.app.activate(true, now); w.dirty = true }
@@ -646,7 +656,11 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
             if did != .Program { return }
         }
         if ev.kind == ui.engine.EV_UP && !std.mem.replace(mut w.right_goes, false) { return }
-    } else if ev.kind == ui.engine.EV_DOWN { w.app.leave_from(w.scene.focused()) }
+    } else if ev.kind == ui.engine.EV_DOWN {
+        // The pointer can have come here without a move. Nothing else hears of a press that opens a file.
+        if ui.engine.button_from_mods(ev.mods) is .Left { w.aim(); if w.app.press_file(now_ns) { w.dirty = true; return } }
+        w.app.leave_from(w.scene.focused())
+    }
     let grabs = w.grabs(ev)
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
@@ -666,12 +680,21 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     // The controls also need to know that the pointer has left them.
     if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
     if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && (ui.engine.button_from_mods(ev.mods) is .Left) { w.app.watch_press(ev.kind, if target == .Controls { w.scene.pressed() } else { ui.NO_KEY }) }
-    let cursor: ui.PointerCursor = match target {
+    w.under = target
+    w.show_cursor()
+}
+
+/// Marks the file under the pointer if Ctrl is held.
+priv fn Win.aim(mut w: Win) needs { ui.WindowHost } { provide { ui.engine.HostTextProbe.Live } { w.app.aim(w.scene, w.sh.host_text(), std.perf.now_ns()) } }
+
+/// Gives the pointer the shape for what is below it.
+priv fn Win.show_cursor(mut w: Win) needs { ui.WindowHost } {
+    let cursor: ui.PointerCursor = if w.app.aim.link is .Some(_) { .Pointer } else { match w.under {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
         .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
         .Edge => .ResizeEW
         .Controls | .Board => .Default
-    }
+    } }
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
 }
 
