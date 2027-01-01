@@ -9,8 +9,16 @@ priv const ENTER_DELAY_NS: u64 = 150_000_000
 priv const WRITE_STEP: u64 = 16384
 
 /// Text or keys on their way to a program. A message is followed by Enter. A `report` only says where the pointer
-/// is and the like, and answers nothing.
-struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false }
+/// is and the like, and answers nothing. Of a message `text` is what it says, `teller` is who hears what has become of it,
+/// and with `force` it does not matter if the program only may be asking something. It has `waited` if another one was on its
+/// way when it came, so that the screen has to be looked at again.
+struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false, text: str = "", force: bool = false, teller: Option<Teller> = .None, waited: bool = false }
+
+/// The request that is answered once Enter is pressed after its message, or cannot be.
+struct Teller { conn: u64, request: jsonrpc.Id }
+
+/// A message that is being typed, or that waits for its Enter. `before` is the screen without it.
+struct Typing { text: str, force: bool, teller: Option<Teller>, before: Vec<str> }
 
 /// Types `input` now, or as soon as what was sent before it is done. The status is `Working` until
 /// the screen says otherwise, so that a wait that follows at once does not see the old one.
@@ -19,6 +27,7 @@ fn Thread.type_in(mut t: Thread, move input: Input, now_ns: u64) needs { pty.Pty
     t.replying = t.replying || (input.message && t.info.subagents)
     t.reply = .None
     if input.message { t.words = .None; t.turn.was_sent(now_ns) }
+    input.waited = !t.queue.is_empty() || (t.enter_due_ns is .Some(_))
     t.queue.push(move input)
     t.sent_ns = now_ns
     t.info.status = .Working
@@ -34,19 +43,26 @@ fn Thread.pass(mut t: Thread, move bytes: std.bytes.Bytes, now_ns: u64) needs { 
 }
 
 /// Presses Enter if it is due, then types what is waiting. If the agent has started to ask
-/// something, Enter would pick an answer nobody chose, so it and everything waiting is dropped.
+/// something, Enter would pick an answer nobody chose, so it and everything waiting is dropped, and the senders hear it.
 fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
     if t.enter_due_ns is .Some(due) {
         if now_ns < due { return }
         t.enter_due_ns = .None
-        if t.is_asking() { t.queue.clear(); return }
+        if t.is_asking() || t.may_have_begun() { t.hold_back(); return }
         t.write([13])?
         t.has_typed([13], true, now_ns)
+        if t.typing is .Some(m) && m.teller is .Some(who) { t.told.push((who.conn, line_of(jsonrpc.Response.ok_null(who.request.clone())))) }
+        t.typing = .None
     }
     // What was printed before the key is no reaction to it.
     if !t.queue.is_empty() { let _ = t.pump(now_ns) }
     let room = WRITE_STEP
     while !t.queue.is_empty() {
+        if t.queue[0].message && t.typing is .None {
+            let force = t.queue[0].force
+            if t.queue[0].waited && (t.is_asking() || (!force && t.may_be_asking())) { t.hold_back(); return }
+            t.typing = .Some(Typing { text: t.queue[0].text.clone(), force, teller: t.queue[0].teller.clone(), before: if is_guessed(t.info.agent) { t.rows() } else { [] } })
+        }
         let n = std.num.min(room, t.queue[0].bytes.len())
         let piece = t.queue[0].bytes.view_of()[0..n].to_vec()
         t.write(piece.view_of())?
@@ -85,6 +101,54 @@ fn is_report(bytes: [u8]) -> bool {
         if !ok { return false }
     }
     bytes.len > 0
+}
+
+/// Lets go of all that waits to be typed, because the program asks something, and tells the senders. A message that is in its
+/// field already stays there.
+priv fn Thread.hold_back(mut t: Thread) {
+    let id = t.info.id.clone()
+    let sure = t.is_asking()
+    if t.typing is .Some(m) && m.teller is .Some(who) {
+        let why = if sure { "$id has begun to ask something" } else { "$id may have begun to ask something" }
+        let next = if sure { "" } else { "; if that is no question, vein keys $id enter sends it" }
+        t.told.push((who.conn, error_line(who.request, jsonrpc.RpcError.new(proto.ERR_NOT_ENTERED, "$why, so Enter was not pressed and the text stands in its field. Look with vein read $id$next"))))
+    }
+    t.typing = .None
+    let why = if sure { jsonrpc.RpcError.new(proto.ERR_BLOCKED, "$id has begun to ask something, so the message was not sent; see vein read $id") } else { may_ask(id) }
+    t.drop_queue(why)
+}
+
+/// The same when nothing can be typed any more, because of `why`.
+fn Thread.give_up(mut t: Thread, why: jsonrpc.RpcError) {
+    if t.typing is .Some(m) && m.teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) }
+    t.typing = .None
+    t.enter_due_ns = .None
+    t.drop_queue(why)
+}
+
+priv fn Thread.drop_queue(mut t: Thread, why: jsonrpc.RpcError) {
+    for i in 0..t.queue.len() { if t.queue[i].teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) } }
+    t.queue.clear()
+}
+
+/// Why a text is not typed for agent `id`, whose questions are not known, and what sends it all the same.
+fn may_ask(id: str, command: str = "send") -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(proto.ERR_BLOCKED, "$id may be asking something. Look with vein read $id; vein $command --force $id sends it all the same")
+}
+
+/// What is on the screen, line by line.
+priv fn Thread.rows(t: Thread) -> Vec<str> { [t.term.row_text(i).trim_end().clone() for i in 0..t.term.rows()] }
+
+/// The line with the cursor, or the last one if the program hides it.
+priv fn Thread.cursor_row(t: Thread) -> u64 { let c = t.term.cursor(); if c.visible { c.row } else { t.term.rows() - 1 } }
+
+/// Whether the screen of an agent whose questions are not known looks like a choice.
+fn Thread.may_be_asking(t: Thread) -> bool { is_guessed(t.info.agent) && may_choose(t.rows().view_of(), t.cursor_row()) }
+
+/// Whether it has begun to since the message was typed that waits for its Enter.
+priv fn Thread.may_have_begun(t: Thread) -> bool {
+    let .Some(m) = t.typing else { return false }
+    !m.force && is_guessed(t.info.agent) && may_choose_since(m.before.view_of(), t.rows().view_of(), m.text, t.cursor_row())
 }
 
 /// Whether the program asks something right now, whatever status was last worked out.

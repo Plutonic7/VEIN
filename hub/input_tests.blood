@@ -1,0 +1,159 @@
+namespace hub
+
+/// Starts a stand-in for the agent `name`, which is the batch file `script`.
+priv fn start_as(mut h: Hub, dir: std.r#test.TempDir, name: str, script: str)
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { std.sys.IoError } {
+    let shim = dir.join("$name.cmd")?
+    std.sys.write_text(shim, "@echo off\r\n$script\r\npause >nul\r\n")?
+    start(mut h, shim, [])
+}
+
+/// Sends `text` to `t1` over connection `key`.
+priv fn send_over(mut h: Hub, key: u64, text: str, now_ns: u64, force: bool = false, answer: bool = false) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let c = Conn { key, authed: true }
+    let p = std.json.encode(proto.SendParams { id: "t1", text: text.clone(), force, answer })
+    match h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":$key,\"method\":\"thread.send\",\"params\":$p}", now_ns) { .Now(l) | .Close(l) | .Stop(l) => l.clone(), .Later => "later" }
+}
+
+/// What connection `key` is told within 10 seconds, or nothing.
+priv fn told_to(mut h: Hub, key: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 10_000 * MS
+    while std.perf.now_ns() < until {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        for d in h.sent() { if d.0 == key { return d.1.clone() } }
+    }
+    ""
+}
+
+priv fn shown_by(mut h: Hub) -> str needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, "thread.read", "{\"id\":\"t1\"}", std.perf.now_ns()) }
+
+/// A question such as aider's, and what happens if it is answered.
+priv const LINE_ASKS: str = "set /p x=Run shell command? (Y)es/(N)o [Yes]: \r\necho RAN %x%"
+/// An answer with a list, and a field below it.
+priv const LINE_RESTS: str = "echo Two ways:\r\necho 1. Change it\r\necho 2. Leave it\r\necho.\r\n:again\r\nset x=\r\nset /p \"x=> \"\r\necho GOT %x%\r\ngoto again"
+
+test "a text to an agent that may be asking is refused, unless it is forced" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-guess")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start_as(mut h, dir, "aider", LINE_ASKS)?
+        assert step_until(mut h, "thread.read", "t1", "[Yes]:")
+        let no = send_over(mut h, 1, "go on", std.perf.now_ns())
+        assert no.contains("-32006") && no.contains("t1 may be asking something. Look with vein read t1; vein send --force t1 sends it all the same")
+        assert send_over(mut h, 1, "go on", std.perf.now_ns(), false, true).contains("vein ask --force t1")
+        // It is only a guess: the agent is not shown as one that asks, and nothing was typed.
+        let _ = h.step(std.perf.now_ns() + 3000 * MS)
+        assert !ask(mut h, "thread.list", "{}", 0).contains("Blocked")
+        assert !shown_by(mut h).contains("go on") && !shown_by(mut h).contains("RAN")
+        assert send_over(mut h, 1, "go on", std.perf.now_ns(), true) == "later" && told_to(mut h, 1).contains("\"result\":null")
+        assert step_until(mut h, "thread.read", "t1", "RAN go on")
+    }
+}
+
+test "an agent that has answered with a list takes a text, and so does the same screen of a shell or of Claude Code" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, script, shown) in [("opencode", LINE_RESTS, "\\n>"), ("claude", LINE_ASKS, "[Yes]:"), ("codex", LINE_ASKS, "[Yes]:"), ("menu", LINE_ASKS, "[Yes]:")] {
+            let dir = std.test.TempDir.with_prefix("vein-list")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.22.0")
+            defer Hub.close(move h)
+            start_as(mut h, dir, name, script)?
+            assert step_until(mut h, "thread.read", "t1", shown)
+            // A text with a list of its own is no choice either.
+            let texts: Vec<str> = if name == "opencode" { ["first", "1. Allow it (y/n)"] } else { ["first"] }
+            for text in texts {
+                assert send_over(mut h, 1, text, std.perf.now_ns()) == "later" && told_to(mut h, 1).contains("\"result\":null")
+                assert step_until(mut h, "thread.read", "t1", "${if name == "opencode" { "GOT" } else { "RAN" }} $text")
+            }
+        }
+    }
+}
+
+test "the sender hears that the text stands in the field when something comes up before Enter" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let guess = "echo ready\r\nping -n 2 127.0.0.1 >nul\r\n$LINE_ASKS"
+        let sure = "echo ready\r\nping -n 2 127.0.0.1 >nul\r\necho enter to confirm - esc to cancel [Yes]:\r\nset /p x=\r\necho RAN %x%"
+        // With `force` a guess stops nothing, but a question that is known does.
+        for (name, is_sure, force, goes) in [("grok", false, false, false), ("grok", false, true, true), ("grok", true, true, false), ("claude", true, false, false), ("claude", false, false, true)] {
+            let dir = std.test.TempDir.with_prefix("vein-field")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.22.0")
+            defer Hub.close(move h)
+            start_as(mut h, dir, name, if is_sure { sure } else { guess })?
+            assert step_until(mut h, "thread.read", "t1", "ready")
+            let now = std.perf.now_ns()
+            assert send_over(mut h, 1, "status?", now, force) == "later" && send_over(mut h, 2, "and then", now, force) == "later"
+            // Nobody is told anything before it is known.
+            assert step_frozen(mut h, now, "[Yes]:") && h.sent().is_empty()
+            let told = told_to(mut h, 1)
+            if goes { assert told.contains("\"result\":null") && step_until(mut h, "thread.read", "t1", "RAN status?"); continue }
+            let _ = h.step(std.perf.now_ns())
+            assert told.contains("-32009") && told.contains("Enter was not pressed") && told.contains("stands in its field") && told.contains("vein read t1")
+            assert told.contains("may have begun") == !is_sure
+            // Who came after that was not typed at all.
+            assert h.threads[0].queue.is_empty() && !shown_by(mut h).contains("RAN") && !shown_by(mut h).contains("and then")
+        }
+    }
+}
+
+test "each of several senders hears of its own text, also of one that waited" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for asks in [false, true] {
+            let dir = std.test.TempDir.with_prefix("vein-two")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let h = Hub.new("s", "0.22.0")
+            defer Hub.close(move h)
+            start_as(mut h, dir, "aider", if asks { "set /p \"x=> \"\r\n$LINE_ASKS" } else { LINE_RESTS })?
+            assert step_until(mut h, "thread.read", "t1", ">")
+            let now = std.perf.now_ns()
+            assert send_over(mut h, 1, "one", now) == "later" && send_over(mut h, 2, "two", now) == "later"
+            if !asks {
+                for key in [1u64, 2] { let told = told_to(mut h, key); assert told.contains("\"result\":null") && told.contains("\"id\":$key}") }
+                assert step_until(mut h, "thread.read", "t1", "GOT two") && shown_by(mut h).contains("GOT one")
+                continue
+            }
+            // The second one is typed once the first is sent, and that has made the agent ask.
+            assert told_to(mut h, 1).contains("\"result\":null")
+            let told = told_to(mut h, 2)
+            assert told.contains("-3200") && told.contains("may ") && !shown_by(mut h).contains("RAN")
+        }
+    }
+}
+
+test "a text that has waited is not typed if the agent may be asking by then" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-waited")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start_as(mut h, dir, "grok", "echo ready\r\nping -n 2 127.0.0.1 >nul\r\n$LINE_ASKS\r\nset /p y=")?
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns()
+        // The first one goes although something comes up, and the second one does not.
+        assert send_over(mut h, 1, "one", now, true) == "later" && send_over(mut h, 2, "two", now) == "later" && step_frozen(mut h, now, "[Yes]:")
+        let _ = h.step(now + 150 * MS)
+        let told = h.sent()
+        assert [d.0 for d in told] == [1u64, 2] && told[0].1.contains("\"result\":null") && told[1].1.contains("-32006")
+        assert step_until(mut h, "thread.read", "t1", "RAN one") && !shown_by(mut h).contains("two")
+    }
+}
+
+test "a sender hears that the program has ended before Enter" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.22.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let now = std.perf.now_ns()
+        assert send_over(mut h, 1, "one", now) == "later" && send_over(mut h, 2, "two", now) == "later"
+        h.threads[0].kill()
+        while h.threads[0].info.status != .Exited && std.perf.now_ns() < now + 10_000 * MS { let _ = h.step(now) }
+        assert ask(mut h, "thread.remove", "{\"id\":\"t1\"}", now).contains("null")
+        let told = h.sent()
+        assert [d.0 for d in told] == [1u64, 2] && told.all({ d => d.1.contains("has exited") }) && h.sent().is_empty()
+    }
+}

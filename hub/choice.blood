@@ -1,0 +1,198 @@
+/// Whether a screen may show a choice, for agents whose questions nobody has recorded here. It is a guess on the safe
+/// side: it only decides whether a text is typed, and changes no sign and no state.
+///
+/// What makes an answer with a list different from a menu is the empty field below it. So the last line that looks like a
+/// field is looked for. What is below it is judged strictly, and of what is above it only what an answer hardly ever ends
+/// with.
+namespace hub
+
+/// So many lines with something in them are looked at, from the end of the screen.
+priv const MOST_ROWS: u64 = 15
+/// So far from the line with the cursor a word counts, upwards and downwards, and so far above a field.
+priv const NEAR_ABOVE: u64 = 8
+priv const NEAR_BELOW: u64 = 4
+priv const NEAR_FIELD: u64 = 3
+
+/// What a program says beside a choice, and what an answer can say as well.
+priv const KEYS: [str; 5] = ["y/n", "yes/no", "press enter", "enter to", "esc to"]
+priv const WORDS: [str; 4] = ["allow", "approve", "permission", "trust"]
+/// What agents show below their field or while they work, and what is no choice.
+priv const HINTS: [str; 7] = ["esc to interrupt", "esc to stop", "esc to clear", "enter to send", "always-approve", "auto-approve", "press enter to send"]
+/// What stands in an empty field.
+priv const FIELDS: [str; 7] = ["ask anything", "type your", "type a message", "add a follow-up", "plan, search, build", "describe a task", "enter @ to mention"]
+
+@derive(Copy, Eq) priv enum Sign { None, Pointer, Full, Open }
+
+/// One line of a screen without the frame around it. `said` stands behind its `sign` and begins in column `col`. An
+/// `is_line` holds nothing but a line of a frame, and a `framed` one that says nothing can be an empty field.
+priv struct Row { at: u64, col: u64 = 0, said: str = "", sign: Sign = .None, numbered: bool = false, framed: bool = false, is_line: bool = false, both: bool = false }
+
+/// Whether the questions of the program `agent` are only guessed.
+fn is_guessed(agent: str) -> bool { READERS.to_vec().contains(agent) && !is_known(agent) }
+
+/// Whether the end of the screen `lines` may be a choice, so that a text or the Enter after it would pick something.
+/// `cursor` is the line with the cursor, or the last one if that is hidden.
+pub fn may_choose(lines: [str], cursor: u64) -> bool { is_choice(lines, cursor, true) }
+
+/// Whether a choice may have come up on the screen since `text` was begun to be typed, when it was `before`. The text
+/// stands in the field by now, and can look like a choice itself. Everything else that is new is judged strictly.
+fn may_choose_since(before: [str], lines: [str], text: str, cursor: u64) -> bool {
+    let own = squeezed(text)
+    let is_command = text.trim().starts_with("/")
+    let rows = [row_of(lines[i], i) for i in 0..lines.len]
+    let is_old = [before.any({ b => b == l }) for l in lines]
+    let is_own = [!r.said.is_empty() && own.contains(squeezed(r.said)) for r in rows]
+    let left: Vec<str> = []
+    for i in 0..lines.len {
+        // A short answer such as "Yes" can be one of the choices too. Then there is another one beside it.
+        let has_other = rows[i].sign == .Pointer && touching(rows.view_of(), i).any({ n => !is_old[n] && !is_own[n] && rows[n].col == rows[i].col })
+        // For a command an agent offers others, and Enter picks the one that was typed.
+        let is_offer = is_command && rows[i].said.starts_with("/")
+        left.push(if is_old[i] || is_offer || (is_own[i] && !has_other) { "" } else { lines[i].clone() })
+    }
+    is_choice(left.view_of(), cursor, false)
+}
+
+/// `can_have_field` is whether what is above a field counts less.
+priv fn is_choice(lines: [str], cursor: u64, can_have_field: bool) -> bool {
+    let all = [row_of(lines[i], i) for i in 0..lines.len]
+    let first = lines.len
+    let left = MOST_ROWS
+    while first > 0 && left > 0 { first -= 1; if all[first].has_text() { left -= 1 } }
+    let field: Option<u64> = .None
+    if can_have_field { for i in first..lines.len { if is_field(all.view_of(), i, cursor) { field = .Some(i) } } }
+    let from = match field { .Some(f) => f + 1, .None => first }
+    let rows = [r.clone() for r in all.view_of()[from..lines.len] if r.has_text()]
+    let signs: u64 = 0
+    for r in rows { if r.both { return true }; if r.is_entry() { signs += 1 } }
+    if signs >= 2 || rows.any({ r => is_pointed(all.view_of(), r.at) }) { return true }
+    let on: u64 = rows.count { r => r.at <= cursor }
+    for i in 0..rows.len() { if i + 1 + NEAR_ABOVE >= on && i <= on + NEAR_BELOW && (has_any(rows[i].said, KEYS) || has_any(rows[i].said, WORDS)) { return true } }
+    let .Some(f) = field else { return false }
+    asks_above([r.clone() for r in all.view_of()[first..f] if r.has_text()].view_of())
+}
+
+/// Whether `rows`, which end at a field, end with a question of the program and not with an answer.
+priv fn asks_above(rows: [Row]) -> bool {
+    let near = rows.len - std.num.min(rows.len, NEAR_FIELD)
+    for i in near..rows.len {
+        let r = rows[i].clone()
+        if r.both || has_any(r.said, KEYS) || (has_any(r.said, WORDS) && r.said.ends_with("?")) { return true }
+        if !r.is_entry() { continue }
+        // A list in an answer has no sign at the one that is chosen.
+        let (from, to) = (i, i + 1)
+        while from > 0 && rows[from - 1].is_entry() { from -= 1 }
+        while to < rows.len && rows[to].is_entry() { to += 1 }
+        if to - from >= 2 && rows[from..to].any({ x => x.sign == .Open || (x.numbered && x.sign != .None) }) { return true }
+    }
+    false
+}
+
+priv fn Row.has_text(r: Row) -> bool { !r.is_line && (!r.said.is_empty() || r.sign != .None) }
+
+/// Whether `r` begins like one of several choices.
+priv fn Row.is_entry(r: Row) -> bool { !r.said.is_empty() && (r.numbered || r.sign != .None) }
+
+/// The lines that touch line `at` of `rows` and say something.
+priv fn touching(rows: [Row], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at > 0 && rows[at - 1].has_text() { out.push(at - 1) }
+    if at + 1 < rows.len && rows[at + 1].has_text() { out.push(at + 1) }
+    out
+}
+
+/// Whether a pointer is at line `at`, and the line beside it begins below or above its text, as in a menu without numbers.
+priv fn is_pointed(rows: [Row], at: u64) -> bool {
+    let r = rows[at].clone()
+    r.sign == .Pointer && !r.said.is_empty() && touching(rows, at).any({ n => rows[n].col == r.col })
+}
+
+/// Whether line `at` looks like the field of an agent, empty or with something in it.
+priv fn is_field(rows: [Row], at: u64, cursor: u64) -> bool {
+    let r = rows[at].clone()
+    if r.is_line || r.numbered || r.sign == .Full || r.sign == .Open { return false }
+    if r.said.is_empty() { return r.sign == .Pointer || (r.framed && at == cursor) }
+    let low = std.text.ascii_lower_str(r.said)
+    if (r.sign == .Pointer || r.framed) && FIELDS.to_vec().any({ f => low.starts_with(f) }) { return true }
+    // As in "ask>", which says in which mode it is.
+    if r.sign == .None { return low.len() > 1 && low.ends_with(">") && !std.bytes.of_str(low[0..low.len() - 1]).any({ b => !std.text.is_ascii_lower(b) }) }
+    !touching(rows, at).any({ n => rows[n].col == r.col || rows[n].is_entry() })
+}
+
+/// Whether one of `words` begins in `said`. What is only a hint does not count, nor do brackets, as in "(Y)es/(N)o".
+priv fn has_any(said: str, words: [str]) -> bool {
+    let low = std.text.ascii_lower_str(said)
+    for c in ["(", ")", "[", "]"] { low = low.replace(c, "") }
+    for h in HINTS { low = low.replace(h, "") }
+    // An agent that works counts the seconds behind this.
+    for d in 0..10 { low = low.replace("esc to cancel, $d", "") }
+    words.any({ w => begins_in(low, w) })
+}
+
+/// Whether `word` is in `low` and no end of a longer word or of a combination of keys there.
+priv fn begins_in(low: str, word: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let .Ok(at) = try low.find_from(word, from) else { return false }
+        if at == 0 || !(std.text.is_ascii_alnum(low.byte(at - 1)) || low.byte(at - 1) == '+' || low.byte(at - 1) == '-') { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn row_of(line: str, at: u64) -> Row {
+    let cs: Vec<u32> = []
+    for c in line.chars() { let n: u32 = c; cs.push(n) }
+    let (from, to) = (0u64, cs.len())
+    let framed = false
+    while from < to && (is_gap(cs[from]) || draws_frame(cs[from])) { framed = framed || draws_frame(cs[from]); from += 1 }
+    while to > from && (is_gap(cs[to - 1]) || draws_frame(cs[to - 1])) { to -= 1 }
+    if from == to { return Row { at, framed, is_line: cs.any({ c => c >= 0x2500 && c <= 0x259f && !is_upright(c) }) } }
+    if to - from > 2 && cs.view_of()[from..to].all({ c => c == '-' || c == '=' || c == '_' }) { return Row { at, is_line: true } }
+    let sign: Sign = if from + 1 == to || is_gap(cs[from + 1]) { sign_of(cs[from]) } else { .None }
+    let (full, open) = (false, false)
+    for c in cs { let s = sign_of(c); full = full || s == .Full; open = open || s == .Open }
+    if sign != .None { from += 1; while from < to && is_gap(cs[from]) { from += 1 } }
+    let said = ""
+    for c in cs.view_of()[from..to] { said.push(std.text.from_scalar(c)) }
+    Row { at, col: from, said, sign, numbered: has_number(said), framed, both: full && open }
+}
+
+/// Whether `said` begins with a number as in `1. `, `1) ` or `[1] `, or with a letter in brackets as in `(a) ` or `(Y)es`.
+/// `[x]` is a box that is ticked.
+priv fn has_number(said: str) -> bool {
+    let open = said.starts_with("(") || said.starts_with("[")
+    let i: u64 = if open { 1 } else { 0 }
+    let from = i
+    while i < said.len() && i < from + 2 && std.text.is_ascii_digit(said.byte(i)) { i += 1 }
+    let is_letter = i == from && i < said.len() && std.text.is_ascii_alpha(said.byte(i))
+    if is_letter { i += 1 }
+    if i == from || i >= said.len() { return false }
+    let end = said.byte(i)
+    if open && is_letter { return (end == ')' || end == ']') && std.text.ascii_lower(said.byte(from)) != 'x' }
+    let ends = end == ')' || if open { end == ']' } else { end == '.' && !is_letter }
+    ends && (i + 1 == said.len() || said.byte(i + 1) == ' ')
+}
+
+/// Also the space that a terminal does not break.
+priv fn is_gap(c: u32) -> bool { c <= ' ' || c == 0xa0 }
+
+/// Whether `c` draws a frame, a block or the cursor of a field.
+priv fn draws_frame(c: u32) -> bool { c == '|' || (c >= 0x2500 && c <= 0x259f) }
+priv fn is_upright(c: u32) -> bool { c == 0x2502 || c == 0x2503 || c == 0x2551 || c == 0x2588 || (c >= 0x2589 && c <= 0x2590) || c == 0x2595 }
+
+priv fn sign_of(c: u32) -> Sign {
+    match c {
+        0x3e | 0x276f | 0x203a | 0x2192 | 0xbb | 0x25b8 | 0x25b6 | 0x279c => .Pointer
+        0x25cf | 0x25c9 | 0x25c6 => .Full
+        0x25cb | 0x25ef | 0x25c7 => .Open
+        _ => .None
+    }
+}
+
+/// `text` without white space and control characters, all of it, because a field shows the end of a long one.
+priv fn squeezed(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text.replace("\u{a0}", "")) { if b > 32 && b != 127 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
