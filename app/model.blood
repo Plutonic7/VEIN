@@ -392,11 +392,11 @@ struct App {
     server: str = "",
     /// Whether that one knows first tasks.
     tasks: bool = false,
-    /// What was written in a form that closed without starting anything.
-    task_draft: Lines = Lines {},
+    /// What was written in forms that closed without starting anything, each with the key of its folder.
+    task_drafts: Vec<(str, Lines)> = [],
     /// The tasks that went with starts which are not over, in their order, each with the number of its start, or 0 for one that the
     /// server does itself.
-    tasks_sent: Vec<(u64, str)> = [],
+    tasks_sent: Vec<SentTask> = [],
     /// What the person does with first tasks, see first_task.blood.
     task_views: Vec<TaskView> = [],
     /// Where new threads start when none is open.
@@ -575,7 +575,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
         .Carry { copy } => a.answer_carry(copy)
         .Browse => a.pick_for(.Form)
-        .FirstTask(what) => a.fill { mut f => f.task.take(what) }
+        .FirstTask(what) => a.fill { mut f => f.task.take(what); f.kept = false }
         .Create => a.create(false)
         .CreateMore => a.create(true)
         .StartServer => {
@@ -608,28 +608,45 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     }
 }
 
+/// A start that is on its way, by its number in `Start { n }` or 0, with the task of the agent and its folder.
+struct SentTask { start: u64, text: str, folder: str }
+
+/// What was written in a form for this folder that was closed, which is only asked for once. One with which an agent starts just now
+/// is not for another one.
+priv fn App.take_draft(mut a: App, folder: str) -> Option<Lines> {
+    let key = folder_key(folder)
+    let .Some(at) = a.task_drafts.find_index({ d => d.0 == key }) else { return .None }
+    let text = a.task_drafts[at].1.text.trim().clone()
+    if a.tasks_sent.any({ t => t.folder == key && t.text == text }) { return .None }
+    if a.task_drafts.try_remove(at) is .Some((_, l)) { .Some(l.clone()) } else { .None }
+}
+
 /// Opens the form for a new agent in `folder`.
 fn App.ask_new(mut a: App, folder: str) {
     if a.link != .Live || a.dialog != .None { return }
     a.carry = .None
-    a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat, task: std.mem.replace(mut a.task_draft, Lines {}) })
+    let old = a.take_draft(folder)
+    a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat, kept: old is .Some(_), task: old ?? Lines {} })
 }
 
 /// Keeps what was written for the agent of the form, which closes.
 priv fn App.keep_draft(mut a: App) {
     let f = match a.dialog { .New(f) => f.clone(), .Presets(b) => b.form ?? Form {}, _ => return }
-    if !f.task.is_blank() { a.task_draft = f.task.clone() }
+    if f.task.is_blank() { return }
+    let key = folder_key(f.place())
+    a.task_drafts.retain { d => d.0 != key }
+    a.task_drafts.push((key, f.task.clone()))
 }
 
 /// Start `n` is over. If it `went` well, the text of its task has done what it was for. `own` is whether the form is still that of
 /// this start; another one that is on its way keeps its text, in case it fails.
 priv fn App.start_over(mut a: App, n: u64, went: bool, own: bool) {
-    let .Some(at) = a.tasks_sent.find_index({ t => t.0 == n }) else { return }
-    let (_, sent) = a.tasks_sent[at].clone()
+    let .Some(at) = a.tasks_sent.find_index({ t => t.start == n }) else { return }
+    let (sent, key) = (a.tasks_sent[at].text.clone(), a.tasks_sent[at].folder.clone())
     let _ = a.tasks_sent.try_remove(at)
     if !went || sent.is_empty() { return }
-    if a.task_draft.text.trim() == sent { a.task_draft = Lines {} }
-    if a.dialog is .New(f) && (own || !f.busy) && f.task.text.trim() == sent { a.dialog = .New(Form { task: Lines {}, ..f.clone() }) }
+    a.task_drafts.retain { d => d.0 != key || d.1.text.trim() != sent }
+    if a.dialog is .New(f) && (own || !f.busy) && f.task.text.trim() == sent { a.dialog = .New(Form { task: Lines {}, kept: false, ..f.clone() }) }
 }
 
 /// What the form asked for has started as `id`. It closes, or is there for another one.
@@ -677,7 +694,7 @@ priv fn App.create(mut a: App, more: bool) {
                     a.effects.push(.StartTree { n: f.start, args: tree_args(sized), with: proto.HandedOver { vars: sized.vars.clone(), task: sized.task.clone() } })
                 }
             } else { a.effects.push(.Run(sized)) }
-            a.tasks_sent.push((f.start, task))
+            a.tasks_sent.push(SentTask { start: f.start, text: task, folder: folder_key(f.place()) })
             f.busy = true
             f.problem = ""
         }
@@ -744,7 +761,10 @@ fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
             a.know(info, now_ns)
             if own { a.form_done(info.id, now_ns) }
         }
-        .Err(problem) => if a.dialog is .New(old) && old.waits_for_server() { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
+        .Err(problem) => if a.dialog is .New(old) && own { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) } else {
+            // The form has closed meanwhile.
+            a.later.push(.Notice { why: problem.clone() })
+        }
     }
 }
 

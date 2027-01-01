@@ -20,11 +20,16 @@ nobody.
 | look at its screen | `vein read t2 --lines 20` |
 | open an agent that changes files | `vein run --worktree fix-login claude` |
 | open an agent that only reads or runs things | `vein run --name tests claude` |
+| start one with its first task | `vein run --name tests --task "Run the tests" claude` |
+| start a preset of your user's | `vein run --as reviewer "Look at the last commit"` |
 | see what it changed | `vein diff t3 --stat` |
 | run a program | `vein run npm run dev` |
 | close one of yours | `vein kill t3`, then `vein rm t3` |
 
-`run` prints the new id; then give the agent its task with `ask` or `send`. `--worktree` gives it a copy of the git
+`run` prints the new id. Without a task, give it one with `ask` or `send`. A task given with `run` is sent once the agent is
+ready, which is when it shows its empty field, and waits if it asks something first; `vein ls` says so. Do not send it again,
+unless `run` says that the agent is one whose task you have to send yourself, such as Aider. `--task-file FILE` takes a long one.
+Use `--as` only with a name that your user has given you. `--worktree` gives it a copy of the git
 repository on a branch of its own, from the last commit. Without it, the agent edits the very files that you and your
 user have open. `vein help COMMAND` says more.
 

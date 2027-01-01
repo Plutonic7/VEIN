@@ -98,7 +98,7 @@ test "the form for another one keeps everything but the name and the task" {
         a.update(.Create, S)
         assert form(a).busy
         if own_tree { a.finished(.Start { n: 2 }, done_with(0, "t10\n", ""), S) } else { a.ran(.Ok(info("t10", .Working)), S) }
-        assert a.dialog == .None && a.task_draft == Lines {}
+        assert a.dialog == .None && a.task_drafts.is_empty()
     }
 }
 
@@ -142,9 +142,10 @@ test "a closed form does not lose what was written, until it has started" {
     a.update(.NewThread, S)
     assert form(a).task == Lines {}
     writes(mut a, LOGIN)
+    let folder = form(a).folder.clone()
     a.lost("gone")
     a.link = .Live
-    a.update(.NewThread, S)
+    a.ask_new(folder)
     assert form(a).task.text == LOGIN
 }
 
@@ -167,9 +168,67 @@ test "of two starts on their way, each takes only its own task out of the form" 
     a.update(.CloseDialog, S)
     a.update(.NewThread, S)
     a.update(.OwnTree, S)
+    // While the start is on its way, its text is not offered for another one.
+    assert form(a).task == Lines {} && !form(a).kept
+    writes(mut a, "two")
     a.update(.Create, S)
     a.finished(.Start { n: 3 }, done_with(0, "t9\n", ""), S)
     assert form(a).busy && form(a).task.text == "two"
+}
+
+test "the form says that its text is from one that was closed, and only for the same folder" {
+    let a = with_form()
+    writes(mut a, LOGIN)
+    assert !form(a).kept
+    let folder = form(a).folder.clone()
+    a.update(.CloseDialog, S)
+    // Another project has nothing to do with it.
+    a.ask_new("C:\\elsewhere")
+    assert form(a).task == Lines {} && !form(a).kept
+    writes(mut a, "other")
+    a.update(.CloseDialog, S)
+    a.ask_new(folder)
+    assert form(a).task.text == LOGIN && form(a).kept
+    a.update(.CloseDialog, S)
+    a.ask_new("c:/Elsewhere/")
+    assert form(a).task.text == "other" && form(a).kept
+    // Cleared, it does not come again.
+    a.update(.FirstTask(.Clear), S)
+    assert form(a).task.text.is_empty() && !form(a).kept
+    a.update(.CloseDialog, S)
+    a.ask_new("C:\\elsewhere")
+    assert form(a).task.is_blank() && !form(a).kept
+    a.update(.CloseDialog, S)
+    // Whoever goes on writing has made it a new one.
+    a.ask_new(folder)
+    a.update(.FirstTask(.Line("!")), S)
+    assert !form(a).kept && form(a).task.text.contains("!")
+}
+
+test "the text of a start that is on its way is only offered again if that fails" {
+    for own_tree in [false, true] {
+        let a = with_form()
+        if own_tree { a.update(.OwnTree, S) }
+        writes(mut a, LOGIN)
+        a.update(.Create, S)
+        a.update(.CloseDialog, S)
+        a.update(.NewThread, S)
+        assert form(a).task == Lines {} && !form(a).kept
+        a.update(.CloseDialog, S)
+        if own_tree { a.finished(.Start { n: 1 }, done_with(1, "", "no room"), S) } else { a.ran(.Err("no room"), S) }
+        // Nobody would hear of it otherwise, because the form has closed.
+        assert a.later.any({ d => d is .Notice { why } && why.contains("no room") })
+        a.later.clear()
+        a.update(.NewThread, S)
+        assert form(a).task.text == LOGIN && form(a).kept
+    }
+}
+
+test "the form says before the start for whom the person has to send the task" {
+    let yours = "Vein cannot tell when Aider is ready. You send the task yourself."
+    for (program, command, says) in [("", "aider", yours.clone()), ("", "C:\\tools\\aider.exe --model x", yours.clone()), ("", "npm run dev", ""), ("claude", "", ""), ("codex", "", ""), ("opencode", "", "")] {
+        assert (Form { program: program.clone(), command: command.clone() }).task_waits_for_you() == says
+    }
 }
 
 test "the task is not in what the window keeps" {
@@ -331,6 +390,27 @@ test "a changed text waits for the card to open again, and goes to no other agen
     does_first(mut b, .Write(.Line("mine")))
     b.lost("gone")
     assert b.peek_text() == "Fix the login\nmine" && b.task_views.is_empty()
+}
+
+test "a changed task that no card shows is not lost without a word when the connection ends" {
+    for other in [false, true] {
+        let a = editing()
+        does_first(mut a, .Write(.Line("mine")))
+        a.update(.CloseDialog, S)
+        if other { peeks_at(mut a, "t2", .List, S) }
+        let name = a.name_of("t1")
+        a.lost("gone")
+        assert a.remark is .Some(r) && r.text == "What you changed in the first task of $name was not saved." && a.task_views.is_empty()
+    }
+    // Who changed nothing hears nothing, and neither does who still has it on the card.
+    let b = editing()
+    b.update(.CloseDialog, S)
+    b.lost("gone")
+    assert b.remark is .None
+    let c = editing()
+    does_first(mut c, .Write(.Line("mine")))
+    c.lost("gone")
+    assert c.remark is .None && c.peek_text() == "Fix the login\nmine"
 }
 
 test "dropping a task takes two presses that are not one double press" {

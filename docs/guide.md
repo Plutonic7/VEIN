@@ -328,23 +328,33 @@ The presets for a team, see below, are others.
 With an agent chosen, the form for a new thread asks "What is it to do?". Enter makes a new line there, the arrows go from
 line to line, and Ctrl+Enter starts the agent from anywhere in the form. "Start and prepare another", or Ctrl+Shift+Enter,
 leaves the form open for the next agent: its name and its task are empty, and everything else is as it was. If you close
-the form without starting, what you wrote is there when you open it again, until the window closes. A preset has no task.
+the form without starting, what you wrote is there when you open it again for the same folder, until the window closes. The
+form says "Kept from the form you closed.", and "Clear" takes the text away. If a start fails after you have closed the form,
+the window says so, and the text is there again. A preset has no task.
 Programs that are no agents have no such field, because they could take the text for a command.
 
 Vein's server keeps the task and gives it to the agent as `vein send` would, once. A chat gets it at once. A terminal gets it
-when it has shown something, has been quiet for a second and nothing on its screen looks like a question. If the agent first
-asks whether you trust the folder, the task waits until you have answered.
+when it has shown its own empty field for a second and asks nothing. A screen that only stands still is not enough, because the
+agent may still be loading. If it first asks whether you trust the folder, or wants you to sign in, the task waits until you
+have done that.
+
+Vein cannot tell when Aider is ready. The form says so, and you send the task yourself with "Send now".
+
+A task of several lines only goes once the agent takes a paste as one message. As long as it does not, each line would be a
+message of its own, so Vein does not send the task, and "Send now" says why.
 
 Until then the agent "waits with its task" in the list and above its pane. Its card shows the start of the task:
 
 - "Send now" sends it, unless the agent asks something. The card then says why it was not sent, and the task stays.
-- "Edit" shows all of it and holds it until you save or cancel.
+- "Edit" shows all of it and holds it until you save or cancel, or until your window closes. If the connection ends before you
+  have saved, the window says that the change is lost.
 - "Drop" takes it away, and asks for a second press.
 
 "First task…" in the menu of the agent opens that card. Answering a question of the agent changes nothing. But if you type
-something else into its terminal, or write to it, the task waits for "Send now", so that nothing is sent in between.
+something else into its terminal, or write to it, the task waits for "Send now", so that nothing is sent in between. What
+stands in the field of the agent then stays there, and the task goes behind it.
 
-"Its first task was not sent" means that the agent was not ready within 2 minutes or has ended, or that a question came up
+"Its first task was not sent" means that the agent has not shown its empty field within 2 minutes or has ended, or that a question came up
 before Enter was pressed. In that last case the text stands in the agent's field, and the card says so. "Its first task may
 not have arrived" means that Vein pressed Enter and saw nothing happen. Look at the agent before you choose "Send again",
 or it can get the task twice. Vein sends nothing a second time by itself.
@@ -964,7 +974,7 @@ and give it on stdin, which is safe from quoting; it gives up if nothing comes t
 first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
 type anything.
 
-`skills/vein/SKILL.md` teaches an agent all this in about 700 words. Copy the folder `skills/vein` to
+`skills/vein/SKILL.md` teaches an agent all this in about 850 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
 
 ## How it works
