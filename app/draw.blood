@@ -47,6 +47,8 @@ fn draw(a: App, mut v: ui.View<Msg>) {
         if a.dialog is .Pr(p) { draw_pr(a, p, mut v) }
         if a.dialog is .Settings(b) { draw_settings(a, b, mut v) }
         if a.dialog == .Sync { draw_sync(a, mut v) }
+        if a.dialog is .NewTeam(f) { draw_lead(a, f, mut v) }
+        if a.dialog is .Agree(b) { draw_agree(a, b, mut v) }
         if a.dialog is .Stop { id } {
             let name = match a.thread(id) { .Some(at) => a.threads[at].name.clone(), .None => id.clone() }
             dialog(mut v, "stop", "Stop $name?", 420.0) { mut v =>
@@ -111,7 +113,7 @@ priv fn draw_side(a: App, mut v: ui.View<Msg>) {
 }
 
 /// How many threads wait for a person.
-fn App.waiting(a: App) -> u64 { a.threads.count({ t => t.status == .Blocked }) }
+fn App.waiting(a: App) -> u64 { a.threads.count({ t => a.needs_person(t) }) }
 
 /// What a control in a bar does, below it, once the pointer has rested on it.
 priv fn draw_tip(a: App, t: Tip, mut v: ui.View<Msg>) {
@@ -192,6 +194,7 @@ priv fn draw_empty(a: App, mut v: ui.View<Msg>) {
             if room >= least { v.text("keys", shortcut_keys(.NextBlocked), words(mut v, 12.0, a.dim())) }
         }
         if a.link == .Live && !waits { sign_button(mut v, "new", Sign { label: "New thread", sign: SIGN_NEW_THREAD, kind: .Main }, Msg.NewThread) }
+        if a.can_lead() && !waits { draw_lead_button(mut v) }
     }
 }
 
@@ -282,7 +285,7 @@ fn draw_field(a: App, mut v: ui.View<Msg>, key: str, label: str, value: str, ent
 }
 
 /// The button of the empty pane `id` that opens the form.
-fn new_agent_id(id: str) -> ui.Id { body_id(id).child("screen").child("offer").child("new").child("press") }
+fn new_agent_id(id: str) -> ui.Id { body_id(id).child("screen").child("offer").child("start").child("new").child("press") }
 
 /// The button of the empty pane `id` that goes to the agent whose place it holds.
 fn go_there_id(id: str) -> ui.Id { body_id(id).child("screen").child("offer").child("both").child("there") }
@@ -318,7 +321,8 @@ priv fn draw_pane(a: App, at: u64, r: ui.Rect, mut v: ui.View<Msg>) {
     v.col(id, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x - SIDE_W, top: r.y - TOP_H } }) { mut v =>
         v.col("body", ui.Box { style: surface(mut v), w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
             if a.head_h() > 0.0 { draw_pane_head(a, at, r, mut v) }
-            let h = std.num.max<f32>(r.h - a.head_h(), 0.0)
+            draw_strip(a, id, r.w, mut v)
+            let h = std.num.max<f32>(r.h - a.head_h() - a.strip_h(id), 0.0)
             v.col("screen", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 if a.panes[at].empty is .Some(_) { draw_offer(a, at, h, mut v) } else if a.panes[at].talk is .Some(t) { draw_talk(a, at, t, h, mut v) } else { ui.terminal.view_pane(a.panes[at].term, mut v) }
             }
@@ -410,7 +414,7 @@ fn App.tips(a: App) -> Vec<(ui.Id, str)> {
     if !a.savable().is_empty() { out.push((stop_part("words").child("cut"), a.stop_tip())) }
     for p in a.panes {
         let head = body_id(p.id).child("head")
-        if a.thread(p.id) is .Some(t) && (state_of(a.threads[t]).needs_words() || !a.threads[t].why.is_empty()) { out.push((head.child("title"), a.said_for(a.threads[t]))) }
+        if a.thread(p.id) is .Some(t) && (a.shown_as(a.threads[t]).needs_words() || !a.why_for(a.threads[t]).is_empty()) { out.push((head.child("title"), a.said_for(a.threads[t]))) }
         let end = match a.thread(p.id) { .Some(at) => if a.threads[at].status == .Exited || a.is_stopping(p.id) { tip_for("close") } else { "${called("close").label} · thread keeps running" }, .None => tip_for("close") }
         for (key, text) in [("alone", tip_for("alone")), ("back", tip_for("back")), ("more", "More"), ("close", end)] { out.push((head.child(key), text.clone())) }
         for stop in [talk_id(p.id).child("foot").child("message").child("interrupt"), talk_id(p.id).child("ask").child("card").child("buttons").child("interrupt")] { out.push((stop, "Interrupt")) }
@@ -552,6 +556,12 @@ priv fn draw_ways(a: App, at: u64, room: bool, mut v: ui.View<Msg>) {
     if room { sign_button(mut v, "new", Sign { label: "New thread here", sign: SIGN_NEW_THREAD, kind: .Plain }, Msg.NewThread) }
 }
 
+/// What can be started in an empty pane that is `w` points wide.
+priv fn draw_offered(a: App, w: f32, mut v: ui.View<Msg>) {
+    sign_button(mut v, "new", Sign { label: if a.can_lead() && w < 370.0 { "New thread" } else { "New thread here" }, sign: SIGN_NEW_THREAD, kind: .Plain }, Msg.NewThread)
+    if a.can_lead() { draw_lead_button(mut v) }
+}
+
 /// What the empty pane `at`, which is `h` points high, can show.
 priv fn draw_offer(a: App, at: u64, h: f32, mut v: ui.View<Msg>) {
     v.col("offer", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
@@ -567,7 +577,12 @@ priv fn draw_offer(a: App, at: u64, h: f32, mut v: ui.View<Msg>) {
             let narrow = a.areas()[at].w < 290.0
             let look = ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }
             if narrow { v.col("both", look) { mut v => draw_ways(a, at, h > 150.0, mut v) } } else { v.row("both", look) { mut v => draw_ways(a, at, true, mut v) } }
-        } else { sign_button(mut v, "new", Sign { label: "New thread here", sign: SIGN_NEW_THREAD, kind: .Plain }, Msg.NewThread) }
+        } else {
+            // Beside each other they fit into the narrowest pane that a person can make, but the window can be narrower.
+            let w = a.areas()[at].w
+            let start = ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }
+            if w >= MIN_PANE_W { v.row("start", start) { mut v => draw_offered(a, w, mut v) } } else { v.col("start", start) { mut v => draw_offered(a, w, mut v) } }
+        }
         let closed = a.offered()
         // In a low pane there is only room for the first.
         if closed.is_empty() || ((away is .Some(_)) && h < 190.0) { return }
@@ -580,9 +595,9 @@ priv fn draw_offer(a: App, at: u64, h: f32, mut v: ui.View<Msg>) {
                     let stops = a.is_stopping(t.id)
                     v.describe_label("${t.name}, ${a.said_for(t)}")
                     v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                        draw_mark(mut v, state_of(t), stops)
+                        draw_mark(mut v, a.shown_as(t), stops)
                         v.row("title", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("name", t.name, words(mut v, 13.0, TEXT)) }
-                        v.text("word", if stops { STOPS_WORD.clone() } else { short_of(t) }, words(mut v, 12.0, if stops { RED } else { a.ink_of(state_of(t)) }))
+                        v.text("word", if stops { STOPS_WORD.clone() } else { a.short_for(t) }, words(mut v, 12.0, if stops { RED } else { a.ink_of(a.shown_as(t)) }))
                         draw_agent(a, mut v, t.agent, a.dim())
                     }
                 }

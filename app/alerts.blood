@@ -28,13 +28,16 @@ priv struct Seen {
     rested: bool,
     /// Since when it has rested after work, until that has been told.
     done_ns: Option<u64> = .None,
+    /// The number of its last proposal or 0, once teams are known about.
+    proposed: Option<u64> = .None,
 }
 
 fn Alerts.new() -> Alerts { Alerts { seen: [], rested: [] } }
 
 /// Compares the threads with what they were, and returns what is news. `in_view` has the ids of
-/// the threads that the person is looking at.
-fn Alerts.step(mut a: Alerts, threads: [proto.ThreadInfo], in_view: [str], now_ns: u64) -> Vec<Alert> {
+/// the threads that the person is looking at, `proposals` the leaders with an open one and its number, if any teams
+/// are known about, and `awaiting` those that only wait for their team, which are not done.
+fn Alerts.step(mut a: Alerts, threads: [proto.ThreadInfo], in_view: [str], now_ns: u64, proposals: Option<Vec<(str, u64)>> = .None, awaiting: Vec<str> = []) -> Vec<Alert> {
     let out: Vec<Alert> = []
     a.rested.clear()
     a.seen.retain { s => threads.any({ t => t.id == s.id }) }
@@ -44,12 +47,13 @@ fn Alerts.step(mut a: Alerts, threads: [proto.ThreadInfo], in_view: [str], now_n
             .None => {
                 // One that has come since then was working before anyone could look.
                 let status: proto.Status = if a.started { .Working } else { t.status }
-                a.seen.push(Seen { id: t.id.clone(), status, since_ns: now_ns, rested: !a.started })
+                a.seen.push(Seen { id: t.id.clone(), status, since_ns: now_ns, rested: !a.started, proposed: if a.started && (proposals is .Some(_)) { .Some(0) } else { .None } })
                 a.seen.len() - 1
             }
         }
         let changes = t.status != a.seen[at].status
-        let news = a.seen[at].news(t, now_ns)
+        let open: Option<u64> = match proposals { .Some(all) => .Some(match all.find_index({ p => p.0 == t.id }) { .Some(i) => all[i].1, .None => 0 }), .None => .None }
+        let news = a.seen[at].news(t, open, awaiting.contains(t.id), now_ns)
         if changes && a.seen[at].done_ns is .Some(_) { a.rested.push(t.id.clone()) }
         if news is .Some(what) && !in_view.any({ id => id == t.id }) {
             out.push(Alert { id: t.id.clone(), title: "${t.name} $what" })
@@ -59,8 +63,9 @@ fn Alerts.step(mut a: Alerts, threads: [proto.ThreadInfo], in_view: [str], now_n
     out
 }
 
-/// What to say about the thread, if anything.
-priv fn Seen.news(mut s: Seen, t: proto.ThreadInfo, now_ns: u64) -> Option<str> {
+/// What to say about the thread, if anything. `open` is the number of its open proposal, or 0.
+priv fn Seen.news(mut s: Seen, t: proto.ThreadInfo, open: Option<u64>, awaits: bool, now_ns: u64) -> Option<str> {
+    let proposes = s.is_new(open)
     if t.status != s.status {
         let worked = s.status == .Working && (s.rested || now_ns >= s.since_ns + START_NS)
         s.status = t.status
@@ -73,9 +78,22 @@ priv fn Seen.news(mut s: Seen, t: proto.ThreadInfo, now_ns: u64) -> Option<str> 
             .Working | .Idle => {}
         }
     }
+    // One that waits for an answer to its proposal is not done.
+    if (open ?? 0) != 0 { s.done_ns = .None }
+    // The end of what it waits for wakes it, a moment later.
+    if awaits && s.done_ns is .Some(_) { s.done_ns = .Some(now_ns) }
+    if proposes { return .Some("needs you") }
     if s.done_ns is .Some(at) && now_ns >= at + DONE_NS {
         s.done_ns = .None
         return .Some("is done")
     }
     .None
+}
+
+/// Whether proposal `open` has come since the last time.
+priv fn Seen.is_new(mut s: Seen, open: Option<u64>) -> bool {
+    let .Some(n) = open else { return false }
+    let last = s.proposed
+    if n != 0 || (last is .None) { s.proposed = .Some(n) }
+    n != 0 && (last is .Some(was) && was != n)
 }

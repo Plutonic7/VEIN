@@ -38,23 +38,24 @@ linear struct Chat {
 
 priv linear struct Running { child: std.sys.IoChild, feed: Feed }
 
-/// Starts an agent the way that programs talk to it.
-fn Chat.spawn(id: str, p: proto.RunParams, home: str) -> Chat needs { std.sys.Process, std.sys.Env, std.sys.Fs, HubSys } fails { std.sys.IoError } {
+/// Starts an agent the way that programs talk to it. `role` and `access` are for agents of a team.
+fn Chat.spawn(id: str, p: proto.RunParams, home: str, role: Role = .None, access: proto.Access = .Ask) -> Chat needs { std.sys.Process, std.sys.Env, std.sys.Fs, HubSys } fails { std.sys.IoError } {
     let name = proto.agent_name(p.program)
     let .Some(agent) = chat.agent_of(name) else { fail std.sys.io(.Invalid, p.program) }
     if !(std.sys.Fs.exists(p.cwd) ?? false) { fail std.sys.io(.NotDir, p.cwd) }
-    let args = hook_args(p.program, p.args.view_of(), home)
+    let args = hook_args(p.program, p.args.view_of(), home, role, access)
     let subagents = !args.is_empty()
     for a in p.args { args.push(a.clone()) }
     for a in agent.args() { args.push(a.clone()) }
     let launch = resolve(p.program, args)?
     let vars: Vec<str> = []
     for v in std.sys.Env.vars() { vars.push("${v.0}=${v.1}") }
+    let path = agent_path()
     let cmd = std.sys.command(launch.program)
     cmd.args = launch.args.clone()
     cmd.raw_win_args = launch.raw.clone()
     cmd.cwd = p.cwd.clone()
-    cmd.env = .Some(chat_env(vars.view_of(), id, home))
+    cmd.env = .Some(chat_env(vars.view_of(), id, home, "${path.0}=${path.1}"))
     let (child, feed) = spawn_fed(cmd)?
     let running = Vec.new_linear<Running>()
     running.push_linear(Running { child: move child, feed: move feed })
@@ -68,17 +69,19 @@ fn Chat.spawn(id: str, p: proto.RunParams, home: str) -> Chat needs { std.sys.Pr
     }
 }
 
-/// The variables for an agent: the server's own without those marks, and the thread it is.
-fn chat_env(vars: [str], id: str, home: str) -> Vec<str> {
+/// The variables for an agent: the server's own without those marks, and the thread it is. `path` is the whole
+/// line for `PATH`, or empty to leave that as it is.
+fn chat_env(vars: [str], id: str, home: str, path: str = "") -> Vec<str> {
     let out: Vec<str> = []
     for v in vars {
         let name = std.text.ascii_upper_str(v.split("=")[0])
-        if name.is_empty() || name == "VEIN_THREAD" || (name == "VEIN_HOME" && !home.is_empty()) { continue }
+        if name.is_empty() || name == "VEIN_THREAD" || (name == "VEIN_HOME" && !home.is_empty()) || (name == "PATH" && !path.is_empty()) { continue }
         if MARKS.any({ m => m == name }) || MARK_STARTS.any({ m => name.starts_with(m) }) { continue }
         out.push(v.clone())
     }
     out.push("VEIN_THREAD=$id")
     if !home.is_empty() { out.push("VEIN_HOME=$home") }
+    if !path.is_empty() { out.push(path.clone()) }
     out
 }
 
@@ -213,8 +216,12 @@ fn Hub.tell_followers(mut h: Hub, now_ns: u64) {
     }
 }
 
-/// The chat has a question, which comes before anything else.
-fn asking(id: str, ask: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread $id is asking something; see vein read $id, then answer with vein answer $id $ask") }
+/// Thread `id` has a question, which comes before anything else and is answered with the command `how`. An agent
+/// of a team is not told that, because the question is for the person.
+fn Hub.asking(h: Hub, id: str, how: str, from: str = "") -> jsonrpc.RpcError {
+    let next = if h.team_of(from) is .Some(_) { "that is for the person; send it again later" } else { "see vein read $id, then answer with $how" }
+    jsonrpc.RpcError.new(proto.ERR_BLOCKED, "thread $id is asking something; $next")
+}
 
 /// Answers the methods that only chats have, and the common ones for chats.
 fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u64) -> str needs { std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
@@ -239,7 +246,8 @@ fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u
         "thread.send" => {
             let p = r.decode_params<proto.SendParams>()?
             if over { fail exited(id) }
-            if h.chats[at].talk.ask() is .Some(a) { fail asking(id, a.id) }
+            h.check_reach(p.from, p.id)?
+            if h.chats[at].talk.ask() is .Some(a) { fail h.asking(id, "vein answer $id ${a.id}", p.from) }
             if p.text.trim().is_empty() { fail jsonrpc.RpcError.invalid_params("the message is empty") }
             let text = h.signed(p)
             h.chats[at].talk.say(text)
@@ -250,6 +258,7 @@ fn Hub.chat_answer(mut h: Hub, conn: u64, at: u64, r: jsonrpc.Request, now_ns: u
         "thread.kill" => h.chats[at].kill()
         "thread.remove" => {
             if !over { fail still_running(id) }
+            h.check_remove(id)?
             if h.chats.try_remove(at) is .Some(c) { Chat.close(move c) }
             h.followers.retain { f => f.thread != id }
             h.forget_agents(id)

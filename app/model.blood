@@ -86,6 +86,8 @@ enum Msg {
     /// Takes away that an agent asks something, or that it or its program has failed, until that happens again.
     PutAway { id: str },
     CloseDialog,
+    /// A press beside a box closes it too, and takes the name that is being typed there.
+    PressBeside,
     /// The answer to `Dialog.Discard`: delete the worktree with the work in it, or keep the folder.
     Discard { keep: bool },
     NewThread,
@@ -117,6 +119,7 @@ enum Msg {
     /// Copies what is selected in the terminal of thread `id`, or pastes into it.
     CopyFrom { id: str },
     PasteInto { id: str },
+    Team(TeamMsg),
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
 }
@@ -165,7 +168,7 @@ enum Effect {
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
 /// when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming }
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -263,7 +266,7 @@ struct App {
     box: SyncBox = SyncBox {},
     /// What `vein` is running for at the moment.
     running: Vec<Job>,
-    /// How many threads with a worktree this window has started.
+    /// How many threads with a worktree and leaders of teams this window has started.
     starts: u64 = 0,
     /// What covers the panes, if anything does.
     review: Option<Review> = .None,
@@ -284,6 +287,10 @@ struct App {
     guests: Vec<KnownGuest>,
     asks: Vec<proto.Asking>,
     plans: Vec<proto.Plan>,
+    /// `.None` if the server is too old to know of teams.
+    teams: Option<Vec<KnownTeam>> = .None,
+    /// How the list in a box about a team has to scroll.
+    team_scroll: Option<TeamScroll> = .None,
     asking: AskList = AskList {},
     /// The thread or guest that stands below the list because it waits for the person, and the control there that a key has
     /// led to, see next.blood.
@@ -368,7 +375,7 @@ struct App {
     settings: Settings = Settings {},
     spaces: Vec<Space>,
     /// Those that came by themselves a moment ago, see `order_fresh`, and whether the pointer is over the list of spaces.
-    fresh: Vec<Fresh>,
+    fresh: Vec<FreshSpace>,
     over_spaces: bool = false,
     /// The space that is shown. The panes above are its own; `Space.tabs` has what the others will show.
     chosen: Option<u64> = .None,
@@ -416,7 +423,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // And so has the name of a tab, unless this is about it.
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
-    // The same for that of an agent. Its box is closed like any other, without doing anything.
+    // The same for that of an agent. Escape closes its box without doing anything.
     match m { .AgentName(_) | .LeaveAgentName => {}, .CloseDialog => a.leave_agent_name(), _ => a.take_agent_name() }
     match m {
         .Open { id } => { a.note_used("agent $id"); a.open(id, false, now_ns); a.show_opened(id, now_ns) }
@@ -463,13 +470,15 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .KeepRunning { id } => a.save_stopped(id)
         .StopNow => a.stop_now(now_ns)
         .Remove { id } => {
-            if a.has_tree(id) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
+            // The server can refuse the thread of a leader, and only `vein` passes on why.
+            if a.has_tree(id) || (a.team_at(id) is .Some(_)) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
         }
         .PutAway { id } => if a.can_put_away(id) { a.effects.push(.Dismiss { id: id.clone() }) }
         .Discard { keep } => {
             if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
             a.dialog = .None
         }
+        .PressBeside => a.update(.CloseDialog, now_ns)
         .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else { a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
@@ -505,6 +514,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.set_focus(at, now_ns)
             a.effects.push(.Paste { id: id.clone() })
         }
+        .Team(sub) => a.team_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
@@ -563,7 +573,7 @@ fn App.cli(mut a: App, job: Job, args: Vec<str>) {
 /// What came of an `Effect.Cli`.
 fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
     a.running.retain { r => r != job }
-    if a.reviewed(job, done) { return }
+    if a.reviewed(job, done) || a.team_told(job, done, now_ns) { return }
     match job {
         .SyncLook => a.sync_looked(done, now_ns)
         .SyncWrite => a.sync_wrote(done)
@@ -578,17 +588,15 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
         .Remove { id } => {
-            // The advice after the last semicolon is for the command line.
-            if done.code == PROTECTED {
-                let last: Option<u64> = try done.problem.rfind("; ")
-                let why = match last { .Some(at) => done.problem[0..at].clone(), .None => done.problem.clone() }
-                a.later.push(.Discard { id: id.clone(), why })
-            } else { a.notice(done) }
+            // The advice after the last semicolon is for the command line. Only work that would be lost has some on
+            // what to `use`; what a team does not allow stays so.
+            let last: Option<u64> = try done.problem.rfind("; use ")
+            if done.code == PROTECTED && last is .Some(at) { a.later.push(.Discard { id: id.clone(), why: done.problem[0..at].clone() }) } else { a.notice(done) }
         }
         .Where { cwd } => a.found_repo(cwd, done, now_ns)
         .Branch { n, cwd } => a.found_branch(n, cwd, done, now_ns)
         // Nobody waits for this any more.
-        .Look { .. } => {}
+        .Look { .. } | .Team { .. } | .Decide { .. } => {}
         .Commit { .. } | .Push { .. } | .Pr { .. } => a.notice(done)
     }
 }
@@ -639,6 +647,8 @@ fn App.lost(mut a: App, why: str) {
     a.panes.clear()
     a.layout = .None
     a.alone = .None
+    let menu = a.has_menu()
+    let team = a.dialog is .Agree(_)
     let named = if a.naming is .Some(n) { n.was.clone() } else if a.renaming is .Some(_) { "the tab" } else { "" }
     a.renaming = .None
     a.naming = .None
@@ -670,7 +680,7 @@ fn App.lost(mut a: App, why: str) {
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
     // The server can be back before the person has stopped typing.
-    if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") }
+    if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: TEAM_GONE } }
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -706,6 +716,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     if info.status == .Exited { a.box.wants_look = true }
     let was = a.name_of(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
+    a.heard_of(info.id, now_ns)
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.
@@ -717,6 +728,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
 fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
     a.threads = move threads
     a.link = .Live
+    a.heard_of("", now_ns)
     a.box.wants_look = true
     let known = [t.id.clone() for t in a.threads]
     a.homes.retain { h => known.contains(h.thread) }
@@ -761,6 +773,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "agents.gone" => a.forget_known_of(n.decode_params<proto.IdParams>()?.id)
         "agents.ask" => a.know_ask(n.decode_params<proto.Asking>()?)
         "agents.plan" => a.know_plan(n.decode_params<proto.Plan>()?)
+        "agents.team" => a.know_team(n.decode_params<proto.Team>()?, now_ns)
         "agents.message" => a.hear(n.decode_params<proto.Message>()?, now_ns)
         "chat.news" => {
             let news = n.decode_params<proto.ChatNews>()?
@@ -837,6 +850,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.end_remark(now_ns)
     a.end_looks(now_ns)
     a.end_due(now_ns)
+    a.step_team(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
         let id = a.panes[i].id.clone()
@@ -1019,7 +1033,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
 /// Opens the next thread that needs a person: first in this space, then in those after it. From one that needs
 /// a person itself it goes on, so that all of them have their turn.
 priv fn App.step_blocked(mut a: App, now_ns: u64) {
-    let waits = [t.id.clone() for t in a.threads if t.status == .Blocked]
+    let waits = [t.id.clone() for t in a.threads if a.needs_person(t)]
     let here = a.chosen ?? 0
     let own = a.order()
     let from = a.place_in(own.view_of())
@@ -1101,10 +1115,14 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
 /// How high the header of each pane is. A single pane has none, because the top row has its name and its menu.
 fn App.head_h(a: App) -> f32 { if a.panes.len() > 1 { HEAD_H } else { 0.0 } }
 
-/// What each pane has for its terminal, below its header if it has one.
+/// What each pane has for its terminal, below its header if it has one, and below what leads to a proposal.
 fn App.screens(a: App) -> Vec<ui.Rect> {
-    let head = a.head_h()
-    [ui.Rect { x: r.x, y: r.y + head, w: r.w, h: std.num.max<f32>(r.h - head, 0.0) } for r in a.areas()]
+    let out = a.areas()
+    for i in 0..out.len() {
+        let above = a.head_h() + a.strip_h(a.panes[i].id)
+        out[i] = ui.Rect { y: out[i].y + above, h: std.num.max<f32>(out[i].h - above, 0.0), ..out[i] }
+    }
+    out
 }
 
 /// Where a new agent shows its terminal: in the empty pane that has the focus, else in a tab of its own.
