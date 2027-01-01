@@ -345,8 +345,9 @@ What runs without a question:
 - A member that only reads is started without the tools for editing (Claude Code), in a read-only sandbox (Codex) or
   in plan mode (Antigravity).
 
-Everything else goes by your own settings. Requests for permission and questions of members are for you: Vein does not
-pass them to the leader, and the leader is told to answer none. It can still read a member's screen.
+Everything else goes by your own settings. Requests for permission, and questions that a member waits with for a
+decision, are for you: Vein does not pass them to the leader, and the leader is told to answer none. It can still read a
+member's screen. What a member asks at the end of its answer the leader does hear, as it says below.
 
 Limits, which Vein holds:
 
@@ -381,7 +382,9 @@ The leader hears what members report, which tasks of its plan are done or failed
 you have stopped one, it hears that too. It also hears, after 10 seconds, that a member has stopped with an error, or ended
 its answer with a question, as far as Vein knows that of its agent. You still see such a question as "asks you something".
 The leader answers it if it is about the work, and so can you. A question that waits for a decision stays yours alone. A
-member that is busy in the background does not rest, so the leader hears nothing of it until that is over.
+member that is busy in the background does not rest yet. If it does no work for 3 minutes, the leader hears once that it
+rests and how much of it still runs, such as a server. A question that the leader has not read yet is dropped once the
+member works again or has ended.
 
 `vein team show` shows the team to you too, with `--json` for scripts. Of an idle member it says whether it has failed,
 asks something or is busy in the background. The leader, or a member above, ends a member

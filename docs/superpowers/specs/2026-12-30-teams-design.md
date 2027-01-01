@@ -453,7 +453,8 @@ Each is a pull request, and after each Vein is whole:
      Vein forget the team, and is refused while a member's program runs, because the limits would go with it. There is no "Start the leader again" yet.
    - `vein answer` and `vein keys` are not refused yet to agents of a team.
    - Since the agent states are there, `wait` tells of a member that ended its turn with a question, or that failed, and one which is busy in the
-     background does not "rest". The switch for answering only decides whether the leader is told to answer such a question. It is never only
+     background does not "rest" until it has done no work for 3 minutes, because what runs there can be a server. Its question is dropped
+     if it works again or ends before the leader has read it. The switch for answering only decides whether the leader is told to answer such a question. It is never only
      with the leader: until step 4, with its two minutes, the person sees it as "asks you something" all the while.
 2. **Setup and presets** in the window, with saving, import and export.
 3. **The proposal** beside the leader.
