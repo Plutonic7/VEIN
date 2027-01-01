@@ -83,10 +83,6 @@ You need Windows 11 (x64) and the agents that you want to use, installed and sig
 2. Start `vein-app.exe`. The programs are not signed, so Windows may warn you the first time.
 3. Press `Ctrl+Shift+N` to start an agent. To use the command line, add the folder to your `PATH`.
 
-> [!NOTE]
-> The pictures show the current code. Version 0.9.1 does not have spaces, tabs, plans, teams or the sync box in the
-> window yet, and its agent tree looks different. To get those now, [build Vein yourself](#build).
-
 The keys to know first:
 
 | Keys | What they do |
