@@ -46,8 +46,25 @@ answer. It stays until that agent waits no more, also if another one begins to w
 whole question has room there, in five lines (two in a window that is less than 640 points high) and with no more than
 three short buttons, you can answer it at once. The buttons take nothing for the first half second, so that no click or
 key that was meant for one question answers another. If an answer is not taken, it says why. "Go there" opens the agent
-in its space, or the box of an agent from another tool in the agent tree. If nobody waits, the list has all the room. In
+in its space, or the box of an agent from another tool in the agent tree. For one that asked you something at the end of its
+answer, "Answer" opens a card where you can write to it. If nobody waits, the list has all the room. In
 a window that is less than 420 points high, "Next" is one line without the question.
+
+To look at an agent without opening it, press Space on its row in the list, in the agent tree or in "By turn", or choose
+"Peek" in its menu or in the field that finds things. A card opens beside the row. It shows what the agent asks, with the
+buttons for the answer, or else the last answer of a chat or the last 12 lines of a terminal. While it is open, Vein asks for
+them again at most once a second. Looking changes nothing for the agent, and the star of a new answer stays.
+
+Below that you can write to it: Enter sends, Shift+Enter begins a new line. The text arrives as one from `vein send` does.
+While the agent works, it reads it when it is ready. The card stays open and says "Sent". A text that was not sent is there
+when you open the card again, until you close the window or the server is lost. There is no field for a program that is no
+agent, a subagent, an agent of another tool and one that has ended, and the card says why. While an agent asks you something
+with choices, nothing that you write is sent to it, because Enter would answer the question. If the question comes up in that
+moment, the text stays in the field and a line says why.
+
+With nothing written, the arrows up and down go to the next agent. Escape or a click beside the card closes it, and the
+keyboard is on the row again. If the agent is removed or the server is lost while the card is open, you can still copy what
+you wrote.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
@@ -125,8 +142,8 @@ keyboard until you close it, so that the next key is for no other agent.
 
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
-branch" the branch that git names at that moment. In the menus of a pane and a tab they are behind "Folder…", and in that
-of an agent too while it has "Put away". Vein opens a folder only if it is there and on this computer, and otherwise says
+branch" the branch that git names at that moment. In the menus of an agent, a pane and a tab they are behind "Folder…".
+Vein opens a folder only if it is there and on this computer, and otherwise says
 why not. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
 space that the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not
 give it those.
@@ -153,7 +170,7 @@ restarted; the size of the window itself does not.
 
 | Right click on | What the menu offers |
 | --- | --- |
-| An agent, in the list or in the tree | Open it here, in a new tab or beside the others. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
+| An agent, in the list or in the tree | Open it here, in a new tab or beside the others, or peek at it. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
 | A tab | Rename the tab, split, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
 | The header of a pane, or its "…" | All that you can do with the pane and its agent, with the keys for it |
 | A folder | A new thread there, and what opens or copies the folder |
@@ -179,6 +196,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
 | Shift+F10, or the menu key | The menu of what has the keyboard |
+| Space | On an agent in the list or in the agent tree: look at it and write to it without opening it |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |
@@ -265,7 +283,7 @@ what is open in the lower part, and then makes the sidebar small.
 
 Each row says where the agent is and for how long it waits, and in one line what it asks, why it failed, how its last answer
 ends or what it works on. Click it to open the agent, or click it with the right button for its menu. With the keyboard, the
-arrows go from row to row and `Enter` opens the agent. Agents from other tools are there too, but no subagents. The last line,
+arrows go from row to row, `Enter` opens the agent and `Space` peeks at it. Agents from other tools are there too, but no subagents. The last line,
 such as "3 ended", shows those that have ended. "This space" leaves out the agents of all other spaces. Vein remembers both
 switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
 something has changed, and only their signs and words change at once.

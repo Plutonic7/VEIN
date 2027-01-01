@@ -107,6 +107,7 @@ enum Msg {
     Review(ReviewMsg),
     Tree(TreeMsg),
     Next(NextMsg),
+    Peek(PeekMsg),
     Pr(PrMsg),
     Settings(SettingsMsg),
     Sync(SyncMsg),
@@ -130,6 +131,10 @@ enum Effect {
     Follow { id: str },
     Detach { id: str },
     Say { id: str, text: str },
+    /// The same from the card of an agent, which can be one in a terminal.
+    Tell { id: str, text: str },
+    /// Ask for the last lines of an agent, and give `App.glanced` the answer.
+    Glance { id: str, lines: u64 },
     Answer { id: str, ask: str, answer: Vec<str> },
     Interrupt { id: str },
     /// `force` is set if the person knows that subagents stop.
@@ -167,8 +172,8 @@ enum Effect {
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
-/// when `why` it was kept is lost work.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox) }
+/// when `why` it was kept is lost work. `Peek` is the card of an agent, which is in `App.peek`.
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -300,6 +305,13 @@ struct App {
     next_key: ui.Id = ui.NO_KEY,
     /// "Go there" for whoever stood there a turn before.
     next_go: ui.Id = ui.NO_KEY,
+    /// The card of an agent, and when the server was last asked for what one shows.
+    peek: Option<Peek> = .None,
+    peeked_ns: u64 = 0,
+    /// What was written on a card to each agent and not sent, why the server has not taken it, and what is on its way.
+    unsent: Map<str, str> = Map.new(),
+    untaken: Map<str, str> = Map.new(),
+    telling: Vec<(str, str)> = [],
     /// The rows of the tree while it is arranged by turn.
     turned: Turned = Turned {},
     /// Why the server says nothing about subagents and messages.
@@ -425,6 +437,8 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
     // Whatever is chosen, the menu has done its work, and so has the tip of an entry.
     let spot: Option<Anchor> = match a.menu_shown() { .Some(menu) => menu.spot, .None => .None }
     a.close_menu()
+    // The box of a team opens in place of the card.
+    if a.dialog == .Peek && (m is .Team(_)) { a.leave_peek() }
     // And so has the name of a tab, unless this is about it.
     let naming = match m { .Rename { .. } | .TabName(_) | .TakeName | .LeaveName => true, _ => false }
     if !naming { a.take_name() }
@@ -485,7 +499,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
-        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else { a.dialog = .None }
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else { a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
         .Program(p) => a.fill({ mut f => f.program = p.clone() })
@@ -507,6 +521,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .Review(sub) => a.review_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub, now_ns)
         .Next(sub) => a.next_msg(sub, now_ns)
+        .Peek(sub) => a.peek_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
         .Settings(sub) => a.settings_msg(sub)
         .Sync(sub) => a.sync_msg(sub, now_ns)
@@ -651,6 +666,7 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
 
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
+    let card = a.peek_cut_off()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
@@ -688,7 +704,7 @@ fn App.lost(mut a: App, why: str) {
     a.pressed = .None
     a.link = .Lost { why: why.clone() }
     // The server can be back before the person has stopped typing.
-    if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } }
+    if card { a.dialog = .Peek } else if !named.is_empty() { a.end_names("The connection to Vein's server was lost, so $named was not renamed.") } else if menu { a.lose_menu() } else if team { a.dialog = .Notice { why: "The connection to Vein's server was lost, so the box about the team has closed." } }
 }
 
 /// Marks a thread until `saw` says that the person has looked at it.
@@ -727,6 +743,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     let was = a.name_of(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     a.heard_of(info.id, now_ns)
+    a.peek_news(info.id)
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.
@@ -776,6 +793,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
             if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             a.drafts.retain { d => d.id != id }
+            a.peek_lost(id, "It was removed.")
             a.forget_message(id)
             a.keep_typing(typing, id)
         }
@@ -858,6 +876,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.step_heads(now_ns)
     a.follow_focus(now_ns)
     a.step_asking(now_ns)
+    a.step_peek(now_ns)
     if a.find_waits(now_ns) { a.stale = true }
     a.end_remark(now_ns)
     a.end_looks(now_ns)

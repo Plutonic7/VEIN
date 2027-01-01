@@ -1,0 +1,315 @@
+/// The card that shows an agent beside its row, without opening it, and the field there to write to it. What is written goes to
+/// the agent of the card and to no other, to no program that is not an agent, and to none that asks something: Enter would
+/// answer that. Drawn by draw_peek.blood.
+namespace app
+
+/// From where a card was opened. That says what is above and below its agent, and where the card stands.
+@derive(Copy, Eq, Show) enum PeekFrom { List, Tree, Turns, Next, Elsewhere }
+
+/// Each message from the card names its agent, because another one can be on it by now.
+@derive(Eq, Show)
+enum PeekMsg {
+    Open { id: str, from: PeekFrom },
+    To { id: str, act: PeekAct },
+    /// Goes on to the agent below this one, or above it.
+    Step { back: bool },
+}
+
+@derive(Eq, Show)
+enum PeekAct {
+    /// The line in the field. The others are like those of a conversation, see `TalkMsg`.
+    Line(str),
+    Break,
+    Back,
+    Paste(str),
+    Send,
+    /// Copies what was written, where there is no field for it any more.
+    Copy,
+    Reply { ask: str, answer: Vec<str> },
+    /// Opens the agent in its tab.
+    Go,
+}
+
+/// The card that is open. `lines` is the end of the screen of its agent, or the last answer of a chat.
+struct Peek {
+    id: str,
+    name: str,
+    from: PeekFrom,
+    /// Its place among those that the arrows go through.
+    at: u64 = 0,
+    lines: Vec<str> = [],
+    /// When the server was asked for them last, whether it still has to answer, and whether there is anything new since.
+    asked_ns: Option<u64> = .None,
+    waits: bool = false,
+    news: bool = true,
+    /// Whether the last text has arrived.
+    sent: bool = false,
+    /// Why the agent is not there any more, and what was written to it. Another one with its id is not this one.
+    gone: Option<(str, str)> = .None,
+    /// The row that it stands beside, once that was looked up.
+    spot: Option<ui.Rect> = .None,
+    placed: bool = false,
+}
+
+/// The server is asked about one agent no more often than this, and about one after the other no faster.
+priv const AGAIN_NS: u64 = 1_000_000_000
+priv const NEXT_ONE_NS: u64 = 200_000_000
+/// How many lines of a screen are shown, and how many of a conversation are looked at for its last answer.
+priv const SCREEN_LINES: u64 = 12
+priv const CHAT_LINES: u64 = 200
+
+/// The card that is open now.
+fn App.peek_shown(a: App) -> Option<Peek> { if a.dialog == .Peek { a.peek.clone() } else { .None } }
+
+/// Opens the card of agent `id`. Nothing is attached for it, and it does not count as having seen an answer.
+fn App.open_peek(mut a: App, id: str, from: PeekFrom) {
+    if a.link != .Live || !a.is_agent(id) || (a.dialog != .None && a.dialog != .Peek) { return }
+    a.tip = .None
+    a.goes_back = false
+    a.asking.peek = Stood {}
+    let at = a.beside_peek(from).find_index({ i => i == id }) ?? 0
+    a.peek = .Some(Peek { id: id.clone(), name: one_line(a.name_of(id)), from, at })
+    a.dialog = .Peek
+    a.stale = true
+}
+
+/// Closes it, and the keyboard goes to the row of its agent.
+fn App.close_peek(mut a: App) {
+    let .Some(p) = a.peek_shown() else { return }
+    a.leave_peek()
+    let row = match p.from {
+        .List => list_id().child(p.id).child("row").child("open")
+        .Tree => spot_id(p.id).child("open")
+        .Turns => turn_button(p.id)
+        _ => a.before.at
+    }
+    if p.from == .Turns && a.is_in_turns(p.id) { a.turned.bring = p.id.clone() }
+    a.before = Before { at: row, target: a.key_target() }
+    a.goes_back = true
+}
+
+/// The same without the keyboard, for when something else opens.
+fn App.leave_peek(mut a: App) {
+    a.peek = .None
+    a.asking.peek = Stood {}
+    if a.dialog == .Peek { a.dialog = .None }
+    a.stale = true
+}
+
+/// The agents that the arrows go through, in their order.
+priv fn App.beside_peek(a: App, from: PeekFrom) -> Vec<str> {
+    match from {
+        .Turns => a.turn_ids()
+        .Tree => { let all = a.family(); [all[b.who].id.clone() for b in a.board().boxes if a.is_agent(all[b.who].id)] }
+        _ => [r.id.clone() for r in a.rows() if r.kind == .Agent || r.kind == .Sub]
+    }
+}
+
+priv fn App.step_to_next(mut a: App, back: bool) {
+    let .Some(p) = a.peek_shown() else { return }
+    // What is written stays in front of whoever has written it.
+    if !a.peek_text().is_empty() { return }
+    let all = a.beside_peek(p.from)
+    let here = all.find_index { i => i == p.id }
+    // In the place of one that has gone stands the next one already.
+    let to = match here { .Some(at) => if back { std.num.max(at, 1) - 1 } else { at + 1 }, .None => if back { std.num.max(p.at, 1) - 1 } else { p.at } }
+    if to < all.len() && all[to] != p.id { a.open_peek(all[to].clone(), p.from) }
+}
+
+/// What is written on the card and not sent.
+fn App.peek_text(a: App) -> str { match a.peek_shown() { .Some(p) => if p.gone is .Some((_, text)) { text.clone() } else { a.unsent.lookup(p.id) ?? "" }, .None => "" } }
+
+/// Why nothing can be written to agent `id` from a card, whatever it does, or nothing.
+fn App.takes_no_text(a: App, id: str) -> str {
+    if a.guest(id) is .Some(_) { return "It runs in another tool. Write to it there." }
+    if a.sub(id) is .Some(_) { return "A subagent hears only from the agent that started it." }
+    let .Some(at) = a.thread(id) else { return "It is not there any more." }
+    let t = a.threads[at]
+    if t.status == .Exited { return "It has ended." }
+    if !is_coder(t) { return "This is a program and no agent. Open it to type there." }
+    ""
+}
+
+/// Whether agent `id` has to have an answer before it can read anything else.
+fn App.asks_first(a: App, id: str) -> bool { !a.asks_now(id).is_empty() || (a.thread(id) is .Some(at) && a.threads[at].status == .Blocked) }
+
+/// Whether the card of `p` has a field. While its agent asks something it has one only for what was written before, which is
+/// not sent then.
+fn App.has_peek_field(a: App, p: Peek) -> bool { p.gone is .None && a.takes_no_text(p.id).is_empty() && (!a.asks_first(p.id) || !a.peek_text().is_empty()) }
+
+/// Whether a text to agent `id` is on its way.
+fn App.is_telling(a: App, id: str) -> bool { a.telling.any { t => t.0 == id } }
+
+fn App.peek_msg(mut a: App, m: PeekMsg, now_ns: u64) {
+    match m {
+        .Open { id, from } => a.open_peek(id, from)
+        .Step { back } => a.step_to_next(back)
+        .To { id, act } => if a.peek_shown() is .Some(p) && p.id == id { a.peek_act(p, act, now_ns) }
+    }
+}
+
+priv fn App.peek_act(mut a: App, p: Peek, act: PeekAct, now_ns: u64) {
+    if act == .Copy { let text = a.peek_text(); if !text.is_empty() { a.effects.push(.Copy { text }) }; return }
+    if p.gone is .Some(_) { return }
+    let text = a.peek_text()
+    let from = last_line_from(text)
+    match act {
+        .Line(line) => a.write_unsent(p.id, "${text[0..from]}$line")
+        .Break => a.write_unsent(p.id, "$text\n")
+        .Back => if from == text.len() && from > 0 { a.write_unsent(p.id, text[0..from - 1].clone()) }
+        .Paste(more) => a.write_unsent(p.id, "$text${more.replace("\r\n", "\n").replace("\r", "\n")}")
+        .Send => a.tell_agent(p.id)
+        .Reply { ask, answer } => if a.is_peek_ready() { a.reply_to(p.id, ask, answer.view_of()) }
+        .Go => if a.guest(p.id) is .None { a.leave_peek(); a.update(.Open { id: p.id.clone() }, now_ns) }
+        .Copy => {}
+    }
+}
+
+/// Where the last line of `text` begins. That one is in the field.
+fn last_line_from(text: str) -> u64 { match try text.rfind("\n") { .Ok(at) => at + 1, .Err(_) => 0u64 } }
+
+/// Keeps `text` for agent `id` until it is sent. What was said about another text is over.
+priv fn App.write_unsent(mut a: App, id: str, text: str) {
+    if text.is_empty() { let _ = a.unsent.remove(id) } else { a.unsent.insert(id.clone(), text.clone()) }
+    let _ = a.untaken.remove(id)
+    if a.peek is .Some(p) && p.id == id && p.sent { a.peek = .Some(Peek { sent: false, ..p.clone() }) }
+    a.stale = true
+}
+
+/// Sends what is written for agent `id`, the one on the card. The server refuses it too if a question has come up that the
+/// window has not heard of.
+priv fn App.tell_agent(mut a: App, id: str) {
+    let text = a.unsent.lookup(id) ?? ""
+    if text.trim().is_empty() || a.is_telling(id) || !a.takes_no_text(id).is_empty() || a.asks_first(id) { return }
+    if std.json.encode(text).len() > MAX_MESSAGE { a.untaken.insert(id.clone(), "The message is too long to be sent."); a.stale = true; return }
+    a.write_unsent(id, "")
+    a.telling.push((id.clone(), text.clone()))
+    a.effects.push(.Tell { id: id.clone(), text })
+    // Who answers has read it.
+    a.saw([id.clone()])
+    a.answered.retain { o => o != id }
+}
+
+/// Why the server has not taken a text. It words that for the command line.
+fn untaken_why(code: i32, message: str) -> str { if code == proto.ERR_BLOCKED { "It was not sent, because the agent has just asked something." } else { sentence(message) } }
+
+/// The server has taken `text` for agent `id`, or says why not. Then it stands in the field again, before what was written since.
+fn App.peek_told(mut a: App, id: str, text: str, r: std.Result<(), str>) {
+    // One from before the connection was lost has been given back already.
+    let .Some(at) = a.telling.find_index({ t => t.0 == id && t.1 == text }) else { return }
+    let _ = a.telling.try_remove(at)
+    a.stale = true
+    let card = a.peek.clone()
+    match r {
+        .Ok(_) => if card is .Some(p) && p.id == id { a.peek = .Some(Peek { sent: a.peek_text().is_empty(), news: true, ..p.clone() }) }
+        .Err(why) => {
+            if card is .Some(p) && p.id == id && p.gone is .Some((left, since)) { a.peek = .Some(Peek { gone: .Some((left.clone(), both(text, since))), ..p.clone() }); return }
+            if a.thread(id) is .None { return }
+            a.write_unsent(id, both(text, a.unsent.lookup(id) ?? ""))
+            a.untaken.insert(id.clone(), why.clone())
+        }
+    }
+}
+
+priv fn both(first: str, then: str) -> str { if then.is_empty() { first.clone() } else if first.is_empty() { then.clone() } else { "$first\n$then" } }
+
+/// Agent `id` has gone. If it is on the card, that says `why` and keeps what was written.
+fn App.peek_lost(mut a: App, id: str, why: str) {
+    let text = a.unsent.remove(id) ?? ""
+    let _ = a.untaken.remove(id)
+    if a.peek_shown() is .Some(p) && p.id == id && p.gone is .None { a.peek = .Some(Peek { gone: .Some((why.clone(), text)), waits: false, ..p }); a.stale = true }
+}
+
+/// The connection was lost, and with it all agents. Nobody knows whether what was on its way has arrived. Returns whether the
+/// card stays, because what was written there can still be copied and the next key was meant for it.
+fn App.peek_cut_off(mut a: App) -> bool {
+    let card = a.peek_shown()
+    if card is .Some(p) {
+        let way = ""
+        for t in a.telling { if t.0 == p.id { way = both(way, t.1) } }
+        if !way.is_empty() { a.unsent.insert(p.id.clone(), both(way, a.unsent.lookup(p.id) ?? "")) }
+        a.peek_lost(p.id, if way.is_empty() { "The connection to Vein's server was lost." } else { "The connection to Vein's server was lost before it said whether this has arrived." })
+    }
+    a.unsent = Map.new()
+    a.untaken = Map.new()
+    a.telling.clear()
+    card is .Some(_)
+}
+
+/// Something about agent `id` has changed, and so can what its card shows.
+fn App.peek_news(mut a: App, id: str) { if a.peek is .Some(p) && p.id == id && !p.news { a.peek = .Some(Peek { news: true, ..p.clone() }) } }
+
+/// What the agent of `p` asks, if the card shows that.
+fn App.peek_need(a: App, p: Peek) -> Option<Need> {
+    if p.gone is .Some(_) { return .None }
+    let guest = a.guest(p.id) is .Some(_)
+    if guest && !a.waits(p.id) { return .None }
+    let ask: Option<proto.Ask> = match a.ask_of(p.id) { .Some(at) => a.asks[at].ask.clone(), .None => .None }
+    if !guest && ask is .None && !a.has_proposal(p.id) { return .None }
+    .Some(Need { id: p.id.clone(), ask, since_ns: 0, guest })
+}
+
+priv fn App.peek_stands(a: App, p: Peek) -> Vec<str> { match a.peek_need(p) { .Some(n) => [a.ask_shown(n), if a.is_answering(n.id) { "sent" } else { "" }], .None => [p.id.clone()] } }
+
+/// Whether a press on an answer there is meant for what is asked now.
+fn App.is_peek_ready(a: App) -> bool { a.asking.peek.ready && a.peek_shown() is .Some(p) && a.asking.peek.shown == a.peek_stands(p) }
+
+/// Notices what has changed on the card, and asks the server for more when it is time.
+fn App.step_peek(mut a: App, now_ns: u64) {
+    if a.dialog != .Peek { if a.peek is .Some(_) { a.leave_peek() }; return }
+    if a.peek_shown() is .Some(p) && p.gone is .None && !a.is_agent(p.id) { a.peek_lost(p.id, "It is not there any more.") }
+    let .Some(p) = a.peek_shown() else { a.dialog = .None; return }
+    let asks = a.peek_need(p) is .Some(_)
+    if a.asking.peek.step(a.peek_stands(p), now_ns) && asks { a.stale = true }
+    let .Some(at) = a.thread(p.id) else { return }
+    if asks || p.waits || p.gone is .Some(_) || !(p.news || a.threads[at].status == .Working) { return }
+    if now_ns < (match p.asked_ns { .Some(ns) => ns + AGAIN_NS, .None => if a.peeked_ns == 0 { 0 } else { a.peeked_ns + NEXT_ONE_NS } }) { return }
+    a.peeked_ns = now_ns
+    a.peek = .Some(Peek { asked_ns: .Some(now_ns), waits: true, news: false, ..p.clone() })
+    a.effects.push(.Glance { id: p.id.clone(), lines: if a.threads[at].chat { CHAT_LINES } else { SCREEN_LINES } })
+}
+
+/// The server's answer to `Effect.Glance`, or nothing if it could not say.
+fn App.glanced(mut a: App, id: str, text: Option<str>) {
+    let .Some(p) = a.peek_shown() else { return }
+    if p.id != id || p.gone is .Some(_) { return }
+    let lines = match text { .Some(t) => if a.thread(id) is .Some(at) && a.threads[at].chat { last_answer_in(t) } else { last_lines(t) }, .None => p.lines.clone() }
+    if lines != p.lines { a.stale = true }
+    a.peek = .Some(Peek { lines, waits: false, ..p })
+}
+
+/// The last lines of a screen, without the empty ones at the end and without what the server says to other agents about answering.
+fn last_lines(text: str) -> Vec<str> {
+    let own = match try text.rfind("\n\nQuestion ") { .Ok(at) => if text[at..text.len()].contains(" can be answered with vein answer ") { text[0..at].clone() } else { text.clone() }, .Err(_) => text.clone() }
+    let all: Vec<str> = [l.clone() for l in own.split("\n")]
+    while !all.is_empty() && all[all.len() - 1].trim().is_empty() { let _ = all.pop() ?? "" }
+    all.slice(all.len() - std.num.min(all.len(), SCREEN_LINES), all.len())
+}
+
+/// What the agent said last in a conversation as `chat.Talk.text` has it, where what others say and do begins with a sign.
+fn last_answer_in(text: str) -> Vec<str> {
+    let (last, now): (Vec<str>, Vec<str>) = ([], [])
+    let (own, gap) = (true, true)
+    for l in text.split("\n") {
+        // Only after an empty line something else begins.
+        if gap && ["> ", "-- ", "[running] ", "[done] ", "[failed] ", "[declined] "].any({ s => l.starts_with(s) }) { own = false; if now.any({ n => !n.trim().is_empty() }) { last = now.clone() }; now = [] }
+        else if gap && !own && !l.is_empty() && !l.starts_with("    ") { own = true }
+        gap = l.trim().is_empty()
+        if own { now.push(l.clone()) }
+    }
+    if now.any({ n => !n.trim().is_empty() }) { last = now }
+    while !last.is_empty() && last[last.len() - 1].trim().is_empty() { let _ = last.pop() ?? "" }
+    while !last.is_empty() && last[0].trim().is_empty() { let _ = last.try_remove(0) }
+    last
+}
+
+/// What gets the keyboard at the end of a turn while the card is open, as `App.next_focus` says it. Without a field nothing has
+/// it: what was meant for the field must neither press a button nor reach another agent.
+fn App.peek_focus(a: App, field: Option<ui.Id>, focused: ui.Id, by_key: bool) -> Option<ui.Id> {
+    let want = a.peek_field()
+    if want == .Some(focused) { return .None }
+    // A press with the pointer is over, or what had the keyboard is not on the card.
+    let done = (!by_key && (a.pressed is .None)) || !a.on_peek(focused)
+    if want is .Some(_) { return if done || field != want { want } else { .None } }
+    if done && !focused.is_none() { .Some(ui.NO_KEY) } else { .None }
+}

@@ -1,0 +1,234 @@
+namespace app
+
+/// A turn of the window at `now_ns`, as `app/main.blood` has it: first what has changed, then the frame, then the keyboard.
+fn peek_turn(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64) {
+    a.now_ns = now_ns
+    a.tick(now_ns)
+    a.watch_next(w.focused(), w.focus_visible())
+    for _ in 0..2 {
+        a.place_peek(w)
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+        a.take_row(w)
+    }
+    a.look_at_keys(w)
+    let to: Option<ui.Id> = match a.back_to() { .Some(id) => if w.rect_of(id) is .Some(_) { Option.Some(id) } else { a.next_focus(.None, w.focused(), w.focus_visible()) }, .None => a.next_focus(a.key_target(), w.focused(), w.focus_visible()) }
+    if to is .Some(id) && (id.is_none() || (w.rect_of(id) is .Some(_))) {
+        w.input_with(mut a, .Focus { id }, draw, on)
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+/// Everyone in a window of this size, drawn.
+priv fn kinds_scene(mut a: App, w0: f32, h0: f32, mut sh: ui.Window) -> ui.Scene<Msg> {
+    a.resized(w0, h0, 0)
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    peek_turn(mut a, mut w, mut sh, S)
+    w
+}
+
+/// A key goes down, after what has the keyboard was remembered.
+priv fn hits(mut a: App, mut w: ui.Scene<Msg>, key: ui.KeyIn, shift: bool = false) {
+    a.leave_from(w.focused())
+    w.input_with(mut a, .Key { key, mods: ui.Mods { shift } }, draw, on)
+}
+
+priv fn list_row_of(id: str) -> ui.Id { list_id().child(id).child("row").child("open") }
+priv fn choice_id(a: App, id: str, ask: str, c: str) -> ui.Id { peek_id().child("body $id $ask").child("buttons").child("choice allow").child("row").child(c).child("press") }
+
+test "Space opens it from the list, the tree and by turn, and Escape gives the keyboard back" {
+    for from in [PeekFrom.List, .Tree, .Turns] {
+        let a = all_kinds()
+        let sh = ui.Window.headless(.Dark)
+        let w = kinds_scene(mut a, 1240.0, 900.0, mut sh)
+        if from != .List { a.update(.Tree(.Toggle), S); if from == .Turns { a.update(.Tree(.ByTurn { on: true }), S) }; a.give_tree_keys(true); peek_turn(mut a, mut w, mut sh, S) }
+        for id in ["t1", "t2"] {
+            let row = match from { .List => list_row_of(id), .Tree => spot_id(id).child("open"), _ => turn_button(id) }
+            w.input_with(mut a, .Focus { id: row }, draw, on)
+            peek_turn(mut a, mut w, mut sh, 2 * S)
+            hits(mut a, mut w, .Space)
+            assert carded(a) == id && a.peek is .Some(p) && p.from == from
+            peek_turn(mut a, mut w, mut sh, 2 * S)
+            assert a.peek_field() == .Some(w.focused())
+            // It stands beside the row, and does not cover it.
+            let (card, r) = (rect_of(w, peek_id()), rect_of(w, row))
+            assert card.w >= 320.0 && (card.x >= r.x + r.w || card.x + card.w <= r.x)
+            w.input_with(mut a, .Commit { text: "hi $id" }, draw, on)
+            assert a.peek_text() == "hi $id"
+            hits(mut a, mut w, .Escape)
+            peek_turn(mut a, mut w, mut sh, 2 * S)
+            assert a.dialog == .None && w.focused() == row && a.panes.is_empty()
+        }
+        assert told_agents(mut a).is_empty()
+    }
+}
+
+test "a text is written and sent with the keyboard, and with the button" {
+    let a = all_kinds()
+    let sh = ui.Window.headless(.Dark)
+    let w = kinds_scene(mut a, 1240.0, 700.0, mut sh)
+    w.input_with(mut a, .Focus { id: list_row_of("t1") }, draw, on)
+    hits(mut a, mut w, .Space)
+    peek_turn(mut a, mut w, mut sh, S)
+    w.input_with(mut a, .Commit { text: "one" }, draw, on)
+    hits(mut a, mut w, .Enter, true)
+    peek_turn(mut a, mut w, mut sh, S)
+    w.input_with(mut a, .Commit { text: "two" }, draw, on)
+    hits(mut a, mut w, .Enter)
+    hits(mut a, mut w, .Enter)
+    assert told_agents(mut a) == ["tell t1 one\ntwo"]
+    a.said("t1", .Told { text: "one\ntwo" }, .Ok(()))
+    peek_turn(mut a, mut w, mut sh, S)
+    assert carded(a) == "t1" && w.a11y.speak(peek_id().child("foot").child("says")).contains("Sent") && a.peek_field() == .Some(w.focused())
+    w.input_with(mut a, .Commit { text: "three" }, draw, on)
+    peek_turn(mut a, mut w, mut sh, S)
+    press(mut w, mut a, peek_id().child("foot").child("message").child("send").child("press"))
+    peek_turn(mut a, mut w, mut sh, S)
+    assert told_agents(mut a) == ["tell t1 three"] && a.peek_field() == .Some(w.focused())
+    // Down goes on with the field of the next one.
+    hits(mut a, mut w, .Down)
+    peek_turn(mut a, mut w, mut sh, S)
+    assert carded(a) != "t1"
+    hits(mut a, mut w, .Up)
+    peek_turn(mut a, mut w, mut sh, S)
+    assert carded(a) == "t1" && a.peek_field() == .Some(w.focused())
+}
+
+test "a press on the card leaves the keyboard in the field, and one beside it closes the card" {
+    let a = all_kinds()
+    let sh = ui.Window.headless(.Dark)
+    let w = kinds_scene(mut a, 1240.0, 700.0, mut sh)
+    w.input_with(mut a, .Focus { id: list_row_of("t2") }, draw, on)
+    hits(mut a, mut w, .Space)
+    peek_turn(mut a, mut w, mut sh, S)
+    let r = rect_of(w, peek_id())
+    w.input_with(mut a, .Down { x: r.x + 4.0, y: r.y + 4.0 }, draw, on)
+    w.input_with(mut a, .Up { x: r.x + 4.0, y: r.y + 4.0 }, draw, on)
+    peek_turn(mut a, mut w, mut sh, S)
+    assert carded(a) == "t2" && a.peek_field() == .Some(w.focused())
+    w.input_with(mut a, .Commit { text: "kept" }, draw, on)
+    let t1 = rect_of(w, list_row_of("t1"))
+    w.input_with(mut a, .Down { x: t1.x + 9.0, y: t1.y + 9.0 }, draw, on)
+    w.input_with(mut a, .Up { x: t1.x + 9.0, y: t1.y + 9.0 }, draw, on)
+    peek_turn(mut a, mut w, mut sh, S)
+    // That press does nothing else.
+    assert a.dialog == .None && a.panes.is_empty() && w.focused() == list_row_of("t2") && a.unsent.lookup("t2") == .Some("kept")
+}
+
+test "keys that were meant for the field press nothing when a question comes up" {
+    for text in ["", "no"] {
+        let a = all_kinds()
+        let sh = ui.Window.headless(.Dark)
+        let w = kinds_scene(mut a, 1240.0, 700.0, mut sh)
+        w.input_with(mut a, .Focus { id: list_row_of("t1") }, draw, on)
+        hits(mut a, mut w, .Space)
+        peek_turn(mut a, mut w, mut sh, S)
+        if !text.is_empty() { w.input_with(mut a, .Commit { text: text.clone() }, draw, on) }
+        needs_you(mut a, "t1", approve("q1", "rm a"), S)
+        // Before the next frame, and long after it.
+        hits(mut a, mut w, .Enter)
+        for n in 1..4 {
+            peek_turn(mut a, mut w, mut sh, n * S)
+            assert w.focused() == (if text.is_empty() { ui.NO_KEY } else { a.peek_field() ?? ui.NO_KEY })
+            hits(mut a, mut w, .Enter)
+            hits(mut a, mut w, .Space)
+        }
+        assert told_agents(mut a).is_empty() && carded(a) == "t1"
+        if !text.is_empty() { assert a.peek_text().starts_with("no") }
+        // Whoever goes there can answer.
+        press(mut w, mut a, choice_id(a, "t1", "q1", "allow"))
+        assert told_agents(mut a) == ["answer t1 q1 [allow]"]
+        // The pointer has pressed that, so no key presses it again, also if it comes back.
+        a.said("t1", .Answer { ask: "q1" }, .Err("not now"))
+        for n in 5..8 { peek_turn(mut a, mut w, mut sh, n * S); hits(mut a, mut w, .Enter); hits(mut a, mut w, .Space) }
+        assert told_agents(mut a).is_empty() && rect_of(w, choice_id(a, "t1", "q1", "allow")).w > 10.0
+        if let_go(mut a, "t1") { peek_turn(mut a, mut w, mut sh, 9 * S) }
+        assert a.peek_field() == .Some(w.focused())
+        hits(mut a, mut w, .Enter)
+        assert told_agents(mut a) == (if text.is_empty() { [] } else { ["tell t1 ${a.telling[0].1}"] })
+    }
+}
+
+/// The question of `id` is over.
+priv fn let_go(mut a: App, id: str) -> bool {
+    if a.thread(id) is .Some(at) { a.threads[at].status = .Working }
+    a.receive(note("agents.ask", "{\"id\":\"$id\"}"), a.now_ns)
+    true
+}
+
+test "the next question on the card takes nothing for half a second" {
+    let a = all_kinds()
+    let sh = ui.Window.headless(.Dark)
+    let w = kinds_scene(mut a, 1240.0, 700.0, mut sh)
+    needs_you(mut a, "t1", approve("q1", "rm a"), S)
+    peeks_at(mut a, "t1", .List, S)
+    peek_turn(mut a, mut w, mut sh, S)
+    peek_turn(mut a, mut w, mut sh, 2 * S)
+    let at = rect_of(w, choice_id(a, "t1", "q1", "allow"))
+    needs_you(mut a, "t1", approve("q2", "rm b"), 2 * S)
+    // In the old frame and in the next one.
+    for _ in 0..3 {
+        w.input_with(mut a, .Down { x: at.x + 5.0, y: at.y + 5.0 }, draw, on)
+        w.input_with(mut a, .Up { x: at.x + 5.0, y: at.y + 5.0 }, draw, on)
+        peek_turn(mut a, mut w, mut sh, 2 * S)
+    }
+    assert told_agents(mut a).is_empty()
+    peek_turn(mut a, mut w, mut sh, 3 * S)
+    press(mut w, mut a, choice_id(a, "t1", "q2", "allow"))
+    assert told_agents(mut a) == ["answer t1 q2 [allow]"]
+}
+
+test "it is inside the window at every size, with its field" {
+    for (w0, h0) in [(SIDE_W + LEAST_TOP_W, 300.0f32), (560.0, 300.0), (886.0, 500.0), (1240.0, 700.0), (2560.0, 1400.0)] {
+        for from in [PeekFrom.List, .Tree, .Turns, .Elsewhere] {
+            for kind in 0..3 {
+                let a = all_kinds()
+                a.threads[1].name = "a name that is much too long ".repeat(9)
+                let sh = ui.Window.headless(.Dark)
+                let w = kinds_scene(mut a, w0, h0, mut sh)
+                if from == .Tree || from == .Turns { a.update(.Tree(.Toggle), S); if from == .Turns { a.update(.Tree(.ByTurn { on: true }), S) }; peek_turn(mut a, mut w, mut sh, S) }
+                let id = ["t1", "t2", "t3"][kind].clone()
+                peeks_at(mut a, id, from, S)
+                peek_turn(mut a, mut w, mut sh, S)
+                a.glanced(id, .Some("${"a very long line ".repeat(40)}\n${"b\n".repeat(150)}"))
+                if kind < 2 { on_card(mut a, id, .Paste("more\n".repeat(20)), S) }
+                peek_turn(mut a, mut w, mut sh, S)
+                let card = rect_of(w, peek_id())
+                assert card.x >= 0.0 && card.y >= TOP_H && card.x + card.w <= w0 + 0.5 && card.y + card.h <= h0 + 0.5 && card.w > 250.0
+                let close = rect_of(w, peek_id().child("head").child("close"))
+                assert close.w > 20.0 && close.x + close.w <= card.x + card.w && close.y >= card.y
+                let last = rect_of(w, peek_id().child("foot").child(if kind < 2 { "message" } else { "says" }))
+                assert last.h > 10.0 && last.y + last.h <= card.y + card.h
+                // With a question too.
+                needs_you(mut a, id, proto.Ask { text: "why ".repeat(300), ..approve("q1", "") }, S)
+                peek_turn(mut a, mut w, mut sh, S)
+                let asked = rect_of(w, peek_id())
+                assert asked.y >= TOP_H && asked.y + asked.h <= h0 + 0.5
+            }
+        }
+    }
+}
+
+test "Next lets a person answer what an agent asks at the end of its answer" {
+    let a = all_kinds()
+    a.threads[0] = proto.ThreadInfo { status: .Idle, detail: .Asks, why: "Shall I go on?", ..a.threads[0].clone() }
+    a.know_about(proto.About { id: "t1", result: "Done. Shall I go on?", since_ms: 90_000 }, 1000 * S)
+    let sh = ui.Window.headless(.Dark)
+    let w = kinds_scene(mut a, 1240.0, 700.0, mut sh)
+    for n in 1000..1002 { peek_turn(mut a, mut w, mut sh, n * S) }
+    let .Some(n) = a.next_need() else { assert false; return }
+    assert n.id == "t1" && a.wants_text(n)
+    let button = next_id().child(ask_key(n)).child("answers").child("write")
+    press(mut w, mut a, button)
+    assert carded(a) == "t1" && a.peek is .Some(p) && p.from == .Next
+    peek_turn(mut a, mut w, mut sh, 1002 * S)
+    assert a.peek_field() == .Some(w.focused())
+    w.input_with(mut a, .Commit { text: "yes" }, draw, on)
+    hits(mut a, mut w, .Enter)
+    assert told_agents(mut a) == ["tell t1 yes"]
+    // One that asks with choices has those.
+    a.update(.CloseDialog, 1002 * S)
+    needs_you(mut a, "t1", approve("q1", "rm a"), 1002 * S)
+    assert a.next_need() is .Some(m) && !a.wants_text(m)
+}

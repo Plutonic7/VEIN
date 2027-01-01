@@ -126,6 +126,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let sizes: Vec<(i64, str)> = []
     // Messages and answers of which the server has not said yet whether it took them.
     let told: Vec<(i64, str, Sent)> = []
+    // Agents whose last lines it was asked for.
+    let glances: Vec<(i64, str)> = []
     // Agents that the server was told to stop, until it has answered.
     let kills: Vec<(i64, str)> = []
     // Those that it was told to rename.
@@ -143,9 +145,13 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                     }
                     if sizes.find_index({ r => r.0 == id }) is .Some(at) { w.app.size_taken(sizes[at].1); let _ = sizes.try_remove(at) }
                     if told.find_index({ r => r.0 == id }) is .Some(at) {
-                        let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(e.message.clone()), .None => .Ok(()) }
+                        let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(if told[at].2 is .Told { .. } { untaken_why(e.code, e.message) } else { e.message.clone() }), .None => .Ok(()) }
                         w.app.said(told[at].1, told[at].2, r)
                         let _ = told.try_remove(at)
+                    }
+                    if glances.find_index({ r => r.0 == id }) is .Some(at) {
+                        w.app.glanced(glances[at].1, match try proto.result_of<proto.TextResult>(result) { .Ok(r) => .Some(r.text.clone()), .Err(_) => .None })
+                        let _ = glances.try_remove(at)
                     }
                     if kills.find_index({ r => r.0 == id }) is .Some(at) {
                         if result.error() is .Some(e) { w.app.not_stopped(kills[at].1, e.message, std.perf.now_ns()) }
@@ -185,6 +191,10 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                 sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
             } else if e is .Say { id, text } {
                 told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Message { text: text.clone() }))
+            } else if e is .Tell { id, text } {
+                told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Told { text: text.clone() }))
+            } else if e is .Glance { id, lines } {
+                glances.push((s.post("thread.read", proto.ReadParams { id: id.clone(), lines })?, id.clone()))
             } else if e is .Answer { id, ask, answer } {
                 told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer { ask: ask.clone() }))
             } else if e is .Kill { id } {
@@ -371,7 +381,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -480,6 +490,16 @@ priv fn Win.ready_find(mut w: Win) needs { ui.WindowHost } {
     if !(w.app.dialog is .Find(_)) || w.scene.focused() == find_field() { return }
     if w.scene.rect_of(find_field()) is .None { w.draw_frame() }
     w.scene.input_with(mut w.app, .Focus { id: find_field() }, draw, on_msg)
+    w.dirty = true
+}
+
+/// The same for the card of an agent: what is typed next is for its field, or for nothing if it has none.
+priv fn Win.ready_peek(mut w: Win) needs { ui.WindowHost } {
+    if w.app.dialog != .Peek || w.app.on_peek(w.scene.focused()) { return }
+    let id = w.app.peek_field() ?? ui.NO_KEY
+    if id == w.scene.focused() { return }
+    if !id.is_none() && w.scene.rect_of(id) is .None { w.draw_frame() }
+    w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
     w.dirty = true
 }
 
@@ -645,6 +665,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
     // A key can only lead to a cross that has been drawn.
     if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
     w.ready_find()
+    w.ready_peek()
     w.ready_name()
     w.end_step()
     w.app.leave_from(w.scene.focused())
@@ -656,6 +677,14 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         // The arrows would also move the caret in a field, and the others scroll.
         if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
         // A field takes one line, so text with more of them does not go through it.
+        if w.app.peek_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) && w.app.peek_shown() is .Some(p) {
+            let text = w.sh.clipboard_read() ?? ""
+            if text.contains("\n") {
+                w.app.update(.Peek(.To { id: p.id.clone(), act: .Paste(text) }), now_ns)
+                w.dirty = true
+                return
+            }
+        }
         if w.app.message_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
             let text = w.sh.clipboard_read() ?? ""
             if text.contains("\n") {
@@ -698,7 +727,8 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let names_agent = does is .RenameAgent { .. }
     // Enter on the tab or the agent that is shown changes nothing else, so nothing else would bring the keyboard into its
     // pane.
-    let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. }) || (does is .Tree(.Step { .. })) || (does is .Next(.Go { id }) && a.can_go_there(id))
+    let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. }) || (does is .Tree(.Step { .. })) || (does is .Next(.Go { id }) && a.can_go_there(id)) || (does is .Peek(.To { act: .Go, .. }))
+    let peeks = (does is .Peek(.Open { .. } | .Step { .. })) || (does is .Next(.Write { .. }))
     let picks = does is .Settings(.Pick { .. })
     let list = a.open_list()
     a.update(move does, std.perf.now_ns())
@@ -709,6 +739,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
     if names_agent && a.agent_name_field() is .Some(id) { cmds.focus(id) }
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
+    if peeks && a.dialog == .Peek { cmds.focus(a.peek_field() ?? ui.NO_KEY) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_team && a.dialog is .NewTeam(f) { cmds.focus(preset_id(f.preset)) }
     if opens_menu && a.menu_start() is .Some(id) { cmds.focus(id) }
@@ -734,6 +765,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
     w.dirty = false
     w.app.stale = false
     w.app.look_at_keys(w.scene)
+    w.app.place_peek(w.scene)
     w.app.step_find(std.perf.now_ns())
     for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
     w.scene.invalidate()
