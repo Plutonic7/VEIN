@@ -16,14 +16,14 @@ priv const MOST_READS: u64 = 256
 
 /// Text or keys on their way to a program. A message is followed by Enter. A `report` only says where the pointer
 /// is and the like, and answers nothing. Of a message `text` is what it says, `teller` is who hears what has become of it,
-/// and with `force` it does not matter if the program only may be asking something.
-struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false, text: str = "", force: bool = false, teller: Option<Teller> = .None }
+/// and with `force` it does not matter if the program only may be asking something. `is_task` is whether it is the first task.
+struct Input { bytes: std.bytes.Bytes, message: bool, report: bool = false, text: str = "", force: bool = false, teller: Option<Teller> = .None, is_task: bool = false }
 
 /// The request that is answered once Enter is pressed after its message, or cannot be.
 struct Teller { conn: u64, request: jsonrpc.Id }
 
 /// A message that is being typed, or that waits for its Enter. `before` is the screen without it.
-struct Typing { text: str, force: bool, teller: Option<Teller>, before: Vec<str> }
+struct Typing { text: str, force: bool, teller: Option<Teller>, before: Vec<str>, is_task: bool = false }
 
 /// The message after which Enter was pressed last, and whether the program has printed anything since.
 struct LastSent { text: str, at_ns: u64, seen: bool = false }
@@ -74,6 +74,7 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
         if t.typing is .Some(m) {
             if m.teller is .Some(who) { t.told.push((who.conn, line_of(jsonrpc.Response.ok_null(who.request.clone())))) }
             t.sent = .Some(LastSent { text: m.text.clone(), at_ns: now_ns })
+            if m.is_task { t.task_has_gone(now_ns) }
         }
         t.typing = .None
     }
@@ -91,7 +92,7 @@ fn Thread.advance(mut t: Thread, now_ns: u64) needs { pty.PtySys, std.os.Libc } 
             if sure || (!force && t.may_be_asking(now_ns)) { t.hold_back(); return }
             // It takes several steps to type a long one, and there is one answer for it.
             let teller = std.mem.replace(mut t.queue[0].teller, .None)
-            t.typing = .Some(Typing { text: t.queue[0].text.clone(), force, teller, before: if is_guessed(t.info.agent) { t.rows() } else { [] } })
+            t.typing = .Some(Typing { text: t.queue[0].text.clone(), force, teller, before: if is_guessed(t.info.agent) { t.rows() } else { [] }, is_task: t.queue[0].is_task })
         }
         let n = std.num.min(room, t.queue[0].bytes.len())
         let piece = t.queue[0].bytes.view_of()[0..n].to_vec()
@@ -143,7 +144,9 @@ priv fn Thread.hold_back(mut t: Thread) {
         let next = if sure { "" } else { "; if that is no question, vein keys $id enter sends it" }
         t.told.push((who.conn, error_line(who.request, jsonrpc.RpcError.new(proto.ERR_NOT_ENTERED, "$why, so Enter was not pressed and the text stands in its field, where sending it again would double it. Look with vein read $id$next"))))
     }
+    if t.typing is .Some(m) && m.is_task { t.task_stands() }
     t.typing = .None
+    if t.queue.any({ i => i.is_task }) { t.task_comes_back() }
     let why = if sure { jsonrpc.RpcError.new(proto.ERR_BLOCKED, "$id has begun to ask something, so the message was not sent; see vein read $id") } else { may_ask(id) }
     t.drop_queue(why)
 }
@@ -151,6 +154,7 @@ priv fn Thread.hold_back(mut t: Thread) {
 /// The same when nothing can be typed any more, because of `why`.
 fn Thread.give_up(mut t: Thread, why: jsonrpc.RpcError) {
     if t.typing is .Some(m) && m.teller is .Some(who) { t.told.push((who.conn, error_line(who.request, why))) }
+    if (t.typing is .Some(m) && m.is_task) || t.queue.any({ i => i.is_task }) { t.task_is_cut_off() }
     t.typing = .None
     t.enter_due_ns = .None
     t.drop_queue(why)

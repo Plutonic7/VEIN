@@ -102,7 +102,11 @@ enum Msg {
     Carry { copy: bool },
     Chat { on: bool },
     Browse,
+    /// What the new agent is to do.
+    FirstTask(LinesMsg),
     Create,
+    /// The same, and the form stays for another one.
+    CreateMore,
     StartServer,
     /// Opens the next thread that waits for a person.
     NextBlocked,
@@ -159,9 +163,11 @@ enum Effect {
     Start { program: str, args: Vec<str>, folder: str },
     /// The values of its variables are as the person has written them, and come from Windows only when it is asked for.
     Run(proto.RunParams),
-    /// Run `vein` with these arguments for the job `Start { n }`, and hand it the variables where no other program can read
-    /// them, which is not in the arguments.
-    StartTree { n: u64, args: Vec<str>, vars: Vec<proto.Var> },
+    /// Run `vein` with these arguments for the job `Start { n }`, and hand it the variables and the task where no other program
+    /// can read them, which is not in the arguments.
+    StartTree { n: u64, args: Vec<str>, with: proto.HandedOver },
+    /// Ask the server for something with the first task of an agent, and give `App.task_told` the answer.
+    Task { job: TaskJob, p: proto.TaskParams },
     /// Run PowerShell in the folder of the agent `by`, and give `App.shell_ran` the answer.
     Shell { p: proto.RunParams, by: str },
     PickFolder,
@@ -371,6 +377,15 @@ struct App {
     unsaved: bool = false,
     /// The version of the server, once there is one.
     server: str = "",
+    /// Whether that one knows first tasks.
+    tasks: bool = false,
+    /// What was written in a form that closed without starting anything.
+    task_draft: Lines = Lines {},
+    /// The tasks that went with starts which are not over, in their order, each with the number of its start, or 0 for one that the
+    /// server does itself.
+    tasks_sent: Vec<(u64, str)> = [],
+    /// What the person does with first tasks, see first_task.blood.
+    task_views: Vec<TaskView> = [],
     /// Where new threads start when none is open.
     home: str = "",
     /// The folder of Windows itself.
@@ -522,7 +537,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
-        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else if a.dialog is .Presets(_) { a.presets_msg(.Back, now_ns) } else { a.dialog = .None }
+        .CloseDialog => if a.dialog is .Settings(_) { a.close_settings() } else if a.dialog is .Find(_) { a.close_find() } else if a.dialog == .Peek { a.close_peek() } else if a.dialog is .Presets(_) { a.presets_msg(.Back, now_ns) } else { a.keep_draft(); a.dialog = .None }
         .NewThread => a.ask_new(a.new_folder())
         .NewIn { folder } => a.ask_new(folder)
         .Program(p) => {
@@ -543,7 +558,9 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
         .Carry { copy } => a.answer_carry(copy)
         .Browse => a.pick_for(.Form)
-        .Create => a.create()
+        .FirstTask(what) => a.fill { mut f => f.task.take(what) }
+        .Create => a.create(false)
+        .CreateMore => a.create(true)
         .StartServer => {
             a.link = .Starting
             a.effects.push(.StartServer)
@@ -576,7 +593,31 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
 fn App.ask_new(mut a: App, folder: str) {
     if a.link != .Live || a.dialog != .None { return }
     a.carry = .None
-    a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat })
+    a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat, task: std.mem.replace(mut a.task_draft, Lines {}) })
+}
+
+/// Keeps what was written for the agent of the form, which closes.
+priv fn App.keep_draft(mut a: App) {
+    let f = match a.dialog { .New(f) => f.clone(), .Presets(b) => b.form ?? Form {}, _ => return }
+    if !f.task.is_blank() { a.task_draft = f.task.clone() }
+}
+
+/// Start `n` is over. If it `went` well, the text of its task has done what it was for. `own` is whether the form is still that of
+/// this start; another one that is on its way keeps its text, in case it fails.
+priv fn App.start_over(mut a: App, n: u64, went: bool, own: bool) {
+    let .Some(at) = a.tasks_sent.find_index({ t => t.0 == n }) else { return }
+    let (_, sent) = a.tasks_sent[at].clone()
+    let _ = a.tasks_sent.try_remove(at)
+    if !went || sent.is_empty() { return }
+    if a.task_draft.text.trim() == sent { a.task_draft = Lines {} }
+    if a.dialog is .New(f) && (own || !f.busy) && f.task.text.trim() == sent { a.dialog = .New(Form { task: Lines {}, ..f.clone() }) }
+}
+
+/// What the form asked for has started as `id`. It closes, or is there for another one.
+priv fn App.form_done(mut a: App, id: str, now_ns: u64) {
+    let .New(f) = a.dialog else { return }
+    a.dialog = if f.more { .New(Form { busy: false, more: false, start: 0, sent_name: "", name: if f.name == f.sent_name { "" } else { f.name.clone() }, told: "${a.name_of(id)} has started.", ..f.clone() }) } else { .None }
+    a.show_new(id, now_ns)
 }
 
 /// Changes the form, if it is open.
@@ -585,11 +626,12 @@ fn App.fill(mut a: App, change: |mut Form| -> ()) {
         let f = old.clone()
         change(mut f)
         f.problem = ""
+        f.told = ""
         a.dialog = .New(f)
     }
 }
 
-priv fn App.create(mut a: App) {
+priv fn App.create(mut a: App, more: bool) {
     let .New(old) = a.dialog else { return }
     if old.busy { return }
     let f = old.clone()
@@ -600,17 +642,23 @@ priv fn App.create(mut a: App) {
         .Ok(p) => {
             let r = a.next_screen()
             let grid = a.metrics.grid_for(r.w, r.h)
-            let sized = proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }
+            // An older server would leave the task out without a word, so the form does not offer it then.
+            let sized = proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), task: if a.tasks { p.task.clone() } else { "" }, ..p.clone() }
+            let task = sized.task.clone()
+            f.more = more
+            f.sent_name = f.name.clone()
+            f.told = ""
             f.start = 0
             if f.own_tree {
                 a.carry_told()
                 a.starts += 1
                 f.start = a.starts
-                if sized.vars.is_empty() { a.cli(.Start { n: f.start }, tree_args(sized)) } else {
+                if sized.vars.is_empty() && sized.task.is_empty() { a.cli(.Start { n: f.start }, tree_args(sized)) } else {
                     a.running.push(.Start { n: f.start })
-                    a.effects.push(.StartTree { n: f.start, args: tree_args(sized), vars: sized.vars.clone() })
+                    a.effects.push(.StartTree { n: f.start, args: tree_args(sized), with: proto.HandedOver { vars: sized.vars.clone(), task: sized.task.clone() } })
                 }
             } else { a.effects.push(.Run(sized)) }
+            a.tasks_sent.push((f.start, task))
             f.busy = true
             f.problem = ""
         }
@@ -638,11 +686,12 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
         .Start { n } => {
             // The form may be about another thread by now, or gone.
             let rest = a.say_copies(done, now_ns)
-            let .New(old) = a.dialog else { a.notice(rest); return }
-            if !old.busy || old.start != n { a.notice(rest); return }
+            let own = a.dialog is .New(f) && f.busy && f.start == n
+            a.start_over(n, done.code == 0, own)
+            if !own { a.notice(rest); return }
+            let .New(old) = a.dialog else { return }
             if done.code == 0 {
-                a.dialog = .None
-                a.show_new(done.out.trim(), now_ns)
+                a.form_done(done.out.trim(), now_ns)
                 a.notice(rest)
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
@@ -669,13 +718,12 @@ fn failure(done: Done) -> str { if done.problem.is_empty() { "vein failed and di
 
 /// The server's answer to `Effect.Run`.
 fn App.ran(mut a: App, r: std.Result<proto.ThreadInfo, str>, now_ns: u64) {
+    let own = a.dialog is .New(f) && f.waits_for_server()
+    a.start_over(0, r is .Ok(_), own)
     match r {
         .Ok(info) => {
             a.know(info, now_ns)
-            if a.dialog is .New(f) && f.waits_for_server() {
-                a.dialog = .None
-                a.show_new(info.id, now_ns)
-            }
+            if own { a.form_done(info.id, now_ns) }
         }
         .Err(problem) => if a.dialog is .New(old) && old.waits_for_server() { a.dialog = .New(Form { busy: false, problem: problem.clone(), ..old.clone() }) }
     }
@@ -706,6 +754,8 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
 /// The connection has ended, and with it everything the window knew.
 fn App.lost(mut a: App, why: str) {
     let (card, unsure) = a.peek_cut_off()
+    a.keep_draft()
+    a.tasks_sent.clear()
     a.panes.clear()
     a.layout = .None
     a.alone = .None
@@ -784,6 +834,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     a.heard_of(info.id, now_ns)
     a.peek_news(info.id)
+    a.task_news(info.id)
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.

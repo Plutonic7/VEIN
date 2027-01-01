@@ -1,0 +1,249 @@
+/// The first task of an agent. Vein keeps it with the thread and gives it once the agent is ready, in the same way as
+/// `thread.send` types a message, which judges the screen right before the text and again before Enter.
+///
+/// It goes by itself at most once. Whatever makes that uncertain leaves it to a person: someone has typed into the agent,
+/// it was not ready in time, a question came up before Enter, or nothing shows that it has begun. It is only in memory.
+namespace hub
+
+/// An agent is ready once it has been idle for so long without a question.
+priv const CALM_MS: u64 = 1000
+/// After this long nothing goes by itself any more. Nobody would expect it then.
+priv const IN_TIME_MS: u64 = 120_000
+/// An agent of which Vein knows what work looks like shows that soon after Enter.
+priv const BEGUN_MS: u64 = 10_000
+/// How much of a task is told to windows.
+priv const MAX_TOLD: u64 = 200
+/// The connection of a message that nobody has sent just now.
+priv const NO_CONN: u64 = 0
+
+priv const TYPED: str = "Someone has typed into the agent, so the task waits."
+priv const IN_CHANGE: str = "Someone is changing it, so it waits."
+priv const TOO_LATE: str = "The agent was not ready within 2 minutes."
+priv const HAS_ENDED: str = "The agent has ended."
+priv const NO_ENTER: str = "Enter was not pressed, because the agent has just asked something. The text stands in its own field: look there before you send it again."
+priv const NO_SIGN: str = "Nothing shows that the agent has begun with it. Look there before you send it again."
+
+/// `is_edited` is whether it is held only because someone changes it. `calm_ns` is since when the agent is ready, `is_going`
+/// whether the task is being typed, and `given_ns` when Enter was pressed after it, or when a chat was given it.
+struct FirstTask { text: str, stage: proto.TaskStage = .Waits, why: str = "", is_edited: bool = false, calm_ns: Option<u64> = .None, is_going: bool = false, given_ns: Option<u64> = .None }
+
+/// What windows are told of `f`, or nothing if there is none or the agent has it as far as is known.
+fn told_of_task(f: Option<FirstTask>) -> Option<proto.TaskWaits> {
+    let .Some(t) = f else { return .None }
+    if t.given_ns is .Some(_) && t.stage != .Unclear { return .None }
+    .Some(proto.TaskWaits { stage: t.stage, text: gist(t.text, MAX_TOLD), why: t.why.clone() })
+}
+
+priv fn FirstTask.is_open(f: FirstTask) -> bool { f.given_ns is .None || f.stage == .Unclear }
+
+fn Thread.keep_task(mut t: Thread, f: Option<FirstTask>) { t.info.task_waits = told_of_task(f); t.first = f.clone() }
+
+priv fn Thread.task_is(mut t: Thread, stage: proto.TaskStage, why: str) {
+    if t.first is .Some(f) { t.keep_task(.Some(FirstTask { stage, why: why.clone(), is_edited: false, is_going: false, calm_ns: .None, ..f.clone() })) }
+}
+
+/// Enter was pressed after the task.
+fn Thread.task_has_gone(mut t: Thread, now_ns: u64) {
+    let .Some(f) = t.first else { return }
+    // A command need not look like work, and nobody knows what that of other agents looks like.
+    if !is_known(t.info.agent) || f.text.trim().starts_with("/") { t.keep_task(.None); return }
+    t.keep_task(.Some(FirstTask { stage: .Waits, why: "", is_going: false, given_ns: .Some(now_ns), ..f.clone() }))
+}
+
+/// The task is in the field of the agent, and Enter cannot be pressed.
+fn Thread.task_stands(mut t: Thread) { t.task_is(.InField, NO_ENTER) }
+
+/// The task was not typed, because the agent asks something, and is where it was before.
+fn Thread.task_comes_back(mut t: Thread) { if t.first is .Some(f) { t.first = .Some(FirstTask { is_going: false, calm_ns: .None, ..f.clone() }) } }
+
+/// Nothing can be typed any more.
+fn Thread.task_is_cut_off(mut t: Thread) { t.task_is(.Unsent, HAS_ENDED) }
+
+/// To be called before `bytes` are typed, which a person or a command has sent. Any of them can leave something in the
+/// field of the agent, except the answer to a question.
+fn Thread.hears_keys(mut t: Thread, bytes: [u8], now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let .Some(f) = t.first else { return }
+    if f.stage != .Waits && !f.is_edited { return }
+    let _ = t.catch_up(now_ns)
+    let asks = t.is_asking() || t.may_be_asking(now_ns)
+    if leaves_text(bytes, asks) { t.is_typed_into() }
+}
+
+/// A person has written to the agent.
+fn Thread.is_typed_into(mut t: Thread) {
+    if t.first is .Some(f) && !f.is_going && f.given_ns is .None && (f.stage == .Waits || f.is_edited) { t.task_is(.Held, TYPED) }
+}
+
+/// Whether the keys in `bytes` can leave something in the field of an agent. While it `asks`, the keys that move in a list and
+/// choose do not, nor does a number, "y" or "n". Any other letter is taken for a text, because it is for none of the known questions.
+/// The pointer, a key that is let go and Shift or Ctrl alone never do.
+fn leaves_text(bytes: [u8], asks: bool) -> bool {
+    let all = std.text.from_utf8_lossy(bytes)
+    if all.contains("\x1b[200~") { return true }
+    let at: u64 = 0
+    while at < all.len() {
+        if all.byte(at) == 27 && at + 1 < all.len() && all.byte(at + 1) == '[' {
+            let to = at + 2
+            while to < all.len() && all.byte(to) >= 0x20 && all.byte(to) <= 0x3f { to += 1 }
+            if to == all.len() { return true }
+            let (said, end) = (all[at + 2..to].clone(), all.byte(to))
+            at = to + 1
+            if is_text_key(said, end, asks) { return true }
+            continue
+        }
+        let to = at + 1
+        while to < all.len() && (all.byte(to) & 0xC0) == 0x80 { to += 1 }
+        if is_text(all[at..to].clone(), asks) { return true }
+        at = to
+    }
+    false
+}
+
+/// The same for one key or report that is told as `ESC [`, `said` and `end`.
+priv fn is_text_key(said: str, end: u8, asks: bool) -> bool {
+    if said.starts_with("<") || said.starts_with("?") || (said.is_empty() && (end == 'I' || end == 'O')) { return false }
+    let parts = said.split(";")
+    let numbers = [std.num.parse_u64(s.split(":")[0]) ?? 0 for s in parts]
+    for _ in numbers.len()..4 { numbers.push(0) }
+    if end == '_' {
+        // Windows tells the key, its place, its character and whether it is down.
+        if numbers[3] == 0 { return false }
+        return if numbers[2] > 0 { is_text(std.text.from_scalar(numbers[2].to_u32()), asks) } else { !asks && !ALONE.to_vec().contains(numbers[0]) }
+    }
+    if end == 'u' {
+        let is_up = parts.len() > 1 && parts[1].ends_with(":3")
+        return !is_up && numbers[0] < 57344 && is_text(std.text.from_scalar(numbers[0].to_u32()), asks)
+    }
+    !asks
+}
+
+/// Shift, Ctrl, Alt, the lock keys and those of Windows, as Windows numbers them.
+priv const ALONE: [u64; 8] = [16, 17, 18, 20, 91, 92, 144, 145]
+
+priv fn is_text(key: str, asks: bool) -> bool {
+    if !asks { return true }
+    let b = key.byte(0)
+    !(b < 33 || b == 127 || (b >= '0' && b <= '9') || ["y", "n", "Y", "N"].any({ k => k == key }))
+}
+
+priv fn no_task(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_STALE, "$id has no task that waits") }
+
+priv fn Hub.task_of(h: Hub, id: str) -> Option<FirstTask> {
+    if h.find_chat(id) is .Some(at) { return h.chats[at].first.clone() }
+    if h.find(id) is .Some(at) { h.threads[at].first.clone() } else { .None }
+}
+
+priv fn Hub.keep_task(mut h: Hub, id: str, f: Option<FirstTask>) {
+    if h.find_chat(id) is .Some(at) { h.chats[at].info.task_waits = told_of_task(f); h.chats[at].first = f.clone() }
+    if h.find(id) is .Some(at) { h.threads[at].keep_task(f) }
+}
+
+/// Keeps `task` for agent `id`, which was only just started. A chat has a queue of its own, and takes it from there.
+fn Hub.begin_task(mut h: Hub, id: str, task: str, now_ns: u64) {
+    if task.trim().is_empty() { return }
+    h.abouts.change(id, .Some(task.clone()), .None)
+    let f = FirstTask { text: task.clone() }
+    if h.find_chat(id) is .Some(at) {
+        h.chats[at].talk.say(task)
+        h.chats[at].turn.was_sent(now_ns)
+        f.given_ns = .Some(now_ns)
+    }
+    h.keep_task(id, .Some(f))
+}
+
+/// Answers `thread.task`, with which a person sends, changes or drops a task that waits.
+fn Hub.change_task(mut h: Hub, conn: u64, r: jsonrpc.Request, now_ns: u64) -> Reply needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
+    let p = r.decode_params<proto.TaskParams>()?
+    let .Some(info) = h.info_of(p.id) else { fail no_thread(p.id) }
+    let .Some(f) = h.task_of(p.id) else { fail no_task(p.id) }
+    if !f.is_open() { fail no_task(p.id) }
+    if f.is_going { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "the task of ${p.id} is being sent") }
+    let changes = p.act == .Send || (p.act == .Edit && !p.text.is_empty())
+    if changes && info.status == .Exited { fail exited(p.id) }
+    match p.act {
+        .Drop => {
+            if !h.abouts.is_other_task(p.id, .Some(f.text.clone())) { h.abouts.change(p.id, .Some(""), .None) }
+            h.keep_task(p.id, .None)
+            .Now(line_of(jsonrpc.Response.ok_null(r.id.clone())))
+        }
+        .Edit => {
+            if p.text.is_empty() {
+                if f.stage == .Waits { h.keep_task(p.id, .Some(FirstTask { stage: .Held, why: IN_CHANGE, is_edited: true, calm_ns: .None, ..f.clone() })) }
+                return .Now(result_line(r.id, proto.TextResult { text: f.text.clone() }))
+            }
+            let fault = proto.task_fault(p.text)
+            if !fault.is_empty() { fail jsonrpc.RpcError.invalid_params(fault) }
+            if !p.was.is_empty() && p.was != f.text { fail jsonrpc.RpcError.new(proto.ERR_CHANGED, "the task of ${p.id} has been changed meanwhile") }
+            let next = FirstTask { text: p.text.clone(), calm_ns: .None, ..f.clone() }
+            if f.is_edited { next = FirstTask { stage: .Waits, why: "", is_edited: false, ..next.clone() } }
+            h.keep_task(p.id, .Some(next))
+            h.abouts.change(p.id, .Some(p.text.clone()), .None)
+            .Now(result_line(r.id, proto.TextResult { text: p.text.clone() }))
+        }
+        .Send => {
+            let .Some(at) = h.find(p.id) else { fail no_task(p.id) }
+            // What it draws first can be a question, and what is typed before that would answer it.
+            let _ = h.threads[at].catch_up(now_ns)
+            if h.threads[at].text(STATUS_LINES).trim().is_empty() { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "${p.id} has not shown anything yet, so the task waits") }
+            h.give_task(at, conn, .Some(Teller { conn, request: r.id.clone() }), now_ns)?
+            .Later
+        }
+    }
+}
+
+/// Types the task of thread `at`. If that cannot begin, the task stays as it is.
+priv fn Hub.give_task(mut h: Hub, at: u64, conn: u64, teller: Option<Teller>, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
+    let .Some(f) = h.threads[at].first.clone() else { return }
+    h.threads[at].first = .Some(FirstTask { is_going: true, ..f.clone() })
+    let p = proto.SendParams { id: h.threads[at].info.id.clone(), text: f.text.clone() }
+    try { h.type_message(at, p, conn, teller, true, now_ns)? } catch { e => { h.threads[at].task_comes_back(); fail e } }
+}
+
+/// Gives each agent that is ready its task, and sees what has become of those that were given.
+fn Hub.step_tasks(mut h: Hub, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    for i in 0..h.chats.len() { h.chats[i].see_task() }
+    for i in 0..h.threads.len() {
+        let .Some(f) = h.threads[i].first.clone() else { continue }
+        if f.is_going { continue }
+        if f.given_ns is .Some(at) { if f.stage != .Unclear { h.threads[i].see_begun(f, at, now_ns) }; continue }
+        if f.stage != .Waits && f.stage != .Held { continue }
+        if h.threads[i].info.status == .Exited { h.threads[i].task_is(.Unsent, HAS_ENDED); continue }
+        if f.stage == .Held { continue }
+        if ms_between(h.threads[i].started_ns, now_ns) >= IN_TIME_MS { h.threads[i].task_is(.Unsent, TOO_LATE); continue }
+        let is_calm = h.threads[i].is_calm(now_ns)
+        let since: Option<u64> = if !is_calm { .None } else if f.calm_ns is .Some(at) { .Some(at) } else { .Some(now_ns) }
+        h.threads[i].first = .Some(FirstTask { calm_ns: since, ..f.clone() })
+        if !(since is .Some(at) && ms_between(at, now_ns) >= CALM_MS) { continue }
+        // A question that has come up at the last moment only means that the task still waits.
+        match try h.give_task(i, NO_CONN, .None, now_ns) { .Ok(_) | .Err(_) => h.threads[i].awaited.forgets(NO_CONN) }
+    }
+}
+
+/// Whether the agent could read a message now. On an empty screen it has nothing to write in yet, and a question can be what it
+/// draws next. The console clears the screen by itself as well.
+priv fn Thread.is_calm(t: Thread, now_ns: u64) -> bool {
+    t.drawn && !t.text(STATUS_LINES).trim().is_empty() && t.info.status == .Idle && t.queue.is_empty() && !t.is_sending(now_ns) && !t.is_asking() && !t.may_be_asking(now_ns)
+}
+
+/// Looks whether the agent has begun with the task `f`, after which Enter was pressed at `from_ns`.
+priv fn Thread.see_begun(mut t: Thread, f: FirstTask, from_ns: u64, now_ns: u64) {
+    if t.looked == .Working || t.turn.sent_ns is .None { t.keep_task(.None); return }
+    if t.info.status == .Exited { t.task_is(.Unclear, NO_SIGN); return }
+    // One that asks something can begin after that.
+    if t.looked == .Blocked { t.first = .Some(FirstTask { given_ns: .Some(now_ns), ..f.clone() }); return }
+    if ms_between(from_ns, now_ns) >= BEGUN_MS { t.task_is(.Unclear, NO_SIGN) }
+}
+
+/// Once the agent has taken its task, or a person has stopped it before that, the conversation shows so.
+priv fn Chat.see_task(mut c: Chat) {
+    let .Some(f) = c.first else { return }
+    if f.given_ns is .None { return }
+    let has_it = c.talk.has_said(f.text)
+    if has_it || (c.info.status != .Exited && c.talk.queued().is_empty()) { c.first = .None; return }
+    if c.info.status != .Exited { return }
+    c.first = .Some(FirstTask { stage: .Unsent, why: HAS_ENDED, given_ns: .None, ..f.clone() })
+    c.info.task_waits = told_of_task(c.first)
+}
+
+/// Whether thread `id` is still to get its task without a person, so that it is not idle for whoever waits for that.
+fn Hub.has_task_ahead(h: Hub, id: str) -> bool { h.task_of(id) is .Some(f) && f.stage == .Waits && f.given_ns is .None }

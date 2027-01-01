@@ -48,9 +48,9 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
         return .Now(h.chat_answer(c.key, at, r, now_ns)?)
     }
     match r.method {
-        "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid() }))
-        // See `proto.run_method` for the second name.
-        "thread.run" | "thread.run_with_vars" => {
+        "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid(), tasks: true }))
+        // See `proto.run_method` for the other names.
+        "thread.run" | "thread.run_with_vars" | "thread.run_with_task" => {
             let p = r.decode_params<proto.RunParams>()?
             let why = proto.vars_fault(p.vars)
             if !why.is_empty() { fail jsonrpc.RpcError.invalid_params(why) }
@@ -85,6 +85,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             }
             let bytes = std.bytes.Bytes.new()
             bytes.push_bytes(raw.view_of())
+            h.threads[at].hears_keys(bytes.view_of(), now_ns)
             try { h.threads[at].pass(move bytes, now_ns)? } catch { std.sys.IoError { .. } => fail exited(p.id) }
             .Now(done)
         }
@@ -97,21 +98,8 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             let p = r.decode_params<proto.SendParams>()?
             let at = h.running(p.id)?
             h.check_reach(p.from, p.id)?
-            // The question may have come up a moment ago, and Enter would answer it.
-            if !h.threads[at].catch_up(now_ns) { fail exited(p.id) }
-            if h.threads[at].is_asking() { fail h.asking(p.id, "vein keys", p.from) }
-            // While another text is typed, the field does not look as it will when this one is.
-            if !p.force && !h.threads[at].is_sending(now_ns) && h.threads[at].may_be_asking(now_ns) { fail may_ask(p.id, if p.answer { "ask" } else { "send" }) }
-            let text = h.signed(p)
-            let bytes = h.threads[at].term.encode_paste(text)
-            h.threads[at].awaited.was_sent(c.key, text)
-            let teller = Teller { conn: c.key, request: r.id.clone() }
-            try { h.threads[at].type_in(Input { bytes, message: true, text: text.clone(), force: p.force, teller: .Some(teller) }, now_ns)? } catch {
-                std.sys.IoError { .. } => { h.threads[at].give_up(exited(p.id)); return .Later }
-            }
-            h.threads[at].asked = move text
-            h.was_asked(p.id, p.text, now_ns)
-            h.heard_between(p.from, p.id, p.text, now_ns)
+            h.type_message(at, p, c.key, .Some(Teller { conn: c.key, request: r.id.clone() }), false, now_ns)?
+            if p.from.is_empty() { h.threads[at].is_typed_into() }
             // The sender hears of it once Enter is pressed, because until then a question can come up.
             .Later
         }
@@ -123,9 +111,11 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
                 let .Some(key) = parse_key(name) else { fail jsonrpc.RpcError.invalid_params("there is no key called $name") }
                 bytes.push_bytes(h.threads[at].term.encode_key(key, .None).view_of())
             }
+            h.threads[at].hears_keys(bytes.view_of(), now_ns)
             try { h.threads[at].type_in(Input { bytes, message: false }, now_ns)? } catch { std.sys.IoError { .. } => fail exited(p.id) }
             .Now(done)
         }
+        "thread.task" => h.change_task(c.key, r, now_ns)?
         "thread.wait" => {
             let p = r.decode_params<proto.WaitParams>()?
             if h.info_of(p.id) is .None { fail no_thread(p.id) }
@@ -221,10 +211,30 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     }
 }
 
-/// The chat that `r` is about, if it is about one. Waiting and a new name are the same for both kinds, and letting go
-/// of one that is not followed is no mistake.
+/// Types the message `p` into thread `at`, unless that asks something, and with Enter after it if it still asks nothing then.
+/// `teller` hears what has become of it, and connection `conn` can wait for the answer. `is_task` is whether it is the
+/// first task of the agent.
+fn Hub.type_message(mut h: Hub, at: u64, p: proto.SendParams, conn: u64, teller: Option<Teller>, is_task: bool, now_ns: u64) needs { pty.PtySys, std.os.Libc } fails { jsonrpc.RpcError } {
+    // The question may have come up a moment ago, and Enter would answer it.
+    if !h.threads[at].catch_up(now_ns) { fail exited(p.id) }
+    if h.threads[at].is_asking() { fail h.asking(p.id, "vein keys", p.from) }
+    // While another text is typed, the field does not look as it will when this one is.
+    if !p.force && !h.threads[at].is_sending(now_ns) && h.threads[at].may_be_asking(now_ns) { fail may_ask(p.id, if p.answer { "ask" } else { "send" }) }
+    let text = h.signed(p)
+    let bytes = h.threads[at].term.encode_paste(text)
+    h.threads[at].awaited.was_sent(conn, text)
+    try { h.threads[at].type_in(Input { bytes, message: true, text: text.clone(), force: p.force, teller: teller.clone(), is_task }, now_ns)? } catch {
+        std.sys.IoError { .. } => { h.threads[at].give_up(exited(p.id)); return }
+    }
+    h.threads[at].asked = move text
+    h.was_asked(p.id, p.text, now_ns)
+    h.heard_between(p.from, p.id, p.text, now_ns)
+}
+
+/// The chat that `r` is about, if it is about one. Waiting, a new name and the first task are the same for both kinds, and
+/// letting go of one that is not followed is no mistake.
 priv fn Hub.chat_in(h: Hub, r: jsonrpc.Request) -> Option<u64> {
-    if r.method == "thread.wait" || r.method == "thread.rename" || r.method == "thread.detach" || r.method.starts_with("plan.") || r.method.starts_with("team.") || h.chats.is_empty() { return .None }
+    if r.method == "thread.wait" || r.method == "thread.task" || r.method == "thread.rename" || r.method == "thread.detach" || r.method.starts_with("plan.") || r.method.starts_with("team.") || h.chats.is_empty() { return .None }
     let p = try { r.decode_params<proto.IdParams>()? } catch { jsonrpc.RpcError { .. } => return .None }
     h.find_chat(p.id)
 }
@@ -232,20 +242,23 @@ priv fn Hub.chat_in(h: Hub, r: jsonrpc.Request) -> Option<u64> {
 /// Starts what `p` says. Only a team gives a `role`, which nobody can ask for over the wire.
 fn Hub.run(mut h: Hub, p: proto.RunParams, now_ns: u64, role: Role = .None, access: proto.Access = .Ask) -> proto.ThreadInfo
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    if !p.task.trim().is_empty() && !p.chat && !proto.reads_words(proto.agent_name(p.program)) { fail jsonrpc.RpcError.invalid_params("only an agent can be given a task, and ${proto.agent_name(p.program)} is none that Vein knows") }
     if p.chat {
         if chat.agent_of(proto.agent_name(p.program)) is .None { fail not_a_chat() }
         let c = try { Chat.spawn("t${h.next_id}", p, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
-        let info = c.info.clone()
+        let id = c.info.id.clone()
         h.next_id += 1
         h.chats.push_linear(move c)
-        return info
+        h.begin_task(id, p.task, now_ns)
+        return h.chats[h.chats.len() - 1].info.clone()
     }
     check_size(p.rows, p.cols)?
     let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
-    let info = t.info.clone()
+    let id = t.info.id.clone()
     h.next_id += 1
     h.threads.push_linear(move t)
-    info
+    h.begin_task(id, p.task, now_ns)
+    h.threads[h.threads.len() - 1].info.clone()
 }
 
 /// Gives a thread another name, also one that has ended. It is still found by its id alone.

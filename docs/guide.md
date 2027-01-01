@@ -287,6 +287,35 @@ API_KEY=%MY_API_KEY%
 
 The presets for a team, see below, are others.
 
+### The first task
+
+With an agent chosen, the form for a new thread asks "What is it to do?". Enter makes a new line there, the arrows go from
+line to line, and Ctrl+Enter starts the agent from anywhere in the form. "Start and prepare another", or Ctrl+Shift+Enter,
+leaves the form open for the next agent: its name and its task are empty, and everything else is as it was. If you close
+the form without starting, what you wrote is there when you open it again, until the window closes. A preset has no task.
+Programs that are no agents have no such field, because they could take the text for a command.
+
+Vein's server keeps the task and gives it to the agent as `vein send` would, once. A chat gets it at once. A terminal gets it
+when it has shown something, has been quiet for a second and nothing on its screen looks like a question. If the agent first
+asks whether you trust the folder, the task waits until you have answered.
+
+Until then the agent "waits with its task" in the list and above its pane. Its card shows the start of the task:
+
+- "Send now" sends it, unless the agent asks something. The card then says why it was not sent, and the task stays.
+- "Edit" shows all of it and holds it until you save or cancel.
+- "Drop" takes it away, and asks for a second press.
+
+"First task…" in the menu of the agent opens that card. Answering a question of the agent changes nothing. But if you type
+something else into its terminal, or write to it, the task waits for "Send now", so that nothing is sent in between.
+
+"Its first task was not sent" means that the agent was not ready within 2 minutes or has ended, or that a question came up
+before Enter was pressed. In that last case the text stands in the agent's field, and the card says so. "Its first task may
+not have arrived" means that Vein pressed Enter and saw nothing happen. Look at the agent before you choose "Send again",
+or it can get the task twice. Vein sends nothing a second time by itself.
+
+The task is only in the memory of the server and ends with it. A server from before this version knows no tasks: the form has
+no field for one then, and `vein run --task` says that the server has to be started again.
+
 ## The agent tree
 
 The tree button above the spaces opens a sidebar at the right of the panes with the agents of all spaces. It has a
@@ -759,7 +788,8 @@ of. It has the patterns of `.gitignore`, for example:
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
 vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
-vein run --as PRESET [--name N] [--cwd DIR] [--worktree NAME [--base REF]] [--chat]
+vein run --as PRESET [--name N] [--cwd DIR] [--worktree NAME [--base REF]] [--chat] [TASK]
+vein run --task TEXT | --task-file FILE|- ... <agent> [args...]
 vein ls [--json]
 vein read <id> [--lines N]
 vein ask [--force] <id> [<text>] [--timeout SECONDS]
@@ -809,6 +839,12 @@ vein server status | stop [--force]
 $id = vein run claude             # starts the server if needed and prints the thread's id
 vein ask $id "Fix the failing test" --timeout 600
 ```
+
+`vein run --task "Fix the login" claude` starts an agent with its [first task](#the-first-task), and so does
+`vein run --as reviewer "Look at the last commit"`. The command prints the id and does not wait until the task is sent.
+`--task-file FILE` takes the task from a file, and `--task-file -` from stdin. Every program can read the command line of
+another, so use one of these for what others should not see. `vein ls` says if the agent still waits with its task or did not
+get it, and so does `vein wait`.
 
 `vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
 an agent that asks another one two commands and most of the text it would have to read. Claude Code tells

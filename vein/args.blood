@@ -4,8 +4,10 @@ namespace vein
 pub enum Cmd {
     Run(proto.RunParams),
     /// Makes a worktree called `name`, from `base` if that is not empty, and runs there.
-    /// The variables of the start come on stdin if it is `piped`.
-    RunInTree { run: proto.RunParams, name: str, base: str, piped: bool },
+    /// The task is the text in `file`, if there is one, and "-" is stdin. Variables and task come there if it is `piped`.
+    RunInTree { run: proto.RunParams, name: str, base: str, piped: bool, file: Option<str> },
+    /// Like `Run`, with the text in `file` as the task.
+    RunFor { run: proto.RunParams, file: str },
     RunAs(AsPreset),
     /// `self_id` is the thread that asks, or empty.
     List { json: bool, self_id: str },
@@ -205,33 +207,48 @@ priv fn sync_form(args: [str]) -> SyncForm fails { Usage } {
 /// Vein's own options come before the program, and everything after it belongs to the program.
 priv fn run_command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usage } {
     let i: u64 = 0
-    while i < args.len && args[i].starts_with("-") { i += if args[i] == "--chat" || args[i] == "--vars-stdin" { 1 } else { 2 } }
+    while i < args.len && args[i].starts_with("-") { i += if args[i] == "--chat" || args[i] == "--start-stdin" { 1 } else { 2 } }
     if i > args.len { fail Usage { message: "${args[args.len - 1]} needs a value" } }
-    let o = options(args[0..i], ["--name", "--cwd", "--cols", "--rows", "--worktree", "--base", "--as"], ["--chat", "--vars-stdin"])?
+    let o = options(args[0..i], ["--name", "--cwd", "--cols", "--rows", "--worktree", "--base", "--as", "--task", "--task-file"], ["--chat", "--start-stdin"])?
     let preset = o.last("--as")
-    if preset is .Some(_) {
-        if i < args.len { fail Usage { message: "unexpected ${args[i]}; a preset has its own program, and a name with spaces needs quotes" } }
-    } else if i == args.len { fail Usage { message: "run needs a program" } }
     let words = args[i..args.len].to_vec()
+    let (task, file, piped) = (o.last("--task"), o.last("--task-file"), o.has("--start-stdin"))
+    if preset is .Some(_) {
+        if words.len() > 1 { fail Usage { message: "unexpected ${words[1]}; a preset has its own program and takes one task, so put it in quotes" } }
+        if words.len() == 1 && (!(task is .None) || !(file is .None)) { fail Usage { message: "an agent gets one task, and ${words[0]} is another" } }
+        if words.len() == 1 { task = words.try_remove(0) }
+    } else if words.is_empty() { fail Usage { message: "run needs a program" } }
+    if !(task is .None) && !(file is .None) { fail Usage { message: "an agent gets one task, from --task or --task-file" } }
     let p = proto.RunParams { program: if words.is_empty() { "" } else { words[0].clone() }, args: words.slice(std.num.min(1, words.len()), words.len()), cwd: cwd.clone(), parent: self_id.clone(), chat: o.has("--chat") }
     if o.last("--name") is .Some(v) { p.name = v.clone() }
     if o.last("--cwd") is .Some(v) { p.cwd = proto.absolute(v, cwd) }
     if o.last("--cols") is .Some(v) { p.cols = number("--cols", v, 1, 1000)?.to_u16() }
     if o.last("--rows") is .Some(v) { p.rows = number("--rows", v, 1, 1000)?.to_u16() }
+    if task is .Some(t) {
+        let why = proto.task_fault(t)
+        if !why.is_empty() { fail Usage { message: why } }
+        p.task = t.clone()
+    }
+    let has_task = !(task is .None) || !(file is .None)
+    if preset is .None && has_task && !proto.reads_words(proto.agent_name(p.program)) { fail Usage { message: no_agent(p.program) } }
+    if piped && has_task { fail Usage { message: "with --start-stdin the task comes there too" } }
     let base = o.last("--base")
     if preset is .Some(called) {
         // The window does not start one this way: what it shows could have changed since.
-        if o.has("--vars-stdin") { fail Usage { message: "a preset has its own variables" } }
-        return .RunAs(AsPreset { preset: called, run: p, tree: o.last("--worktree") ?? "", base: base ?? "" })
+        if piped { fail Usage { message: "a preset has its own variables" } }
+        return .RunAs(AsPreset { preset: called, run: p, tree: o.last("--worktree") ?? "", base: base ?? "", file: file.clone() })
     }
     let .Some(name) = o.last("--worktree") else {
         if base is .Some(_) { fail Usage { message: "--base needs --worktree" } }
-        if o.has("--vars-stdin") { fail Usage { message: "--vars-stdin needs --worktree" } }
-        return .Run(p)
+        if piped { fail Usage { message: "--start-stdin needs --worktree" } }
+        return if file is .Some(f) { .RunFor { run: p, file: f.clone() } } else { .Run(p) }
     }
     if p.name.is_empty() { p.name = name.clone() }
-    .RunInTree { run: p, name: name.clone(), base: base ?? "", piped: o.has("--vars-stdin") }
+    .RunInTree { run: p, name: name.clone(), base: base ?? "", piped, file: file.clone() }
 }
+
+/// Why `program` gets no task.
+fn no_agent(program: str) -> str { "only an agent can be given a task, and ${proto.agent_name(program)} is none that Vein knows" }
 
 /// Options with their values, in order, and the words between them. A flag has an empty value.
 struct Options { found: Vec<(str, str)>, words: Vec<str> }

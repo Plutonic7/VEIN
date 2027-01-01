@@ -58,14 +58,18 @@ priv fn command_line() -> u8 needs { Needs, PipeSys } fails { proto.ClientError,
             code
         }
         .Run(p) => run_here(p, home, cwd)?
-        .RunInTree { run, name, base, piped } => {
+        .RunFor { run, file } => match read_task(file) { .Ok(task) => run_here(proto.RunParams { task: task.clone(), ..run.clone() }, home, cwd)?, .Err(why) => misused(why) }
+        .RunInTree { run, name, base, piped, file } => {
             if piped {
-                let .Some(vars) = piped_vars() else { return misused("the variables have to come on stdin") }
-                run.vars = vars.clone()
+                let .Some(all) = piped_start() else { return misused("the variables and the task have to come on stdin") }
+                run.vars = all.vars.clone()
+                run.task = all.task.clone()
             }
+            if file is .Some(f) { match read_task(f) { .Ok(task) => run.task = task.clone(), .Err(why) => return misused(why) } }
             run_in_tree(run, work.NewTree { name: name.clone(), base: base.clone(), home }, cwd)?
         }
         .RunAs(f) => {
+            if f.file is .Some(file) { match read_task(file) { .Ok(task) => f.run.task = task.clone(), .Err(why) => return misused(why) } }
             // The variables are taken from here, where whoever starts it has set them. The server can be older than they are.
             match start_as(f, proto.AgentPresets.load(home), { name => std.sys.Env.var(name) }) {
                 .Ok((run, tree)) => if tree.is_empty() { run_here(run, home, cwd)? } else { run_in_tree(run, work.NewTree { name: tree.clone(), base: f.base.clone(), home }, cwd)? }
@@ -86,16 +90,19 @@ priv fn run_here(p: proto.RunParams, home: str, cwd: str) -> u8 needs { Needs } 
     let run = proto.RunParams { program: proto.find_program(p.program, cwd), ..p.clone() }
     let c = proto.ensure_server(home, std.sys.Process.self_path()?)?
     defer proto.Client.close(move c)
-    if run.chat && !proto.has_agent(c.version, proto.agent_name(run.program)) { return complain(OLD_SERVER) }
+    if is_too_old(c, run) { return complain(OLD_SERVER) }
     say("${c.call<proto.RunParams, proto.ThreadInfo>(proto.run_method(run), run)?.id}\n")?
     0
 }
+
+/// Whether the server of `c` would start something else than `run`.
+priv fn is_too_old(c: proto.Client, run: proto.RunParams) -> bool { (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) || (!run.task.is_empty() && !c.tasks) }
 
 /// Starts `run` in the new worktree `want`.
 priv fn run_in_tree(run: proto.RunParams, want: work.NewTree, cwd: str) -> u8 needs { Needs } fails { proto.ClientError, proto.StartError, work.Problem, std.sys.IoError } {
     let c = proto.ensure_server(want.home, std.sys.Process.self_path()?)?
     defer proto.Client.close(move c)
-    if c.version == BEFORE_TREES || (run.chat && !proto.has_agent(c.version, proto.agent_name(run.program))) { return complain(OLD_SERVER) }
+    if c.version == BEFORE_TREES || is_too_old(c, run) { return complain(OLD_SERVER) }
     let (made, folder) = made_for(run.cwd, want)?
     let inside = proto.RunParams { program: proto.find_program(run.program, cwd), cwd: folder, tree: .Some(made.tree.clone()), ..run.clone() }
     start_in(mut c, want.home, proto.run_method(inside), inside, .Some(made))?
@@ -145,6 +152,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             let r = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?
             say("${status_name(r.info.status)}\n")?
             if r.timed_out { return TIMED_OUT }
+            if r.info.task_waits is .Some(_) { std.sys.Stdio.eprintln("vein: $id ${task_words(r.info)}") }
         }
         .Diff { id, form, files } => return show_diff(mut c, id, form, files)?
         .Kill { id, from } => c.tell("thread.kill", proto.KillParams { id: id.clone(), from: .Some(from.clone()) })?
@@ -159,7 +167,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
         .ServerStop { force } => c.tell("server.stop", proto.StopParams { force })?
-        .Run(_) | .RunInTree { .. } | .RunAs(_) | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
+        .Run(_) | .RunFor { .. } | .RunInTree { .. } | .RunAs(_) | .Events(_) | .Team(_) | .Serve { .. } | .Hook | .Sync(_) | .Guide | .Help { .. } | .Version => {}
     }
     0
 }
@@ -228,7 +236,7 @@ fn status_name(s: proto.Status) -> str {
 fn row(t: proto.ThreadInfo, self_id: str) -> str {
     let parent = t.parent ?? ""
     let whose = if t.id == self_id { "  (you)" } else if parent.is_empty() { "" } else if parent == self_id { "  (yours)" } else { "  (from $parent)" }
-    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}"
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}${if t.task_waits is .None { "" } else { "  ${task_words(t)}" }}"
 }
 
 /// What the state of `t` leaves open, and why.
