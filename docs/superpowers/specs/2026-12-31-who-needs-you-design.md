@@ -56,10 +56,12 @@ May it run npm test?
 - **Who.** First those that need the person (blocked), then those that asked something at the end of an answer; in each the longest wait first. An agent that is put away is left out.
 - **What it stands for stays.** It changes only when that agent no longer waits, never because somebody else would now be first.
 - **Buttons for the answer** under the same rules as in the list of questions: only where Vein has the whole question and all its choices, and only
-  after the question has stood there for half a second. A question that needs more than two lines or three buttons shows its start and only "Go there".
+  after the question has stood there for half a second. A question may take up to five lines in a window of at least 640 points of height, and two in a
+  lower one. One that needs more lines, or more than three buttons, shows its start and only "Go there".
 - For an agent that asked something at the end of its answer there is "Answer", which opens the peek with the field, and "Go there".
 - "Go there" opens it as a click in the list does, in its own space. For a guest it opens its box in the agent tree.
-- If nobody waits, there is nothing: no line, no empty box. It takes at most 132 points of height, and the list above scrolls. In a window lower than 420 points it is one line:
+- If nobody waits, there is nothing: no line, no empty box. It takes as much height as it needs, at most 200 points, and 132 in a window lower than
+  640 points; the list above scrolls. In a window lower than 420 points it is one line:
   the name, the time and "Go there".
 - A screen reader hears a new question once, politely, not each change of the minutes.
 
