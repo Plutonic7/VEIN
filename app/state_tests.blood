@@ -314,3 +314,138 @@ test "what an agent asks cannot change how a row, a tab or a box is shown" {
     assert row_named(a, "t2").label() == "name-t2, $said, open" && a.tab_faces()[0].label().contains("\u{FFFD}Shall I?")
     assert box_of(a.diagram(1000.0), "t2").said.line == "\u{FFFD}Shall I?"
 }
+
+test "who asks or has failed can be stopped, saved and put away, and neither hides the other" {
+    for (detail, words, sign) in [(proto.Detail.Asks, "Asks you something", SIGN_ASKS), (.Failed, "Failed", SIGN_FAILED)] {
+        let a = three()
+        a.update(.Open { id: "t1" }, S)
+        a.update(.OpenBeside { id: "t2" }, S)
+        a.resized(SIDE_W + 1400.0, 700.0, S)
+        is_now(mut a, 0, .Idle, detail, "x y")
+        a.update(.AskStop { id: "t1" }, S)
+        a.update(.Stop, S)
+        let both = "$words, is about to be stopped: x y"
+        assert row_named(a, "t1").label() == "name-t1, $both, open" && row_named(a, "t1").tip().ends_with(both) && row_named(a, "t1").stops
+        assert a.tab_faces()[0].label() == "Tab name-t1 + name-t2, name-t1 ${lowered(words)}: x y, one is about to be stopped, shown"
+        let b = box_of(a.diagram(1000.0), "t1")
+        assert b.said.word == "$words, is about to be stopped" && b.said.line == "x y" && b.states().1 == RED && b.said.short == STOPS_SHORT
+        let (w, sh) = row_scene(mut a)
+        let title = body_id("t1").child("head").child("title")
+        assert w.a11y.speak(title.child("name")).starts_with("name-t1, ${lowered(both)}") && rect_of(w, title.child("word")).w > 100.0
+        // Put away, it goes on in the line, and only that is said.
+        let c = a.clone()
+        a.effects.clear()
+        a.update(.PutAway { id: "t1" }, S)
+        assert done(mut a) == ["dismiss t1"] && a.is_stopping("t1")
+        is_now(mut a, 0, .Idle, .Plain, "")
+        assert row_named(a, "t1").label() == "name-t1, Is about to be stopped, open" && a.menu("t1").any({ e => e.key == "undo stop" }) && !a.menu("t1").any({ e => e.key == "put away" })
+        // Saved, it asks as before.
+        c.update(.KeepRunning { id: "t1" }, S)
+        assert row_named(c, "t1").label() == "name-t1, $words: x y, open" && c.can_put_away("t1") && row_named(c, "t1").state.mark().0 == sign
+    }
+}
+
+test "alone in its tab, one that asks and stops says both in the tab" {
+    let a = three()
+    a.update(.Open { id: "t1" }, S)
+    is_now(mut a, 0, .Idle, .Asks, SHALL)
+    a.update(.AskStop { id: "t1" }, S)
+    a.update(.Stop, S)
+    assert a.tab_faces()[0].label() == "Tab name-t1, asks you something, is about to be stopped: $SHALL, shown"
+    is_now(mut a, 0, .Idle, .Background, "1 command")
+    assert a.tab_faces()[0].label() == "Tab name-t1, is about to be stopped, shown"
+}
+
+test "the stop sign of one agent does not hide what another one in the tab needs" {
+    // The signs of a tab with `t1`, which is about to be stopped, and `t2`.
+    for (mine, other, stops) in [
+        ((proto.Status.Idle, proto.Detail.Plain), (proto.Status.Blocked, proto.Detail.Plain), false)
+        ((.Blocked, .Plain), (.Blocked, .Plain), false)
+        ((.Working, .Plain), (.Idle, .Asks), false)
+        ((.Idle, .Asks), (.Working, .Plain), true)
+        ((.Blocked, .Plain), (.Idle, .Failed), true)
+    ] {
+        let a = three()
+        a.update(.Open { id: "t1" }, S)
+        a.update(.OpenBeside { id: "t2" }, S)
+        is_now(mut a, 0, mine.0, mine.1, "")
+        is_now(mut a, 1, other.0, other.1, "")
+        a.update(.AskStop { id: "t1" }, S)
+        a.update(.Stop, S)
+        let f = a.tab_faces()[0]
+        assert f.ends == stops && f.state == .Some(if stops { state_of(a.threads[0]) } else { state_of(a.threads[1]) })
+        // The words have both in any case.
+        assert f.label().contains("one is about to be stopped")
+    }
+    let a = three()
+    a.update(.Open { id: "t1" }, S)
+    a.update(.AskStop { id: "t1" }, S)
+    a.update(.Stop, S)
+    assert a.tab_faces()[0].ends
+}
+
+test "the stop sign of a folded box does not hide what somebody below it needs" {
+    for (mine, below, hides) in [(proto.Status.Working, proto.Status.Blocked, false), (.Blocked, .Blocked, false), (.Working, .Working, true)] {
+        let a = three()
+        a.update(.Tree(.Toggle), S)
+        a.threads[1].parent = .Some("t1")
+        is_now(mut a, 0, mine, .Plain, "")
+        a.threads[1].status = below
+        a.update(.AskStop { id: "t1" }, S)
+        a.update(.Stop, S)
+        a.update(.Tree(.Fold { id: "t1" }), S)
+        let d = a.diagram(1000.0)
+        let b = box_of(d, "t1")
+        assert b.folded && (b.states().1 == RED) == hides && a.sign_of(d.all[d.all.find_index({ m => m.id == "t1" }) ?? 99], b).0 == if hides { SIGN_INTERRUPT } else { SIGN_NEEDS_YOU }
+    }
+}
+
+test "the field lists agents in the order in which they matter" {
+    let a = tabs_of(9, 1240.0, 700.0, false)
+    let all = [(proto.Status.Exited, proto.Detail.Plain), (.Idle, .Plain), (.Idle, .Background), (.Working, .Plain), (.Idle, .Plain), (.Exited, .Failed), (.Idle, .Failed), (.Idle, .Asks), (.Blocked, .Plain)]
+    for i in 0..all.len { is_now(mut a, i, all[i].0, all[i].1, "") }
+    // This one has finished something that nobody has looked at yet.
+    a.unseen.push("t5")
+    a.update(.Press(.FindAgent), S)
+    assert keys_found(a) == ["agent $id" for id in ["t9", "t8", "t6", "t7", "t5", "t4", "t3", "t2", "t1"]]
+    assert [x.spoken().split(", ")[1].clone() for x in a.found()] == ["Needs you", "Asks you something", "Ended with an error", "Failed", "Idle", "Working", "Busy in the background", "Idle", "Ended"]
+    // News of one that works or asks changes nothing.
+    for id in ["t4", "t8"] { a.unseen.push(id.clone()) }
+    assert keys_found(a)[1] == "agent t8" && keys_found(a)[5] == "agent t4"
+    // Among those that fit as well, who needs the person is first, and then who asks or has failed.
+    a.update(.Find(.Type("name")), S)
+    assert [keys_found(a)[i].clone() for i in 0..5] == ["agent t9", "agent t8", "agent t6", "agent t7", "agent t1"]
+}
+
+test "the menus of an agent, a pane and a tab, and the field, can put away, and none has more than twelve entries" {
+    let a = shop()
+    a.update(.Open { id: "t2" }, S)
+    a.threads[1].chat = true
+    for asks in [false, true] {
+        for single in [true, false] {
+            is_now(mut a, 1, .Idle, if asks { .Asks } else { .Plain }, SHALL)
+            if !single { a.update(.OpenBeside { id: "t3" }, S); a.update(.Focus { at: a.pane_of("t2") ?? 9 }, S) }
+            for what in [About.Thread { id: "t2" }, .Pane { id: "t2" }, .Tab { at: 0, of: a.with_shown(a.chosen ?? 0).tabs[0].threads(), mark: "" }] {
+                let all = a.menu_for(what)
+                assert all.len() <= 12 && !all.is_empty()
+                if !single && (what is .Tab { .. }) { continue }
+                assert all.count({ e => e.key == "put away" && e.on() && e.m == Msg.PutAway { id: "t2" } }) == if asks { 1 } else { 0 }
+            }
+            let x = [x.clone() for x in a.actions() if x.key == "put away"]
+            assert x.len() == if asks { 1 } else { 0 } && (!asks || x[0].label == "Put away · name-t2")
+        }
+        a.update(.ClosePane { at: a.pane_of("t3") ?? 9 }, S)
+    }
+    // A tab that is not shown has it too.
+    is_now(mut a, 1, .Idle, .Failed, "")
+    a.update(.Open { id: "t1" }, S)
+    let what: About = .Tab { at: 0, of: ["t2"], mark: "" }
+    assert a.menu_for(what).any({ e => e.key == "put away" }) && a.menu_for(what).len() <= 12
+    // The folder is still there, behind one entry.
+    assert [e.key.clone() for e in a.menu_for(.Thread { id: "t2" })] == ["open", "open tab", "beside", "review", "put away", "folder", "copy id", "move", "stop"]
+    // One that was put away while the menu was open says so.
+    a.show_menu(.Thread { id: "t2" }, .Some(Anchor { x: 0.0, y: 0.0 }))
+    is_now(mut a, 1, .Idle, .Plain, "")
+    let left = [e.clone() for e in a.open_menu() if e.key == "put away"]
+    assert left.len() == 1 && left[0].why == "There is nothing left to put away"
+}

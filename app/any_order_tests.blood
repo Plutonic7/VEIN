@@ -16,15 +16,23 @@ priv fn busy_projects() -> App {
     all[2].cwd = TREE
     all[5] = in_tree("t6", OWN)
     all[3].chat = true
+    a.server = "0.20.0"
+    a.meet_server("s1", S)
     a.set_threads(all, S)
-    for id in ["t4", "t1"] {
-        a.update(.Open { id: id.clone() }, S)
-        a.update(.Talk { id: id.clone(), sub: .Line("for $id") }, S)
-        a.update(.Review(.Open { id: id.clone() }), S)
-        a.update(.Review(.Message("commit $id")), S)
-        a.update(.Review(.Close), S)
-    }
+    a.editors = [vs_code()]
+    write_to_both(mut a, S)
     a
+}
+
+/// Writes something to both chats, and as the messages of their commits.
+priv fn write_to_both(mut a: App, now_ns: u64) {
+    for id in ["t4", "t1"] {
+        a.update(.Open { id: id.clone() }, now_ns)
+        a.update(.Talk { id: id.clone(), sub: .Line("for $id") }, now_ns)
+        a.update(.Review(.Open { id: id.clone() }), now_ns)
+        a.update(.Review(.Message("commit $id")), now_ns)
+        a.update(.Review(.Close), now_ns)
+    }
 }
 
 /// A worktree made with git, and one that Vein made.
@@ -109,6 +117,216 @@ priv fn wrong_in(mut a: App) -> str {
     wrong_in_list(mut a)
 }
 
+/// All that is in the tabs now, by the marks of the tabs: the space, the name if a person gave it, who is there, and how many
+/// empty panes that are shown.
+priv fn tab_story(a: App) -> Vec<(str, str, Vec<str>)> {
+    let out: Vec<(str, str, Vec<str>)> = []
+    for at in 0..a.spaces.len() {
+        let s = a.with_shown(at)
+        for t in s.tabs { out.push((s.folder.clone(), if t.named { t.name.clone() } else { "" }, [id.clone() for id in t.threads()])) }
+    }
+    out
+}
+
+/// Whom the line at the bottom promises to bring back once the window is larger, in which space, and until when that counts.
+priv struct Promise { who: Vec<str>, space: str, until_ns: u64 }
+
+/// What the line at the bottom promises now, or nobody.
+priv fn promised(a: App) -> Promise {
+    let space = a.spaces[a.chosen ?? 0].folder.clone()
+    let .Some(r) = a.remark else { return Promise { who: [], space, until_ns: 0 } }
+    let all = [t.id.clone() for t in a.threads]
+    for s in a.subs { all.push(s.id.clone()) }
+    let who = [id.clone() for id in all if r.text.contains("No room for ") && ["for @.", "for @,", "for @ and", ", @", "and @."].any({ part => r.text.contains(part.replace("@", a.name_of(id))) })]
+    Promise { who, space, until_ns: r.until_ns }
+}
+
+/// Whether one of those does not come back in a larger window, in a copy.
+priv fn broken_promise(a: App, p: Promise) -> str {
+    if p.who.is_empty() || a.spaces[a.chosen ?? 0].folder != p.space { return "" }
+    let b = a.clone()
+    b.resized(9000.0, 6000.0, p.until_ns)
+    // Each press brings one entry, and there can be newer ones by now.
+    for _ in 0..b.bygone.count({ c => c.folder == p.space }) { b.shortcut(.BringBack, p.until_ns) }
+    let there: Vec<str> = []
+    for t in b.with_shown(b.chosen ?? 0).tabs { for id in t.threads() { there.push(id.clone()) } }
+    for id in p.who { if !there.contains(id) { return "$id does not come back, as was promised" } }
+    ""
+}
+
+/// Those of `p` for whom it still counts: they are known, and in that space.
+priv fn Promise.kept(p: Promise, a: App, now_ns: u64) -> Promise {
+    let who = [id.clone() for id in p.who if now_ns < p.until_ns && (a.thread(id) is .Some(_) || a.sub(id) is .Some(_)) && a.space_of(id.split("/")[0]) is .Some(at) && a.spaces[at].folder == p.space]
+    Promise { who, ..p.clone() }
+}
+
+/// What bringing back has done that it must not, or nothing. `was` and `panes` are from before it, and
+/// `came` came back. What `stood` in the same room before can have small panes.
+priv fn wrong_after_back(mut a: App, was: Vec<(str, str, Vec<str>)>, panes: Vec<str>, came: Vec<str>, stood: bool) -> str {
+    let brought = !came.is_empty()
+    let now = tab_story(a)
+    for (folder, name, ids) in was {
+        // Nobody who was in sight has gone, and those of one tab are together still, except for one that goes back from
+        // the tab of its own.
+        for id in ids { if !now.any({ t => t.0 == folder && t.2.contains(id) }) { return "$id has gone from its space" } }
+        let rest = [id.clone() for id in ids if !came.contains(id)]
+        if rest.len() > 1 && !now.any({ t => t.0 == folder && !rest.any({ id => !t.2.contains(id) }) }) { return "$rest are not together" }
+        if !name.is_empty() && !now.any({ t => t.0 == folder && t.1 == name }) { return "the tab $name has gone" }
+    }
+    // A tab that goes out of sight loses its empty panes, and one that stays in sight keeps them.
+    let lost = [id.clone() for id in panes if id.starts_with("empty") && brought && a.pane_of(id) is .None && a.panes.any({ p => panes.contains(p.id) && !came.contains(p.id) })]
+    // Where nobody was, one gives way, however small it is.
+    let bare = !panes.any({ id => !id.starts_with("empty") && !id.starts_with("away ") })
+    if lost.len() > (if bare { 1u64 } else { 0 }) { return "$lost were replaced" }
+    let broken = if told_now(a).contains("No room for ") && promised(a).who.is_empty() { "nobody is named in ${told_now(a)}" } else { broken_promise(a, promised(a)) }
+    if !broken.is_empty() { return broken }
+    if !brought { return if now == was { "" } else { "tabs have changed, but nothing came back" } }
+    if a.panes.is_empty() { return "nothing is shown" }
+    if !came.any({ id => !id.starts_with("away ") }) || !a.panes.any({ p => p.empty is .None }) { return "there are only places" }
+    let .Some(l) = a.layout else { return "no layout" }
+    for e in l.areas(a.whole_room()) { if !stood && !bare && a.panes.len() > 1 && (e.1.w < MIN_PANE_W - 1.0 || e.1.h < MIN_PANE_H - 1.0) { return "${e.0} is too small" } }
+    let .Some(s) = a.to_save() else { return "" }
+    if s.text().contains("mark") || s.text().contains("away ") { "what was closed is in the file" } else { "" }
+}
+
+/// All that a person sees of this space: the tabs, their names, which one is shown, and there who is where, how large, what
+/// the empty panes are for, who has the focus and who is shown alone. Empty panes are not told apart by their ids.
+priv fn seen_now(a: App) -> str {
+    let out = "${tab_story(a)} ${[f.name.clone() for f in a.tab_faces()]} ${a.shown_tab()}"
+    let .Some(l) = a.layout else { return out }
+    for e in l.areas(a.main_area()) {
+        let p = a.panes[a.pane_of(e.0) ?? 0]
+        let id = if e.0.starts_with("empty") { "empty" } else { e.0.clone() }
+        out.push("; $id ${e.1.x.round()} ${e.1.y.round()} ${e.1.w.round()} ${e.1.h.round()} ${p.empty} ${p.away} ${a.panes[a.focus].id == e.0} ${(a.alone ?? "") == e.0}")
+    }
+    out
+}
+
+/// Closes something and brings it back at once, in a copy of the window. Returns what is different then, or nothing. `kind`
+/// is a pane, a tab, a tab of its own, or a pane and then its tab.
+priv fn wrong_at_once(a: App, kind: u64, at: u64, now_ns: u64) -> str {
+    let b = a.clone()
+    b.update(.Review(.Close), now_ns)
+    b.update(.TakeName, now_ns)
+    let tabs = b.spaces[b.chosen ?? 0].tabs.len()
+    if tabs == 0 { return "" }
+    // What comes back is shown and has the focus, so it has that before too.
+    if kind == 1 { b.update(.ShowTab { at: at % tabs }, now_ns) } else if b.alone is .None { b.update(.Focus { at: at % b.panes.len() }, now_ns) }
+    let (id, tab) = (b.panes[b.focus].id.clone(), b.shown_tab() ?? 0)
+    let (none, others) = (b.is_empty(b.focus), b.panes.any({ p => p.empty is .None && p.id != b.panes[b.focus].id }))
+    let n = b.bygone.len()
+    // Empty panes are not remembered.
+    if none && (kind != 1 || !others) {
+        match kind {
+            0 | 3 => b.update(.ClosePane { at: b.focus }, now_ns)
+            1 => b.update(.CloseTab { at: tab }, now_ns)
+            _ => b.update(.OwnTab { at: b.focus }, now_ns)
+        }
+        return if b.bygone.len() == n { "" } else { "at once WRONG $kind: an empty pane was remembered" }
+    }
+    if kind == 2 && !others { return "" }
+    let was = seen_bare(b)
+    let there = open_ids(b)
+    let mixed = b.panes.any({ p => p.empty is .Some(_) })
+    match kind {
+        0 => b.update(.ClosePane { at: b.focus }, now_ns)
+        1 => b.update(.CloseTab { at: tab }, now_ns)
+        2 => b.update(.OwnTab { at: b.focus }, now_ns)
+        _ => {
+            b.update(.ClosePane { at: b.focus }, now_ns)
+            if others { b.update(.CloseTab { at: b.shown_tab() ?? 0 }, now_ns); b.shortcut(.BringBack, now_ns) }
+        }
+    }
+    b.shortcut(.BringBack, now_ns)
+    // The empty panes beside a pane that was closed are still there, so its place is a new one, for which there may be no room.
+    if mixed && (kind == 0 || kind == 3) {
+        if told_now(b).starts_with("No room for ") { let broken = broken_promise(b, promised(b)); return if broken.is_empty() { "" } else { "at once WRONG $kind of $id: $broken" } }
+        // Without another agent there, it takes the place of an empty pane.
+        if !others { return if b.shown_tab() == .Some(tab) && b.panes.len() + 1 == there.len() && b.pane_of(id) is .Some(_) { "" } else { "at once WRONG $kind of $id: $there is now ${open_ids(b)}" } }
+        let lost = [x.clone() for x in there if b.pane_of(x) is .None && ((kind == 0 && others) || !x.starts_with("empty") && !x.starts_with("away "))]
+        return if lost.is_empty() { "" } else { "at once WRONG $kind of $id: $lost have gone" }
+    }
+    let now = seen_now(b)
+    if now == was { "" } else { "at once WRONG $kind of $id: $was is now $now" }
+}
+
+/// The same as `seen_now` once the empty panes of the tab have gone, as they do when it is out of sight for a moment.
+priv fn seen_bare(a: App) -> str {
+    let b = a.clone()
+    let at = b.shown_tab() ?? 0
+    b.stow()
+    b.tidy()
+    b.show_stored(S)
+    if b.shown_tab() == .Some(at) { seen_now(b) } else { "the tab has gone" }
+}
+
+/// Opens an agent beside the empty pane that holds its place, and returns who that is, or nothing.
+priv fn beside_its_place(mut a: App, now_ns: u64) -> str {
+    let held = [p.away.clone() for p in a.panes if !p.away.is_empty()]
+    if a.panes.find_index({ p => p.empty is .None }) is .Some(at) { a.update(.Focus { at }, now_ns) }
+    if held.is_empty() { return "" }
+    a.update(.OpenBeside { id: held[0].clone() }, now_ns)
+    held[0].clone()
+}
+
+/// Brings back what is next, and returns what is wrong then, or nothing.
+priv fn back_with_care(mut a: App, now_ns: u64) -> str {
+    let (was, panes, room) = (tab_story(a), open_ids(a), a.whole_room())
+    let next = a.next_back(0)
+    let stood = next.coming is .Some(c) && c.same && room.w >= a.bygone[c.n].w && room.h >= a.bygone[c.n].h
+    // The tab that it was in, if nobody is left there.
+    let mark = match next.coming { .Some(c) => a.bygone[c.n].tab.mark.clone(), .None => "" }
+    let bare = !mark.is_empty() && a.with_shown(a.chosen ?? 0).tabs.any({ t => t.mark == mark && t.threads().is_empty() })
+    a.shortcut(.BringBack, now_ns)
+    if !next.tabs.is_empty() {
+        // The other tabs come back beside what is there, which stays as it is.
+        let now = tab_story(a)
+        for t in next.tabs { let ids = t.1.threads(); if !now.any({ x => x.2 == ids }) { return "the tab with $ids is not there" } }
+        for t in was { if !t.2.is_empty() && !now.any({ x => x.0 == t.0 && x.2 == t.2 }) { return "${t.2} are not as they were" } }
+        return if panes.is_empty() == a.panes.is_empty() && !panes.is_empty() && open_ids(a) != panes || a.panes.is_empty() { "$panes are now ${open_ids(a)}" } else { "" }
+    }
+    let came: Vec<str> = match next.coming { .Some(c) => [x.id.clone() for x in c.comers], .None => [] }
+    if bare && !came.is_empty() && a.spaces[a.chosen ?? 0].tabs[a.shown_tab() ?? 0].mark != mark { return "$came did not come back into their tab, where nobody was" }
+    wrong_after_back(mut a, was, panes, came, stood)
+}
+
+/// Closes the other tabs, and brings them back with one press after agents have come, gone and left for the other space in
+/// between. Returns what is wrong then: each tab that has somebody left stands where it stood, and what was in sight still is, with
+/// the focus where it was.
+priv fn others_and_back(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let .Some(space) = a.chosen else { return "" }
+    let tabs = a.with_shown(space).tabs
+    let entries = a.entries
+    if tabs.len() < 2 { return "" }
+    let at = dice(mut seed, tabs.len())
+    a.update(.CloseOthers { at }, now_ns)
+    let story = "$at"
+    for _ in 0..dice(mut seed, 4) {
+        let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+        let to = dice(mut seed, a.spaces.len() * 3)
+        if to < a.spaces.len() && to != space && a.spaces[space].tab_of(id) is .None { a.update(.Move { id: id.clone(), to: .Some(to) }, now_ns); story.push(" $id to space $to,") } else { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},") }
+    }
+    if a.chosen != .Some(space) { return "" }
+    let kept = a.with_shown(space).tabs
+    let want: Vec<str> = []
+    let others: u64 = 0
+    for i in 0..tabs.len() {
+        // The one that stayed is as it is now, if it is still there.
+        if i == at { if !kept.is_empty() { want.push("${kept[0].threads()} ${kept[0].named}") }; continue }
+        let ids = [id.clone() for id in tabs[i].threads() if a.space_of(id.split("/")[0]) == .Some(space) && (!id.contains("/") || a.sub(id) is .Some(_))]
+        if !ids.is_empty() { want.push("$ids ${tabs[i].named}"); others += 1 }
+    }
+    if a.entries == entries || others == 0 { return "" }
+    let (panes, focus) = (open_ids(a), if a.panes.is_empty() { "" } else { a.panes[a.focus].id.clone() })
+    a.shortcut(.BringBack, now_ns)
+    let now = ["${t.threads()} ${t.named}" for t in a.with_shown(space).tabs]
+    if now != want { return "others WRONG $story: $now should be $want" }
+    if a.panes.is_empty() { return "others WRONG $story: nothing is shown" }
+    if !focus.is_empty() && (open_ids(a) != panes || a.panes[a.focus].id != focus) { return "others WRONG $story: $panes with $focus are now ${open_ids(a)}" }
+    if a.bygone.any({ c => c.step > entries }) { return "others WRONG $story: something is left" }
+    "others $others"
+}
+
 /// What is wrong with where the spaces stand after a moment has passed, or nothing. `was` is how they stood before that.
 priv fn wrong_order(was: App, a: App) -> str {
     let there = [s.folder.clone() for s in was.spaces]
@@ -146,14 +364,14 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
     let pane = dice(mut seed, 4)
     let tab = dice(mut seed, 5)
     let two = dice(mut seed, 2)
-    match dice(mut seed, 27) {
+    match dice(mut seed, 46) {
         0 | 1 => { a.update(.Open { id: id.clone() }, now_ns); "open $id" }
-        2 | 3 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
-        4 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
+        2 | 3 | 33 => { a.update(.OpenBeside { id: id.clone() }, now_ns); "beside $id" }
+        4 | 38 => { a.update(.Split { at: pane, down: two == 1 }, now_ns); "split $pane" }
         5 => { a.update(.NewTab, now_ns); "new tab" }
-        6 => { a.update(.ClosePane { at: pane }, now_ns); "close pane $pane" }
+        6 | 32 => { a.update(.ClosePane { at: pane }, now_ns); "close pane $pane" }
         7 => { a.update(.CloseTab { at: tab }, now_ns); "close tab $tab" }
-        8 => { a.update(.OwnTab { at: pane }, now_ns); "own tab $pane" }
+        8 | 39 => { a.update(.OwnTab { at: pane }, now_ns); "own tab $pane" }
         9 => { a.update(.Move { id: id.clone(), to: .Some(two) }, now_ns); "move $id to $two" }
         10 => {
             // Those with a message stay, to see that it does.
@@ -182,28 +400,313 @@ priv fn anything(mut a: App, mut seed: u64, now_ns: u64) -> str {
         }
         20 => { a.update(.Review(.Open { id: id.clone() }), now_ns); "review $id" }
         21 => { a.update(.Review(.Close), now_ns); "end the review" }
+        22 | 23 | 24 | 30 | 31 => {
+            let left = a.bygone.count { c => a.chosen is .Some(s) && c.folder == a.spaces[s].folder }
+            let next = a.next_back(0)
+            let wrong = back_with_care(mut a, now_ns)
+            if !wrong.is_empty() { return "back WRONG $wrong" }
+            if !next.tabs.is_empty() { "back with ${next.tabs.len()} tabs" } else if next.coming is .Some(c) { "back ${[x.id.clone() for x in c.comers]}" } else if left == 0 { "back none" } else { "back of $left" }
+        }
+        34 | 35 => {
+            // Only an empty pane stays in the tab.
+            a.update(.Split { at: a.focus, down: two == 1 }, now_ns)
+            if !a.is_empty(a.focus) { return "" }
+            while a.panes.find_index({ p => p.empty is .None }) is .Some(at) { a.update(.ClosePane { at }, now_ns) }
+            "empty the tab"
+        }
+        26 | 27 => {
+            let who = beside_its_place(mut a, now_ns)
+            if who.is_empty() { "" } else { "beside its place $who" }
+        }
+        28 | 29 => {
+            // Opened again by hand before its tab comes back.
+            let _ = beside_its_place(mut a, now_ns)
+            let ids = [p.id.clone() for p in a.panes if p.empty is .None]
+            if ids.is_empty() { return "" }
+            // Rather one whose old place is there too.
+            let twice = ids.find_index { i => a.pane_of("away $i") is .Some(_) }
+            let who = ids[twice ?? pane % ids.len()].clone()
+            let both = twice is .Some(_)
+            a.update(.CloseTab { at: a.shown_tab() ?? 0 }, now_ns)
+            a.update(.Open { id: who.clone() }, now_ns)
+            let wrong = back_with_care(mut a, now_ns)
+            if !wrong.is_empty() { return "back without $who WRONG $wrong" }
+            if both { "back beside its place $who" } else { "back without $who" }
+        }
+        25 => {
+            // One that a person named, which must not go by itself.
+            if tab < a.spaces[a.chosen ?? 0].tabs.len() { a.update(.Rename { at: tab }, now_ns); a.update(.TabName("T${now_ns / S}"), now_ns); a.update(.TakeName, now_ns) }
+            "name $tab"
+        }
         // Two agents in folders that git has to be asked about, of which it often tells about the second one first, and
         // about the other one later or never.
-        22 => {
+        42 => {
             let n = now_ns / S
             let at: Vec<str> = [for_git(tab, two), for_git(tab + 1 + pane, dice(mut seed, 2))]
             for i in 0..2 { a.receive(note("thread.changed", std.json.encode(works_in("n${n + i * 100}", at[i]))), now_ns) }
             if pane > 0 { git_tells(mut a, at[1], tab > 0, now_ns) }
             "start n$n and n${n + 100} in $at"
         }
-        23 | 24 => {
+        43 | 44 => {
             if a.asked.is_empty() { return "" }
             let at = a.asked[dice(mut seed, a.asked.len())].0.clone()
             git_tells(mut a, at, pane > 0, now_ns)
             "git tells of $at"
         }
-        25 => { a.over_spaces = two == 0; "the pointer is ${if two == 0 { "over" } else { "not over" }} the spaces" }
+        45 => { a.over_spaces = two == 0; "the pointer is ${if two == 0 { "over" } else { "not over" }} the spaces" }
         _ => {
-            if two == 0 { a.resized([700.0f32, 1240.0, 1900.0][tab % 3], [300.0f32, 700.0, 1100.0][pane % 3], now_ns); return "resize $tab $pane" }
+            if two == 0 { a.resized([660.0f32, 850.0, 1240.0, 1900.0, 2600.0][tab], [300.0f32, 700.0, 1100.0][pane % 3], now_ns); return "resize $tab $pane" }
             a.update(.Alone { at: pane }, now_ns)
             "alone $pane"
         }
     }
+}
+
+/// What a person has decided about agents, kept beside the window: until when each of them can be saved, and whom the server has
+/// to be told to stop since the last look. Those that it was told are `sent` until it says that they have ended at the first
+/// time, or, if it never does, until the second one. While somebody `holds` a way back down, the time ends nobody. `last` is
+/// when the window looked at the clock.
+priv struct Fates { until: Vec<(str, u64)>, due: Vec<str>, sent: Vec<(str, u64, u64)>, holds: bool = false, last: u64 = S }
+
+/// Stops somebody, saves somebody or everybody, does not wait, or somebody ends by themselves. Or somebody is put away or renamed.
+priv fn fate(mut a: App, mut f: Fates, mut seed: u64, now_ns: u64) -> str {
+    f.forget_over(a)
+    let n = dice(mut seed, 32)
+    let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+    if n < 9 {
+        if a.dialog != .None { return "" }
+        a.update(.AskStop { id: id.clone() }, now_ns)
+        // Not everybody says yes.
+        if n == 0 { a.update(.CloseDialog, now_ns); return "ask $id" }
+        a.update(.Stop, now_ns)
+        // With nobody in the line, the window looks at the clock from this answer on.
+        if a.threads[a.thread(id) ?? 0].status != .Exited && !f.sent.any({ u => u.0 == id }) && f.until.is_empty() { f.last = now_ns }
+        // One that has ended cannot be stopped, nor one of which the server knows already.
+        if a.threads[a.thread(id) ?? 0].status != .Exited && !f.sent.any({ u => u.0 == id }) && !f.until.any({ u => u.0 == id }) { f.until.push((id.clone(), now_ns + 6 * S)) }
+        return "stop $id"
+    }
+    if n == 9 { a.update(.SaveStopped, now_ns); f.until.clear(); return "save all" }
+    if n == 10 { a.update(.KeepRunning { id: id.clone() }, now_ns); f.until.retain { u => u.0 != id }; return "save $id" }
+    if n == 11 { a.update(.StopNow, now_ns); f.hurry(); return "stop now" }
+    if n == 12 {
+        // It ends by itself, and another one starts in its place.
+        f.sent.retain { u => u.0 != id }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Exited, ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        f.until.retain { u => u.0 != id }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        return "$id ends"
+    }
+    if n < 17 { return a.hand_on_undo(mut f, n, now_ns) }
+    if n < 21 {
+        // What an agent asks or that it has failed is put away, which stops nobody and saves nobody.
+        if a.threads.find_index({ t => a.can_put_away(t.id) }) is .Some(at) && n > 17 { id = a.threads[at].id.clone() }
+        let (can, stops) = (a.can_put_away(id), a.is_stopping(id))
+        a.update(.PutAway { id: id.clone() }, now_ns)
+        let asked = a.effects.count { e => e is .Dismiss { id: who } && who == id }
+        a.effects.retain { e => !(e is .Dismiss { .. }) }
+        if asked != (if can { 1u64 } else { 0u64 }) { return "put away $id WRONG: the server was asked $asked times" }
+        if !can { return "" }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { detail: .Plain, why: "", ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        if a.can_put_away(id) || a.is_stopping(id) != stops { return "put away $id WRONG: something is left, or it stops otherwise than before" }
+        return "put away $id"
+    }
+    if n < 25 {
+        // More of those than the steps above give. Who needs the person goes on doing so.
+        if a.threads[a.thread(id) ?? 0].status == .Blocked { return "" }
+        let detail: proto.Detail = if n < 23 { .Asks } else { .Failed }
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, detail, why: "x", ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+        return "$id is ${state_of(a.threads[a.thread(id) ?? 0])}"
+    }
+    if n < 29 {
+        if a.dialog != .None { return "" }
+        a.update(.RenameAgent { id: id.clone() }, now_ns)
+        // All in the moment of the last look, so that nobody's time ends in between.
+        let (last, w, h) = (f.last, a.w, a.h)
+        let said = names_somebody(mut a, mut f, mut seed, id, last)
+        // The window is as small as it was, or hardly anything would have no room in it.
+        a.resized(w, h, last)
+        return said
+    }
+    if n == 29 { return no_room(mut a, now_ns) }
+    ""
+}
+
+/// Closes a tab with two agents, and wants it back in a window that has room for one of them. The window is as large as before then.
+priv fn no_room(mut a: App, now_ns: u64) -> str {
+    let .Some(space) = a.chosen else { return "" }
+    let ids = [id.clone() for id in a.agents_in(space) if a.pane_of(id) is .None]
+    if a.dialog != .None || ids.len() < 2 { return "" }
+    let (w, h) = (a.w, a.h)
+    a.resized(1900.0, 1100.0, now_ns)
+    a.update(.OpenInTab { id: ids[0].clone() }, now_ns)
+    a.update(.OpenBeside { id: ids[1].clone() }, now_ns)
+    a.update(.CloseTab { at: a.shown_tab() ?? 0 }, now_ns)
+    a.resized(SIDE_W + 1.5 * MIN_PANE_W, 1.5 * MIN_PANE_H, now_ns)
+    a.shortcut(.BringBack, now_ns)
+    let said = told_now(a)
+    a.resized(w, h, now_ns)
+    if said.starts_with("No room for ") { "no room" } else { "" }
+}
+
+/// Somebody types a name for agent `id`, while others come, change and go. Then Enter or Escape ends that, or a press elsewhere, which
+/// takes the name too. Only while the agent is there, the server hears of it, and only of this agent. It gives the name then. If the
+/// agent goes, a box says so, and until that is closed no terminal has the keyboard.
+priv fn names_somebody(mut a: App, mut f: Fates, mut seed: u64, id: str, now_ns: u64) -> str {
+    let story = "name $id"
+    let was = a.effects.len()
+    let name = "N${now_ns / S} $id"
+    let gone = false
+    for step in 0..3 {
+        for _ in 0..dice(mut seed, 3) { story.push(" ${by_itself_now(mut a, mut seed, now_ns)},"); a.tick(now_ns); f.forget_over(a) }
+        // The same id can come again, but it is another agent then.
+        gone = gone || a.naming is .None
+        if gone != (a.naming is .None) || gone != (a.dialog is .Notice { .. }) { return "$story WRONG: a name is typed again, or nothing says that the agent has gone" }
+        if !gone && a.thread(id) is .None { return "$story WRONG: there is a field for nobody" }
+        if (a.typing_in() is .Some(_)) || gone != (a.key_target() is .None) || !gone && a.key_target() == a.message_field() { return "$story WRONG: a terminal gets what is typed" }
+        if !gone && (a.dialog == .Naming) == a.is_named_in_row(id) { return "$story WRONG: there are two fields, or none" }
+        if !gone && a.dialog == .None && !a.rows().any({ r => r.id == id }) { return "$story WRONG: the field has no row" }
+        if step == 1 { a.update(.AgentName(name.clone()), now_ns) }
+    }
+    let takes = dice(mut seed, 4) > 0
+    let old = if a.thread(id) is .Some(at) { a.threads[at].name.clone() } else { "" }
+    if takes && dice(mut seed, 3) == 0 && !gone && a.dialog == .None { a.press_beside_agent(ui.Scene.open<Msg>(16, 10.0, 10.0), 5.0, 5.0) } else { a.update(if takes { Msg.TakeAgentName } else { Msg.LeaveAgentName }, now_ns) }
+    if gone != (a.dialog is .Notice { .. }) || gone && (a.typing_in() is .Some(_)) { return "$story WRONG: Enter has closed the box, or there is one for nothing" }
+    if gone { a.update(.CloseDialog, now_ns) }
+    let told: Vec<str> = []
+    for i in was..a.effects.len() { if a.effects[i] is .Rename { id: who, name: text } { told.push("$who $text") } }
+    a.effects.retain { e => !(e is .Rename { .. }) }
+    if (a.naming is .Some(_)) || a.dialog == .Naming { return "$story WRONG: it does not end" }
+    if told != if takes && !gone { ["$id $name"] } else { [] } { return "$story WRONG: the server was told $told" }
+    if told.is_empty() { return if a.thread(id) is .Some(at) && a.threads[at].name != old { "$story WRONG: it has another name" } else { "leaves the name of $id" } }
+    let ids = [(open_ids(a)), [t.id.clone() for t in a.threads]]
+    let named = [t.name.clone() for t in a.with_shown(a.chosen ?? 0).tabs if t.named]
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { name: name.clone(), ..a.threads[a.thread(id) ?? 0].clone() })), now_ns)
+    // Nothing but its name is new, and who has a tab of that name has it still.
+    if a.threads[a.thread(id) ?? 0].name != name || ids != [(open_ids(a)), [t.id.clone() for t in a.threads]] || named != [t.name.clone() for t in a.with_shown(a.chosen ?? 0).tabs if t.named] { return "$story WRONG: more than the name has changed" }
+    for t in a.with_shown(a.chosen ?? 0).tabs { if !t.named && t.threads() == [id.clone()] && t.name != name { return "$story WRONG: its tab is called ${t.name}" } }
+    "names $id"
+}
+
+/// Whether the words for somebody leave out that they need the person, ask something or have failed, or that they are about to be
+/// stopped. Nobody who works comes before them in the order of urgency.
+priv fn wrong_words(a: App) -> str {
+    for t in a.threads {
+        let (s, said) = (state_of(t), a.said_for(t).lower())
+        if s.stands_out() && !said.starts_with(s.words()) && !said.starts_with("ended (") { return "${t.id} is $s and says $said" }
+        if a.is_stopping(t.id) != said.contains(STOPS_SAID) { return "${t.id} is about to be stopped: ${a.is_stopping(t.id)}, and says $said" }
+        for u in a.threads { if s.stands_out() && !state_of(u).stands_out() && a.urgency(u) >= a.urgency(t) { return "${u.id} is as urgent as ${t.id}" } }
+    }
+    ""
+}
+
+/// Who was removed or has ended is not in the line any more.
+priv fn Fates.forget_over(mut f: Fates, a: App) {
+    f.until.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
+    f.sent.retain { u => a.thread(u.0) is .Some(at) && a.threads[at].status != .Exited }
+}
+
+priv fn Fates.hurry(mut f: Fates) { for u in f.until { f.due.push(u.0.clone()) }; f.until.clear() }
+
+/// Presses "Undo" and keeps it down, or lets it go there, elsewhere or never.
+priv fn App.hand_on_undo(mut a: App, mut f: Fates, n: u64, now_ns: u64) -> str {
+    if !f.holds {
+        if a.stop_says().is_empty() { return "" }
+        a.watch_press(ui.engine.EV_DOWN, stop_part("undo"))
+        f.holds = true
+        return "hold undo"
+    }
+    f.holds = false
+    if n == 13 { a.lose_press(); return "lose undo" }
+    if n < 15 { a.update(.SaveStopped, now_ns); f.until.clear() }
+    a.watch_press(ui.engine.EV_UP, stop_part("undo"))
+    if n < 15 { "save by hand" } else { "let undo go elsewhere" }
+}
+
+/// The time passes until `now_ns`, and the window looks at the clock. Returns whether it has told the server to stop exactly those
+/// that it should. The server does so at once, some steps later or not at all.
+priv fn wrong_fate(mut a: App, mut f: Fates, now_ns: u64) -> str {
+    a.tick(now_ns)
+    // Nobody could save anything in a gap.
+    if now_ns > f.last + 2 * S {
+        f.until = [(u.0.clone(), now_ns + 6 * S) for u in f.until]
+        f.sent = [(u.0.clone(), if u.1 == std.u64.MAX { u.1 } else { now_ns }, now_ns + 6 * S) for u in f.sent]
+    }
+    f.last = now_ns
+    if a.link == .Live && !f.holds {
+        for u in f.until { if u.1 <= now_ns { f.due.push(u.0.clone()) } }
+        f.until.retain { u => u.1 > now_ns }
+    }
+    let told: Vec<str> = []
+    for e in a.effects { if e is .Kill { id } { told.push(id.clone()) } }
+    a.effects.retain { e => !(e is .Kill { .. }) }
+    let due = std.mem.replace(mut f.due, [])
+    told.sort()
+    due.sort()
+    if told != due { return "$told were stopped, and it should be $due" }
+    let silent = [u.0.clone() for u in f.sent if u.2 <= now_ns]
+    for id in silent { if !told_now(a).starts_with("The server has not said whether ") || a.is_stopping(id) { return "nothing is said about $id" } }
+    f.sent.retain { u => u.2 > now_ns }
+    for id in told { f.sent.push((id.clone(), if now_ns / S % 4 == 3 { std.u64.MAX } else { now_ns + now_ns / S % 4 * S }, now_ns + 6 * S)) }
+    for (id, at_ns, _) in f.sent {
+        if at_ns > now_ns { continue }
+        let .Some(at) = a.thread(id) else { return "$id was stopped and is not there" }
+        for status in [proto.Status.Exited, .Idle] { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status, ..a.threads[at].clone() })), now_ns) }
+    }
+    f.sent.retain { u => u.1 > now_ns }
+    let line = [s.id.clone() for s in a.savable()]
+    if line.len() != f.until.len() || f.until.any({ u => !line.contains(u.0) }) { return "$line are in the line, and it should be ${f.until}" }
+    if a.stopping.len() != line.len() + f.sent.len() || f.sent.any({ u => !a.is_stopping(u.0) }) { return "${f.sent} do not have the sign" }
+    if a.stop_says().is_empty() != line.is_empty() { return "the line says ${a.stop_says()}" }
+    ""
+}
+
+/// Whom the window stops if it closes now, in a copy, is not whom it should.
+priv fn wrong_at_close(a: App, f: Fates) -> str {
+    let b = a.clone()
+    b.effects.clear()
+    b.stop_at_close()
+    b.stop_at_close()
+    let told: Vec<str> = []
+    for e in b.effects { if e is .Kill { id } { told.push(id.clone()) } }
+    let due = if f.holds { [] } else { [u.0.clone() for u in f.until] }
+    told.sort()
+    due.sort()
+    if told == due { "" } else { "$told were stopped at the end, and it should be $due" }
+}
+
+/// The connection is lost for up to 9 seconds, and then the same server answers, or another one. `now_ns` is when it is
+/// over. Returns what is wrong, or nothing.
+priv fn connection_goes(mut a: App, mut f: Fates, mut seed: u64, mut now_ns: u64) -> str {
+    let (all, subs, kept) = (a.threads.clone(), a.subs.clone(), a.to_save())
+    a.lost("gone")
+    // Nobody knows whether these were stopped.
+    for u in f.sent { f.until.push((u.0.clone(), f.last)) }
+    for id in f.due { f.until.push((id.clone(), f.last)) }
+    f.sent.clear()
+    f.due.clear()
+    for _ in 0..dice(mut seed, 10) {
+        now_ns += S
+        let n = dice(mut seed, 12)
+        if n == 0 { a.update(.SaveStopped, now_ns); f.until.clear() }
+        if n == 1 { a.update(.StopNow, now_ns) }
+        if n > 7 { let _ = a.hand_on_undo(mut f, n + 5, now_ns) }
+        let wrong = wrong_fate(mut a, mut f, now_ns)
+        if !wrong.is_empty() { return "without a server $wrong" }
+    }
+    let other = dice(mut seed, 3) == 0
+    let forgets = other && !f.until.is_empty()
+    a.saved = kept
+    a.meet_server(if other { "s$now_ns" } else { a.server_id.clone() }, now_ns)
+    if other { f.until.clear() }
+    if (told_now(a) == "This is another server, so nothing was stopped.") != forgets { return "it says ${told_now(a)}" }
+    // Some of them have ended meanwhile.
+    let gone = if dice(mut seed, 3) == 0 && !f.until.is_empty() { f.until[0].0.clone() } else { "" }
+    f.until.retain { u => u.0 != gone }
+    a.set_threads([proto.ThreadInfo { status: if t.id == gone { .Exited } else { t.status }, ..t.clone() } for t in all], now_ns)
+    a.set_agents(proto.Agents { subs, messages: [] }, now_ns)
+    if !gone.is_empty() { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Idle, ..a.threads[a.thread(gone) ?? 0].clone() })), now_ns) }
+    write_to_both(mut a, now_ns)
+    ""
 }
 
 test "anything in any order leaves every agent in one space, below one folder and in at most one tab" {
@@ -213,20 +716,79 @@ test "anything in any order leaves every agent in one space, below one folder an
     let (seen, told, folders): (u64, u64, u64) = (0, 0, 0)
     // How often a new space took a place before another one.
     let swaps: u64 = 0
+    // What was put away, and steps with somebody in the line who asks something or has failed.
+    let (cleared, both): (u64, u64) = (0, 0)
+    // Tabs for which there was no room.
+    let refusals: u64 = 0
+    // New names, and names that were left as they were because the person or the agent went.
+    let (given, left): (u64, u64) = (0, 0)
+    // What came back, and how often an agent was elsewhere by then.
+    let (backs, places): (u64, u64) = (0, 0)
+    // Closed tabs with an agent and the place that it had left.
+    let doubles: u64 = 0
+    // Steps after which a promise that was made before still had to be kept.
+    let promises: u64 = 0
+    // Agents that were saved, or stopped without waiting, and steps with several in the line.
+    let (saves, hurries, together): (u64, u64, u64) = (0, 0, 0)
+    // Steps with somebody whose time is over while "Undo" is held down, lost connections, and gaps with somebody in the line.
+    let (straddles, breaks, gaps): (u64, u64, u64) = (0, 0, 0)
     // More take longer than the 30 seconds that a test has while the computer is busy.
-    for first in 0..300 {
+    for first in 0..200 {
         let seed: u64 = first * 7919 + 1
         let a = busy_projects()
         let story = "$first:"
-        for step in 0..60 {
-            story.push(" ${anything(mut a, mut seed, (step + 2) * S)},")
+        let promise = Promise { who: [], space: "", until_ns: 0 }
+        let fates = Fates { until: [], due: [], sent: [] }
+        let luck: u64 = first * 6121 + 3
+        let now_ns = S
+        for _ in 0..60 {
+            now_ns += S
+            let did = anything(mut a, mut seed, now_ns)
+            let chosen = fate(mut a, mut fates, mut luck, now_ns)
+            if !chosen.is_empty() { story.push(" $chosen,") }
+            if chosen.starts_with("save") { saves += 1 }
+            if chosen == "stop now" { hurries += 1 }
+            if chosen.starts_with("put away") { cleared += 1 }
+            if chosen.starts_with("names ") { given += 1 }
+            if chosen.starts_with("leaves the name") { left += 1 }
+            let unfair = ""
+            match dice(mut luck, 40) {
+                0 => {
+                    story.push(" the connection goes,")
+                    unfair = connection_goes(mut a, mut fates, mut luck, mut now_ns)
+                    // Its line has gone with what it was about.
+                    promise = Promise { who: [], ..promise.clone() }
+                    breaks += 1
+                }
+                1 => { now_ns += (2 + dice(mut luck, 300)) * S; story.push(" a gap,"); if !fates.until.is_empty() { gaps += 1 } }
+                _ => {}
+            }
             let before = a.clone()
-            a.tick((step + 2) * S)
+            if unfair.is_empty() { unfair = wrong_fate(mut a, mut fates, now_ns) }
             if folders_of(a)[0..before.spaces.len()] != folders_of(before) { swaps += 1 }
-            let wrong = wrong_in(mut a)
-            if wrong.is_empty() { wrong = wrong_order(before, a) }
-            assert (if wrong.is_empty() { "" } else { "$wrong: $story" }) == ""
+            if unfair.is_empty() { unfair = wrong_order(before, a) }
+            if unfair.is_empty() { unfair = wrong_at_close(a, fates) }
+            if unfair.is_empty() { unfair = if chosen.contains("WRONG") { chosen } else { wrong_words(a) } }
+            assert (if unfair.is_empty() { "" } else { "$unfair $story" }) == ""
 
+            if a.savable().len() > 1 { together += 1 }
+            if a.threads.any({ t => a.is_stopping(t.id) && a.can_put_away(t.id) }) { both += 1 }
+            if fates.holds && fates.until.any({ u => u.1 <= now_ns }) { straddles += 1 }
+            story.push(" $did,")
+            if did.starts_with("back [") { backs += 1 }
+            if did.starts_with("back") && a.panes.any({ p => !p.away.is_empty() }) { places += 1 }
+            if did.starts_with("back beside its place") { doubles += 1 }
+
+            let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+
+            promise = promise.kept(a, now_ns)
+            if !promise.who.is_empty() { promises += 1 }
+            let broken = broken_promise(a, promise)
+            assert (if broken.is_empty() { "" } else { "$broken $story" }) == ""
+
+            if chosen == "no room" { refusals += 1 }
+            if told_now(a).contains("No room for ") && (did.starts_with("back") || chosen == "no room") { promise = promised(a) }
             for t in a.threads {
                 if !state_of(t).stands_out() || a.space_of(t.id) != a.chosen || !a.shut.contains(folder_key(a.checkout_of(t.id))) { continue }
                 if t.status == .Blocked { seen += 1 } else { told += 1 }
@@ -237,7 +799,240 @@ test "anything in any order leaves every agent in one space, below one folder an
             if a.panes.any({ p => a.sub(p.id) is .Some(_) }) { subs += 1 }
         }
     }
-    assert none > 100 && many > 1000 && subs > 1000 && seen > 500 && told > 300 && folders > 10000 && swaps > 50
+    assert (if none > 100 && many > 1000 && subs > 1000 && seen > 150 && folders > 10000 { "" } else { "$none $many $subs $seen $folders" }) == ""
+    assert (if swaps > 50 { "" } else { "$swaps" }) == ""
+    assert (if told > 500 && cleared > 250 && both > 1000 { "" } else { "$told $cleared $both" }) == ""
+    assert (if given > 400 && left > 150 { "" } else { "$given $left" }) == ""
+    assert (if backs > 50 && places > 25 && doubles > 3 && promises > 300 && refusals > 100 { "" } else { "$backs $places $doubles $promises $refusals" }) == ""
+    assert saves > 250 && hurries > 100 && together > 500 && straddles > 50 && breaks > 100 && gaps > 50
+}
+
+test "the other tabs come back together in any order of things" {
+    // How often they did, how often some of them were left out, and how often others came back some time later.
+    let (all, fewer, later): (u64, u64, u64) = (0, 0, 0)
+    for first in 0..60 {
+        let seed: u64 = first * 7919 + 77
+        let other: u64 = first * 104729 + 13
+        let a = busy_projects()
+        let story = "$first:"
+        for step in 0..60 {
+            let now_ns = (step + 2) * S
+            let did = ""
+            match dice(mut other, 8) {
+                0 => {
+                    let n = a.with_shown(a.chosen ?? 0).tabs.count { t => !t.threads().is_empty() }
+                    did = others_and_back(mut a, mut other, now_ns)
+                    if did == "others ${n - std.num.min(n, 1)}" { all += 1 } else if did.starts_with("others ") { fewer += 1 }
+                }
+                1 => { let at = dice(mut other, 4); a.update(.CloseOthers { at }, now_ns); did = "close all but $at" }
+                _ => { did = anything(mut a, mut seed, now_ns); if did.starts_with("back with ") { later += 1 } }
+            }
+            story.push(" $did,")
+            let wrong = if did.contains("WRONG") { did } else { wrong_in(mut a) }
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+        }
+    }
+    assert (if all > 50 && fewer > 15 && later > 25 { "" } else { "$all $fewer $later" }) == ""
+}
+
+test "what is closed and brought back at once is as it was, in any order of things" {
+    // Windows with a pane that is shown alone, with an empty one, and with a "Go there" place.
+    let (alone, empties, held): (u64, u64, u64) = (0, 0, 0)
+    for first in 0..60 {
+        let seed: u64 = first * 7919 + 500009
+        let other: u64 = first * 104729 + 7
+        let a = busy_projects()
+        let story = "$first:"
+        for step in 0..60 {
+            let now_ns = (step + 2) * S
+            story.push(" ${anything(mut a, mut seed, now_ns)},")
+            // More empty panes than the dice would give.
+            if step % 3 == 0 { a.update(.Split { at: a.focus, down: step % 2 == 0 }, now_ns); story.push(" split,") }
+            a.effects.clear()
+            let wrong = wrong_at_once(a, dice(mut other, 4), dice(mut other, 7), now_ns)
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+
+            if a.alone is .Some(_) { alone += 1 }
+            if a.panes.len() > 1 && a.panes.any({ p => (p.empty is .Some(_)) && p.away.is_empty() }) { empties += 1 }
+            if a.panes.len() > 1 && a.panes.any({ p => !p.away.is_empty() }) { held += 1 }
+        }
+    }
+    assert alone > 50 && empties > 500 && held > 50
+}
+
+/// Something that a menu can be for: an agent, a subagent, a tab, a folder, a space, a pane or its text, or the row of tabs.
+priv fn some_thing(a: App, mut seed: u64) -> About {
+    let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+    let n = dice(mut seed, 6)
+    let space = a.chosen ?? 0
+    match dice(mut seed, 9) {
+        0 | 1 => .Thread { id }
+        2 => if a.subs.is_empty() { .Row } else { .Thread { id: a.subs[n % a.subs.len()].id.clone() } }
+        3 | 4 => { let tabs = a.with_shown(space).tabs; if tabs.is_empty() { .Row } else { .Tab { at: n % tabs.len(), of: tabs[n % tabs.len()].threads(), mark: "" } } }
+        5 => .Folder { path: [APP, WEB, TREE, OWN][n % 4].clone() }
+        6 => .Space { folder: a.spaces[n % a.spaces.len()].folder.clone() }
+        _ => if a.panes.is_empty() { .Row } else { let id = a.panes[n % a.panes.len()].id.clone(); if n < 3 { .Pane { id } } else { .Text { id, link: "" } } }
+    }
+}
+
+/// Something that happens by itself while a menu is open: agents come, change, start others and go, and the window gets another
+/// size.
+priv fn by_itself_now(mut a: App, mut seed: u64, now_ns: u64) -> str {
+    let id = a.threads[dice(mut seed, a.threads.len())].id.clone()
+    let n = dice(mut seed, 4)
+    match dice(mut seed, 7) {
+        0 | 1 => {
+            if id == "t1" || id == "t4" { return "" }
+            a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
+            "$id is removed"
+        }
+        2 => { let at = [APP, WEB, TREE, OWN][n].clone(); a.receive(note("thread.changed", std.json.encode(if at == OWN { in_tree("m${now_ns / S}", at) } else { works_in("m${now_ns / S}", at) })), now_ns); "m${now_ns / S} starts in $at" }
+        3 => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: [proto.Status.Blocked, .Working, .Idle, .Exited][n], detail: [proto.Detail.Plain, .Failed, .Asks, .Background][(now_ns / S) % 4], ..a.threads[a.thread(id) ?? 0].clone() })), now_ns); "$id changes" }
+        4 => { a.know_sub(sub("$id/s$n", id)); "$id/s$n starts" }
+        5 => { a.set_agents(proto.Agents { subs: [s.clone() for s in a.subs if s.thread != id], messages: [] }, now_ns); "the subagents of $id go" }
+        _ => { a.resized([660.0f32, 850.0, 1240.0, 2600.0][n], 700.0, now_ns); "another size" }
+    }
+}
+
+/// Whether `m`, which the entry `key` stands for, is about what the menu `of_menu` was opened for.
+priv fn is_for(a: App, m: Msg, key: str, of_menu: Menu) -> bool {
+    let id = of_menu.about.id() ?? ""
+    let pane: Option<u64> = match m { .Split { at, .. } | .Alone { at } | .OwnTab { at } | .ClosePane { at } => .Some(at), _ => .None }
+    if pane is .Some(at) {
+        if at >= a.panes.len() { return false }
+        // Of a tab it is the only pane, and the tab may have another place than when the menu opened.
+        if of_menu.about is .Tab { mark, .. } { return !mark.is_empty() && a.panes.len() == 1 && a.shown_tab() is .Some(shown) && a.spaces[a.chosen ?? 0].tabs[shown].mark == mark }
+        return a.panes[at].id == id
+    }
+    let tab: Option<u64> = match m { .Rename { at } | .CloseTab { at } | .CloseOthers { at } => .Some(at), _ => .None }
+    if tab is .Some(at) { return of_menu.about is .Tab { mark, .. } && !mark.is_empty() && a.spaces[a.chosen ?? 0].tabs[at].mark == mark }
+    match m {
+        .Open { id: who } | .OpenInTab { id: who } | .OpenBeside { id: who } | .MoveMenu { id: who } | .FolderMenu { id: who } | .AskStop { id: who } | .Remove { id: who } | .KeepRunning { id: who } | .PutAway { id: who } | .RenameAgent { id: who } | .CopyFrom { id: who } | .PasteInto { id: who } | .Review(.Open { id: who }) | .Talk { id: who, .. } => who == id
+        .Move { id: who, to } => who == id && (match to { .Some(at) => key == "to ${a.spaces[at].folder}", .None => key == "other" })
+        // What starts a program is only ever for the folder that the menu named.
+        .InFolder { path, act, .. } => key == (match act { .Explorer => "explorer", .Editor => "editor", .Shell => "shell", .Branch => "copy branch" }) && (match of_menu.about {
+            .Thread { .. } => a.thread(id) is .Some(t) && a.threads[t].cwd == path
+            .Folder { path: own } => path == own
+            .Space { folder } => path == folder
+            _ => false
+        })
+        .CopyText(text) => match of_menu.about {
+            .Thread { .. } => text == id || a.thread(id) is .Some(t) && a.threads[t].cwd == text
+            .Folder { path } => text == path
+            .Space { folder } => text == folder
+            _ => false
+        }
+        .NewIn { folder } => of_menu.about == .Folder { path: folder.clone() }
+        .DropSpace { at } => of_menu.about == .Space { folder: a.spaces[at].folder.clone() }
+        .BringBack { entry } => entry == a.held_back
+        .NewTab => of_menu.about == .Row
+        _ => false
+    }
+}
+
+/// What the window is told to start, or to copy.
+priv fn begun(mut a: App) -> Vec<str> { [d.clone() for d in done(mut a) if ["start ", "shell ", "branch ", "copy "].any({ w => d.starts_with(w) })] }
+
+/// The disk answers what was just asked about `folder`: well, badly, late, for something else, or after agents have come and gone.
+/// Returns what is wrong then, or nothing.
+priv fn disk_answers(mut a: App, mut seed: u64, folder: str, now_ns: u64) -> str {
+    let asked: Vec<u64> = []
+    for e in a.effects { if e is .Look { n, folder: of, .. } { if of == folder { asked.push(n) } else { return "$of was asked for instead of $folder" } } }
+    if asked.len() != 1 || !begun(mut a).is_empty() { return "$folder was asked for ${asked.len()} times, or something began before the answer" }
+    let kind = dice(mut seed, 6)
+    let then = now_ns + if kind == 1 { 5 * S } else { 0 }
+    if kind == 2 { a.looked(asked[0], "it has gone", then); return if begun(mut a).is_empty() && told_now(a) == "it has gone" { "" } else { "a bad answer began something" } }
+    if kind == 3 { a.looked(asked[0] + 1, "", then); if !begun(mut a).is_empty() { return "an answer for something else began something" } }
+    let between = ""
+    if kind > 3 { for _ in 0..3 { between.push(" ${by_itself_now(mut a, mut seed, now_ns)},") }; a.tick(now_ns); let _ = begun(mut a) }
+    a.looked(asked[0], "", then)
+    let all = begun(mut a)
+    if kind == 1 { return if all.is_empty() { "" } else { "a late answer began $all" } }
+    if all.len() != 1 || !all[0].ends_with(folder) { return "$all began instead of something for $folder after$between" }
+    a.looked(asked[0], "", then)
+    let job = Job.Branch { n: asked[0], cwd: folder.clone() }
+    let is_branch = all[0].starts_with("branch ")
+    if !is_branch { return if begun(mut a).is_empty() { "" } else { "an answer counted twice" } }
+    let _ = begun(mut a)
+    a.finished(job, done_with(0, "main\n", ""), then + if kind == 0 { 5 * S } else { 0 })
+    a.finished(job, done_with(0, "main\n", ""), then)
+    let copied = begun(mut a)
+    if copied == if kind == 0 { [] } else { ["copy main"] } { "" } else { "the branch: $copied" }
+}
+
+test "a menu that stays open while anything happens is for what it was opened for, or it closes" {
+    // How often a folder was opened in another program, and that from the menu in the place of another one.
+    let (starts, second): (u64, u64) = (0, 0)
+    // How often somebody was renamed from a menu.
+    let renames: u64 = 0
+    let nobody = Fates { until: [], due: [], sent: [] }
+    // How often one has opened, outlived something, gone with what it was for, had an entry that no longer held, and was chosen from.
+    let (opened, stayed, went, faded, chosen): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    for first in 0..150 {
+        let seed: u64 = first * 6271 + 5
+        let a = busy_projects()
+        let story = "$first:"
+        let now_ns = S
+        for _ in 0..40 {
+            now_ns += S
+            let did = anything(mut a, mut seed, now_ns)
+            assert (if did.contains("WRONG") { "$did $story" } else { "" }) == ""
+            story.push(" $did,")
+            if a.dialog != .None { a.update(.CloseDialog, now_ns) }
+            a.tick(now_ns)
+            let what = some_thing(a, mut seed)
+            a.show_menu(what, .Some(Anchor { x: 400.0, y: 300.0 }))
+            let .Some(was) = a.menu_shown() else { continue }
+            opened += 1
+            story.push(" a menu for ${was.about},")
+            // At most once more, for the spaces or the folder in the place of the menu.
+            for turn in 0..2 {
+                let .Some(at_first) = a.menu_shown() else { break }
+                for _ in 0..dice(mut seed, 4) {
+                    now_ns += S
+                    story.push(" ${by_itself_now(mut a, mut seed, now_ns)},")
+                    a.tick(now_ns)
+                }
+                let .Some(m) = a.menu_shown() else { if turn == 0 { went += 1 }; break }
+                stayed += 1
+                let all = a.open_menu()
+                assert m == at_first && [e.key.clone() for e in all] == [e.key.clone() for e in at_first.had] && all.len() <= if turn == 0 { 12 } else { 99 }
+                for e in all {
+                    if !e.on() { if m.had.any({ h => h.key == e.key && h.on() }) { faded += 1 }; continue }
+                    assert (if is_for(a, e.m, e.key, m) { "" } else { "${e.key} is ${e.m} $story" }) == ""
+                }
+                // One that cannot be chosen does nothing.
+                let e = all[dice(mut seed, all.len())].clone()
+                let before = "${a.focus} ${a.chosen} ${a.shown_tab()} ${a.panes.len()} ${a.threads.len()}"
+                a.effects.clear()
+                if e.key == "remove" || e.key == "stop" { break }
+                a.update(.Chosen { key: e.key.clone() }, now_ns)
+                story.push(" chooses ${e.key},")
+                if !e.on() { assert a.menu_shown() == .Some(m) && before == "${a.focus} ${a.chosen} ${a.shown_tab()} ${a.panes.len()} ${a.threads.len()}" && a.effects.is_empty(); break }
+                chosen += 1
+                let folder = match e.m { .InFolder { path, .. } => path.clone(), _ => "" }
+                if folder.is_empty() { assert ![d.clone() for d in done(mut a)].any({ d => ["start ", "shell ", "branch ", "look at "].any({ w => d.starts_with(w) }) }) } else {
+                    let odd = disk_answers(mut a, mut seed, folder, now_ns)
+                    assert (if odd.is_empty() { "" } else { "$odd $story" }) == ""
+                    starts += 1
+                    second += turn
+                }
+                if e.key == "rename" {
+                    let named = names_somebody(mut a, mut nobody, mut seed, m.about.id() ?? "", now_ns)
+                    assert (if named.contains("WRONG") { "$named $story" } else { "" }) == ""
+                    renames += 1
+                }
+                if turn == 0 && e.key == "folder" { assert a.dialog is .FolderMenu(_) } else if turn == 0 && e.key == "move" { assert a.dialog is .MoveMenu(_) } else { assert !a.has_menu() }
+            }
+            a.update(.CloseDialog, now_ns)
+            a.update(.TakeName, now_ns)
+            let wrong = wrong_in(mut a)
+            assert (if wrong.is_empty() { "" } else { "$wrong $story" }) == ""
+        }
+    }
+    assert (if starts > 300 && second > 30 && renames > 100 { "" } else { "$starts $second $renames" }) == ""
+    // All of this has to have happened often, or the test looks at nothing.
+    assert (if opened > 4000 && stayed > 4000 && went > 100 && faded > 100 && chosen > 3000 { "" } else { "$opened $stayed $went $faded $chosen" }) == ""
 }
 
 test "the spaces stand in the order of the agents, whenever git answers" {

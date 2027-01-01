@@ -4,7 +4,8 @@ namespace app
 /// The address of something that Windows owns.
 @derive(Copy) @repr(transparent) struct Ptr { priv addr: u64 }
 
-extern service Win32 {
+/// It can be shared because the disk is asked beside the window, in threads of their own.
+shareable extern service Win32 {
     fn open(window: Option<Ptr>, @ptr verb: [u8], @ptr file: [u8], params: Option<Ptr>, folder: Option<Ptr>, show: i32) -> Option<Ptr> = "ShellExecuteW"
     fn window(host: u64) -> Option<Ptr> = "blood_win_hwnd_for_host"
     fn init_ole(reserved: Option<Ptr>) -> i32 = "OleInitialize"
@@ -19,6 +20,7 @@ extern service Win32 {
     fn rect(window: Option<Ptr>, @ptr mut rect: [u8]) -> i32 = "GetWindowRect"
     fn post(window: Option<Ptr>, message: u32, which: u64, value: Option<Ptr>) -> i32 = "PostMessageW"
     fn let_go() -> i32 = "ReleaseCapture"
+    fn holder() -> Option<Ptr> = "GetCapture"
     fn key(which: i32) -> i16 = "GetKeyState"
     fn pointer(@ptr mut point: [u8]) -> i32 = "GetCursorPos"
     fn double_ms() -> u32 = "GetDoubleClickTime"
@@ -26,7 +28,11 @@ extern service Win32 {
     fn at(point: u64) -> Option<Ptr> = "WindowFromPoint"
     fn is_large(window: Option<Ptr>) -> i32 = "IsZoomed"
     fn traits(window: Option<Ptr>, which: i32) -> i64 = "GetWindowLongPtrW"
+    fn setting(which: u32, size: u32, @ptr mut value: [u8], change: u32) -> i32 = "SystemParametersInfoW"
     fn place(window: Option<Ptr>, after: Option<Ptr>, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn drive(@ptr root: [u8]) -> u32 = "GetDriveTypeW"
+    fn long_name(@ptr path: [u8], @ptr mut into: [u8], units: u32) -> u32 = "GetLongPathNameW"
+    fn value(root: u64, @ptr key: [u8], name: Option<Ptr>, kinds: u32, kind: Option<Ptr>, @ptr mut data: [u8], @ptr mut size: [u8]) -> i32 = "RegGetValueW"
 }
 
 priv const SW_SHOWNORMAL: i32 = 1
@@ -37,6 +43,19 @@ priv const MAX_PATH_BYTES: u64 = 520
 /// Opens an address in the browser. `web_link` decides which ones may come here.
 fn open_url(url: str) needs { Win32 } {
     let _ = Win32.open(.None, wide("open").view_of(), wide(url).view_of(), .None, .None, SW_SHOWNORMAL)
+}
+
+/// Asks whether Windows shows animations.
+priv const SHOWS_ANIMATIONS: u32 = 0x1042
+
+/// Whether things may move by themselves. It is so if Windows does not say.
+fn shows_motion() -> bool needs { Win32 } {
+    let on = std.buf.filled<u8>(4, 1)
+    let known = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut on, 0, 4)
+        Win32.setting(SHOWS_ANIMATIONS, 0, mut into, 0) != 0
+    }
+    !known || on.get(0) != 0
 }
 
 /// The taskbar button flashes until the window comes to the front.
@@ -89,6 +108,15 @@ priv const TITLE: u64 = 2
 priv const TITLE_DOWN: u32 = 0xA1
 priv const TITLE_TWICE: u32 = 0xA3
 priv const LEFT_BUTTON: i32 = 1
+
+/// Whether the left button is down, and its end will come to this window. It will not if another one has taken the pointer, and
+/// Windows does not tell of every release, as when the screen was locked meanwhile.
+fn holds_left(host: u64) -> bool needs { Win32 } { address(Win32.holder()) == address(Win32.window(host)) && Win32.key(LEFT_BUTTON) < 0 }
+
+priv const MENU_KEY: i32 = 0x5D
+
+/// Whether the key with the sign of a menu is down.
+fn is_menu_key_down() -> bool needs { Win32 } { Win32.key(MENU_KEY) < 0 }
 
 /// Lets Windows go on as if the press had been on a title bar: move the window, also to an edge of the screen,
 /// or, after two presses (`twice`), make it as large as the screen or as it was.
@@ -177,18 +205,23 @@ fn pick_folder(host: u64) -> Option<str> needs { Win32 } {
     }
     Win32.free(item)
     if ok == 0 { return .None }
+    .Some(text_at(path))
+}
+
+/// The text in what Windows has filled, up to the zero at its end.
+priv fn text_at(raw: buf<u8>) -> str {
     let text = ""
     let i: u64 = 0
     let high: u32 = 0
-    while i + 1 < MAX_PATH_BYTES {
-        let unit = path.get(i).to_u32() | (path.get(i + 1).to_u32() << 8)
+    while i + 1 < raw.len() {
+        let unit = raw.get(i).to_u32() | (raw.get(i + 1).to_u32() << 8)
         if unit == 0 { break }
         if unit >= 0xD800 && unit < 0xDC00 { high = unit } else {
             text.push(std.text.from_scalar(if unit >= 0xDC00 && unit < 0xE000 { 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00) } else { unit }))
         }
         i += 2
     }
-    .Some(text)
+    text
 }
 
 priv fn push_u64(mut out: std.bytes.Bytes, v: u64) { for i in 0..8 { out.push_byte(((v >> (8 * i)) & 255).to_u8()) } }
@@ -210,4 +243,46 @@ fn wide(s: str) -> std.bytes.Bytes {
 priv fn push_unit(mut out: std.bytes.Bytes, unit: u32) {
     out.push_byte((unit & 255).to_u8())
     out.push_byte((unit >> 8).to_u8())
+}
+
+/// The kinds of drives that are in this computer: one that can be taken out, a fixed one, a disc, and one in memory.
+priv const OWN_DRIVES: [u32; 4] = [2, 3, 5, 6]
+
+/// Whether the drive with this root, such as "C:\\", is there and in this computer.
+fn is_own_drive(root: str) -> bool needs { Win32 } {
+    let kind = Win32.drive(wide(root).view_of())
+    OWN_DRIVES.any { k => k == kind }
+}
+
+/// The path of a file that is there, with the whole names in place of short ones such as "PROGRA~1".
+fn long_path(path: str) -> str needs { Win32 } {
+    let units: u64 = 32768
+    let data = std.buf.filled<u8>(units * 2, 0)
+    let n = {
+        let into: [u8] = std.buf.slice_mut<u8>(mut data, 0, units * 2)
+        Win32.long_name(wide(path).view_of(), mut into, units.to_u32())
+    }
+    if n == 0 || n.to_u64() >= units { path.clone() } else { text_at(data) }
+}
+
+/// The person's own part of the registry, and that for everybody.
+priv const ROOTS: [u64; 2] = [0xFFFF_FFFF_8000_0001, 0xFFFF_FFFF_8000_0002]
+priv const TEXT_VALUE: u32 = 2
+priv const MOST_VALUE: u64 = 2048
+
+/// Where Windows finds the program `exe`, if an installer has told it. It is only read.
+fn listed_places(exe: str) -> Vec<str> needs { Win32 } {
+    let out: Vec<str> = []
+    for root in ROOTS {
+        let data = std.buf.filled<u8>(MOST_VALUE, 0)
+        let size = std.buf.filled<u8>(4, 0)
+        size.set(1, (MOST_VALUE / 256).to_u8())
+        let code = {
+            let into: [u8] = std.buf.slice_mut<u8>(mut data, 0, MOST_VALUE)
+            let long: [u8] = std.buf.slice_mut<u8>(mut size, 0, 4)
+            Win32.value(root, wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$exe").view_of(), .None, TEXT_VALUE, .None, mut into, mut long)
+        }
+        if code == 0 { out.push(text_at(data).replace("\"", "").trim().clone()) }
+    }
+    out
 }

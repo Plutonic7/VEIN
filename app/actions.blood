@@ -1,0 +1,299 @@
+/// The one table of what can be done: what each action is called, its sign, its keys, and why it cannot be done now. The
+/// menus take their entries from it.
+namespace app
+
+/// Something that can be done now, or if `why` is not empty, the reason why not. `key` is a name of its own in the table, also
+/// where one action takes the place of another: whoever has chosen "stop" never gets "remove".
+/// `m` is for the window as it is now: a pane, a tab or a space can have another number soon. If the label has the name of an
+/// agent, a tab or a space in it, `own` is the rest: the words of the action itself.
+struct Action { key: str, label: str, own: str = "", sign: str, keys: str = "", why: str = "", m: Msg }
+
+priv const NOTHING_OPEN: str = "Nothing is open"
+priv const NO_SPACE: str = "No space yet"
+
+/// The reason `why` if `is` holds, else none.
+priv fn unless(is: bool, why: str) -> str { if is { why.clone() } else { "" } }
+
+/// What an action is called, its sign, and its keys if it has any.
+struct Called { label: str, sign: str, keys: str = "" }
+
+/// That of the actions which are always called the same. The buttons that do them say it too.
+fn called(key: str) -> Called {
+    match key {
+        "alone" => Called { label: "Show only this pane", sign: SIGN_ZOOM, keys: shortcut_keys(.Alone) }
+        "back" => Called { label: "Show all panes", sign: SIGN_UNZOOM, keys: shortcut_keys(.Alone) }
+        "close" => Called { label: "Close pane", sign: SIGN_CLOSE_PANE, keys: shortcut_keys(.ClosePane) }
+        "review" => Called { label: "Review", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
+        "close review" => Called { label: "Close the review", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
+        "tree" => Called { label: "Show all agents as a tree", sign: SIGN_TREE, keys: shortcut_keys(.Tree) }
+        "close tree" => Called { label: "Close the tree", sign: SIGN_TREE, keys: shortcut_keys(.Tree) }
+        "new tab" => Called { label: "New tab", sign: SIGN_NEW_THREAD, keys: shortcut_keys(.NewTab) }
+        "new thread" => Called { label: "New thread", sign: SIGN_NEW_THREAD, keys: shortcut_keys(.NewThread) }
+        "add space" => Called { label: "Add a folder as a space", sign: SIGN_FOLDER }
+        "sync" => Called { label: "Sync skills, MCP servers and plugins", sign: SIGN_SYNC, keys: shortcut_keys(.Sync) }
+        "settings" => Called { label: "Settings", sign: SIGN_SETTINGS, keys: shortcut_keys(.Settings) }
+        _ => Called { label: key.clone(), sign: "" }
+    }
+}
+
+/// The action `key` with the words that `called` has for it.
+priv fn usual(key: str, why: str, move m: Msg) -> Action {
+    let c = called(key)
+    Action { key: key.clone(), label: c.label.clone(), sign: c.sign.clone(), keys: c.keys.clone(), why: why.clone(), m }
+}
+
+/// What the button for one of those says: its words, and its keys if it has any.
+fn tip_for(key: str) -> str {
+    let c = called(key)
+    if c.keys.is_empty() { c.label.clone() } else { "${c.label} · ${c.keys}" }
+}
+
+/// The first of two reasons that there is.
+priv fn either(first: str, other: str) -> str { if first.is_empty() { other.clone() } else { first.clone() } }
+
+/// All that can be done with the pane that has the focus, its tab and its space, and what the window can do as a whole. What
+/// has keys is always there.
+fn App.actions(a: App) -> Vec<Action> {
+    let out = a.pane_actions(a.focus)
+    let cover = either(unless(a.review is .Some(_), "The review covers it"), unless(a.is_large(), "The tree covers it"))
+    if !cover.is_empty() {
+        // Their keys do nothing then, or take away what covers the pane.
+        for i in 0..out.len() { if ["right", "down", "alone", "back", "close"].any({ key => key == out[i].key }) { out[i].why = cover.clone() } }
+    }
+    // Here no pane beside them says which agent they are for.
+    if a.focus < a.panes.len() && a.thread(a.panes[a.focus].id) is .Some(t) {
+        // A tab can be renamed too.
+        for i in 0..out.len() { if out[i].key == "rename" { out[i].label = "Rename agent" } }
+        for i in 0..out.len() { if ["put away", "rename", "stop", "undo stop", "remove"].any({ key => key == out[i].key }) { out[i].own = out[i].label.clone(); out[i].label = "${out[i].own} · ${a.threads[t].name}" } }
+    }
+    // They stand here one by one.
+    out.retain { x => x.key != "folder" }
+    if a.review is .Some(_) { out[0] = usual("close review", "", Msg.Review(.Close)) }
+    for way in [Way.Left, .Right, .Up, .Down] { out.push(a.way_action(way, cover)) }
+    let terminal = a.focus < a.panes.len() && a.takes_keys(a.focus)
+    let chat = a.focus < a.panes.len() && (a.panes[a.focus].talk is .Some(_)) && (a.thread(a.panes[a.focus].id) is .Some(_))
+    let hidden = either(unless(a.panes.is_empty(), NOTHING_OPEN), cover)
+    out.push(copy_action("Copy the selected text", either(hidden, unless(!a.has_selection(), "No text is selected")), Msg.Press(.Copy)))
+    out.push(paste_action(either(hidden, either(unless(chat, "Press Ctrl+V in the message"), unless(!terminal, "Nothing to paste into"))), Msg.Press(.Paste)))
+    a.add_folder_actions(mut out)
+    a.add_tab_actions(mut out)
+    a.add_space_actions(mut out)
+    a.add_window_actions(mut out)
+    out
+}
+
+/// What can be done with pane `at` and its thread. It has all that a header has, because a single pane has none, and a narrow
+/// one that is shown alone leaves some out. The first one is always for the review.
+fn App.pane_actions(a: App, at: u64) -> Vec<Action> {
+    let open = at < a.panes.len()
+    let id = if open { a.panes[at].id.clone() } else { "" }
+    let thread = a.thread(id)
+    let closed = unless(!open, NOTHING_OPEN)
+    let single = either(closed, unless(a.panes.len() < 2, "Only one pane here"))
+    let one = a.alone is .Some(_)
+    let nobody = either(closed, either(unless(a.is_empty(at), "No agent is in this pane"), unless(thread is .None, "Not for a subagent")))
+    let out: Vec<Action> = [usual("review", nobody, Msg.Review(.Open { id: id.clone() }))]
+    if a.to_copy(id) is .Some(n) { out.push(Action { key: "copy", label: "Copy the last answer", sign: SIGN_COPY, m: about(id, .Copy { n }) }) }
+    if a.can_put_away(id) { out.push(a.away_action(id)) }
+    if (thread is .Some(_)) && a.can_rename() { out.push(a.name_action(id)) }
+    for down in [false, true] { out.push(split_action(at, down, a.split_why(at, down))) }
+    out.push(usual(if one { "back" } else { "alone" }, single, Msg.Alone { at }))
+    out.push(Action { key: "own", label: "Move to a tab of its own", sign: SIGN_NEW_THREAD, why: single, m: Msg.OwnTab { at } })
+    out.push(usual("close", closed, Msg.ClosePane { at }))
+    if thread is .Some(_) { out.push(folder_action(id)); out.push(move_action(id)); out.push(a.end_action(id)) }
+    out
+}
+
+fn split_action(at: u64, down: bool, why: str) -> Action {
+    if down { return Action { key: "down", label: "Split downwards", sign: SIGN_SPLIT_DOWN, keys: shortcut_keys(.SplitDown), why: why.clone(), m: Msg.Split { at, down } } }
+    Action { key: "right", label: "Split to the right", sign: SIGN_SPLIT_RIGHT, keys: shortcut_keys(.SplitRight), why: why.clone(), m: Msg.Split { at, down } }
+}
+
+fn move_action(id: str) -> Action { Action { key: "move", label: "Move to space…", sign: SIGN_FOLDER, m: Msg.MoveMenu { id: id.clone() } } }
+
+/// Typing another name for thread `id`.
+fn App.name_action(a: App, id: str) -> Action { Action { key: "rename", label: "Rename", sign: SIGN_FILE_EDIT, why: a.server_why(), m: Msg.RenameAgent { id: id.clone() } } }
+
+/// Takes away that thread `id` asks something or has failed. It is only there while there is something to take away.
+fn App.away_action(a: App, id: str) -> Action { Action { key: "put away", label: "Put away", sign: SIGN_CHECK, why: a.server_why(), m: Msg.PutAway { id: id.clone() } } }
+
+/// What ends thread `id`: stopping it, or that it is not stopped after all, or if it has ended, taking it off the list.
+fn App.end_action(a: App, id: str) -> Action {
+    if a.can_save(id) { return Action { key: "undo stop", label: "Undo stopping", sign: SIGN_RESET, m: Msg.KeepRunning { id: id.clone() } } }
+    if a.thread(id) is .Some(t) && a.threads[t].status == .Exited { return Action { key: "remove", label: "Remove from the list", sign: SIGN_CLOSE, m: Msg.Remove { id: id.clone() } } }
+    Action { key: "stop", label: "Stop thread…", sign: SIGN_ENDED, why: unless(a.is_stopping(id), "It is being stopped"), m: Msg.AskStop { id: id.clone() } }
+}
+
+/// What can be done with the folder `path` of the agent `by`, or why not. It is the same wherever a folder is meant. The branch is only there in a
+/// git repository, and stands last.
+fn App.folder_actions(a: App, path: str, by: str, why: str) -> Vec<Action> {
+    let away = a.server_why()
+    let own = "Open in the editor"
+    let edits = match a.editor() {
+        .Ok(e) => Action { key: "editor", label: "Open in ${e.name}", own, sign: SIGN_FILE_EDIT, why: either(why, unless(!e.folders, "${e.name} cannot open a folder")), m: Msg.InFolder { path: path.clone(), by: by.clone(), act: .Editor } }
+        .Err(problem) => Action { key: "editor", label: own, sign: SIGN_FILE_EDIT, why: either(why, if a.settings.editor == OTHER_EDITOR { "The program in the settings cannot be used" } else { problem }), m: Msg.InFolder { path: path.clone(), by: by.clone(), act: .Editor } }
+    }
+    let out: Vec<Action> = [
+        Action { key: "explorer", label: "Show in Explorer", sign: SIGN_FOLDER, why: why.clone(), m: Msg.InFolder { path: path.clone(), by: by.clone(), act: .Explorer } }
+        edits
+        Action { key: "shell", label: "Open PowerShell here", sign: SIGN_TERMINAL, why: either(why, away), m: Msg.InFolder { path: path.clone(), by: by.clone(), act: .Shell } }
+        Action { key: "copy path", label: "Copy path", sign: SIGN_COPY, why: why.clone(), m: Msg.CopyText(path.clone()) }
+    ]
+    // Which branch that is, git says once it is chosen. It is asked beside what the server is asked.
+    if a.is_git(path) { out.push(Action { key: "copy branch", label: "Copy branch", sign: SIGN_BRANCH, why: away, m: Msg.InFolder { path: path.clone(), by: by.clone(), act: .Branch } }) }
+    out
+}
+
+fn id_action(id: str, why: str) -> Action { Action { key: "copy id", label: "Copy id", sign: SIGN_COPY, why: why.clone(), m: Msg.CopyText(id.clone()) } }
+
+/// Opening the entries for the folder of thread `id` in the place of a menu that has no room for them.
+fn folder_action(id: str) -> Action { Action { key: "folder", label: "Folder…", sign: SIGN_FOLDER, m: Msg.FolderMenu { id: id.clone() } } }
+
+/// Those for the agent in the pane with the focus, and for its folder.
+priv fn App.add_folder_actions(a: App, mut out: Vec<Action>) {
+    let id = if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }
+    let why = either(unless(id.is_empty(), NOTHING_OPEN), unless(a.is_empty(a.focus), "No agent is in this pane"))
+    let known = a.thread(id)
+    let path = match known { .Some(t) => a.threads[t].cwd.clone(), .None => "" }
+    // A subagent has no folder of its own.
+    if !path.is_empty() || !why.is_empty() { for x in a.folder_actions(path, id, why) { out.push(x.clone()) } }
+    out.push(id_action(id, why))
+}
+
+/// Why pane `at` cannot be split now: how much wider or higher the window would have to be. Empty if it can be.
+fn App.split_why(a: App, at: u64, down: bool) -> str {
+    if at >= a.panes.len() { return NOTHING_OPEN }
+    if a.can_split(at, down) { return "" }
+    // It does not fit with `less` more points, and fits with `enough`.
+    let (less, enough) = (0u64, 1u64)
+    while enough < 1_000_000 && !a.splits_with(at, down, enough) { less = enough; enough *= 2 }
+    while enough - less > 1 {
+        let mid = (less + enough) / 2
+        if a.splits_with(at, down, mid) { enough = mid } else { less = mid }
+    }
+    "Needs ${counted(enough, "more point")} of ${if down { "height" } else { "width" }}"
+}
+
+/// Whether pane `at` could be split if the panes had so many points more.
+priv fn App.splits_with(a: App, at: u64, down: bool, more: u64) -> bool {
+    let .Some(l) = a.layout else { return false }
+    let all = a.whole_room()
+    let by = more.to_f32()
+    l.split(a.panes[at].id, "", down, if down { ui.Rect { h: all.h + by, ..all } } else { ui.Rect { w: all.w + by, ..all } }) is .Some(_)
+}
+
+/// Going to the pane on one side, or to the tree at the right of the last one, or back from there. `cover` says what is in
+/// front of the panes.
+priv fn App.way_action(a: App, way: Way, cover: str) -> Action {
+    let (key, side, sign, m) = match way {
+        .Left => ("go left", "on the left", SIGN_SPLIT_RIGHT, Msg.Press(.Go(.Left)))
+        .Right => ("go right", "on the right", SIGN_SPLIT_RIGHT, Msg.Press(.Go(.Right)))
+        .Up => ("go up", "above", SIGN_SPLIT_DOWN, Msg.Press(.Go(.Up)))
+        .Down => ("go down", "below", SIGN_SPLIT_DOWN, Msg.Press(.Go(.Down)))
+    }
+    let out = Action { key, label: "Go to the pane $side", sign, keys: shortcut_keys(.Go(way)), why: cover.clone(), m }
+    if !cover.is_empty() { return out }
+    // In the tree each of these keys leads back, and without a pane each of them leads there.
+    let word = match way { .Left => "left", .Right => "right", .Up => "up", .Down => "down" }
+    if a.tree_has_keys() { return Action { key: "leave $word", label: if way == .Left { "Go back from the tree" } else { "Go back from the tree · $word" }, sign: SIGN_TREE, ..out } }
+    if a.panes.is_empty() && (a.tree is .Some(_)) { return Action { key: "tree $word", label: if way == .Right { "Go to the tree" } else { "Go to the tree · $word" }, sign: SIGN_TREE, ..out } }
+    if a.focus < a.panes.len() && a.layout is .Some(l) && toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { return Action { m: Msg.Focus { at }, ..out } }
+    if way == .Right && (a.tree is .Some(_)) { return Action { key: "tree $word", label: "Go to the tree", sign: SIGN_TREE, ..out } }
+    Action { why: either(unless(a.panes.is_empty(), NOTHING_OPEN), "No pane on that side"), ..out }
+}
+
+/// Why nothing can be asked of the server now.
+fn App.server_why(a: App) -> str { match a.link { .Live => "", .Starting => "The server is starting", .Lost { .. } => "The server is not answering" } }
+
+priv fn App.add_tab_actions(a: App, mut out: Vec<Action>) {
+    let away = a.server_why()
+    out.push(usual("new tab", either(away, unless(a.chosen is .None, NO_SPACE)), Msg.NewTab))
+    out.push(a.back_action(either(away, unless(a.chosen is .None, NO_SPACE))))
+    let count = match a.chosen { .Some(space) => a.spaces[space].tabs.len(), .None => 0 }
+    // They also bring the panes back from behind what covers them.
+    let few = either(unless(count == 0, NOTHING_OPEN), unless(count == 1 && !a.keys_elsewhere(), "Only one tab here"))
+    out.push(Action { key: "next tab", label: "Next tab", sign: SIGN_SWAP, keys: shortcut_keys(.NextTab), why: few.clone(), m: Msg.Press(.NextTab) })
+    out.push(Action { key: "previous tab", label: "Previous tab", sign: SIGN_SWAP, keys: shortcut_keys(.PrevTab), why: few, m: Msg.Press(.PrevTab) })
+    if a.shown_tab() is .Some(at) && a.chosen is .Some(space) {
+        let name = a.spaces[space].tabs[at].name
+        out.push(rename_action(at, name))
+        out.push(close_action(at, name))
+    }
+    out.push(a.others_action(a.shown_tab() ?? 0))
+}
+
+/// Giving tab `at` a name, and closing it. Where nothing else says which one that is, `name` does.
+fn rename_action(at: u64, name: str) -> Action { for_tab(Action { key: "rename tab", label: "Rename tab", sign: SIGN_FILE_EDIT, m: Msg.Rename { at } }, name) }
+fn close_action(at: u64, name: str) -> Action { for_tab(Action { key: "close tab", label: "Close tab", sign: SIGN_CLOSE, m: Msg.CloseTab { at } }, name) }
+
+priv fn for_tab(move x: Action, name: str) -> Action { if name.is_empty() { x } else { Action { own: x.label.clone(), label: "${x.label} · $name", ..x } } }
+
+/// Copying what is selected in a terminal, and pasting into one.
+fn copy_action(label: str, why: str, move m: Msg) -> Action { Action { key: "copy text", label: label.clone(), sign: SIGN_COPY, keys: shortcut_keys(.Copy), why: why.clone(), m } }
+fn paste_action(why: str, move m: Msg) -> Action { Action { key: "paste", label: "Paste", sign: SIGN_TERMINAL, keys: shortcut_keys(.Paste), why: why.clone(), m } }
+
+/// Closing all tabs of this space but tab `at`.
+fn App.others_action(a: App, at: u64) -> Action {
+    let count = match a.chosen { .Some(space) => a.spaces[space].tabs.len(), .None => 0 }
+    Action { key: "close others", label: "Close the other tabs", sign: SIGN_CLOSE, why: either(a.server_why(), either(unless(count == 0, NOTHING_OPEN), unless(count == 1, "Only one tab here"))), m: Msg.CloseOthers { at } }
+}
+
+/// Taking space `at` off the list, for which it has to be empty.
+fn App.drop_action(a: App, at: u64) -> Action {
+    let n = a.agents_at(at)
+    let why = either(a.server_why(), unless(n > 0, "${counted(n, "agent")} ${if n == 1 { "is" } else { "are" }} in it"))
+    Action { key: "drop space", label: "Take ${space_names(a.spaces.view_of(), a.home)[at]} off the list", own: "Take off the list", sign: SIGN_CLOSE, why, m: Msg.DropSpace { at } }
+}
+
+/// How many agents are in space `at`. It is asked for with every letter in the field, so nothing is looked up for each agent.
+priv fn App.agents_at(a: App, at: u64) -> u64 {
+    let own = a.spaces[at].folder.clone()
+    let key = folder_key(own)
+    let here: Set<str> = Set.new()
+    for h in a.homes {
+        // Mostly a folder is written as its space is.
+        if h.folder == own || !a.spaces.any({ s => s.folder == h.folder }) && folder_key(h.folder) == key { let _ = here.insert(h.thread.clone()) }
+    }
+    a.threads.count({ t => here.contains(t.id) })
+}
+
+priv fn App.add_space_actions(a: App, mut out: Vec<Action>) {
+    let away = a.server_why()
+    let few = either(away, either(unless(a.spaces.is_empty(), NO_SPACE), unless(a.spaces.len() == 1, "Only one space")))
+    out.push(Action { key: "next space", label: "Next space", sign: SIGN_FOLDER, keys: shortcut_keys(.NextSpace), why: few.clone(), m: Msg.Press(.NextSpace) })
+    out.push(Action { key: "previous space", label: "Previous space", sign: SIGN_FOLDER, keys: shortcut_keys(.PrevSpace), why: few, m: Msg.Press(.PrevSpace) })
+    out.push(usual("add space", away, Msg.AddSpace))
+    if a.chosen is .Some(at) { out.push(a.drop_action(at)) }
+}
+
+/// Those that do the same wherever the focus is.
+fn App.window_actions(a: App) -> Vec<Action> {
+    let out: Vec<Action> = []
+    a.add_window_actions(mut out)
+    out
+}
+
+priv fn App.add_window_actions(a: App, mut out: Vec<Action>) {
+    let away = a.server_why()
+    out.push(usual("new thread", away, Msg.NewThread))
+    // The pane with the focus has this for its own agent.
+    let others = a.savable(if a.focus < a.panes.len() { a.panes[a.focus].id } else { "" })
+    if !others.is_empty() {
+        let who = if others.len() == 1 { others[0].name.clone() } else { "${a.savable().len()} agents" }
+        out.push(Action { key: "undo stops", label: "Undo stopping · $who", own: "Undo stopping", sign: SIGN_RESET, m: if others.len() == 1 { Msg.KeepRunning { id: others[0].id.clone() } } else { Msg.SaveStopped } })
+    }
+    let waits = a.waiting()
+    let here = a.focus < a.panes.len() && !a.keys_elsewhere() && a.thread(a.panes[a.focus].id) is .Some(t) && a.needs_person(a.threads[t])
+    let nobody = either(unless(waits == 0, "Nobody needs you"), unless(waits == 1 && here, "Nobody else needs you"))
+    out.push(Action { key: "next", label: "Next thread that needs you", sign: SIGN_NEEDS_YOU, keys: shortcut_keys(.NextBlocked), why: either(away, nobody), m: Msg.NextBlocked })
+    let seen = (a.tree is .Some(_)) && a.review is .None
+    out.push(usual(if seen { "close tree" } else { "tree" }, away, Msg.Tree(.Toggle)))
+    out.push(usual("sync", away, Msg.Sync(.Toggle)))
+    out.push(usual("settings", "", Msg.Settings(.Toggle)))
+    out.push(Action { key: "find", label: "Find an action or an agent", sign: SIGN_COMMAND, keys: shortcut_keys(.Find), m: Msg.Press(.Find) })
+    out.push(Action { key: "find agent", label: "Find an agent", sign: SIGN_SUBAGENT, keys: shortcut_keys(.FindAgent), m: Msg.Press(.FindAgent) })
+    let size = a.settings.size
+    out.push(Action { key: "larger", label: "Everything larger", sign: SIGN_ZOOM, keys: shortcut_keys(.Larger), why: unless(stepped(size, true, .Window) == size, "It cannot be larger"), m: Msg.Press(.Larger) })
+    out.push(Action { key: "smaller", label: "Everything smaller", sign: SIGN_UNZOOM, keys: shortcut_keys(.Smaller), why: unless(stepped(size, false, .Window) == size, "It cannot be smaller"), m: Msg.Press(.Smaller) })
+    out.push(Action { key: "standard", label: "Everything in its usual size", sign: SIGN_RESET, keys: shortcut_keys(.Standard), why: unless(size == 100, "It has that size"), m: Msg.Press(.Standard) })
+}

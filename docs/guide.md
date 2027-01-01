@@ -31,15 +31,22 @@ A red star means that something has happened in it since you last looked. At the
 name is white if the agent is open in a tab. Rest the pointer on it to read its whole name if that is cut, its folder,
 whether it is a terminal or a chat, and how it is going and why, such as "Asks you something: Shall I delete the old
 tests?". Click a thread to show it in its tab, or the button that appears in place of the logo to put it next to what is
-shown. Closing the window leaves the threads running; "Stop thread" in the "…" menu of a pane ends one.
+shown. Closing the window leaves the threads running; "Stop thread…" in the menu of an agent or a pane ends one.
+
+"Stop thread…" asks first. The thread then goes on for 6 seconds, with a red stop sign, a square in a circle, in place
+of its own. Its words still say if it needs you, asks you something or has failed. Until then you can use it as before,
+and "Undo" in the line at the bottom keeps it running, as does "Undo stopping" in its menu or in the field that finds
+things. "Stop now" does not wait. If you close the window in these seconds, the thread is stopped at once, unless you
+hold down "Undo" at that moment. If the window crashes, the thread runs on. If the window loses its server, the thread
+runs on too, and is stopped only if the same server answers again while the window is open.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
 that agent. The space comes by itself with its first agent, or with the plus beside "Spaces". At its right it says how
 many agents need you, or else how many ask you something, have failed or are working. Each space has its own tabs, which
 are there again when you come back to it. The cross takes a space without agents off the list and does not touch the
-folder. "Move to space…" in the "…" menu of a pane puts an agent, with those that it started, into another space. Its
-folder stays the same.
+folder. "Move to space…" in the menu of an agent or a pane puts an agent, with those that it started, into another space.
+Its folder stays the same.
 
 The agents of a space stand below the folder that they were started in: the main folder first, then each worktree of the
 repository, whether Vein made it or you did. One that was started deeper inside stands below the whole checkout. If all
@@ -65,6 +72,13 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
+To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
+finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
+Enter or a press elsewhere takes the name, and Escape leaves the old one. It is one line of at most 80 characters, and
+without one the agent is called by its program. All windows and `vein ls` have the new name. For `vein` and for other
+agents nothing changes, because they know an agent by its id, such as `t2`. A server older than 0.20.0 cannot rename,
+and then "Rename" is not there.
+
 An agent that has started others has an arrow, with the number of those that run below it. The arrow shows them: threads
 in the same folder, subagents of Claude Code, and one line for the subagents that have finished. One that needs you,
 asks you something, has failed, has news or has the focus is shown in any case. A thread in another folder stands below
@@ -74,26 +88,68 @@ The window has no title bar. Its top row has minimize, maximize and close at the
 can drag the window, or press twice to make it as large as the screen and back. Alt+Space opens the menu of Windows
 for it.
 
-The "…" menu of a pane has all that you can do with it, and the keys for that. A pane that is alone in its tab has no
-header, because the tab has its name and its sign. Its menu is in the top row, beside minimize. Panes next to each other have
-a header each. The one with the focus shows its menu there, and the others when the pointer is over them, together with
-buttons to review the thread, to show only that pane and to close it.
+The "…" menu of a pane has all that you can do with it, and the keys for that. What cannot be done now is paler there, and
+says why when the pointer rests on it. A pane that is alone in its tab has no header, because the tab has its name and its
+sign. Its menu is in the top row, beside minimize. Panes next to each other have a header each. The one with the focus shows
+its menu there, and the others when the pointer is over them, together with buttons to review the thread, to show only that
+pane and to close it.
 
-"Put away" is in that menu while the agent asks you something or has failed, and when its program has ended with an
-error. The agent then has the sign of what is left: idle, or busy in the background if something that it started still
-runs. A program has only ended then. The agent is not told, and can ask or fail again.
+A right click opens a menu for what is under the pointer: an agent in the list or in the tree, a tab, a folder, a space,
+the header of a pane, or the text in a terminal. It chooses nothing. What you see and where you type stay as they are
+until you choose an entry, and a thin line shows what the menu is for. If that goes while the menu is open, the menu
+closes and a box says so, so that the next key is for no agent. A program that asked for the mouse gets the right click
+itself; hold Shift for the menu. In a terminal the menu copies what is selected, pastes, and opens or copies the link
+under the pointer. "Close the other tabs" ends no agent, and one Ctrl+Shift+U brings all of them back to their places,
+while the tab that you see stays. Shift+F10 and the menu key open the menu of what has the keyboard. Up and down go from
+one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
+itself.
+
+The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
+PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
+branch" the branch that git names at that moment. In the menus of a pane and a tab they are behind "Folder…", and in that
+of an agent too while it has "Put away". Vein opens a folder only if it is there and on this computer, and otherwise says
+why not. If the disk or git takes longer than five seconds to answer, nothing is opened or copied. PowerShell opens in the
+space that the agent is in. Explorer reads some names as something else, for example those with a comma, so Vein does not
+give it those.
+
+"Put away" is in the menus of an agent, a pane and a tab, and in the field that finds things, while the agent asks you
+something or has failed, and when its program has ended with an error. The agent then has the sign of what is left: idle,
+or busy in the background if something that it started still runs. A program has only ended then. The agent is not told,
+and can ask or fail again.
 
 "Split to the right" and "Split downwards" make an empty pane, as long as there is room, which offers a new agent and the
 threads that are not in this tab. "Move to a tab of its own" takes a pane out again. "Show only this pane" lets one fill the
 window for a while. The others keep their places and sizes, and come back when you choose "Show all panes" or go to another
-one. Drag the gaps between panes to change the sizes. The spaces come back when you open the window again, and so do their
-tabs, panes and closed folders unless the server was restarted; the size of the window itself does not.
+one. Drag the gaps between panes to change the sizes.
+
+Closing a tab or a pane only takes it out of sight, and Ctrl+Shift+U brings it back with its name, its place and its sizes.
+It also undoes "Move to a tab of its own". Press it again for what was closed before that: Vein remembers the last 20 of
+each space until you close the window, and the tabs that "Close the other tabs" closed count as one of them. "Bring back" is
+also in the menu that a press with the right button on the row of tabs opens. An agent that is in another tab or space by
+then stays there, and its old place beside the others says so, with "Go there". Agents that have no room in a small window
+come back once the window is larger. Empty panes are not remembered, and one that is there stays.
+
+The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
+restarted; the size of the window itself does not.
+
+| Right click on | What the menu offers |
+| --- | --- |
+| An agent, in the list or in the tree | Open it here, in a new tab or beside the others. Review, put away, rename, its folder, copy its id, move to another space, stop or remove |
+| A tab | Rename the tab, split, close it or the others, bring back what was closed. For its agent, if it has only one: review, put away, its folder, move, stop or remove |
+| The header of a pane, or its "…" | All that you can do with the pane and its agent, with the keys for it |
+| A folder | A new thread there, and what opens or copies the folder |
+| A space | What opens or copies the folder, and taking the space off the list |
+| The free part of the row of tabs | A new tab, and bringing back what was closed |
+| The text in a terminal | Copy, paste, and open or copy the link under the pointer |
 
 | Keys | What they do |
 | --- | --- |
+| Ctrl+Shift+P | Find an action, a setting or an agent |
+| Ctrl+Shift+A | Find an agent |
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
+| Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, and with more presses those before it |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
 | Ctrl+Shift+R | Review what the thread changed |
@@ -101,11 +157,12 @@ tabs, panes and closed folders unless the server was restarted; the size of the 
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |
 | Ctrl+Shift+Z | Show only this pane, and all of them again |
-| Ctrl+Alt+arrow | Go to the pane on that side, or to the tree at the right of the last one |
+| Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | Go to the pane on that side, or to the tree at the right of the last one |
 | Ctrl+Shift+W | Close the pane, and with the last one the tab; the threads keep running |
+| Shift+F10, or the menu key | The menu of what has the keyboard |
 | Left, right, F2 | On a tab that has the keyboard: the tab beside it, and its name |
-| Ctrl and +, − or 0 | Everything in the window larger, smaller, or its usual size |
-| Ctrl+comma | Settings |
+| Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
+| Ctrl+, | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
 | Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
 
@@ -114,10 +171,25 @@ in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it.
 message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
 Page Down scroll.
 
+Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings,
+and the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
+Ctrl+Shift+A finds agents only. You can also type their space, folder, branch or kind, or what they work on. Up and down
+choose, Enter does it, and Escape takes you back to where you were. While agents are found, Tab shows only those that
+need you, then those that ask you something, have failed, work, are busy in the background or are idle. What cannot be
+done now is at the end and says why. Before you type, the field shows who needs you and what you chose there last.
+
 The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, and what new threads start with. Click a size to type a
+of the text in terminals, brighter grey text, what new threads start with, and the editor. Click a size to type a
 number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
 the window only: the agents keep their own.
+
+For the editor Vein offers those that it finds: Visual Studio Code, Cursor, Zed, Sublime Text, Notepad++ and Notepad. Until
+you choose one it takes the first of them. Notepad++ and Notepad cannot open a folder. "Other" is a program that takes a
+path as it is: type its whole path, which ends in `.exe`, and its arguments. `{file}`, `{line}` and `{column}` stand for the
+place to show, such as `C:\Tools\gvim.exe +{line} {file}`. For a folder, `{file}` is the folder. A `.cmd` or `.bat` file is
+not started, and neither is a program that reads what it gets as a command, such as `cmd.exe` or `powershell.exe`: the name
+of a folder could run something there. An editor for the console, such as `vim.exe`, gets no window from Vein, so you would
+not see it.
 
 The taskbar button flashes when a thread that you are not looking at needs you or ends, and when Claude
 Code, Codex or any chat has been done for two seconds. One that leads a team is not done while it waits in the background. The thread stays marked in the list, and
@@ -130,7 +202,8 @@ Limits:
   the spaces, and the last change counts.
 - An agent stays in the space where it was started, even if it goes to work in another folder. You can move it.
 - Commands such as `vein ls` do not know of spaces or tabs.
-- Vein asks git once which checkout an agent was started in. If git does not answer, the agent stands below the main folder.
+- Vein asks git once, when the window opens or an agent starts, which checkout the agent was started in. If git does not
+  answer, the agent stands below the main folder.
 - A new agent whose first task takes less than ten seconds finishes without a
   sign.
 - In a terminal, only Claude Code tells that it has failed, asks you something or is busy in the background, and only if
@@ -388,8 +461,8 @@ member works again or has ended.
 
 `vein team show` shows the team to you too, with `--json` for scripts. Of an idle member it says whether it has failed,
 asks something or is busy in the background. The leader, or a member above, ends a member
-with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread" in the
-"…" menu of its pane, or with `vein kill ID`.
+with `vein team stop NAME`, which waits up to 5 seconds for its program. You stop one agent with "Stop thread…" in
+its menu, which goes on for 6 seconds as everywhere, or with `vein kill ID`, which ends it at once.
 
 `vein team end ID`, with the id of the leader, ends the whole team at once. It is for you: an agent cannot run it,
 and there is no button for it yet. It does not ask first. It ends the programs of the leader and of all members, and

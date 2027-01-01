@@ -27,8 +27,9 @@ priv const CROSS_W: f32 = 25.0
 priv const NAMING_W: f32 = 170.0
 
 /// What a tab says. `state` is that of the agent in it that matters most, and `waits` whether one needs a person. `why` is
-/// the reason, and `who` that agent, if there are others and it is worth words.
-@derive(Eq, Show) struct TabFace { name: str, state: Option<State>, news: bool, waits: bool, shown: bool, why: str = "", who: str = "" }
+/// the reason, and `who` that agent, if there are others and it is worth words. `stops` says who in it is about to be stopped,
+/// if anybody is, and its sign `ends` if that is the one that matters most.
+@derive(Eq, Show) struct TabFace { name: str, state: Option<State>, news: bool, waits: bool, shown: bool, why: str = "", who: str = "", stops: str = "", ends: bool = false }
 
 /// The tabs of the space that is shown, from the left.
 fn App.tab_faces(a: App) -> Vec<TabFace> {
@@ -38,10 +39,15 @@ fn App.tab_faces(a: App) -> Vec<TabFace> {
     for i in 0..space.tabs.len() {
         let f = TabFace { name: space.tabs[i].name.clone(), state: .None, news: false, waits: false, shown: i == space.shown }
         let ids = space.tabs[i].threads()
+        let ends = ids.count { id => a.is_stopping(id) }
+        if ends > 0 { f.stops = if ids.len() == 1 { STOPS_SAID.clone() } else if ends == 1 { "one $STOPS_SAID" } else { "$ends are about to be stopped" } }
         for id in ids {
             let (one, why) = a.state_at(id) ?? (State.Ended, "")
-            if !(f.state is .Some(most) && most.weight() >= one.weight()) {
+            let stops = a.is_stopping(id)
+            // Between equals that is one that goes on, so that the sign does not hide what it needs.
+            if !(f.state is .Some(most) && (most.weight() > one.weight() || (most.weight() == one.weight() && (stops || !f.ends)))) {
                 f.state = .Some(one)
+                f.ends = stops
                 f.why = why.clone()
                 f.who = if ids.len() > 1 && (one.needs_words() || !why.is_empty()) { a.name_of(id) } else { "" }
             }
@@ -62,10 +68,12 @@ fn TabFace.label(f: TabFace) -> str {
     "Tab ${f.name}${if how.is_empty() { "" } else { ", $how" }}${if f.news { ", new" } else { "" }}${if f.shown { ", shown" } else { "" }}"
 }
 
-/// How the agent in it that matters most is doing, and why.
+/// How the agent in it that matters most is doing, and why. If it is the only one and is about to be stopped, only that counts,
+/// unless its state is for a person.
 priv fn TabFace.how(f: TabFace) -> str {
     let .Some(s) = f.state else { return "" }
-    "${if f.who.is_empty() { "" } else { "${f.who} " }}${s.said(f.why)}"
+    if f.stops == STOPS_SAID { return if s.stands_out() { s.said_stopping(f.why) } else { f.stops.clone() } }
+    "${if f.who.is_empty() { "" } else { "${f.who} " }}${s.said(f.why)}${if f.stops.is_empty() { "" } else { ", ${f.stops}" }}"
 }
 
 /// Whether its sign has to be explained.
@@ -88,7 +96,7 @@ fn tab_button(at: u64) -> ui.Id { tab_part(at).child("open").child("press") }
 priv fn cross_button(at: u64) -> ui.Id { tab_part(at).child("close").child("press") }
 
 /// The tab of this space with the control `id`.
-priv fn App.tab_at(a: App, id: ui.Id) -> Option<u64> {
+fn App.tab_at(a: App, id: ui.Id) -> Option<u64> {
     let .Some(space) = a.chosen else { return .None }
     for at in 0..a.spaces[space].tabs.len() { if id == tab_button(at) || id == cross_button(at) { return .Some(at) } }
     .None
@@ -229,7 +237,10 @@ priv fn draw_tab(a: App, at: u64, f: TabFace, x: f32, wide: f32, room: f32, kept
             v.decorative()
             let bg = match f.back_rgb(here) { .Some(rgb) => color(rgb), .None => ui.Color.clear() }
             // The ring is inside the tab, because the strip ends with the first tab and the last one.
-            v.stack("back", ui.Box { style: v.style(ui.Style { bg: .Some(bg), radius: 4.0 }), w: .Fill, h: .Fixed { pt: IN_TOP_H } }) { mut v => draw_ring(mut v, open) }
+            v.stack("back", ui.Box { style: v.style(ui.Style { bg: .Some(bg), radius: 4.0 }), w: .Fill, h: .Fixed { pt: IN_TOP_H } }) { mut v =>
+                draw_ring(mut v, open)
+                if a.is_meant(.Tab { at, of: [], mark: "" }) { draw_meant(mut v) }
+            }
         }
         v.row("tab $at", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
             if a.renaming is .Some((named, text)) && named == at { draw_naming(text, mut v); return }
@@ -246,7 +257,7 @@ priv fn draw_tab(a: App, at: u64, f: TabFace, x: f32, wide: f32, room: f32, kept
                 }
                 v.row("face", ui.Box { w: .Fill, h: .Fill, gap: IN_TAB_GAP, align: .Center, pad: ui.Insets { left: TAB_LEFT } }) { mut v =>
                     v.decorative()
-                    if f.state is .Some(s) { draw_mark(mut v, s) }
+                    if f.state is .Some(s) { draw_mark(mut v, s, f.ends) }
                     v.text("name", name, written(mut v, 13.0, if f.shown { SANS_MEDIUM } else { SANS }, if f.shown || f.waits || here { TEXT } else { a.grey() }))
                     if f.news { draw_news(mut v) }
                 }
@@ -281,9 +292,10 @@ priv fn draw_naming(text: str, mut v: ui.View<Msg>) {
     v.describe_label("Name of the tab")
 }
 
-/// What the parts of the row do that are only a sign, the names that are cut, and what the signs of the tabs mean.
+/// What the parts of the row do that are only a sign, but for the plus, the names that are cut, and what the signs of the tabs
+/// mean.
 fn App.top_tips(a: App) -> Vec<(ui.Id, str)> {
-    let out: Vec<(ui.Id, str)> = [(top_part("new"), "New tab · Ctrl+Shift+T"), (top_part("more"), "More"), (top_part("back"), "Earlier tabs"), (top_part("forward"), "Later tabs")]
+    let out: Vec<(ui.Id, str)> = [(top_part("more"), "More"), (top_part("back"), "Earlier tabs"), (top_part("forward"), "Later tabs")]
     let faces = a.tab_faces()
     for i in 0..faces.len() {
         // Only a tab with something to say has this place.
@@ -317,7 +329,7 @@ fn App.close_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, now_ns: u64) -> bo
     let .Some(space) = a.chosen else { return false }
     if !a.on_top(x, y) || !(w.rect_of(top_part("strip")) is .Some(s) && holds(s, x, y)) { return false }
     for at in 0..a.spaces[space].tabs.len() {
-        if w.rect_of(tab_part(at)) is .Some(r) && holds(r, x, y) { a.press_cross(at, .Some(Press { x, y, t_ns: now_ns }), now_ns); return true }
+        if w.rect_of(tab_part(at)) is .Some(r) && holds(r, x, y) { a.take_name(); a.press_cross(at, .Some(Press { x, y, t_ns: now_ns }), now_ns); return true }
     }
     false
 }
@@ -366,13 +378,13 @@ priv fn App.see_tab(mut a: App, w: ui.Scene<Msg>) {
     }
 }
 
-/// Whether `focused` is a control of the row or the list although a terminal has the keyboard. It must not look as if it
+/// Whether `focused` is a control of the row, the list or the line of those that stop although a terminal has the keyboard. It must not look as if it
 /// had it.
-fn App.leaves_row(a: App, focused: ui.Id) -> bool { (a.typing_in() is .Some(_)) && (a.in_row(focused) || a.in_list(focused)) }
+fn App.leaves_row(a: App, focused: ui.Id) -> bool { (a.typing_in() is .Some(_)) && (a.in_row(focused) || a.in_list(focused) || in_stop_line(focused)) }
 
-/// Whether the pointer has pressed the control `focused` of the row or the list, and that is over. The pane gets the
+/// Whether the pointer has pressed the control `focused` of one of these, and that is over. The pane gets the
 /// keyboard again: what is typed is for it, and a space in it must not press the control, which by now can be the cross
 /// of another tab.
-fn App.row_is_done(a: App, focused: ui.Id, by_key: bool) -> bool { !by_key && (a.pressed is .None) && a.key_target() != .Some(focused) && (a.in_row(focused) || a.in_list(focused)) }
+fn App.row_is_done(a: App, focused: ui.Id, by_key: bool) -> bool { !by_key && (a.pressed is .None) && a.key_target() != .Some(focused) && (a.in_row(focused) || a.in_list(focused) || in_stop_line(focused)) }
 
 fn App.in_row(a: App, id: ui.Id) -> bool { ["new", "more", "back", "forward"].any({ key => top_part(key).child("press") == id }) || (a.tab_at(id) is .Some(_)) }

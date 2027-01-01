@@ -1,0 +1,680 @@
+namespace app
+
+/// The threads that the server has been told to stop since the last call. Nothing else may end one.
+priv fn killed(mut a: App) -> Vec<str> { [e.clone() for e in done(mut a) if e.starts_with("kill") || e.starts_with("remove")] }
+
+/// Asks for `id` to be stopped, and says yes.
+priv fn stops(mut a: App, id: str, now_ns: u64) {
+    a.update(.AskStop { id: id.clone() }, now_ns)
+    assert a.dialog == .Stop { id: id.clone() }
+    a.update(.Stop, now_ns)
+    assert a.dialog == .None
+}
+
+/// Looks at the clock as the window does, 10 times in a second, after `from` and up to `to`. Returns who was ended.
+priv fn passes(mut a: App, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = from
+    while now < to {
+        now = std.num.min(now + S / 10, to)
+        a.tick(now)
+        for e in killed(mut a) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// What the server says of `id`.
+priv fn becomes(mut a: App, id: str, status: proto.Status, now_ns: u64) { a.receive(note("thread.changed", std.json.encode(info(id, status))), now_ns) }
+
+/// A drawn window, as the program draws it.
+priv fn stop_scene(mut a: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    redraw_all(mut a, mut w, mut sh)
+    a.take_stop_line(w)
+    move w
+}
+
+priv fn drawn_new(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window) {
+    redraw_all(mut a, mut w, mut sh)
+    a.take_stop_line(w)
+}
+
+test "an agent goes on for six seconds after the question and is stopped once" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    assert killed(mut a).is_empty() && a.is_stopping("t1") && !a.is_stopping("t2")
+    assert a.stop_says() == "Stopping name-t1. It still works until then."
+    assert passes(mut a, 10 * S, 16 * S - 1).is_empty() && a.is_stopping("t1")
+    assert passes(mut a, 16 * S - 1, 16 * S) == ["kill t1"]
+    // The line has gone, and the sign stays until the server says that it has ended.
+    assert a.stop_says() == "" && a.is_stopping("t1")
+    assert passes(mut a, 16 * S, 18 * S).is_empty()
+    becomes(mut a, "t1", .Exited, 18 * S)
+    assert !a.is_stopping("t1") && a.stopping.is_empty() && passes(mut a, 18 * S, 40 * S).is_empty()
+}
+
+test "an agent that was saved goes on" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    assert passes(mut a, 10 * S, 15 * S).is_empty()
+    a.update(.SaveStopped, 15 * S)
+    assert a.stopping.is_empty() && a.stop_says() == "" && passes(mut a, 15 * S, 40 * S).is_empty()
+    // It can be stopped again, for which it has all of the time again.
+    stops(mut a, "t1", 40 * S)
+    assert passes(mut a, 40 * S, 46 * S - 1).is_empty() && passes(mut a, 46 * S - 1, 47 * S) == ["kill t1"]
+    // It is too late to save it, and nothing says otherwise.
+    a.update(.SaveStopped, 47 * S)
+    a.update(.KeepRunning { id: "t1" }, 47 * S)
+    a.update(.StopNow, 47 * S)
+    assert a.is_stopping("t1") && passes(mut a, 47 * S, 48 * S).is_empty()
+}
+
+test "who does not want to wait stops all of them at once" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    stops(mut a, "t2", 11 * S)
+    a.update(.StopNow, 12 * S)
+    assert killed(mut a) == ["kill t1", "kill t2"] && a.stop_says() == ""
+    a.update(.StopNow, 12 * S)
+    assert passes(mut a, 12 * S, 30 * S).is_empty()
+}
+
+test "two at once are one line with one way back" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    assert passes(mut a, 10 * S, 13 * S).is_empty()
+    stops(mut a, "t2", 13 * S)
+    assert a.stop_says() == "Stopping 2 agents. They still work until then."
+    let b = a.clone()
+    b.update(.SaveStopped, 14 * S)
+    assert b.stopping.is_empty() && passes(mut b, 14 * S, 30 * S).is_empty()
+    // Each of them has its own six seconds.
+    assert passes(mut a, 13 * S, 16 * S) == ["kill t1"] && a.stop_says() == "Stopping name-t2. It still works until then."
+    let c = a.clone()
+    assert passes(mut a, 16 * S, 19 * S - 1).is_empty() && passes(mut a, 19 * S - 1, 19 * S) == ["kill t2"]
+    // Saving is only for those of which the server has not been told.
+    c.update(.SaveStopped, 17 * S)
+    assert c.is_stopping("t1") && !c.is_stopping("t2") && passes(mut c, 17 * S, 21 * S).is_empty()
+}
+
+test "without the server nothing at the bottom covers the only way back" {
+    let sh = ui.Window.headless(.Dark)
+    let least = SIDE_W + LEAST_TOP_W
+    for (w, h) in [(least / 1.4, 300.0f32 / 1.4), (least, 300.0), (least, 300.0 / 1.4), (least / 1.4, 700.0), (700.0, 340.0), (900.0, 400.0), (1240.0, 700.0)] {
+        for n in 1..3 {
+            let a = pair()
+            a.threads[0].name = "a rather long name for an agent that nobody would give it"
+            a.resized(w, h, S)
+            stops(mut a, "t1", S)
+            if n == 2 { stops(mut a, "t2", S) }
+            a.lost("The connection to the server was lost")
+            // Nothing else is said down there while there is nothing to bring back.
+            a.shortcut(.BringBack, S)
+            assert told_now(a) == ""
+            let sc = stop_scene(mut a, mut sh)
+            let page = ui.key("all").child("window").child("panes").child("empty")
+            let (line, again) = (rect_of(sc, stop_line_id()), rect_of(sc, page.child("again")))
+            assert line.h >= 50.0 && line.y + line.h <= h
+            assert "$w $h: ${again.y + again.h <= line.y && again.y >= TOP_H && again.h >= 26.0}" == "$w $h: true"
+            let title = rect_of(sc, page.child("title"))
+            assert title.h > 0.0 && title.y >= TOP_H && title.y + title.h <= again.y
+            // All that the line says has room in it.
+            let says = rect_of(sc, stop_part("words"))
+            assert is_in(says, line) && says.x + says.w <= rect_of(sc, stop_part("undo")).x
+            press(mut sc, mut a, page.child("again"))
+            assert a.link == .Starting && a.stopping.len() == n
+        }
+    }
+}
+
+test "a space without agents fits into the smallest window, also above what is said at the bottom" {
+    let sh = ui.Window.headless(.Dark)
+    let least = SIDE_W + LEAST_TOP_W
+    let page = ui.key("all").child("window").child("panes").child("empty")
+    // The sizes are those of the smallest window at 140%, at 100%, and larger ones.
+    for (w, h) in [(least / 1.4, 300.0f32 / 1.4), (least, 300.0), (least, 300.0 / 1.4), (700.0, 340.0), (1240.0, 700.0)] {
+        for case in 0..8 {
+            let a = pair()
+            a.resized(w, h, S)
+            // Somebody in another space is about to be stopped, something is said, and somebody waits.
+            if case % 2 == 1 { stops(mut a, "t1", S) }
+            if case / 4 == 1 {
+                while !a.spaces[0].tabs.is_empty() { a.down = .None; a.close_tab(0, S) }
+                a.threads[2].status = .Blocked
+            } else { a.chosen = .Some(a.space_for("C:\\work\\shop")); a.panes.clear(); a.layout = .None; a.focus = 0 }
+            if case / 2 % 2 == 1 { a.say("This is another server, so nothing was stopped.", S) }
+            assert a.panes.is_empty() && a.empty_words().0 == (if case / 4 == 1 { "1 thread needs you" } else { "No agents in shop yet" })
+            let sc = stop_scene(mut a, mut sh)
+            let way = rect_of(sc, page.child(if case / 4 == 1 { "next" } else { "new" }))
+            let title = rect_of(sc, page.child("title"))
+            let detail = rect_of(sc, page.child("detail"))
+            let floor = h
+            // Both of them leave no room for a button in the lowest window, and what is said is there only for a while.
+            let lies: Vec<ui.Id> = if case % 4 == 3 && h < 250.0 { [stop_line_id()] } else { [stop_line_id(), ui.key("all").child("remark").child("line")] }
+            for id in lies { if rect_of(sc, id).h > 0.0 { floor = std.num.min<f32>(floor, rect_of(sc, id).y) } }
+            assert (floor < h) == (case % 4 != 0)
+            assert "$w $h $case: ${way.h >= 32.0 && way.y >= TOP_H && way.y + way.h <= floor}" == "$w $h $case: true"
+            // What is there is there as a whole, away from the sides, and in the middle.
+            for r in [title, detail] {
+                if r.h == 0.0 { continue }
+                assert "$w $h $case: ${r.y >= TOP_H && r.y + r.h <= way.y && r.x >= SIDE_W + 8.0 && r.x + r.w <= w - 8.0}" == "$w $h $case: true"
+            }
+            if case % 4 == 0 { assert title.h > 0.0 && detail.h > 0.0 }
+            // Only what is said for a while may take the place of the title, and only in the lowest window.
+            if case % 4 < 2 || h > 250.0 { assert "$w $h $case: ${title.h > 0.0}" == "$w $h $case: true" }
+        }
+    }
+}
+
+test "stopping it again does nothing new, and its menu and the field undo it" {
+    let a = pair()
+    a.update(.Focus { at: a.pane_of("t1") ?? 9 }, 9 * S)
+    assert action(a, "stop").m is .AskStop { .. }
+    stops(mut a, "t1", 10 * S)
+    assert passes(mut a, 10 * S, 14 * S).is_empty()
+    a.update(.AskStop { id: "t1" }, 14 * S)
+    a.update(.Stop, 14 * S)
+    assert a.dialog == .None && a.stopping.len() == 1 && a.stopping[0].until_ns == 16 * S
+    // Two windows of the question can be open for the same one, if one was asked before.
+    a.dialog = .Stop { id: "t1" }
+    a.update(.Stop, 14 * S)
+    assert a.dialog == .None && a.stopping.len() == 1 && a.stopping[0].until_ns == 16 * S
+    let menu = a.menu("t1")
+    let last = menu[menu.len() - 1]
+    assert last.key == "undo stop" && last.label == "Undo stopping" && last.apart && last.on() && !menu.any({ e => e.key == "stop" })
+    let act = action(a, "undo stop")
+    assert act.label == "Undo stopping · name-t1" && act.own == "Undo stopping" && !a.actions().any({ x => x.key == "stop" || x.key == "undo stops" })
+    // Its own menu saves only this one.
+    let b = a.clone()
+    stops(mut b, "t2", 14 * S)
+    assert action(b, "undo stops").label == "Undo stopping · name-t2"
+    let all = b.clone()
+    stops(mut all, "t3", 14 * S)
+    assert action(all, "undo stops").label == "Undo stopping · 3 agents"
+    all.update(action(all, "undo stops").m.clone(), 14 * S)
+    assert all.stopping.is_empty()
+    b.update(act.m.clone(), 15 * S)
+    assert !b.is_stopping("t1") && b.is_stopping("t2") && action(b, "undo stops").label == "Undo stopping · name-t2" && b.menu("t1").any({ e => e.key == "stop" })
+    b.update(action(b, "undo stops").m.clone(), 15 * S)
+    assert b.stopping.is_empty() && passes(mut b, 15 * S, 30 * S).is_empty() && !b.actions().any({ x => x.key == "undo stops" })
+    // The open menu does not get another entry below the pointer when the time is over: this one says that it is too late.
+    a.update(.Menu { id: "t1" }, 15 * S)
+    assert passes(mut a, 15 * S, 17 * S) == ["kill t1"] && last_of(a) == "undo stop, It is being stopped"
+    a.update(.CloseDialog, 17 * S)
+    a.update(.Menu { id: "t1" }, 17 * S)
+    assert last_of(a) == "stop, It is being stopped"
+}
+
+/// The last entry of the open menu, and why it cannot be chosen.
+priv fn last_of(a: App) -> str {
+    let all = a.open_menu()
+    if all.is_empty() { "none" } else { "${all[all.len() - 1].key}, ${all[all.len() - 1].why}" }
+}
+
+test "an entry of an open menu never turns into another one" {
+    let sh = ui.Window.headless(.Dark)
+    // What the menu has at first at its end, what happens then, and what it has there after that.
+    for (stops_first, how, was, is) in [(false, "ends", "stop, ", "stop, It has ended"), (true, "ends", "undo stop, ", "undo stop, It has ended"), (true, "saved", "undo stop, ", "undo stop, It runs on already"), (false, "stops", "stop, ", "stop, It is being stopped"), (true, "sent", "undo stop, ", "undo stop, It is being stopped"), (false, "over", "stop, ", "stop, It has ended")] {
+        let a = pair()
+        a.update(.Focus { at: a.pane_of("t1") ?? 9 }, 9 * S)
+        if stops_first { stops(mut a, "t1", 10 * S) }
+        a.tick(10 * S)
+        a.update(.Menu { id: "t1" }, 10 * S)
+        assert last_of(a) == was
+        let sc = stop_scene(mut a, mut sh)
+        let key = was.split(",")[0].clone()
+        let place = rect_of(sc, menu_id().child(key))
+        by_hand(mut a, mut sc, ui.engine.EV_DOWN, place, 10 * S)
+        a.lose_press()
+        match how {
+            "ends" | "over" => becomes(mut a, "t1", .Exited, 11 * S)
+            "saved" => a.save_stopped("t1")
+            "stops" => a.stop_later("t1", 11 * S)
+            _ => a.stop_now(11 * S)
+        }
+        assert "$how ${last_of(a)}" == "$how $is"
+        let _ = done(mut a)
+        // Let go before the next frame or after it, the press does nothing else, and nothing has moved.
+        if how != "over" { drawn_new(mut a, mut sc, mut sh); assert rect_of(sc, menu_id().child(key)) == place }
+        let (running, dialog) = (a.threads.len(), a.dialog == .None)
+        by_hand(mut a, mut sc, ui.engine.EV_UP, place, 11 * S)
+        assert "$how ${done(mut a)} ${a.threads.len() == running} ${a.has_menu() || dialog || (a.dialog is .Stop { .. })}" == "$how [] true true"
+    }
+    // One that ends can be removed from the list with the next menu.
+    let b = pair()
+    becomes(mut b, "t1", .Exited, S)
+    b.update(.Menu { id: "t1" }, S)
+    assert last_of(b) == "remove, "
+    becomes(mut b, "t1", .Working, S)
+    assert last_of(b) == "remove, It runs again"
+    // The pane is shown alone or not, by a key or from outside.
+    let c = pair()
+    c.update(.Menu { id: "t1" }, S)
+    let own = c.open_menu().find_index({ e => e.key == "alone" }) ?? 99
+    c.alone = .Some("t1")
+    assert c.open_menu()[own].key == "alone" && c.open_menu()[own].why == "Only this pane is shown already"
+    c.update(.Menu { id: "t1" }, S)
+    assert c.open_menu()[own].key == "back" && c.open_menu()[own].on()
+    c.alone = .None
+    assert c.open_menu()[own].why == "All panes are shown already"
+}
+
+/// Presses the left button at the middle of `at`, or lets it go, as the window does.
+priv fn by_hand(mut a: App, mut w: ui.Scene<Msg>, kind: u32, at: ui.Rect, now_ns: u64) {
+    let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+    let target = a.pointer(kind, x, y, now_ns)
+    if target == .Controls { w.input_with(mut a, if kind == ui.engine.EV_DOWN { ui.Input.Down { x, y } } else { ui.Input.Up { x, y } }, draw, on) }
+    a.watch_press(kind, if target == .Controls { w.pressed() } else { ui.NO_KEY })
+}
+
+test "a press on the way back that is down when the time is over saves them" {
+    let sh = ui.Window.headless(.Dark)
+    let far = ui.Rect { x: 900.0, y: 300.0, w: 10.0, h: 10.0 }
+    // In the line, in the menu, and in the field for the agent of this pane and for another one.
+    for how in 0..4 {
+        for end in 0..4 {
+            let a = pair()
+            a.update(.Focus { at: a.pane_of(if how == 3 { "t2" } else { "t1" }) ?? 9 }, 9 * S)
+            stops(mut a, "t1", 10 * S)
+            assert passes(mut a, 10 * S, 15 * S).is_empty()
+            match how { 0 => {}, 1 => a.update(.Menu { id: "t1" }, 15 * S), _ => finding(mut a, false, "undo") }
+            let sc = stop_scene(mut a, mut sh)
+            let on_it = match how { 0 => stop_part("undo"), 1 => menu_id().child("undo stop").child("press"), 2 => find_line("do undo stop").child("press"), _ => find_line("do undo stops").child("press") }
+            let r = rect_of(sc, on_it)
+            assert r.w > 0.0
+            by_hand(mut a, mut sc, ui.engine.EV_DOWN, r, 16 * S - S / 20)
+            assert passes(mut a, 16 * S - S / 20, 17 * S).is_empty() && a.can_save("t1") && a.stop_says() != ""
+            // What is drawn meanwhile does not end the press.
+            drawn_new(mut a, mut sc, mut sh)
+            match end {
+                0 => { by_hand(mut a, mut sc, ui.engine.EV_UP, r, 17 * S); assert passes(mut a, 17 * S, 30 * S).is_empty() && a.stopping.is_empty() }
+                // Let go somewhere else, and nobody was saved.
+                1 => { by_hand(mut a, mut sc, ui.engine.EV_UP, far, 17 * S); assert passes(mut a, 17 * S, 18 * S) == ["kill t1"] }
+                2 => { a.lose_press(); assert passes(mut a, 17 * S, 18 * S) == ["kill t1"] }
+                // The window closes meanwhile: when in doubt, it runs on.
+                _ => { a.stop_at_close(); assert killed(mut a).is_empty() }
+            }
+        }
+    }
+    // A press on anything else changes nothing, also if one on the way back was lost before.
+    let b = pair()
+    stops(mut b, "t1", 10 * S)
+    assert passes(mut b, 10 * S, 15 * S).is_empty()
+    let sc = stop_scene(mut b, mut sh)
+    by_hand(mut b, mut sc, ui.engine.EV_DOWN, rect_of(sc, stop_part("undo")), 15 * S)
+    by_hand(mut b, mut sc, ui.engine.EV_DOWN, far, 15 * S)
+    assert passes(mut b, 15 * S, 16 * S) == ["kill t1"]
+    // A key saves at once, when it goes down.
+    let c = pair()
+    stops(mut c, "t1", 10 * S)
+    let keys = stop_scene(mut c, mut sh)
+    keys.input_with(mut c, .Focus { id: stop_part("undo") }, draw, on)
+    keys.input_with(mut c, .Key { key: .Space }, draw, on)
+    assert c.stopping.is_empty()
+}
+
+test "the field finds the way back, and takes it" {
+    let a = pair()
+    stops(mut a, "t1", S)
+    stops(mut a, "t3", S)
+    a.update(.Focus { at: a.pane_of("t2") ?? 9 }, S)
+    finding(mut a, false, "undo")
+    assert a.found()[0].key == "do undo stops" && !a.found()[0].waits
+    a.update(.Find(.Type("")), S)
+    let _ = passes(mut a, S, 2 * S)
+    a.update(.CloseDialog, 2 * S)
+    finding(mut a, true, "name-t1")
+    let line = a.found()[0]
+    assert line.key == "agent t1" && line.right == "Is about to be stopped" && line.spoken() == "name-t1, Working, code, Claude Code, Is about to be stopped"
+}
+
+test "an agent that is about to be stopped can be used, and what it asks answered" {
+    let a = pair()
+    a.update(.Focus { at: a.pane_of("t1") ?? 9 }, S)
+    stops(mut a, "t1", S)
+    assert a.typing_in() == a.pane_of("t1")
+    a.input(a.focus, .Paste("yes"), S)
+    assert done(mut a) == ["input t1 yes"]
+    let b = chatting()
+    stops(mut b, "t2", S)
+    asks(mut b, .Some(approve("q1", "rm a")), S)
+    assert b.message_field() is .None && talk_of(b).ask is .Some(_)
+    b.tick(3 * S)
+    does(mut b, .Answer { ask: "q1", choice: "allow" }, 3 * S)
+    assert b.is_stopping("t2") && done(mut b).contains("answer t2 q1 [allow]")
+}
+
+test "one that ends by itself or is removed leaves the line" {
+    for how in 0..3 {
+        let a = pair()
+        stops(mut a, "t1", 10 * S)
+        stops(mut a, "t2", 10 * S)
+        assert passes(mut a, 10 * S, 12 * S).is_empty()
+        match how {
+            0 => becomes(mut a, "t1", .Exited, 12 * S)
+            1 => gone(mut a, "t1")
+            // Its new name is in the line.
+            _ => { a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { name: "docs", ..info("t2", .Idle) })), 12 * S); becomes(mut a, "t1", .Exited, 12 * S) }
+        }
+        assert a.stop_says() == "Stopping ${if how == 2 { "docs" } else { "name-t2" }}. It still works until then."
+        assert passes(mut a, 12 * S, 17 * S) == ["kill t2"]
+        let b = pair()
+        stops(mut b, "t1", 10 * S)
+        if how == 0 { becomes(mut b, "t1", .Exited, 12 * S) } else { gone(mut b, "t1") }
+        assert b.stopping.is_empty() && b.stop_says() == "" && passes(mut b, 12 * S, 20 * S).is_empty()
+    }
+    // One that ends while the question is open is not stopped any more.
+    let c = pair()
+    c.update(.AskStop { id: "t1" }, S)
+    becomes(mut c, "t1", .Exited, S)
+    c.update(.Stop, S)
+    assert c.stopping.is_empty() && c.dialog == .None
+}
+
+test "without the server the time goes on, and the same one is told once it is back" {
+    let a = pair()
+    a.meet_server("s1", 9 * S)
+    stops(mut a, "t1", 10 * S)
+    stops(mut a, "t2", 10 * S)
+    assert passes(mut a, 10 * S, 11 * S).is_empty()
+    a.lost("gone")
+    assert a.stop_says() == "2 agents run on. They are stopped if the server answers while Vein is open."
+    a.update(.StopNow, 12 * S)
+    assert passes(mut a, 11 * S, 20 * S).is_empty() && a.stopping.len() == 2
+    // They can still be saved.
+    let b = a.clone()
+    b.update(.SaveStopped, 20 * S)
+    b.meet_server("s1", 20 * S)
+    b.set_threads([info("t1", .Working), info("t2", .Working)], 20 * S)
+    assert passes(mut b, 20 * S, 30 * S).is_empty() && told_now(b) == ""
+    // One of them has ended meanwhile.
+    a.meet_server("s1", 20 * S)
+    assert a.stopping.len() == 2
+    // News of others can come before the list.
+    becomes(mut a, "t3", .Working, 20 * S)
+    a.set_threads([info("t1", .Exited), info("t2", .Working)], 20 * S)
+    assert a.stopping.len() == 1 && passes(mut a, 20 * S, 21 * S) == ["kill t2"]
+    // Before its time is over, it has the rest of it.
+    let c = pair()
+    c.meet_server("s1", 9 * S)
+    stops(mut c, "t1", 10 * S)
+    c.lost("gone")
+    assert c.stop_says() == "name-t1 runs on. It is stopped if the server answers while Vein is open." && passes(mut c, 10 * S, 13 * S).is_empty()
+    c.meet_server("s1", 13 * S)
+    c.set_threads([info("t1", .Working)], 13 * S)
+    assert passes(mut c, 13 * S, 16 * S - 1).is_empty() && passes(mut c, 16 * S - 1, 16 * S) == ["kill t1"]
+}
+
+test "nothing is stopped at another server, and the window says so" {
+    for server in ["s2", ""] {
+        let a = pair()
+        a.meet_server("s1", 9 * S)
+        stops(mut a, "t1", 10 * S)
+        a.lost("gone")
+        assert passes(mut a, 10 * S, 12 * S).is_empty()
+        a.meet_server(server, 12 * S)
+        assert a.stopping.is_empty() && told_now(a) == "This is another server, so nothing was stopped."
+        a.set_threads([info("t1", .Working)], 12 * S)
+        assert passes(mut a, 12 * S, 30 * S).is_empty()
+        // Without anybody in the line there is nothing to say.
+        a.meet_server("s3", 30 * S)
+        assert told_now(a) == ""
+    }
+}
+
+test "what was sent when the connection broke is sent again, unless it has arrived" {
+    let a = pair()
+    a.meet_server("s1", 9 * S)
+    stops(mut a, "t1", 10 * S)
+    a.update(.StopNow, 11 * S)
+    // Nobody has taken it out of the window yet.
+    a.lost("gone")
+    assert killed(mut a).is_empty() && a.stopping.len() == 1
+    let b = a.clone()
+    a.meet_server("s1", 12 * S)
+    a.set_threads([info("t1", .Working)], 12 * S)
+    assert passes(mut a, 12 * S, 20 * S) == ["kill t1"]
+    b.meet_server("s1", 12 * S)
+    b.set_threads([info("t1", .Exited)], 12 * S)
+    assert b.stopping.is_empty() && passes(mut b, 12 * S, 20 * S).is_empty()
+}
+
+test "a server that does not stop it is not asked for ever, and the window says so" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    a.update(.StopNow, 10 * S)
+    assert killed(mut a) == ["kill t1"]
+    a.not_stopped("t1", "access is denied", 11 * S)
+    assert a.stopping.is_empty() && told_now(a) == "name-t1 was not stopped. Access is denied."
+    // One that has gone meanwhile has ended.
+    let b = pair()
+    stops(mut b, "t1", 10 * S)
+    b.update(.StopNow, 10 * S)
+    gone(mut b, "t1")
+    b.not_stopped("t1", "no such thread", 11 * S)
+    assert told_now(b) == ""
+    // Without a word about it, it can be stopped again after a while.
+    let c = pair()
+    stops(mut c, "t1", 10 * S)
+    assert passes(mut c, 10 * S, 22 * S - 1) == ["kill t1"] && c.is_stopping("t1") && told_now(c) == ""
+    assert passes(mut c, 22 * S - 1, 22 * S).is_empty() && !c.is_stopping("t1")
+    assert told_now(c) == "The server has not said whether name-t1 was stopped."
+    // Several are one line.
+    let d = pair()
+    stops(mut d, "t1", 10 * S)
+    stops(mut d, "t2", 10 * S)
+    d.update(.StopNow, 10 * S)
+    assert passes(mut d, 10 * S, 16 * S) == ["kill t1", "kill t2"] && told_now(d) == "The server has not said whether name-t1 and name-t2 were stopped."
+    // A computer that slept did not listen either.
+    let e = pair()
+    stops(mut e, "t1", 10 * S)
+    e.update(.StopNow, 10 * S)
+    assert passes(mut e, 10 * S, 11 * S) == ["kill t1"]
+    e.tick(500 * S)
+    assert told_now(e) == "" && e.is_stopping("t1")
+}
+
+test "the window tells the server before it closes" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    stops(mut a, "t2", 12 * S)
+    a.update(.StopNow, 12 * S)
+    assert killed(mut a) == ["kill t1", "kill t2"]
+    stops(mut a, "t3", 13 * S)
+    a.stop_at_close()
+    assert killed(mut a) == ["kill t3"]
+    a.stop_at_close()
+    assert killed(mut a).is_empty()
+}
+
+test "after a computer has slept there is time to save them" {
+    let a = pair()
+    stops(mut a, "t1", 10 * S)
+    assert passes(mut a, 10 * S, 11 * S).is_empty()
+    a.tick(500 * S)
+    assert killed(mut a).is_empty() && a.stop_says() != ""
+    assert passes(mut a, 500 * S, 506 * S - 1).is_empty() && passes(mut a, 506 * S - 1, 506 * S) == ["kill t1"]
+    // A frame that takes long does not count as that, and nobody has to draw anything.
+    let b = pair()
+    stops(mut b, "t1", 10 * S)
+    for at in [12u64, 14, 15] { b.tick(at * S); assert killed(mut b).is_empty() }
+    b.tick(17 * S)
+    assert killed(mut b) == ["kill t1"]
+    // The first one is asked long after the window has last looked at the time.
+    let c = pair()
+    stops(mut c, "t1", 300 * S)
+    assert passes(mut c, 300 * S, 306 * S) == ["kill t1"]
+}
+
+test "its row, tab, head, tree and offer say it, also to a screen reader" {
+    let a = pair()
+    a.threads[1].status = .Blocked
+    stops(mut a, "t1", S)
+    stops(mut a, "t2", S)
+    let row = a.rows()[a.rows().find_index({ r => r.id == "t1" }) ?? 99]
+    assert row.label() == "name-t1, Is about to be stopped, open" && row.tip().ends_with("Terminal · Is about to be stopped") && row.stops
+    let other = a.rows()[a.rows().find_index({ r => r.id == "t2" }) ?? 99]
+    assert other.label() == "name-t2, Needs you, is about to be stopped, open"
+    assert a.tab_faces()[1].label() == "Tab name-t1 + name-t2, needs you, 2 are about to be stopped, shown" && a.tab_faces()[0].stops == ""
+    a.update(.KeepRunning { id: "t2" }, S)
+    assert a.tab_faces()[1].label() == "Tab name-t1 + name-t2, needs you, one is about to be stopped, shown"
+    let c = a.clone()
+    stops(mut c, "t3", S)
+    assert c.tab_faces()[0].label() == "Tab name-t3, is about to be stopped"
+    let sh = ui.Window.headless(.Dark)
+    let w = stop_scene(mut a, mut sh)
+    let head = body_id("t1").child("head")
+    assert w.a11y.speak(head.child("title").child("word")).starts_with("Is about to be stopped") && rect_of(w, head.child("title").child("word")).w > 30.0
+    assert w.rect_of(body_id("t2").child("head").child("title").child("word")) is .Some(_)
+    // With less room it is said in fewer words, and at last only by the sign. A screen reader hears all of it.
+    let (wide, narrow) = (a.clone(), a.clone())
+    wide.resized(SIDE_W + 2.0 * MIN_PANE_W + GAP, 700.0, S)
+    narrow.resized((SIDE_W + LEAST_TOP_W) / 1.4, 300.0, S)
+    for (b, says) in [(wide, "Is about to be stopped"), (narrow, "name-t1, Is about to be stopped")] {
+        let c = b.clone()
+        let x = stop_scene(mut c, mut sh)
+        let title = body_id("t1").child("head").child("title")
+        assert x.a11y.speak(title.child(if says.starts_with("Is") { "word" } else { "name" })).starts_with(says)
+        assert (x.rect_of(title.child("word")) is .Some(_)) == says.starts_with("Is")
+    }
+    // Its header does not promise that it keeps running.
+    assert tip_of(a, head.child("close")) == tip_for("close") && tip_of(a, body_id("t2").child("head").child("close")).ends_with("keeps running")
+    // The tree.
+    let m = a.family()[a.family().find_index({ m => m.id == "t1" }) ?? 99]
+    assert a.said_by(m).word == "Is about to be stopped" && a.said_by(m).stops
+    // An empty pane offers those that are in no tab.
+    let b = pair()
+    shuts(mut b, b.pane_of("t1") ?? 9)
+    stops(mut b, "t1", S)
+    b.update(.NewTab, S)
+    let empty = b.panes[0].id.clone()
+    let z = stop_scene(mut b, mut sh)
+    assert z.a11y.speak(body_id(empty).child("screen").child("offer").child("threads").child("t1").child("open")).starts_with("name-t1, Is about to be stopped")
+}
+
+test "the line has words, two buttons and a bar, and changes no pane" {
+    let sh = ui.Window.headless(.Dark)
+    for (w, h) in [(1240.0f32, 700.0f32), ((SIDE_W + LEAST_TOP_W) / 1.4, 300.0 / 1.4), (SIDE_W + LEAST_TOP_W, 300.0)] {
+        let a = pair()
+        a.threads[0].name = "a rather long name for an agent that nobody would give it"
+        a.resized(w, h, S)
+        let before = a.screens()
+        a.say("Something else.", S)
+        stops(mut a, "t1", S)
+        a.tick(S + S / 10)
+        let sc = stop_scene(mut a, mut sh)
+        let line = rect_of(sc, stop_line_id())
+        assert a.stop_rect == .Some(line) && line.h >= 40.0 && line.x >= 0.0 && line.x + line.w <= w && line.y + line.h <= h && line.y >= TOP_H
+        assert a.screens() == before
+        let (undo, now) = (rect_of(sc, stop_part("undo")), rect_of(sc, stop_part("now")))
+        assert is_in(undo, line) && is_in(now, line) && undo.x + undo.w <= now.x && undo.h >= 26.0
+        let words = rect_of(sc, stop_part("words"))
+        assert is_in(words, line) && words.w > 100.0 && words.x + words.w <= undo.x
+        // What was said before stands above it.
+        let said = rect_of(sc, ui.key("all").child("remark").child("line"))
+        assert said.h > 10.0 && said.y + said.h <= line.y
+        assert sc.a11y.speak(stop_part("words").child("cut")).starts_with("Stopping a rather long name for an agent that nobody would give it. It still works until then.")
+        assert sc.a11y.speak(stop_part("undo")).starts_with("Undo stopping") && sc.a11y.speak(stop_part("now")).starts_with("Stop now")
+        assert tip_of(a, stop_part("words").child("cut")) == a.threads[0].name
+        // Its tip stands above it, because below it is the end of the window.
+        let cut = rect_of(sc, stop_part("words").child("cut"))
+        a.point_at_signs(sc, cut.x + 10.0, cut.y + 5.0, false, S)
+        a.tick(S + S * 7 / 10)
+        assert a.tip is .Some(t) && t.shown && t.text == a.threads[0].name && t.y < line.y - 20.0
+        // What is below the line has none.
+        for r in a.rows() { if sc.rect_of(side_id().child("rows").child(r.id).child("row").child("open")) is .Some(o) && w < 500.0 && holds(line, o.x + 5.0, o.y + 5.0) { a.point_at_signs(sc, o.x + 5.0, o.y + 5.0, false, S); assert a.tip is .None } }
+        // A second one does not move the buttons away from below the pointer.
+        stops(mut a, "t2", S)
+        drawn_new(mut a, mut sc, mut sh)
+        assert rect_of(sc, stop_line_id()) == line && rect_of(sc, stop_part("undo")) == undo && rect_of(sc, stop_part("now")) == now
+        assert tip_of(a, stop_part("words").child("cut")) == "${a.threads[0].name} and name-t2"
+        press(mut sc, mut a, stop_part("undo"))
+        assert a.stopping.is_empty()
+        drawn_new(mut a, mut sc, mut sh)
+        assert a.stop_rect is .None && rect_of(sc, stop_line_id()).w == 0.0
+    }
+    // Without the server only saving is left, and it stands where it stood.
+    let b = pair()
+    stops(mut b, "t1", S)
+    let sc = stop_scene(mut b, mut sh)
+    let undo = rect_of(sc, stop_part("undo"))
+    b.lost("gone")
+    drawn_new(mut b, mut sc, mut sh)
+    assert rect_of(sc, stop_part("undo")) == undo && rect_of(sc, stop_part("now")).w > 0.0
+    press(mut sc, mut b, stop_part("now"))
+    assert b.stopping.len() == 1 && killed(mut b).is_empty()
+    press(mut sc, mut b, stop_part("undo"))
+    assert b.stopping.is_empty()
+}
+
+test "the bar gets shorter with the time, unless nothing is to move" {
+    let sh = ui.Window.headless(.Dark)
+    let a = pair()
+    stops(mut a, "t1", S)
+    let sc = stop_scene(mut a, mut sh)
+    let bar = stop_line_id().child("bar").child("left")
+    let all = rect_of(sc, bar).w
+    assert passes(mut a, S, 4 * S).is_empty() && a.stale
+    drawn_new(mut a, mut sc, mut sh)
+    assert (rect_of(sc, bar).w - all / 2.0).abs() < 4.0
+    // It does not ask for more frames than anybody sees.
+    let frames: u64 = 0
+    for i in 0..1000u64 { a.stale = false; a.tick(4 * S + i * S / 1000); if a.stale { frames += 1 } }
+    assert frames >= 20 && frames <= 35
+    let b = pair()
+    b.calm = true
+    stops(mut b, "t1", S)
+    let still = stop_scene(mut b, mut sh)
+    b.stale = false
+    assert passes(mut b, S, 4 * S).is_empty() && !b.stale
+    drawn_new(mut b, mut still, mut sh)
+    assert rect_of(still, bar).w == all
+}
+
+test "the pointer is on the line and not on what is below it" {
+    let sh = ui.Window.headless(.Dark)
+    let a = pair()
+    a.update(.Focus { at: a.pane_of("t1") ?? 9 }, S)
+    stops(mut a, "t1", S)
+    let sc = stop_scene(mut a, mut sh)
+    let r = rect_of(sc, stop_part("undo"))
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    // Below it is the other pane.
+    assert under(x, y, a.screens().view_of(), []) is .Pane { at } && at != a.focus
+    assert a.pointer(ui.engine.EV_MOVE, x, y, S) == .Controls && a.over is .None
+    assert a.pointer(ui.engine.EV_DOWN, x, y, S) == .Controls && focused(a) == "t1"
+    assert a.pointer(ui.engine.EV_UP, x, y, S) == .Controls
+    // After a press what is typed is for the pane again.
+    press(mut sc, mut a, stop_part("undo"))
+    assert a.stopping.is_empty() && a.typing_in() == a.pane_of("t1")
+    drawn_new(mut a, mut sc, mut sh)
+    assert a.pointer(ui.engine.EV_MOVE, x, y, S) is .Pane { .. }
+    // One that has the keyboard only from the pointer gives it back.
+    let b = pair()
+    stops(mut b, "t1", S)
+    assert b.row_is_done(stop_part("undo"), false) && !b.row_is_done(stop_part("undo"), true) && b.leaves_row(stop_part("undo"))
+}
+
+test "the keyboard reaches the line, and stays where it was when that comes and goes" {
+    let sh = ui.Window.headless(.Dark)
+    let a = three()
+    a.update(.NewTab, S)
+    let sc = stop_scene(mut a, mut sh)
+    let own = a.key_target() ?? ui.NO_KEY
+    sc.input_with(mut a, .Focus { id: own }, draw, on)
+    drawn_new(mut a, mut sc, mut sh)
+    stops(mut a, "t1", S)
+    drawn_new(mut a, mut sc, mut sh)
+    assert sc.focused() == own && a.key_target() == .Some(own) && a.next_focus(.Some(own), sc.focused(), true) is .None
+    let seen: Vec<ui.Id> = []
+    for _ in 0..80 { sc.input_with(mut a, .Key { key: .Tab }, draw, on); seen.push(sc.focused()); if sc.focused() == stop_part("undo") { break } }
+    // The three agents that the pane offers come before it, and not the whole row of tabs.
+    assert seen.contains(stop_part("undo")) && seen.len() <= 4
+    drawn_new(mut a, mut sc, mut sh)
+    assert a.next_focus(.Some(own), sc.focused(), sc.focus_visible()) is .None
+    sc.input_with(mut a, .Key { key: .Enter }, draw, on)
+    assert a.stopping.is_empty()
+    drawn_new(mut a, mut sc, mut sh)
+    if a.next_focus(.Some(own), sc.focused(), sc.focus_visible()) is .Some(to) { sc.input_with(mut a, .Focus { id: to }, draw, on) }
+    assert sc.focused() == own
+}

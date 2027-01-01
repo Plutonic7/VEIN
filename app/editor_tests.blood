@@ -1,0 +1,303 @@
+/// The way from a folder's name to a program that is started.
+namespace app
+
+/// Names that a folder can have and that something on the way could read as more than a name.
+priv const ODD_NAMES: [str; 14] = [
+    "a&calc", "100%", "%TEMP%", "it's", "-rf", "--goto", "a^b", "two words", " in front", "a;b", "$$(x) `y`", "{file}", "日本 é", "@list"
+]
+
+/// What a program finds in its command line, by the rules that Windows itself has for that.
+priv fn args_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && line.byte(i) == ' ' { i += 1 }
+        if i >= line.len() { break }
+        let word: Vec<u8> = []
+        let quoted = false
+        while i < line.len() && (quoted || line.byte(i) != ' ') {
+            let slashes: u64 = 0
+            while i < line.len() && line.byte(i) == '\\' { slashes += 1; i += 1 }
+            let quote = i < line.len() && line.byte(i) == '"'
+            for _ in 0..if quote { slashes / 2 } else { slashes } { word.push(92) }
+            if quote {
+                if slashes % 2 == 1 { word.push(34) } else { quoted = !quoted }
+                i += 1
+            } else if i < line.len() && (quoted || line.byte(i) != ' ') { word.push(line.byte(i)); i += 1 }
+        }
+        out.push(std.text.from_utf8_lossy(word.view_of()))
+    }
+    out
+}
+
+priv fn vs_code() -> Editor { Editor { name: "Visual Studio Code", program: "C:\\Programs\\Code.exe", args: ["--goto", "{file}:{line}:{column}"] } }
+
+priv fn typed(text: str) -> Editor { match typed_editor(text) { .Ok(e) => e.clone(), .Err(why) => Editor { name: why.clone(), program: "", args: [] } } }
+
+/// The editors as they are when every one of them is there.
+priv fn every_editor() -> Vec<Editor> { [Editor { name: k.name.clone(), program: k.places[0].clone(), args: k.args.clone(), folders: k.folders } for k in known_editors(Installed { own: "C:\\own", all: "C:\\all", old: "C:\\old", windows: "C:\\Windows" })] }
+
+test "only a whole path on a drive is a folder of this computer, and it is written in one way" {
+    for (path, want) in [("C:\\code\\app", "C:\\code\\app"), ("c:/code/app/", "c:\\code\\app"), ("C:\\", "C:\\"), ("C:\\a\\\\b\\.\\c\\..\\d\\\\", "C:\\a\\b\\d"), ("C:\\..\\a", "C:\\a")] { assert local_path(path) == .Ok(want.clone()) }
+    for name in ODD_NAMES { assert local_path("C:\\x\\$name") == .Ok("C:\\x\\$name") }
+    for path in ["\\\\server\\share", "//server/share", "\\\\?\\C:\\a", "\\\\.\\C:", "\\\\?\\UNC\\server\\share", "\\/server\\share"] { assert local_path(path) == .Err(.Elsewhere) }
+    for path in ["", "a", "C:", "C:a", "\\a", "1:\\a", "::\\a", "-n", "https://x.y", "shell:startup", "é:\\a"] { assert local_path(path) == .Err(.Odd) }
+}
+
+test "a name that Windows reads as something else is refused before anything is looked at" {
+    for name in ["NUL", "nul.txt", "con", "Aux", "COM1", "lpt9.a.b", "COM²", "CONIN$", "nul .x", "file:stream", "a::$$DATA", "a.", "a ", "...", "a\"b", "a|b", "a<b", "a>b", "a*", "a?", "a\nb", "a\u{0}b"] {
+        assert local_path("C:\\x\\$name") == .Err(.Odd) && local_path("C:\\$name\\x") == .Err(.Odd)
+    }
+    for name in ["console", "com10", "com", "nulls", "lpt0", ".git", "a.b", "..a"] { assert local_path("C:\\x\\$name") == .Ok("C:\\x\\$name") }
+}
+
+test "a link counts as what it leads to, and one to another computer leads nowhere" {
+    for (to, want) in [("D:\\b", "D:\\b"), ("\\\\?\\D:\\b", "D:\\b"), ("..\\b", "C:\\b"), ("b\\c", "C:\\a\\b\\c"), ("\\b", "C:\\b")] { assert link_target("C:\\a", to) == .Ok(want.clone()) }
+    for to in ["\\\\server\\share", "//server/share", "\\\\?\\UNC\\server\\share"] { assert link_target("C:\\a", to) == .Err(.Elsewhere) }
+    assert link_target("C:\\a", "D:b") == .Err(.Odd)
+}
+
+/// What a disk with these links on it says, which has a program at each path that ends in ".exe" and a folder everywhere else.
+/// There are the drives C and D, and one without a letter.
+priv fn on_disk(links: [(str, str)], path: str) -> std.Result<AtPath, Unfit> {
+    if path.ends_with("\\") { return if ["C:\\", "D:\\", "$NO_LETTER\\"].any({ d => d == path }) { .Ok(.Folder) } else { .Err(.Elsewhere) } }
+    for l in links { if l.0 == path { return .Ok(.Link { to: l.1.clone() }) } }
+    .Ok(if path.ends_with(".exe") { .File } else { .Folder })
+}
+
+priv const NO_LETTER: str = "\\\\?\\Volume{4801f12f-e838-412d-897b-e1b5703cbf18}"
+
+priv fn leads_to(links: [(str, str)], path: str) -> str { match walked(path, { p => on_disk(links, p) }) { .Ok(r) => r.path.clone(), .Err(why) => "$why" } }
+
+test "after a link the way goes on from where it leads" {
+    let links: Vec<(str, str)> = [
+        ("C:\\a\\link", "D:\\x\\y"), ("D:\\x\\y\\rel", "..\\z"), ("D:\\x\\y\\top", "\\t"), ("C:\\tools\\code.exe", "C:\\Windows\\System32\\cmd.exe"), ("C:\\out", "\\\\server\\share"), ("D:\\x\\y\\far", "..\\..\\far"), ("D:\\far", "\\\\server\\far")
+        ("C:\\r", "C:\\r\\r\\r")
+    ]
+    for (path, want) in [("C:\\a\\b", "C:\\a\\b"), ("C:\\a\\link", "D:\\x\\y"), ("C:\\a\\link\\in", "D:\\x\\y\\in"), ("C:\\a\\link\\rel\\in", "D:\\x\\z\\in"), ("C:\\a\\link\\top", "D:\\t"), ("C:\\tools\\code.exe", "C:\\Windows\\System32\\cmd.exe")] { assert leads_to(links, path) == want }
+    assert leads_to(links, "C:\\out\\in") == "Unfit.Elsewhere" && leads_to(links, "C:\\a\\link\\far\\in") == "Unfit.Elsewhere"
+    // Links that lead to more links have an end, and it comes soon.
+    assert leads_to(links, "C:\\r") == "Unfit.Odd"
+}
+
+test "a disk without a letter that is mounted in a folder is on this computer" {
+    let links: Vec<(str, str)> = [("C:\\disk", "$NO_LETTER\\"), ("$NO_LETTER\\a\\rel", "..\\b"), ("$NO_LETTER\\a\\top", "\\c"), ("C:\\none", "\\\\?\\Volume{0}\\")]
+    for (path, want) in [("C:\\disk", NO_LETTER.clone()), ("C:\\disk\\a", "$NO_LETTER\\a"), ("C:\\disk\\a\\rel\\in", "$NO_LETTER\\b\\in"), ("C:\\disk\\a\\top", "$NO_LETTER\\c")] { assert leads_to(links, path) == want }
+    assert leads_to(links, "C:\\none") == "Unfit.Elsewhere"
+    // Only a folder in it, and never another kind of name that begins like that.
+    for to in ["\\\\?\\Volume{0}\\a|b", "\\\\?\\Volume{0}x\\a", "\\\\?\\Volume{0", "\\\\?\\GLOBALROOT\\Device\\Mup\\server\\share"] { assert link_target("C:\\a", to) is .Err(_) }
+}
+
+test "the disk of Windows is found by its name without a letter too" {
+    provide { std.sys.Host, Win32 } {
+        let name = std.sys.Process.run(std.sys.Command { args: ["C:\\", "/L"], ..std.sys.command("C:\\Windows\\System32\\mountvol.exe") })?.stdout.trim().clone()
+        // Only the test says that there is a link. A real one to a whole disk could be cleaned up together with what is behind it.
+        let (real, gone): (std.Result<Real, Unfit>, std.Result<Real, Unfit>) = (.Ok(Real { path: "${name}Windows", kind: .Folder }), .Err(.Gone))
+        for path in ["Windows", "no such folder"] {
+            assert walked("C:\\mounted\\$path", { p => if p == "C:\\mounted" { .Ok(.Link { to: name.clone() }) } else { look_at(p) } }) == if path == "Windows" { real } else { gone }
+        }
+    }
+}
+
+test "the disk answers beside the window" {
+    provide { std.sys.Host, std.sys.Threads.Live, Win32 } {
+        let all: Vec<ToDisk> = [.Folder { n: 7, folder: "C:\\Windows", program: "" }, .Folder { n: 8, folder: "C:\\no such folder", program: "" }, .Program(CMD), .Editors(installed_here())]
+        for i in 0..4 {
+            let .Ok(t) = move std.sys.Thread.spawn(all[i].clone(), { move q => q.answer() }) else { assert false; return }
+            let ok = match std.sys.Thread.join(move t) {
+                .Folder { n, problem } => n == 7 + i && problem == if i == 0 { "" } else { Unfit.Gone.said("C:\\no such folder") }
+                .Program { program, problem } => i == 2 && program == CMD && problem.contains("as a command")
+                // Notepad is a part of Windows, but a person can take it away.
+                .Editors(there) => i == 3 && !there.any({ e => !is_file_here(e.program) })
+            }
+            assert ok
+        }
+    }
+}
+
+test "a program is known by the name that it has in the end" {
+    provide { std.sys.Host, Win32 } {
+        let dir = std.test.TempDir.with_prefix("vein-editor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = dir.join("top")?
+        std.sys.Fs.make_dir_all("$top\\in")?
+        for name in ["powershell.exe", "an editor.exe"] { std.sys.write_text("$top\\in\\$name", "x")? }
+        assert unfit_program("$top\\in\\an editor.exe").is_empty() && unfit_program("$top\\in\\none.exe") == NOT_THERE && unfit_program("$top\\in") == NOT_THERE
+        assert unfit_program("$top\\in\\PowerShell.exe").contains("as a command")
+        // It is asked again when the editor is started, with what the settings have then.
+        assert wrong_on_disk("$top\\in", "").is_empty() && wrong_on_disk("$top\\in", "$top\\in\\an editor.exe").is_empty()
+        assert wrong_on_disk("$top\\in", "$top\\in\\PowerShell.exe").contains("as a command") && wrong_on_disk("$top\\in", "$top\\none.exe") == NOT_THERE
+        assert wrong_on_disk("$top\\none", "$top\\in\\an editor.exe") == Unfit.Gone.said("$top\\none")
+        // The short name, where Windows makes them.
+        let short = "$top\\in\\POWERS~1.EXE"
+        assert unfit_program(short) == if is_file_here(short) { "powershell.exe could read a folder's name as a command, so Vein does not start it." } else { NOT_THERE }
+    }
+}
+
+test "only a folder that is there can be opened" {
+    provide { std.sys.Host, Win32 } {
+        let dir = std.test.TempDir.with_prefix("vein-editor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = dir.join("top")?
+        std.sys.Fs.make_dir_all("$top\\in")?
+        std.sys.write_text("$top\\file.txt", "x")?
+        for name in ODD_NAMES { std.sys.Fs.make_dir_all("$top\\$name")?; assert unfit_folder("$top\\$name") == .None }
+        assert unfit_folder("$top\\in\\") == .None && unfit_folder(top.replace("\\", "/")) == .None
+        assert unfit_folder("$top\\file.txt") == .Some(.File) && unfit_folder("$top\\gone") == .Some(.Gone) && unfit_folder("$top\\gone\\in") == .Some(.Gone) && unfit_folder("$top\\file.txt\\in") == .Some(.Gone)
+        assert is_file_here("$top\\file.txt") && !is_file_here("$top\\in") && !is_file_here("$top\\gone")
+        // A drive that is not there.
+        let none: Vec<str> = [d.clone() for d in ["B", "Q", "X", "Y", "W"] if !is_own_drive("$d:\\")]
+        assert !none.is_empty() && unfit_folder("${none[0]}:\\a") == .Some(.Elsewhere)
+        // Links between folders of this computer are followed, and one that leads to itself has an end.
+        for (link, to) in [("good", "in"), ("lost", "gone"), ("round", "round")] {
+            std.sys.Process.run(std.sys.Command { args: ["/d", "/c", "mklink", "/J", "$top\\$link", "$top\\$to"], ..std.sys.command(CMD) })?
+        }
+        assert unfit_folder("$top\\good") == .None && unfit_folder("$top\\lost") == .Some(.Gone) && unfit_folder("$top\\round") == .Some(.Odd)
+    }
+}
+
+test "the line about a folder names it, and a long one only in part" {
+    assert Unfit.Gone.said("C:\\code\\app") == "C:\\code\\app is not there any more."
+    let long = "C:\\${"日本\\".repeat(100)}end"
+    for why in [Unfit.Elsewhere, .Odd, .Gone, .Shut, .File, .Long] { assert why.said("C:\\a").contains("C:\\a") && why.said(long).len() < 200 && why.said(long).contains("…") && why.said(long).contains("\\end") }
+}
+
+test "a path that is too long for a program's folder is known by what Windows counts" {
+    assert !is_long("C:\\${"a".repeat(255)}") && is_long("C:\\${"a".repeat(256)}")
+    assert !is_long("C:\\${"é".repeat(255)}") && !is_long("C:\\${"😀".repeat(127)}") && is_long("C:\\${"😀".repeat(128)}")
+}
+
+test "Explorer gets no name that it could read as another place" {
+    for name in ["a,b", "a=b", "%TEMP%", "a%b%c", "x.{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] { assert puzzles_explorer("C:\\x\\$name") && puzzles_explorer("C:\\$name\\x") }
+    for name in ["a&b", "100%", "two words", "-a", "it's", "(x)", "a;b", "{x}"] { assert !puzzles_explorer("C:\\x\\$name") }
+}
+
+test "each editor that Vein knows opens a file, a line in it, and a folder if it can" {
+    let file = "C:\\two words\\a.txt"
+    let goes: Vec<Vec<str>> = [
+        ["--goto", "$file:12:3"], ["--goto", "$file:12:3"], ["$file:12:3"], ["$file:12:3"], ["-n12", "-c3", file.clone()], [file.clone()]
+    ]
+    let all = every_editor()
+    assert [e.name.clone() for e in all] == ["Visual Studio Code", "Cursor", "Zed", "Sublime Text", "Notepad++", "Notepad"]
+    for i in 0..all.len() {
+        assert all[i].command(file, .Some(12), .Some(3)) == goes[i] && all[i].program.lower().ends_with(".exe")
+        assert all[i].for_folder("C:\\two words") == ["C:\\two words"]
+    }
+    assert [e.folders for e in all] == [true, true, true, true, false, false]
+    assert vs_code().command(file, .Some(12), .None) == ["--goto", "$file:12:1"] && vs_code().command(file, .None, .None) == ["--goto", file.clone()]
+}
+
+test "another program gets the file, the line and the column where the person wants them" {
+    let e = typed("\"C:\\My Tools\\gvim.exe\" --remote \"+{line} x\" -c{column} {file}")
+    assert e == Editor { name: "gvim", program: "C:\\My Tools\\gvim.exe", args: ["--remote", "+{line} x", "-c{column}", "{file}"], own: true }
+    assert e.command("C:\\a b.txt", .Some(7), .Some(2)) == ["--remote", "+7 x", "-c2", "C:\\a b.txt"]
+    assert e.command("C:\\a b.txt", .None, .None) == ["--remote", "+1 x", "-c1", "C:\\a b.txt"]
+    // A name with these words in it is only a name.
+    assert e.command("C:\\{line}\\{file}", .Some(7), .None) == ["--remote", "+7 x", "-c1", "C:\\{line}\\{file}"]
+    // Without a place for the file it comes last, and what stands behind it for a line goes with the line.
+    let bare = typed("c:/tools/My Editor/Ed.EXE -n")
+    assert bare == Editor { name: "Ed", program: "c:\\tools\\My Editor\\Ed.EXE", args: ["-n"], own: true } && bare.for_folder("C:\\a") == ["-n", "C:\\a"]
+    let joined = typed("C:\\e.exe --at={file}#{line}")
+    assert joined.command("C:\\a", .Some(3), .None) == ["--at=C:\\a#3"] && joined.command("C:\\a", .None, .None) == ["--at=C:\\a"]
+}
+
+priv fn types_program(mut a: App, text: str) { a.settings.other = text.clone() }
+
+test "of a program that is typed the disk is asked one thing at a time, and its line stays until there is a new answer" {
+    let a = three()
+    a.settings.editor = OTHER_EDITOR
+    types_program(mut a, "C:\\e.exe")
+    assert a.next_program() == .Some("C:\\e.exe") && a.next_program() == .None
+    // Meanwhile more is typed, and only the newest text counts.
+    for text in ["C:\\ed.exe", "C:\\edi.exe", "C:\\edit.exe"] { types_program(mut a, text); assert a.next_program() == .None }
+    a.program_said("C:\\e.exe", NOT_THERE)
+    assert a.editor() is .Ok(_)
+    assert a.next_program() == .Some("C:\\edit.exe")
+    a.program_said("C:\\edit.exe", NOT_THERE)
+    assert a.editor() == .Err(NOT_THERE) && a.next_program() == .None
+    // The arguments are not the disk's business.
+    types_program(mut a, "C:\\edit.exe {file} -n")
+    assert a.next_program() == .None && a.editor() == .Err(NOT_THERE)
+    // Until the next answer the line stays, and what is wrong with the text itself is said at once.
+    types_program(mut a, "C:\\edits.exe")
+    assert a.next_program() == .Some("C:\\edits.exe") && a.editor() == .Err(NOT_THERE)
+    types_program(mut a, "edits")
+    assert a.next_program() == .None && a.editor() == .Err("Give the whole path, such as C:\\Tools\\gvim.exe.")
+    types_program(mut a, "C:\\edits.exe")
+    a.program_said("C:\\edits.exe", "")
+    assert a.next_program() == .None && a.editor() is .Ok(_)
+    // It can have been installed since the settings were open last.
+    a.ask_program_again()
+    assert a.next_program() == .Some("C:\\edits.exe")
+    a.ask_program_again()
+    assert a.next_program() == .None
+    a.program_said("C:\\edits.exe", "")
+    assert a.next_program() == .Some("C:\\edits.exe")
+}
+
+test "a script, a name without a path and a program of another computer are no editor" {
+    for text in ["C:\\tools\\code.cmd {file}", "\"C:\\my tools\\code.BAT\"", "C:\\my tools\\code.cmd --x a.exe", "code.cmd"] { assert typed_editor(text) == .Err("Vein does not start .cmd and .bat files. Give the .exe of the editor itself.") }
+    for text in ["gvim.exe", "gvim {file}", "tools\\gvim.exe", "C:gvim.exe", "\\gvim.exe", "C:\\a\\nul.exe:x.exe"] { assert typed_editor(text) == .Err("Give the whole path, such as C:\\Tools\\gvim.exe.") }
+    for text in ["\\\\server\\share\\gvim.exe {file}", "//server/share/gvim.exe"] { assert typed_editor(text) == .Err("Give a program on this computer.") }
+    for text in ["C:\\tools\\gvim {file}", "C:\\tools\\gvim.com", "C:\\tools\\script.ps1", "C:\\"] { assert typed_editor(text) == .Err("Give a program that ends in .exe.") }
+    for text in ["", "   "] { assert typed_editor(text) == .Err("Type the whole path of a program.") }
+}
+
+test "a program that reads its arguments as commands is no editor" {
+    let all = ["cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec", "conhost", "wsl", "bash", "sh", "wt", "explorer", "windowsterminal", "openconsole"]
+    for name in all {
+        for text in ["C:\\Windows\\System32\\$name.exe /c code {file}", "\"C:\\my tools\\${name.upper()}.EXE\" -Command code {file}", "c:/x/$name .exe"] {
+            let why = match typed_editor(text) { .Ok(_) => "taken", .Err(w) => w.clone() }
+            assert why.ends_with(" could read a folder's name as a command, so Vein does not start it.")
+        }
+    }
+    for name in ["cmder", "code", "shell", "bash-editor", "my cmd", "explorer++"] { assert typed_editor("C:\\x\\$name.exe {file}") is .Ok(_) }
+}
+
+test "the editors that are there are found in the order of the list, each once and only as a program" {
+    provide { std.sys.Host, Win32 } {
+        let dir = std.test.TempDir.with_prefix("vein-editor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = dir.join("pc")?
+        let d = Installed { own: "$top\\own", all: "$top\\all", old: "$top\\old", windows: "$top\\win" }
+        assert editors_there(d, []).is_empty()
+        for f in ["win\\System32\\notepad.exe", "old\\Notepad++\\notepad++.exe", "own\\Programs\\Zed\\bin\\zed.exe", "own\\Programs\\Zed\\Zed.exe", "own\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd", "else\\Code.exe", "else\\other.exe", "else\\cursor.cmd"] {
+            std.sys.Fs.make_dir_all(std.path.parent_in(.Windows, "$top\\$f")?)?
+            std.sys.write_text("$top\\$f", "x")?
+        }
+        let found = editors_there(d, [("Code.exe", "$top\\else\\Code.exe"), ("sublime_text.exe", "$top\\else\\other.exe"), ("Cursor.exe", "$top\\else\\cursor.cmd"), ("Cursor.exe", "\\\\server\\x\\Cursor.exe"), ("Zed.exe", "$top\\gone\\Zed.exe")])
+        assert [e.program[top.len() + 1..e.program.len()].clone() for e in found] == ["else\\Code.exe", "own\\Programs\\Zed\\bin\\zed.exe", "old\\Notepad++\\notepad++.exe", "win\\System32\\notepad.exe"]
+    }
+}
+
+test "whatever a folder is called, the program gets its whole name as one argument" {
+    let names = [n.clone() for n in ODD_NAMES]
+    for i in 0..names.len() { names[i] = "C:\\x y\\${names[i]}" }
+    for n in ODD_NAMES { names.push("C:\\x\\$n") }
+    names.push("C:\\")
+    names.push("C:\\${"long name\\".repeat(400)}end")
+    for name in names {
+        let path = match local_path(name) { .Ok(p) => p.clone(), .Err(_) => "refused" }
+        assert path != "refused"
+        assert args_in(std.sys.win_build_command_line("C:\\Windows\\explorer.exe", [path.clone()])) == ["C:\\Windows\\explorer.exe", path.clone()]
+        for e in every_editor() {
+            assert args_in(std.sys.win_build_command_line(e.program, e.for_folder(path))) == [e.program.clone(), path.clone()]
+        }
+        assert args_in(std.sys.win_build_command_line("C:\\My Tools\\ed.exe", typed("C:\\ed.exe \"+{line} x\" --at={file}:{line} -r").for_folder(path))) == ["C:\\My Tools\\ed.exe", "+1 x", "--at=$path", "-r"]
+    }
+    // The rules themselves: a backslash before a quote is the only one that counts.
+    assert args_in("a \"b c\\\\\" d\\e \"f\\\"g\"") == ["a", "b c\\", "d\\e", "f\"g"]
+}
+
+test "a program starts in its own folder, goes on by itself, and gets nothing of the window's own" {
+    provide { std.sys.Host, Win32 } {
+        let dir = std.test.TempDir.with_prefix("vein-editor")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = dir.join("cwd.txt")?
+        start_program(CMD, ["/d", "/c", "cd>$file.new& move $file.new $file"])?
+        assert appears(file) && std.sys.Fs.read_text(file)?.trim().lower() == "c:\\windows\\system32"
+        for program in ["cmd.exe", "C:\\Windows\\System32\\none.exe", "C:\\Windows\\System32\\winrm.cmd", "\\\\server\\x\\cmd.exe", "C:\\Windows\\System32"] { assert (try start_program(program, [])) is .Err(_) }
+        assert start_or_say("C:\\Windows\\System32\\none.exe", []) == "none.exe could not be started."
+    }
+    assert started_env([("PATH", "x"), ("VEIN_THREAD", "t1"), ("Electron_Run_As_Node", "1"), ("VSCODE_IPC_HOOK_CLI", "y"), ("NODE_OPTIONS", "--require x"), ("VEIN_HOME", "h")]) == ["PATH=x", "VEIN_HOME=h"]
+}

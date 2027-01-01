@@ -146,7 +146,7 @@ The guide has the limits of each feature, and [how Vein works](docs/guide.md#how
 To go to a new version, let your agents finish and close the windows. Then stop the server with `vein server stop`,
 which refuses while a thread still runs (`--force` ends them all), replace both programs, and start `vein-app.exe`
 again. As long as the old server runs, new windows work with it, but what it does not know is missing: whether an agent
-asks you something, has failed or is busy in the background, "Put away", teams, and `vein events`.
+asks you something, has failed or is busy in the background, "Put away", "Rename", teams, and `vein events`.
 
 ## Test
 
@@ -157,6 +157,7 @@ blood test
 powershell -ExecutionPolicy Bypass -File scripts\survives-pane.ps1   # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\window-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\spaces-smoke.ps1    # needs both programs and git
+powershell -ExecutionPolicy Bypass -File scripts\find-smoke.ps1      # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe

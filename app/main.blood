@@ -12,6 +12,8 @@ priv const IDLE_MS: u64 = 5
 priv const EVENTS: u64 = 64
 /// How often a frame is laid out again at most, because rows turned out to be higher or lower.
 priv const LAYOUTS: u64 = 4
+/// How long closing the window waits until the server has been told whom to stop.
+priv const LAST_WORDS_NS: u64 = 2_000_000_000
 /// How long closing the window waits for a commit or a push.
 priv const CLOSING_NS: u64 = 10_000_000_000
 
@@ -40,27 +42,41 @@ struct Win {
     sample: str = "",
     /// The settings that the window shows now.
     shown: Settings = Settings { size: 0, font: "" },
+    /// What a screen reader was told last about the field that finds things.
+    said: FindSays = FindSays {},
+    /// The same about the line at the bottom.
+    remarked: str = "",
+    /// A program got the press of the right button, so it gets the end of it too.
+    right_goes: bool = false,
+    menu_key: MenuKey = MenuKey {},
+    /// And about the one of those that are about to be stopped.
+    stop_said: str = "",
+    /// Whether the settings were open when the editors were last looked for, if they were at all.
+    looked: Option<bool> = .None,
+    /// What the disk is being asked.
+    asked: Vec<std.sys.Thread<FromDisk>>,
     /// How many pixels wide the logos are that the window has.
     logo_px: u32 = 0,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
+    provide { std.sys.Host, std.sys.Threads.Live, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
     dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
     let w = Win {
-        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(),
+        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(), asked: Vec.new_linear<std.sys.Thread<FromDisk>>(),
     }
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
     w.apply()
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
+    w.app.windows = windows_folder()
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -82,16 +98,19 @@ fn run() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, st
     }
     w.scene.close()
     w.sh.close()
+    // One that waits for a disk that does not answer ends with the process.
+    if w.asked.any({ t => !t.is_finished() }) { std.sys.Process.exit(0) }
+    Vec.drain_with(move w.asked) { move t => let _ = std.sys.Thread.join(move t) }
     0
 }
 
 /// Runs the window with a connection, until the window closes. Fails when the connection does.
 fn Win.live(mut w: Win) -> str
-needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
+needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
     let c = proto.ensure_server(home, server_exe())?
     w.app.server = c.version.clone()
-    w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" })
+    w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }, std.perf.now_ns())
     w.app.saved = Saved.load(home)
     let s = proto.Session.start(move c)?
     defer proto.Session.close(move s)
@@ -100,10 +119,16 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
     let list = s.post("thread.watch", proto.NoParams {})?
     let agents = s.post("agents.watch", proto.NoParams {})?
     let started: i64 = 0
+    // Those for a PowerShell in a folder, and the agents for which that is.
+    let shells: Vec<(i64, str)> = []
     // Requests for a size that the server has not answered, and their threads.
     let sizes: Vec<(i64, str)> = []
     // Messages and answers of which the server has not said yet whether it took them.
     let told: Vec<(i64, str, Sent)> = []
+    // Agents that the server was told to stop, until it has answered.
+    let kills: Vec<(i64, str)> = []
+    // Those that it was told to rename.
+    let names: Vec<(i64, str)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -120,6 +145,18 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                         let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(e.message.clone()), .None => .Ok(()) }
                         w.app.said(told[at].1, told[at].2, r)
                         let _ = told.try_remove(at)
+                    }
+                    if kills.find_index({ r => r.0 == id }) is .Some(at) {
+                        if result.error() is .Some(e) { w.app.not_stopped(kills[at].1, e.message, std.perf.now_ns()) }
+                        let _ = kills.try_remove(at)
+                    }
+                    if names.find_index({ r => r.0 == id }) is .Some(at) {
+                        if result.error() is .Some(e) { w.app.not_renamed(names[at].1, e.message, std.perf.now_ns()) }
+                        let _ = names.try_remove(at)
+                    }
+                    if shells.find_index({ r => r.0 == id }) is .Some(at) {
+                        w.app.shell_ran(match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }, shells[at].1, std.perf.now_ns())
+                        let _ = shells.try_remove(at)
                     }
                     if id == started {
                         let r: std.Result<proto.ThreadInfo, str> = match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }
@@ -141,12 +178,18 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
         for e in w.take_effects() {
             if e is .Run(p) {
                 started = s.post("thread.run", proto.RunParams { program: proto.find_program(p.program, p.cwd), ..p.clone() })?
+            } else if e is .Shell { p, by } {
+                shells.push((s.post("thread.run", p.clone())?, by.clone()))
             } else if e is .Resize { id, rows, cols } {
                 sizes.push((s.post("thread.resize", proto.SizeParams { id: id.clone(), rows, cols })?, id.clone()))
             } else if e is .Say { id, text } {
                 told.push((s.post("thread.send", proto.SendParams { id: id.clone(), text: text.clone() })?, id.clone(), Sent.Message { text: text.clone() }))
             } else if e is .Answer { id, ask, answer } {
                 told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer))
+            } else if e is .Kill { id } {
+                kills.push((s.post("thread.kill", proto.KillParams { id: id.clone(), from: .Some("") })?, id.clone()))
+            } else if e is .Rename { id, name } {
+                names.push((s.post("thread.rename", proto.RenameParams { id: id.clone(), name: name.clone() })?, id.clone()))
             } else if e is .Interrupt { id } {
                 told.push((s.post("chat.interrupt", proto.IdParams { id: id.clone() })?, id.clone(), Sent.Interrupt))
             } else if e is .Switch { id, program, force } {
@@ -156,11 +199,22 @@ needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.
                 try { jobs.start(job, exe, args)? } catch { e => w.app.finished(job, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else if e is .Where { cwd } {
                 try { jobs.start(.Where { cwd: cwd.clone() }, "git", repo_args(cwd))? } catch { e => w.app.finished(.Where { cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
+            } else if e is .Branch { n, cwd } {
+                try { jobs.start(.Branch { n, cwd: cwd.clone() }, "git", branch_args(cwd))? } catch { e => w.app.finished(.Branch { n, cwd: cwd.clone() }, Done { code: 1, out: "", problem: "could not run git: $e" }, std.perf.now_ns()) }
             } else if e is .Sync { answers } {
                 let exe = server_exe()
                 try { jobs.write_sync(exe, answers)? } catch { e => w.app.finished(.SyncWrite, Done { code: 1, out: "", problem: "could not run $exe: $e" }, std.perf.now_ns()) }
             } else { send(mut s, e)? }
         }
+    }
+    // Whom the person has stopped does not outlive the window, also if that was in its last moment.
+    w.app.stop_at_close()
+    for e in w.take_effects() { if e is .Kill { id } { kills.push((s.post("thread.kill", proto.KillParams { id: id.clone(), from: .Some("") })?, id.clone())) } }
+    let until = std.perf.now_ns() + LAST_WORDS_NS
+    while !kills.is_empty() && std.perf.now_ns() < until {
+        let last = s.poll()?
+        for e in last { if e is .Answer { id, .. } { kills.retain { r => r.0 != id } } }
+        if last.is_empty() { std.sys.Clock.sleep(std.time.millis(5)) }
     }
     ""
 }
@@ -220,10 +274,44 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
     }
 }
 
-/// Selects the number of a size, or the name of a tab, that has just got the keyboard, so that typing replaces it. A press with the mouse has
+/// Asks which editors are there, also one that was installed since the settings were open last, and whether the program is
+/// there that the person has typed.
+priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, Win32 } {
+    let open = w.app.dialog is .Settings(_)
+    if (w.looked is .None) || open && w.looked == .Some(false) { w.app.seeks_editors = w.app.editors.is_empty(); w.app.ask_program_again(); w.ask(.Editors(installed_here())) }
+    w.looked = .Some(open)
+    if w.app.next_program() is .Some(program) { w.ask(.Program(program)) }
+}
+
+/// Has the disk asked beside the window, and `hear` takes the answer.
+priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, Win32 } {
+    let typed = q is .Program(_)
+    match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
+        .Ok(t) => w.asked.push(move t)
+        .Err(e) => { let _ = move e; if typed { w.app.asks_program = false } else { w.app.seeks_editors = false }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+    }
+}
+
+/// Takes the answers of the disk that are there.
+priv fn Win.hear(mut w: Win) {
+    let i: u64 = 0
+    while i < w.asked.len() {
+        if !w.asked[i].is_finished() { i += 1; continue }
+        let .Some(t) = w.asked.try_remove(i) else { return }
+        match std.sys.Thread.join(move t) {
+            .Folder { n, problem } => w.app.looked(n, problem, std.perf.now_ns())
+            .Editors(all) => { w.app.editors = all.clone(); w.app.seeks_editors = false }
+            .Program { program, problem } => w.app.program_said(program, problem)
+        }
+        w.dirty = true
+    }
+}
+
+/// Selects the number of a size, or the name of a tab or an agent, that has just got the keyboard, so that typing replaces it. A press with the mouse has
 /// to be over, and the number to be drawn.
 priv fn Win.select_number(mut w: Win) {
-    let named = w.app.select_name && w.app.renaming is .Some((at, _)) && w.scene.focused() == name_field(at)
+    let field: Option<ui.Id> = if w.app.renaming is .Some((at, _)) { .Some(name_field(at)) } else { w.app.agent_name_field() }
+    let named = w.app.select_name && field == .Some(w.scene.focused())
     if !(w.app.dialog is .Settings(b) && b.select) && !named || !(w.app.pressed is .None) || w.app.stale || w.dirty { return }
     w.scene.input_with(mut w.app, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } }, draw, on_msg)
     w.app.number_selected()
@@ -280,10 +368,9 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Follow { id } => { let _ = s.post("chat.follow", proto.IdParams { id: id.clone() })? }
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
-        .Kill { id } => { let _ = s.post("thread.kill", proto.KillParams { id: id.clone(), from: .Some("") })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .Shell { .. } | .Look { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Answer { .. } | .Interrupt { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -305,15 +392,20 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
 }
 
 /// Does what the window can do alone, and returns the effects that need the server.
-fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
+fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let out: Vec<Effect> = []
     while !w.app.effects.is_empty() {
         let now = std.mem.replace(mut w.app.effects, [])
         for e in move now {
             match move e {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
-                .Paste => if w.sh.clipboard_read() is .Some(text) { w.app.input(w.app.focus, .Paste(text), std.perf.now_ns()) }
+                .Paste { id } => if w.app.pane_of(id) is .Some(at) && w.sh.clipboard_read() is .Some(text) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
                 .OpenUrl { url } => open_url(url)
+                .Look { n, folder, program } => w.ask(.Folder { n, folder, program })
+                .Start { program, args, .. } => {
+                    let problem = start_or_say(program, args)
+                    if !problem.is_empty() { w.app.say(problem, std.perf.now_ns()) }
+                }
                 .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle()), std.perf.now_ns()); w.dirty = true }
                 other => out.push(move other)
             }
@@ -323,7 +415,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { ui.WindowHost, Win32 } {
 }
 
 /// Waits up to `ms` for the person, passes on what they did, and draws if anything changed.
-fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
+fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let wait = if w.wants_frame() { 0 } else { ms }
     let events = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let n: u64 = {
@@ -331,9 +423,15 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
         w.sh.poll(wait, mut into)
     }
     for i in 0..n { w.route(events.get(i)) }
+    // The library does not tell of the menu key. It is looked at in front of other windows too, or one that is held down there
+    // would count here. A press that is over before the next look is missed.
+    if w.menu_key.look(MenuKey { down: is_menu_key_down(), active: w.app.active }) { w.app.leave_from(w.scene.focused()); let _ = w.toggle_menu(true) }
     // Windows wakes the window when the pointer comes to one of its buttons, but does not say so when it moves away
     // as the window itself changes.
     if (n > 0 || (w.app.corner.over is .Some(_))) && w.app.set_corner(window_corner(w.sh.host_handle())) { w.dirty = true }
+    if !w.app.stopping.is_empty() { w.app.calm = !shows_motion() }
+    // Its end can be among the events that are still to come.
+    if w.app.saving && n < EVENTS && !holds_left(w.sh.host_handle()) { w.app.lose_press() }
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
@@ -342,7 +440,9 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
     // Before anything is drawn, because the box is drawn for the size that is set.
     w.apply()
     w.ready_fonts()
-    if w.wants_frame() && !w.quit { w.draw_frame() }
+    w.ready_editors()
+    w.hear()
+    if w.wants_frame() && !w.quit { w.draw_frame(); w.tell_found(); w.tell_remark(); w.tell_stopping() }
     w.select_number()
     w.focus_sync()
     if !w.app.stale && !w.dirty && w.app.team_scrolls(mut w.scene) { w.dirty = true }
@@ -354,6 +454,13 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Fs, std.sys.Process, ui.WindowH
 /// has just come to the front or was clicked beside its controls.
 priv fn Win.keep_field(mut w: Win) {
     let want = w.app.key_target()
+    // It has been there behind the field all the time, unless it has gone since.
+    if w.app.back_to() is .Some(id) && (w.scene.rect_of(id) is .Some(_)) {
+        w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+        w.dirty = true
+        w.field = want
+        return
+    }
     if w.app.next_focus(w.field, w.scene.focused(), w.scene.focus_visible()) is .Some(id) {
         // It has to have been drawn before.
         if !id.is_none() && (w.scene.rect_of(id) is .None) { return }
@@ -361,6 +468,53 @@ priv fn Win.keep_field(mut w: Win) {
         w.dirty = true
     }
     w.field = want
+}
+
+/// Gives the field that finds things the keyboard before the next key, even if there has been no frame since it opened. No
+/// key that is pressed after the one that opens it is for anything else.
+priv fn Win.ready_find(mut w: Win) needs { ui.WindowHost } {
+    if !(w.app.dialog is .Find(_)) || w.scene.focused() == find_field() { return }
+    if w.scene.rect_of(find_field()) is .None { w.draw_frame() }
+    w.scene.input_with(mut w.app, .Focus { id: find_field() }, draw, on_msg)
+    w.dirty = true
+}
+
+/// The same for the field with the name of an agent. That is selected, so that the first letter takes its place.
+priv fn Win.ready_name(mut w: Win) needs { ui.WindowHost } {
+    if !w.app.select_name { return }
+    let .Some(id) = w.app.agent_name_field() else { return }
+    if w.scene.focused() != id {
+        if w.scene.rect_of(id) is .None { w.draw_frame() }
+        w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg)
+    }
+    w.draw_frame()
+    w.select_number()
+}
+
+/// Tells a screen reader how many were found and which line is chosen, when that has changed. (The library's live regions
+/// are silent on Windows, and a field cannot point to the line that is chosen in a list.)
+priv fn Win.tell_found(mut w: Win) needs { ui.WindowHost } {
+    let now = w.app.find_says()
+    if now == w.said { return }
+    let was = std.mem.replace(mut w.said, now.clone())
+    let text = if now.count == was.count { now.line.clone() } else if now.line.is_empty() { now.count.clone() } else { "${now.count}. ${now.line}" }
+    if !text.is_empty() { let _ = w.sh.a11y_announce(text, false) }
+}
+
+/// Tells it the line at the bottom when there is a new one.
+priv fn Win.tell_remark(mut w: Win) needs { ui.WindowHost } {
+    let now = match w.app.remark { .Some(r) => r.text.clone(), .None => "" }
+    if now == w.remarked { return }
+    w.remarked = now.clone()
+    if !now.is_empty() { let _ = w.sh.a11y_announce(now, false) }
+}
+
+/// The same for the line of those that are about to be stopped.
+priv fn Win.tell_stopping(mut w: Win) needs { ui.WindowHost } {
+    let now = w.app.stop_says()
+    if now == w.stop_said { return }
+    w.stop_said = now.clone()
+    if !now.is_empty() { let _ = w.sh.a11y_announce(now, false) }
 }
 
 priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.app.stale || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
@@ -390,6 +544,18 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     if ev.kind != ui.engine.EV_SCROLL { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
     if ev.kind == ui.engine.EV_DOWN { w.app.press_beside_name(w.scene, w.x, w.y) }
     if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Middle) && w.app.close_at(w.scene, w.x, w.y, now_ns) { w.dirty = true; return }
+    if ui.engine.button_from_mods(ev.mods) is .Right {
+        // For the library it would be a press like that of the left button.
+        if ev.kind == ui.engine.EV_DOWN {
+            w.app.leave_from(w.scene.focused())
+            let did = w.app.press_right(w.scene, w.x, w.y, ui.terminal.mods_from_host(ev.mods).shift, now_ns)
+            w.right_goes = did == .Program
+            w.dirty = true
+            if did == .Menu { w.enter_menu() }
+            if did != .Program { return }
+        }
+        if ev.kind == ui.engine.EV_UP && !std.mem.replace(mut w.right_goes, false) { return }
+    } else if ev.kind == ui.engine.EV_DOWN { w.app.leave_from(w.scene.focused()) }
     let grabs = w.grabs(ev)
     let target = w.app.pointer(ev.kind, w.x, w.y, now_ns)
     if grabs { w.hold(now_ns); return }
@@ -407,6 +573,7 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     w.app.point_at_signs(w.scene, w.x, w.y, ev.kind == ui.engine.EV_DOWN, now_ns)
     // The controls also need to know that the pointer has left them.
     if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
+    if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && (ui.engine.button_from_mods(ev.mods) is .Left) { w.app.watch_press(ev.kind, if target == .Controls { w.scene.pressed() } else { ui.NO_KEY }) }
     let cursor: ui.PointerCursor = match target {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
         .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
@@ -414,6 +581,31 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
         .Controls | .Board => .Default
     }
     if cursor != w.cursor { w.cursor = cursor; let _ = w.sh.set_cursor(cursor) }
+}
+
+/// Gives the menu that has just opened the keyboard.
+priv fn Win.enter_menu(mut w: Win) needs { ui.WindowHost } {
+    w.draw_frame()
+    if w.app.menu_start() is .Some(id) { w.scene.input_with(mut w.app, .Focus { id }, draw, on_msg) }
+    w.dirty = true
+}
+
+/// Ends the step that an arrow has begun in a menu before the next key, which is for the entry that it leads to.
+priv fn Win.end_step(mut w: Win) needs { ui.WindowHost } {
+    while w.app.has_menu() && !w.app.entry_to.is_empty() {
+        w.draw_frame()
+        let _ = w.app.brings_row(mut w.scene)
+        w.dirty = true
+    }
+}
+
+/// Opens the menu of what has the keyboard, or closes the one that is open. Returns whether it did. `own_key` is for the menu
+/// key.
+priv fn Win.toggle_menu(mut w: Win, own_key: bool) -> bool needs { ui.WindowHost } {
+    if !w.app.press_menu_key(w.scene, w.scene.focused(), own_key) { return false }
+    w.dirty = true
+    if w.app.has_menu() { w.enter_menu() }
+    true
 }
 
 /// Whether an event is a press of the left button on a free place of the top row.
@@ -438,9 +630,14 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
 priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
     // A key can only lead to a cross that has been drawn.
     if ev.kind == ui.engine.EV_KEY && w.app.end_rest() { w.draw_frame() }
+    w.ready_find()
+    w.ready_name()
+    w.end_step()
+    w.app.leave_from(w.scene.focused())
     let panes = w.app.panes.len() > 1 || (w.app.tree is .Some(_))
     let spaces = w.app.spaces.len() > 1
     let goes_on = w.app.goes_on(ev, w.scene.focused())
+    if w.app.is_held_for_menu(ev) || (asks_menu(ev) && w.toggle_menu(false)) { return }
     let .Some(at) = w.app.typing_in() else {
         // The arrows would also move the caret in a field, and the others scroll.
         if shortcut(ev, AtHand { panes, spaces }) is .Some(s) && ((s is .Go(_)) || s == .NextSpace || s == .PrevSpace) { w.app.shortcut(s, now_ns); w.dirty = true; return }
@@ -453,7 +650,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
                 return
             }
         }
-        if goes_on { w.to_controls(ev) }
+        if goes_on && !w.app.types_ahead(ev, w.scene.focused()) { w.to_controls(ev) }
         if shortcut(ev, AtHand {}) is .Some(s) && s != .NewThread { w.app.press_shortcut(ev, s, now_ns); w.dirty = true }
         return
     }
@@ -474,22 +671,29 @@ priv fn Win.to_controls(mut w: Win, ev: ui.engine.HostEvent) needs { ui.WindowHo
 }
 
 priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let opens_form = (m is .NewThread) || (m is .NewIn { .. })
-    let goes: Option<SyncMove> = if m is .Sync(.Move(to)) { .Some(to) } else { .None }
-    let opens_team = m is .Team(.New)
-    let opens_menu = (m is .Menu { .. }) || (m is .MoveMenu { .. })
+    // A line of the field stands for what it does.
+    let .Some(does) = a.meant(move m, std.perf.now_ns()) else { return move cmds }
+    let part = if does is .Settings(.Show { part }) { part.clone() } else { "" }
+    let opens_form = (does is .NewThread) || (does is .NewIn { .. })
+    let goes: Option<SyncMove> = if does is .Sync(.Move(to)) { .Some(to) } else { .None }
+    let opens_menu = (does is .Menu { .. }) || (does is .MoveMenu { .. }) || (does is .FolderMenu { .. })
+    let opens_team = does is .Team(.New)
     // After a button of a conversation, what is typed is the message again.
-    let types = match m { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
-    let names = (m is .Rename { .. }) || (m is .ShowTab { .. })
+    let types = match does { .Tree(_) => true, .Talk { sub, .. } => !(sub is .Own(_)) && !(sub is .Line(_)) && !(sub is .Pick { .. }), _ => false }
+    let names = (does is .Rename { .. }) || (does is .ShowTab { .. })
+    let names_agent = does is .RenameAgent { .. }
     // Enter on the tab or the agent that is shown changes nothing else, so nothing else would bring the keyboard into its
     // pane.
-    let steps = (m is .TabBeside { .. }) || (m is .ShowTab { .. }) || (m is .Open { .. })
+    let steps = (does is .TabBeside { .. }) || (does is .ShowTab { .. }) || (does is .Open { .. })
+    let picks = does is .Settings(.Pick { .. })
     let list = a.open_list()
-    a.update(move m, std.perf.now_ns())
+    a.update(move does, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
-    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program" })) }
+    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program", .Editors => if picks && a.settings.editor == OTHER_EDITOR { "other" } else { "editor" } })) }
+    if !part.is_empty() && (a.dialog is .Settings(_)) { cmds.focus(settings_part(part)) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
+    if names_agent && a.agent_name_field() is .Some(id) { cmds.focus(id) }
     if steps && a.key_target() is .Some(id) { cmds.focus(id) }
     if opens_form && (a.dialog is .New(_)) { cmds.focus(folder_field()) }
     if opens_team && a.dialog is .NewTeam(f) { cmds.focus(preset_id(f.preset)) }
@@ -516,6 +720,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
     w.dirty = false
     w.app.stale = false
     w.app.look_at_keys(w.scene)
+    w.app.step_find(std.perf.now_ns())
     for i in 0..w.app.panes.len() { w.app.panes[i].term.dirty = false }
     w.scene.invalidate()
     let kind = w.scene.step_host_with(w.app, mut w.sh, draw)
@@ -526,6 +731,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
         kind = w.scene.step_host_with(w.app, mut w.sh, draw)
     }
     w.app.take_row(w.scene)
+    w.app.take_stop_line(w.scene)
     let more = w.scene.wants_frame()
     let _ = w.sh.present(mut w.scene, kind, more)
     for i in 0..w.app.panes.len() { w.app.panes[i].term.mark_presented() }
@@ -534,12 +740,7 @@ fn Win.draw_frame(mut w: Win) needs { ui.WindowHost } {
 
 /// Tells Windows where text appears, so the list of an input method opens beside it.
 priv fn Win.place_caret(mut w: Win, at: u64) needs { ui.WindowHost } {
-    let r = w.app.screens()[at]
-    let m = w.app.metrics
-    if w.app.panes[at].term.snap.cursor is .Visible { row, col, .. } {
-        let place = ui.Rect { x: r.x + m.pad_x + col.to_f32() * m.cell_w, y: r.y + m.pad_y + row.to_f32() * m.cell_h, w: m.cell_w, h: m.cell_h }
-        let _ = w.sh.set_ime_cursor(ui.ImeCursor.at(place, 0, 0))
-    }
+    if w.app.panes[at].term.snap.cursor is .Visible { .. } { let _ = w.sh.set_ime_cursor(ui.ImeCursor.at(w.app.caret_rect(at), 0, 0)) }
 }
 
 /// The size of a character of `pt` points on the screen that the window is on.

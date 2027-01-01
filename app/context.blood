@@ -1,0 +1,448 @@
+/// The menus: what one is for, which entries it has, and how a press of the right button or a key opens it. One acts on what
+/// it was opened for, or on nothing.
+namespace app
+
+/// What a menu is for. `of` are the threads of a tab, and by its `mark` it is found again when it has moved; without one it is
+/// the tab with these threads. `link` is the address under the pointer, if there is one for a browser. `Row` is the plus and
+/// what is free of the row of tabs.
+@derive(Eq, Show) enum About { Thread { id: str }, Tab { at: u64, of: Vec<str>, mark: str }, Folder { path: str }, Space { folder: str }, Pane { id: str }, Text { id: str, link: str }, Row }
+
+/// The thread or the pane that it is for, if it is one.
+fn About.id(w: About) -> Option<str> {
+    match w {
+        .Thread { id } | .Pane { id } | .Text { id, .. } => .Some(id.clone())
+        .Tab { of, .. } => if of.len() == 1 { .Some(of[0].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Where a menu hangs: below this point, or if it has no room there, above what is `h` points high there.
+@derive(Copy, Eq, Show) struct Anchor { x: f32, y: f32, h: f32 = 0.0 }
+
+/// A menu that is open. It `had` these entries when it opened. Without a spot it hangs below the "…" of its pane.
+@derive(Eq, Show) struct Menu { about: About, spot: Option<Anchor> = .None, had: Vec<Entry> }
+
+/// What a press of the right button did: the program in a terminal gets it, a menu has opened, or nothing.
+@derive(Copy, Eq, Show) enum RightPress { Program, Menu, Nothing }
+
+priv const SHOWN_ALREADY: str = "It is shown already"
+
+/// Opens the menu for `what`, if nothing else is open. The keyboard goes back to where it was when it closes.
+fn App.show_menu(mut a: App, what: About, spot: Option<Anchor>) {
+    if a.dialog != .None { return }
+    let about = what.clone()
+    if what is .Tab { of, .. } && a.chosen is .Some(space) && a.tab_for(what) is .Some(at) {
+        a.mark_tab(space, at)
+        about = .Tab { at, of: of.clone(), mark: a.spaces[space].tabs[at].mark.clone() }
+    }
+    if !a.has_thing(about) { return }
+    a.tip = .None
+    a.hold_back()
+    let had = a.menu_for(about)
+    a.dialog = .Menu(Menu { about, spot, had })
+}
+
+/// Shows the spaces that thread `id` can move to, where its menu was.
+fn App.show_spaces(mut a: App, id: str, spot: Option<Anchor>) {
+    if a.dialog != .None || a.thread(id) is .None || (spot is .None && a.pane_of(id) is .None) { return }
+    a.dialog = .MoveMenu(Menu { about: .Thread { id: id.clone() }, spot, had: a.move_entries(id) })
+}
+
+/// Shows what can be done with the folder of thread `id`, where its menu was.
+fn App.show_folder(mut a: App, id: str, spot: Option<Anchor>) {
+    if a.dialog != .None || a.thread(id) is .None || (spot is .None && a.pane_of(id) is .None) { return }
+    a.dialog = .FolderMenu(Menu { about: .Thread { id: id.clone() }, spot, had: a.folder_entries(id) })
+}
+
+/// The menu that is open.
+fn App.menu_shown(a: App) -> Option<Menu> { match a.dialog { .Menu(m) | .MoveMenu(m) | .FolderMenu(m) => .Some(m.clone()), _ => .None } }
+
+fn App.has_menu(a: App) -> bool { (a.dialog is .Menu(_)) || (a.dialog is .MoveMenu(_)) || (a.dialog is .FolderMenu(_)) }
+
+/// Closes it, and the keyboard goes back to where it was, unless something else wants it then.
+fn App.close_menu(mut a: App) {
+    if !a.has_menu() { return }
+    a.dialog = .None
+    a.tip = .None
+    a.entry_to = ""
+    a.goes_back = true
+    a.stale = true
+}
+
+/// Closes the menu if what it is for has gone.
+fn App.close_lost_menu(mut a: App) { if a.menu_shown() is .Some(m) && !a.has_thing(m.about) { a.lose_menu() } }
+
+/// The menu closes by itself. The next key was meant for it and could say yes to an agent, so a box has the keyboard until it is
+/// closed, as after a name that nobody can get any more.
+fn App.lose_menu(mut a: App) {
+    a.close_menu()
+    a.dialog = .Notice { why: "What the menu was for is gone, so it has closed." }
+}
+
+/// Whether what a menu is for is still there.
+priv fn App.has_thing(a: App, what: About) -> bool {
+    match what {
+        .Thread { id } => (a.thread(id) is .Some(_)) || (a.sub(id) is .Some(_))
+        .Tab { .. } => a.tab_for(what) is .Some(_)
+        .Folder { path } => a.folder_at(path) is .Some(_)
+        .Space { folder } => a.space_at(folder) is .Some(_)
+        .Pane { id } => a.pane_of(id) is .Some(_)
+        .Text { id, .. } => a.pane_of(id) is .Some(at) && a.takes_keys(at)
+        .Row => a.makes_tabs()
+    }
+}
+
+/// Where the tab that a menu is for stands now.
+priv fn App.tab_for(a: App, what: About) -> Option<u64> {
+    let .Tab { at, of, mark } = what else { return .None }
+    if !a.makes_tabs() { return .None }
+    let tabs = a.with_shown(a.chosen ?? 0).tabs
+    if !mark.is_empty() { return tabs.find_index { t => t.mark == mark } }
+    if at < tabs.len() && tabs[at].threads() == of { return .Some(at) }
+    if of.is_empty() { .None } else { tabs.find_index { t => t.threads() == of } }
+}
+
+/// The row of the list for the folder `path`.
+priv fn App.folder_at(a: App, path: str) -> Option<Row> {
+    for r in a.rows() { if r.kind is .Folder { .. } && folder_key(r.path) == folder_key(path) { return .Some(r.clone()) } }
+    .None
+}
+
+/// Puts groups of entries below each other. Between two of them there is a gap.
+priv fn in_groups(groups: Vec<Vec<Entry>>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for g in groups { for i in 0..g.len() { out.push(Entry { apart: i == 0 && !out.is_empty(), ..g[i].clone() }) } }
+    out
+}
+
+/// What the menu for `what` has now. What ends something stands last and apart.
+fn App.menu_for(a: App, what: About) -> Vec<Entry> {
+    match what {
+        .Thread { id } => a.agent_menu(id)
+        .Tab { .. } => match a.tab_for(what) { .Some(at) => a.tab_menu(at), .None => [] }
+        .Folder { path } => {
+            let out: Vec<Entry> = [Entry { key: "new in", label: "New thread here", sign: SIGN_NEW_THREAD, why: a.server_why(), m: Msg.NewIn { folder: path.clone() } }]
+            in_groups([out, entries_of(a.folder_actions(path, "", ""))])
+        }
+        .Space { folder } => {
+            let .Some(at) = a.space_at(folder) else { return [] }
+            let drops = a.drop_action(at)
+            in_groups([entries_of(a.folder_actions(folder, "", "")), [Entry { label: drops.own.clone(), short: "", ..entry_of(drops) }]])
+        }
+        .Pane { id } => if a.has_keys(id) { a.menu(id) } else { [e.without_keys() for e in a.menu(id)] }
+        .Text { id, link } => a.text_menu(id, link)
+        .Row => {
+            let away = a.server_why()
+            entries_of([usual("new tab", away, Msg.NewTab), a.back_action(away)])
+        }
+    }
+}
+
+/// Whether the shortcuts are for `id`: it is in the pane with the focus. Beside another one they would say something wrong.
+priv fn App.has_keys(a: App, id: str) -> bool { a.pane_of(id) == .Some(a.focus) }
+
+priv fn Entry.without_keys(e: Entry) -> Entry { Entry { keys: "", ..e.clone() } }
+
+priv fn entries_of(all: Vec<Action>) -> Vec<Entry> { [entry_of(x) for x in all] }
+
+priv fn App.agent_menu(a: App, id: str) -> Vec<Entry> {
+    let known = a.thread(id)
+    let sign = match known { .Some(t) => if a.threads[t].chat { SIGN_CHAT } else { SIGN_TERMINAL }, .None => SIGN_SUBAGENT }
+    let pane = a.pane_of(id)
+    let here = unless(pane == .Some(a.focus) && !a.keys_elsewhere(), SHOWN_ALREADY)
+    let beside = if pane is .Some(_) { SHOWN_ALREADY } else if a.space_of(id.split("/")[0]) != a.chosen { "It is in another space" } else { unless(!a.can_join(id), "No room beside the others") }
+    let opens: Vec<Entry> = [
+        Entry { key: "open", label: "Open", sign, why: here, m: Msg.Open { id: id.clone() } }
+        Entry { key: "open tab", label: "Open in a new tab", sign: SIGN_NEW_THREAD, why: unless(a.is_by_itself(id), "It has a tab of its own already"), m: Msg.OpenInTab { id: id.clone() } }
+        Entry { key: "beside", label: "Open beside the others", sign: SIGN_OPEN_BESIDE, why: beside, m: Msg.OpenBeside { id: id.clone() } }
+    ]
+    let .Some(t) = known else { return in_groups([opens, entries_of([id_action(id, "")])]) }
+    let review = entry_of(usual("review", "", Msg.Review(.Open { id: id.clone() })))
+    let own: Vec<Entry> = [if a.has_keys(id) { review } else { review.without_keys() }]
+    // The branch has no room here. The menu of the folder has it. Beside "Put away" none of them has, so they are behind one entry.
+    let folder = if a.can_put_away(id) { entries_of([folder_action(id)]) } else { [e.clone() for e in entries_of(a.folder_actions(a.threads[t].cwd, a.threads[t].id, "")) if e.key != "copy branch"] }
+    if a.can_put_away(id) { own.push(entry_of(a.away_action(id))) }
+    if a.can_rename() { own.push(entry_of(a.name_action(id))) }
+    in_groups([opens, own, folder, entries_of([id_action(id, ""), move_action(id)]), entries_of([a.end_action(id)])])
+}
+
+/// Whether `id` is alone in its tab.
+priv fn App.is_by_itself(a: App, id: str) -> bool {
+    if a.pane_of(id) is .Some(_) { return a.panes.len() == 1 }
+    a.space_of(id.split("/")[0]) is .Some(space) && a.spaces[space].tab_of(id) is .Some(at) && a.spaces[space].tabs[at].threads().len() == 1
+}
+
+/// The menu of tab `at` of this space. If only one agent is in it, that has no header of its own, so what a header has is here
+/// too. What needs a place in the window is for the tab that is shown.
+priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
+    let tabs = a.with_shown(a.chosen ?? 0).tabs
+    let shown = a.shown_tab() == .Some(at)
+    let ids = tabs[at].threads()
+    let names = entries_of([rename_action(at, "")])
+    let splits: Vec<Entry> = []
+    let ends: Vec<Entry> = []
+    if shown && a.panes.len() == 1 {
+        for x in a.pane_actions(0) {
+            match x.key {
+                "review" => if x.why.is_empty() { names.push(entry_of(x)) }
+                "copy" | "put away" | "folder" => names.push(entry_of(x))
+                "right" | "down" | "move" => splits.push(entry_of(x))
+                "stop" | "undo stop" | "remove" => ends.push(entry_of(x))
+                _ => {}
+            }
+        }
+    } else if !shown && ids.len() == 1 && a.thread(ids[0]) is .Some(_) {
+        names.push(entry_of(usual("review", "", Msg.Review(.Open { id: ids[0].clone() }))).without_keys())
+        if a.can_put_away(ids[0]) { names.push(entry_of(a.away_action(ids[0]))) }
+        names.push(entry_of(folder_action(ids[0])))
+        for down in [false, true] { splits.push(entry_of(split_action(0, down, "Show the tab first")).without_keys()) }
+        splits.push(entry_of(move_action(ids[0])))
+        ends.push(entry_of(a.end_action(ids[0])))
+    }
+    let closes = entries_of([close_action(at, ""), a.others_action(at), a.back_action(a.server_why())])
+    in_groups([names, splits, closes, ends])
+}
+
+/// The menu of what stands in the terminal of thread `id`. The keys are those of the pane with the focus.
+priv fn App.text_menu(a: App, id: str, link: str) -> Vec<Entry> {
+    let .Some(at) = a.pane_of(id) else { return [] }
+    let own = a.has_keys(id)
+    let both = entries_of([
+        copy_action("Copy", unless(a.panes[at].term.selection is .None, "No text is selected"), Msg.CopyFrom { id: id.clone() })
+        paste_action(unless(a.has_ended(id), "The program has ended"), Msg.PasteInto { id: id.clone() })
+    ])
+    let text = if own { both } else { [e.without_keys() for e in both] }
+    if link.is_empty() { return text }
+    in_groups([text, [Entry { key: "open link", label: "Open link", sign: SIGN_WEB, m: Msg.OpenLink { url: link.clone() } }, Entry { key: "copy link", label: "Copy link", sign: SIGN_COPY, m: Msg.CopyText(link.clone()) }]])
+}
+
+/// What can be done with the folder of thread `id`.
+fn App.folder_entries(a: App, id: str) -> Vec<Entry> { if a.thread(id) is .Some(t) { entries_of(a.folder_actions(a.threads[t].cwd, a.threads[t].id, "")) } else { [] } }
+
+/// The spaces that thread `id` can move to.
+priv fn App.move_entries(a: App, id: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let names = space_names(a.spaces.view_of(), a.home)
+    for i in 0..names.len() { if a.space_of(id) != .Some(i) { out.push(Entry { key: "to ${a.spaces[i].folder}", label: names[i].clone(), sign: SIGN_FOLDER, m: Msg.Move { id: id.clone(), to: .Some(i) } }) } }
+    out.push(Entry { key: "other", label: "Another folder…", sign: SIGN_FOLDER, apart: !out.is_empty(), m: Msg.Move { id: id.clone(), to: .None } })
+    out
+}
+
+/// What the menu that is open shows: the entries that it had when it opened, as they are now. None ever turns into another one
+/// below the pointer: one that no longer holds stays there and says why, and what has come instead waits for the next menu.
+fn App.open_menu(a: App) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let .Some(m) = a.menu_shown() else { return out }
+    let id = m.about.id() ?? ""
+    let now = match a.dialog { .MoveMenu(_) => a.move_entries(id), .FolderMenu(_) => a.folder_entries(id), _ => a.menu_for(m.about) }
+    for e in m.had {
+        out.push(if now.find_index({ n => n.key == e.key }) is .Some(at) { Entry { apart: e.apart, ..now[at].clone() } } else { Entry { why: a.why_gone(e.key, id), ..e.clone() } })
+    }
+    out
+}
+
+/// Why the entry `key` of a menu does not hold any more. `id` is the thread that it is for, if there is one.
+priv fn App.why_gone(a: App, key: str, id: str) -> str {
+    let over = match a.thread(id) { .Some(at) => a.threads[at].status == .Exited, .None => true }
+    if key.starts_with("to ") { return if a.space_at(key[3..key.len()]) is .Some(_) { "It is there already" } else { "It is not in the list any more" } }
+    match key {
+        "stop" | "undo stop" => if over { "It has ended" } else if a.is_stopping(id) { "It is being stopped" } else { "It runs on already" }
+        "remove" => "It runs again"
+        "put away" => "There is nothing left to put away"
+        "alone" => "Only this pane is shown already"
+        "back" => "All panes are shown already"
+        _ => "This is no longer possible"
+    }
+}
+
+/// What the entry `key` of the open menu does at this moment, if it can be chosen.
+fn App.chosen_entry(mut a: App, key: str) -> Option<Msg> {
+    a.close_lost_menu()
+    for e in a.open_menu() {
+        if e.key != key || !e.on() { continue }
+        // It is not a press of the pointer on a tab or its cross.
+        a.down = .None
+        return .Some(e.m.clone())
+    }
+    .None
+}
+
+/// The entry that can be chosen after the entry `from`, or before it. The menu has no end. Nothing if there is none.
+priv fn App.entry_beside(a: App, from: str, back: bool) -> str {
+    let all = [e.key.clone() for e in a.open_menu() if e.on()]
+    if all.is_empty() { return "" }
+    let n = all.len()
+    let at = match all.find_index({ k => k == from }) { .Some(i) => (i + if back { n - 1 } else { 1 }) % n, .None => if back { n - 1 } else { 0 } }
+    all[at].clone()
+}
+
+/// An arrow leads from the entry `from` to the one beside it.
+fn App.step_menu(mut a: App, from: str, back: bool) { a.entry_to = a.entry_beside(from, back) }
+
+/// The button of an entry of the menu that is open.
+fn menu_entry(key: str) -> ui.Id { menu_id().child(key).child("press") }
+
+/// Whether the menu that is open is for this, so that it is marked.
+fn App.is_meant(a: App, what: About) -> bool {
+    let .Some(m) = a.menu_shown() else { return false }
+    if what is .Tab { at, .. } { return a.tab_for(m.about) == .Some(at) }
+    if what is .Folder { path } && m.about is .Folder { path: own } { return folder_key(path) == folder_key(own) }
+    what == m.about
+}
+
+/// Of several panes at `rects`, the one with the text that the open menu is for, or the header of the one that it is for. The
+/// pane with the focus has an edge already.
+fn App.meant_part(a: App, rects: [ui.Rect]) -> Option<ui.Rect> {
+    if rects.len < 2 { return .None }
+    let .Some(m) = a.menu_shown() else { return .None }
+    match m.about {
+        .Text { id, .. } => if a.pane_of(id) is .Some(at) && at != a.focus && a.is_shown(at) { .Some(rects[at]) } else { .None }
+        .Pane { id } => if a.pane_of(id) is .Some(at) && a.is_shown(at) { .Some(ui.Rect { h: HEAD_H, ..rects[at] }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Shows where the menu that is open belongs: a fine edge around it, and a little light. The ring of the keyboard is stronger.
+fn draw_meant(mut v: ui.View<Msg>) {
+    v.rect("meant", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(TEXT, 0.015)), border_w: 1.0, border: .Some(color(FAINT)), radius: 4.0 }) })
+    v.decorative()
+}
+
+/// What a press of the right button at (`x`, `y`) does. It chooses nothing and moves no focus. A program that asked for the mouse
+/// gets it, unless Shift is held or it has ended.
+fn App.press_right(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, shift: bool, now_ns: u64) -> RightPress {
+    // The left button is dragging something.
+    if a.pressed is .Some(_) { return .Nothing }
+    if a.has_menu() {
+        if w.rect_of(menu_id()) is .Some(r) && holds(r, x, y) { return .Nothing }
+        a.close_menu()
+    }
+    if a.dialog != .None || (a.renaming is .Some(_)) || (a.naming is .Some(_)) || a.on_stop_line(x, y) { return .Nothing }
+    if !shift && a.text_at(x, y) is .Some(at) && !a.has_ended(a.panes[at].id) && !(a.panes[at].term.term.modes().mouse_tracking is vt.MouseTracking.None) { return .Program }
+    let .Some((what, spot)) = a.thing_at(w, x, y, now_ns) else { return .Nothing }
+    a.show_menu(what, .Some(spot))
+    if a.has_menu() { .Menu } else { .Nothing }
+}
+
+/// Whether thread `id` is known and its program has ended.
+priv fn App.has_ended(a: App, id: str) -> bool { a.thread(id) is .Some(t) && a.threads[t].status == .Exited }
+
+/// The pane whose terminal is at this place.
+priv fn App.text_at(a: App, x: f32, y: f32) -> Option<u64> {
+    if y < TOP_H || a.is_covered() || (a.tree_rect() is .Some(r) && holds(r, x, y)) { return .None }
+    let all = a.screens()
+    if all.find_index({ r => holds(r, x, y) }) is .Some(at) && a.takes_keys(at) { .Some(at) } else { .None }
+}
+
+/// Whether what `id` is has this place.
+priv fn is_on(w: ui.Scene<Msg>, x: f32, y: f32, id: ui.Id) -> bool { w.rect_of(id) is .Some(r) && holds(r, x, y) }
+
+/// What is at this place that has a menu, and where that hangs.
+priv fn App.thing_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, now_ns: u64) -> Option<(About, Anchor)> {
+    let here = Anchor { x, y }
+    if y < TOP_H {
+        if !a.on_top(x, y) || x >= a.w - BUTTONS_W { return .None }
+        // They hang below the row, so that the tab is still seen.
+        let below = Anchor { x, y: 0.0, h: TOP_H }
+        if is_on(w, x, y, top_part("more")) && a.panes.len() == 1 { return .Some((.Pane { id: a.panes[0].id.clone() }, below)) }
+        if is_on(w, x, y, top_part("strip")) && a.chosen is .Some(space) {
+            for at in 0..a.spaces[space].tabs.len() { if is_on(w, x, y, tab_part(at)) { return .Some((a.about_tab_at(at), below)) } }
+        }
+        return .Some((.Row, below))
+    }
+    if x < SIDE_W {
+        let side = ui.key("all").child("window").child("side")
+        if is_on(w, x, y, side.child("spaces")) { for s in a.spaces { if is_on(w, x, y, side.child("spaces").child(s.folder)) { return .Some((.Space { folder: s.folder.clone() }, here)) } } }
+        if is_on(w, x, y, side.child("rows")) { for r in a.rows() { if is_on(w, x, y, side.child("rows").child(r.id)) { return if r.about() is .Some(what) { .Some((what, here)) } else { .None } } } }
+        return .None
+    }
+    if a.review is .Some(_) { return .None }
+    if a.tree_rect() is .Some(r) && holds(r, x, y) {
+        if !holds(a.board_rect(), x, y) { return .None }
+        let (all, b) = (a.family(), a.board())
+        for i in 0..b.boxes.len() { if holds(a.spot_rect(b, i), x, y) { return if a.about_box(all[b.boxes[i].who].id) is .Some(what) { .Some((what, here)) } else { .None } } }
+        return .None
+    }
+    if a.text_at(x, y) is .Some(at) { return .Some((.Text { id: a.panes[at].id.clone(), link: a.link_at(at, x, y, now_ns) }, here)) }
+    let (all, high) = (a.areas(), a.head_h())
+    for i in 0..all.len() { if holds(ui.Rect { h: high, ..all[i] }, x, y) { return .Some((.Pane { id: a.panes[i].id.clone() }, here)) } }
+    .None
+}
+
+priv fn App.about_tab_at(a: App, at: u64) -> About { .Tab { at, of: a.with_shown(a.chosen ?? 0).tabs[at].threads(), mark: "" } }
+
+/// What the menu of a row is for. The line for those that have finished has none.
+priv fn Row.about(r: Row) -> Option<About> { match r.kind { .Agent | .Sub => .Some(.Thread { id: r.id.clone() }), .Folder { .. } => .Some(.Folder { path: r.path.clone() }), .Done { .. } => .None } }
+
+/// The same for the box of member `id` of the tree. A task and an agent of another tool have none.
+priv fn App.about_box(a: App, id: str) -> Option<About> { if (a.thread(id) is .Some(_)) || (a.sub(id) is .Some(_)) { .Some(.Thread { id: id.clone() }) } else { .None } }
+
+/// The address under the pointer in pane `at`, if a browser can open it. The terminal looks for it as it does for a click with
+/// Ctrl, and with Shift the program does not hear of it.
+priv fn App.link_at(mut a: App, at: u64, x: f32, y: f32, now_ns: u64) -> str {
+    let r = a.screens()[at]
+    let (x_pt, y_pt) = (x - r.x, y - r.y)
+    let (col, row) = a.metrics.hit_cell(x_pt, y_pt, a.panes[at].term.term.size())
+    a.input(at, .PointerMove { col, row, x_pt, y_pt, mods: vt.KeyMods { shift: true } }, now_ns)
+    if a.panes[at].term.hover is .Some(h) && web_link(h.target) is .Some(url) { url } else { "" }
+}
+
+/// The menu key, which is not among the keys that the library tells of: how it was at the last look, and whether the window was
+/// in front then.
+@derive(Copy) struct MenuKey { down: bool = false, active: bool = false }
+
+/// Whether it has just gone down in this window. One that was down before the window came to the front was meant for another
+/// program.
+fn MenuKey.look(mut k: MenuKey, now: MenuKey) -> bool {
+    let was = std.mem.replace(mut k, now)
+    now.down && now.active && !was.down && was.active
+}
+
+/// Whether `ev` asks for the menu of what has the keyboard. The menu key does too, see `Win.turn`.
+fn asks_menu(ev: ui.engine.HostEvent) -> bool {
+    let m = ui.terminal.mods_from_host(ev.mods)
+    ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_F10 && m.shift && !m.ctrl && !m.alt && !m.super_key
+}
+
+/// Whether the program that gets what is typed asked for every key.
+priv fn App.program_has_all(a: App) -> bool { a.typing_in() is .Some(at) && a.panes[at].term.term.kitty_flags().report_all() }
+
+/// Whether `ev` only says that Shift+F10 is still held down. It has opened or closed a menu then, and is for no program.
+fn App.is_held_for_menu(a: App, ev: ui.engine.HostEvent) -> bool { asks_menu(ev) && ev.mods & ui.engine.MOD_REPEAT != 0 && !a.program_has_all() }
+
+/// Opens the menu of what has the keyboard, which is the control `focused` if it is not a terminal, or closes the one that is
+/// open. Returns whether the key was for that. A program that asked for every key keeps this one, unless it is the menu key
+/// (`own_key`), which no program in a terminal gets.
+fn App.press_menu_key(mut a: App, w: ui.Scene<Msg>, focused: ui.Id, own_key: bool) -> bool {
+    if a.has_menu() { a.close_menu(); return true }
+    if a.dialog != .None { return false }
+    if !own_key && a.program_has_all() { return false }
+    let .Some((what, spot)) = a.thing_with_keys(w, focused) else { return false }
+    a.take_name()
+    a.show_menu(what, spot)
+    a.has_menu()
+}
+
+/// Beside the row `id` of the list, so that it is still seen.
+priv fn beside_list(w: ui.Scene<Msg>, id: ui.Id) -> Anchor { Anchor { x: SIDE_W - 6.0, y: match w.rect_of(id) { .Some(r) => r.y - 2.0, .None => TOP_H } } }
+
+/// What has the keyboard, and where its menu hangs.
+priv fn App.thing_with_keys(a: App, w: ui.Scene<Msg>, focused: ui.Id) -> Option<(About, Option<Anchor>)> {
+    if a.typing_in() is .Some(at) { let r = a.caret_rect(at); return .Some((.Text { id: a.panes[at].id.clone(), link: "" }, .Some(Anchor { x: r.x, y: r.y, h: r.h }))) }
+    if !focused.is_none() {
+        let side = ui.key("all").child("window").child("side")
+        for s in a.spaces {
+            let id = side.child("spaces").child(s.folder)
+            if focused == id.child("open") || focused == id.child("face").child("drop").child("press") { return .Some((.Space { folder: s.folder.clone() }, .Some(beside_list(w, id)))) }
+        }
+        if a.in_list(focused) {
+            for r in a.rows() { if is_of_row(focused, r.id) { return if r.about() is .Some(what) { .Some((what, .Some(beside_list(w, side.child("rows").child(r.id))))) } else { .None } } }
+            return .None
+        }
+        if a.tab_at(focused) is .Some(at) { return .Some((a.about_tab_at(at), .Some(Anchor { x: match w.rect_of(tab_part(at)) { .Some(r) => r.x, .None => SIDE_W }, y: 0.0, h: TOP_H }))) }
+        if a.about_box(a.boxed(focused)) is .Some(what) { return .Some((what, .Some(match w.rect_of(spot_id(a.boxed(focused))) { .Some(r) => Anchor { x: r.x, y: r.y, h: r.h }, .None => Anchor { x: a.w, y: TOP_H } }))) }
+    }
+    // What a conversation or an empty pane has the keyboard for is its own, but the pane has a menu.
+    if (focused.is_none() || a.key_target() == .Some(focused)) && !a.keys_elsewhere() && a.renaming is .None && a.naming is .None && a.focus < a.panes.len() { return .Some((.Pane { id: a.panes[a.focus].id.clone() }, .None)) }
+    .None
+}
