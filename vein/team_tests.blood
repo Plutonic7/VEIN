@@ -252,3 +252,38 @@ test "a wait whose place was taken is not run again" {
     let (text, code, why) = news_told(proto.TeamNews { lines: [] })
     assert text == "" && code == FAILED && why.contains("a newer vein team wait") && why.contains("do not run this one again")
 }
+
+/// Names every program that is to run, and runs none.
+priv layer Nothing: std.sys.Process needs { std.sys.Process, std.sys.Stdio } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Stdio.eprintln("ran ${cmd.program}")
+        fail std.sys.IoError { kind: .NotFound, path: cmd.program.clone() }
+    }
+    ..
+}
+
+test "a helper in its lead's worktree can start" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-team")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: VERSION }.save(tmp.path())?
+        // The server names the worktree that the two share, and asks for none to be made.
+        let place = proto.TeamPlace { agent: "claude", args: [], folder: tmp.path().clone(), tree: .Some(a_tree("lead")) }
+        let info = proto.ThreadInfo { id: "t3", name: "tests", agent: "claude", cwd: tmp.path().clone(), status: .Idle }
+        let answers: Vec<str> = ["{\"version\":\"$VERSION\",\"pid\":7}", std.json.encode(place), std.json.encode(info)]
+        provide { std.sys.Stdio.Capture } {
+            scope {
+                let server = fork { stand_in_server(l, answers)? }
+                let form = TeamForm.Start { id: "t2", name: "tests", text: "" }
+                let code: Option<u8> = provide { Nothing } { try team(form, tmp.path(), tmp.path()) }
+                let seen: Vec<str> = match move std.tasks.Task.join(move server) { .Ok(v) => v, .Err(_) => [] }
+                assert code == .Some(0) && std.sys.Stdio.Capture.stdout_text()? == "t3\n"
+                assert seen.len() == 3 && seen[2].contains("team.start") && seen[2].contains("vein/lead")
+                // It looks for no branch that was passed over, which took a git command for each of a thousand names.
+                assert !std.sys.Stdio.Capture.stderr_text()?.contains("ran ")
+            }
+        }
+    }
+}
