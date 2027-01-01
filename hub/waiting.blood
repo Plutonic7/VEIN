@@ -28,6 +28,8 @@ priv fn refused_for(id: str, why: chat.Refusal) -> jsonrpc.RpcError {
         .Removed => jsonrpc.RpcError.new(proto.ERR_STALE, "this message has been removed meanwhile")
         .Changed => jsonrpc.RpcError.new(proto.ERR_CHANGED, "this message has been changed meanwhile")
         .NotYours => jsonrpc.RpcError.invalid_params("this message was written by another agent, so it can only be moved or removed")
+        .Newer => jsonrpc.RpcError.new(proto.ERR_CHANGED, "another message has come meanwhile, so nothing goes on yet")
+        .Over => exited(id)
         .Empty => jsonrpc.RpcError.invalid_params("the message is empty")
     }
 }
@@ -35,8 +37,8 @@ priv fn refused_for(id: str, why: chat.Refusal) -> jsonrpc.RpcError {
 /// Keeps the message `p` of connection `conn` for chat `at`, or sends it at once.
 fn Hub.write_to_chat(mut h: Hub, conn: u64, at: u64, p: proto.SendParams, now_ns: u64) fails { jsonrpc.RpcError } {
     h.chats[at].tell_removed(p.from)?
-    if h.chats[at].talk.waiting().len() >= chat.MOST_WAITING { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "${chat.MOST_WAITING} messages wait for ${p.id} already, so this one was not taken") }
-    let item = h.chats[at].talk.enqueue(p.text, p.from, h.head_for(p))
+    if h.chats[at].talk.waits() >= chat.MOST_WAITING { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "${chat.MOST_WAITING} messages wait for ${p.id} already, so this one was not taken") }
+    let item = h.chats[at].talk.enqueue(p.text, p.from, h.head_for(p), p.seen)
     if p.answer {
         h.chats[at].askers.retain { a => a.conn != conn }
         h.chats[at].askers.push(Asker { conn, item })
@@ -89,6 +91,7 @@ priv fn Hub.asked_in(h: Hub, w: Wait) -> Asked {
 fn Hub.cut_short(h: Hub, w: Wait) -> Option<jsonrpc.RpcError> {
     match h.asked_in(w) {
         .Removed => .Some(jsonrpc.RpcError.new(proto.ERR_STALE, "the message was removed before ${w.thread} got it"))
+        .Waits => if h.info_of(w.thread) is .Some(t) && t.status == .Exited { .Some(jsonrpc.RpcError.new(proto.ERR_EXITED, "${w.thread} has ended before it got the message")) } else { .None }
         _ => .None
     }
 }
@@ -103,9 +106,10 @@ fn Hub.answer_in_chat(h: Hub, w: Wait) -> Option<str> { if h.asked_in(w) is .Ans
 /// remove it there.
 fn Hub.see_chat_task(mut h: Hub, at: u64) {
     let .Some(f) = h.chats[at].first.clone() else { return }
-    if f.given_ns is .None { return }
     let id = h.chats[at].info.id.clone()
     let fate = h.chats[at].talk.fate(f.item)
+    // One that was not sent before the chat ended can still be removed from what waits there.
+    if f.given_ns is .None { if fate == .Removed { h.forget_task(id, f.text) }; return }
     if fate == .Gone { h.chats[at].first = .None; return }
     if h.chats[at].info.status == .Exited { h.keep_task(id, .Some(FirstTask { stage: .Unsent, why: HAS_ENDED, given_ns: .None, ..f })); return }
     if fate == .Removed { h.forget_task(id, f.text); return }

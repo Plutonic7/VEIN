@@ -14,7 +14,10 @@ struct Item { id: u64, version: u64 = 1, text: str, head: str = "", from: str = 
 
 /// `holds` are the connections that change a message, each with its id, and `rev` counts what has changed. `removed` are those that
 /// somebody took away, and `sent` those that went out since `Talk.take_sent`.
-struct Queue { items: Vec<Item> = [], rev: u64 = 0, next_id: u64 = 1, holds: Vec<(u64, u64)> = [], removed: Vec<u64> = [], sent: Vec<Sent> = [] }
+struct Queue { items: Vec<Item> = [], rev: u64 = 0, next_id: u64 = 1, holds: Vec<(u64, u64)> = [], removed: Vec<u64> = [], sent: Vec<Sent> = [], pause: Pause = .No }
+
+/// Whether the messages wait although the agent could take one, and who ended the turn before. An agent only ends the pause of an agent.
+@derive(Copy, Eq) enum Pause { No, Agent, Person }
 
 /// A message that has gone out, and the entry that it is in the conversation.
 pub struct Sent { pub id: u64, pub from: str, pub text: str, pub n: u64 }
@@ -23,11 +26,16 @@ pub struct Sent { pub id: u64, pub from: str, pub text: str, pub n: u64 }
 @derive(Copy, Eq, Show) pub enum Fate { Waits, Gone, Removed }
 
 /// Why nothing was done with a message: it has gone out, somebody has removed it, its text is another one by now, it is the
-/// message of another agent, or its new text is empty.
-@derive(Copy, Eq, Show) pub enum Refusal { Gone, Removed, Changed, NotYours, Empty }
+/// message of another agent, or its new text is empty. To go on, a newer one has come meanwhile, or the agent has ended.
+@derive(Copy, Eq, Show) pub enum Refusal { Gone, Removed, Changed, NotYours, Empty, Newer, Over }
 
-/// Puts a message at the end, or sends it if nothing keeps it. Gives its id.
-pub fn Talk.enqueue(mut t: Talk, text: str, from: str = "", head: str = "") -> u64 {
+/// Whether the messages wait although the agent could take one.
+pub fn Talk.paused(t: Talk) -> bool { t.queue.pause != .No }
+
+/// Puts a message at the end, or sends it if nothing keeps it. Gives its id. `seen` is the newest message that the person saw in front
+/// of it, and `.None` if they could not see any. With all of them seen, this one ends a pause.
+pub fn Talk.enqueue(mut t: Talk, text: str, from: str = "", head: str = "", seen: Option<u64> = .None) -> u64 {
+    if t.ends_pause(from, seen) { t.queue.pause = .No }
     let id = t.queue.next_id
     t.queue.next_id += 1
     t.queue.items.push(Item { id, text: text.clone(), head: head.clone(), from: from.clone() })
@@ -39,6 +47,7 @@ pub fn Talk.enqueue(mut t: Talk, text: str, from: str = "", head: str = "") -> u
 /// Does `what` with message `item`, for connection `conn`, and gives all of its text. Afterwards the next one goes out if nothing
 /// keeps it any more.
 pub fn Talk.queue_do(mut t: Talk, conn: u64, item: u64, version: u64, what: proto.QueueDo) -> str fails { Refusal } {
+    if what == .GoOn { t.go_on(item)?; return "" }
     // What the message is by now does not matter to whoever lets go of it.
     if what == .LetGo { t.queue.holds.retain { h => h != (conn, item) } }
     let at = t.queue.place(item, if what == .LetGo { .None } else { .Some(version) })?
@@ -59,10 +68,41 @@ pub fn Talk.queue_do(mut t: Talk, conn: u64, item: u64, version: u64, what: prot
         .Down => if at + 1 < t.queue.items.len() { t.queue.move_to(at, at + 1) }
         .Next => t.queue.move_to(at, 0)
         .Remove => t.queue.take_away(at)
+        .GoOn => {}
     }
     t.queue.rev += 1
     t.next_turn()
     text
+}
+
+priv fn Talk.ends_pause(t: Talk, from: str, seen: Option<u64>) -> bool {
+    if t.over { return false }
+    if !from.is_empty() { return t.queue.pause == .Agent }
+    match seen { .Some(n) => !t.queue.has_newer(n), .None => true }
+}
+
+/// Ends the pause, if nothing waits that is newer than `item`, or if that is 0.
+priv fn Talk.go_on(mut t: Talk, item: u64) fails { Refusal } {
+    if t.over { fail .Over }
+    if item > 0 && t.queue.has_newer(item) { fail .Newer }
+    t.queue.pause = .No
+    t.queue.rev += 1
+    t.next_turn()
+}
+
+/// Keeps what waits after a turn that did not end well, until somebody has looked. If only agents have written, the next of them may
+/// be all who looks.
+fn Talk.pause_after_trouble(mut t: Talk) { t.queue.pause_by(if t.queue.items.any({ i => i.from.is_empty() }) { .Person } else { .Agent }) }
+
+/// How many messages wait.
+pub fn Talk.waits(t: Talk) -> u64 { t.queue.items.len() }
+
+/// Takes message `item` away, if it still waits.
+pub fn Talk.take_back(mut t: Talk, item: u64) {
+    let .Some(at) = t.queue.items.find_index({ i => i.id == item }) else { return }
+    t.queue.take_away(at)
+    t.queue.rev += 1
+    t.next_turn()
 }
 
 /// Connection `conn` has closed. What it was changing stays as it was, and may go out.
@@ -104,6 +144,15 @@ priv fn Queue.place(q: Queue, item: u64, version: Option<u64>) -> u64 fails { Re
 /// What another agent wrote goes out under its name, so nobody else may write it.
 priv fn Queue.check_own(q: Queue, at: u64) fails { Refusal } { if !q.items[at].from.is_empty() { fail .NotYours } }
 
+priv fn Queue.has_newer(q: Queue, item: u64) -> bool { q.items.any({ i => i.id > item }) }
+
+/// With nothing waiting there is nothing to pause: what comes next was written after the stop.
+fn Queue.pause_by(mut q: Queue, who: Pause) {
+    if q.items.is_empty() || q.pause == .Person { return }
+    q.pause = who
+    q.rev += 1
+}
+
 priv fn Queue.is_held(q: Queue, item: u64) -> bool { q.holds.any({ h => h.1 == item }) }
 
 priv fn Queue.move_to(mut q: Queue, from: u64, to: u64) { if q.items.try_remove(from) is .Some(i) { q.items.insert(to, i) ?? () } }
@@ -113,11 +162,14 @@ fn Queue.take_away(mut q: Queue, at: u64) {
     q.holds.retain { h => h.1 != i.id }
     q.removed.push(i.id)
     if q.removed.len() > MAX_REMOVED { let _ = q.removed.try_remove(0) }
+    if q.items.is_empty() { q.pause = .No }
 }
 
-/// Takes the first one, unless it is held.
+/// Takes the first one, unless it is held or all are paused.
 fn Queue.next(mut q: Queue) -> Option<Item> {
-    if q.items.is_empty() || q.is_held(q.items[0].id) { return .None }
+    if q.items.is_empty() || q.pause != .No || q.is_held(q.items[0].id) { return .None }
     q.rev += 1
-    q.items.try_remove(0)
+    let first = q.items.try_remove(0)
+    if q.items.is_empty() { q.pause = .No }
+    first
 }

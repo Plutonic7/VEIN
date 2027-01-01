@@ -140,17 +140,140 @@ test "the next agent gets what waits, with its ids and while it is held" {
     assert act(mut t, 2, 1, .Change { text: "a2" }) == "a2" && given(t) == ["first", "a2"] && t.enqueue("c") == 4
 }
 
+priv const TURN_FAILED: str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Overloaded\"}"
+
+test "stopping the agent keeps what waits, paused" {
+    let t = with_waiting(["a", "b"])
+    t.interrupt()
+    assert t.paused() && texts(t) == ["a", "b"] && t.queued() == ["a", "b"]
+    t.take(TURN_DONE)
+    assert t.status() == .Idle && given(t) == ["first"] && !t.sending().any({ l => l.contains("\"a\"") })
+    // Going on is for what the person has seen.
+    assert act(mut t, 2, 0, .GoOn) == "no: Newer" && t.paused() && act(mut t, 3, 0, .GoOn) == "" && !t.paused()
+    assert given(t) == ["first", "a"] && texts(t) == ["b"]
+    t.take(TURN_DONE)
+    assert given(t) == ["first", "a", "b"] && !t.paused()
+    let notes = [e.text.clone() for e in t.since(0).2 if e.kind == .Note]
+    assert notes == ["Stopped."]
+}
+
+test "what is typed right after a stop goes out, if nothing waited before it" {
+    let t = with_waiting([])
+    t.interrupt()
+    t.say("rather this")
+    assert !t.paused() && texts(t) == ["rather this"]
+    t.take(TURN_DONE)
+    assert given(t) == ["first", "rather this"]
+}
+
+test "what is sent while paused goes last, and lets all go on only if the person saw them" {
+    // The window did not know of the pause, or not of all that waits.
+    for seen in [0u64, 2] {
+        let t = with_waiting(["a", "b"])
+        t.interrupt()
+        t.take(TURN_DONE)
+        let _ = t.enqueue("c", "", "", .Some(seen))
+        assert t.paused() && texts(t) == ["a", "b", "c"] && given(t) == ["first"]
+    }
+    let t = with_waiting(["a", "b"])
+    t.interrupt()
+    let _ = t.enqueue("c", "", "", .Some(3))
+    // The agent is still about to stop.
+    assert !t.paused() && texts(t) == ["a", "b", "c"]
+    for _ in 0..3 { t.take(TURN_DONE) }
+    assert given(t) == ["first", "a", "b", "c"]
+    // An older window cannot show the pause, and a person at a command line cannot see it.
+    let u = with_waiting(["a"])
+    u.interrupt()
+    u.take(TURN_DONE)
+    u.say("b")
+    assert !u.paused() && given(u) == ["first", "a"] && texts(u) == ["b"]
+}
+
+test "an agent ends only the pause of an agent" {
+    for by_agent in [true, false] {
+        let t = with_waiting(["a"])
+        t.interrupt(by_agent)
+        t.take(TURN_DONE)
+        assert t.paused()
+        let _ = t.enqueue("b", "t2")
+        assert t.paused() != by_agent && given(t).len() == if by_agent { 2 } else { 1 }
+    }
+    // A person's stop is stronger, in both orders.
+    for first in [true, false] {
+        let t = with_waiting(["a"])
+        t.interrupt(first)
+        t.interrupt(!first)
+        t.take(TURN_DONE)
+        let _ = t.enqueue("b", "t2")
+        assert t.paused()
+    }
+}
+
+test "an error that ends the turn pauses what waits" {
+    let t = with_waiting(["a"])
+    t.take(TURN_FAILED)
+    assert t.paused() && texts(t) == ["a"] && given(t) == ["first"] && t.problem() is .Some(_)
+    let _ = t.enqueue("b", "t2")
+    assert t.paused()
+    // If only agents have written, the next of them goes on, because nobody else may be there.
+    let u = with_waiting([])
+    let _ = u.enqueue("x", "t2")
+    u.take(TURN_FAILED)
+    assert u.paused() && given(u) == ["first"]
+    let _ = u.enqueue("y", "t2")
+    assert !u.paused() && given(u) == ["first", "x"]
+    // With nothing waiting, there is nothing to pause.
+    let v = with_waiting([])
+    v.take(TURN_FAILED)
+    v.say("again")
+    assert !v.paused() && given(v) == ["first", "again"]
+}
+
+test "sending one next while paused only puts it first, and an empty list is not paused" {
+    let t = with_waiting(["a", "b"])
+    t.interrupt()
+    t.take(TURN_DONE)
+    assert act(mut t, 3, 1, .Next) == "b" && texts(t) == ["b", "a"] && given(t) == ["first"] && t.paused()
+    assert act(mut t, 2, 1, .Hold) == "a" && act(mut t, 2, 1, .Change { text: "a2" }) == "a2" && given(t) == ["first"]
+    assert act(mut t, 2, 2, .Remove) == "a2" && t.paused() && act(mut t, 3, 1, .Remove) == "b" && !t.paused()
+    t.say("c")
+    assert given(t) == ["first", "c"]
+}
+
+test "what waits stays when the program ends, and nothing goes out any more" {
+    let t = with_waiting(["a", "b"])
+    assert act(mut t, 2, 1, .Hold) == "a"
+    t.ended("Claude Code has ended.")
+    assert t.paused() && texts(t) == ["a", "b"] && given(t) == ["first"]
+    assert act(mut t, 3, 1, .GoOn) == "no: Over" && act(mut t, 2, 1, .Read) == "a" && act(mut t, 2, 1, .Remove) == "a" && texts(t) == ["b"]
+    t.forget(1)
+    t.say("c")
+    assert given(t) == ["first"] && t.sending().is_empty()
+}
+
+test "the list says that it is paused, and so does the text of the conversation" {
+    let t = with_waiting(["a\nmore", "b"])
+    let seen = Seen.new()
+    assert t.news("t1", mut seen) is .Some(n) && !n.paused && t.text(50).contains("-- 2 messages wait.\n   1. a …\n   2. b")
+    t.interrupt()
+    assert t.news("t1", mut seen) is .Some(m) && m.paused && m.waiting.len() == 2
+    assert t.text(50).contains("-- 2 messages wait, paused.") && t.text(4).ends_with("2. b")
+}
+
 priv fn queue_dice(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
 
 /// What should be in the list: the id, the version and the text of each.
-priv struct Model { list: Vec<(u64, u64, str)>, holds: Vec<(u64, u64)>, went: Vec<str>, removed: u64 = 0, busy: bool = true }
+priv struct Model { list: Vec<(u64, u64, str)>, holds: Vec<(u64, u64)>, went: Vec<str>, removed: u64 = 0, busy: bool = true, stops: bool = false, paused: bool = false, over: bool = false }
 
 /// The first one goes out if nothing keeps it.
 priv fn Model.goes(mut m: Model) {
-    if m.busy || m.list.is_empty() || m.holds.any({ h => h.1 == m.list[0].0 }) { return }
+    if m.list.is_empty() { m.paused = false }
+    if m.busy || m.paused || m.over || m.list.is_empty() || m.holds.any({ h => h.1 == m.list[0].0 }) { return }
     m.went.push(m.list[0].2.clone())
     let _ = m.list.try_remove(0)
     m.busy = true
+    if m.list.is_empty() { m.paused = false }
 }
 
 test "at random, every message goes out at most once, in the order shown, or is still there" {
@@ -165,9 +288,26 @@ test "at random, every message goes out at most once, in the order shown, or is 
             let item = 2 + queue_dice(mut seed, std.num.max(wrote, 1))
             let at = m.list.find_index({ x => x.0 == item })
             let version = match at { .Some(i) => m.list[i].1, .None => 1 }
-            match queue_dice(mut seed, 11) {
-                0 | 1 => { let id = t.enqueue("m$wrote"); m.list.push((id, 1, "m$wrote")); wrote += 1 }
-                2 | 3 => { t.take(TURN_DONE); m.busy = false }
+            match queue_dice(mut seed, 15) {
+                0 | 1 => { let id = t.enqueue("m$wrote"); if !m.over { m.paused = false }; m.list.push((id, 1, "m$wrote")); wrote += 1 }
+                2 | 3 => { t.take(TURN_DONE); m.busy = false; m.stops = false }
+                10 => { t.take(TURN_FAILED); m.busy = false; if !m.stops { m.paused = !m.list.is_empty() }; m.stops = false }
+                11 => { t.interrupt(); m.stops = m.busy; m.paused = m.paused || !m.list.is_empty() }
+                12 => {
+                    let got = act(mut t, item, 0, .GoOn)
+                    let new = m.list.any({ x => x.0 > item })
+                    assert got == if m.over { "no: Over" } else if new { "no: Newer" } else { "" }
+                    if got.is_empty() { m.paused = false }
+                }
+                13 => {
+                    // Written by a person who saw the messages up to `item`.
+                    let all = !m.list.any({ x => x.0 > item })
+                    let id = t.enqueue("m$wrote", "", "", .Some(item))
+                    if all && !m.over { m.paused = false }
+                    m.list.push((id, 1, "m$wrote"))
+                    wrote += 1
+                }
+                14 => if step > 40 { t.ended(""); m.over = true; m.busy = false; m.paused = true }
                 4 => { t.forget(conn); m.holds.retain { h => h.0 != conn } }
                 5 => { let got = act(mut t, item, version, .Hold, conn); assert got.starts_with("no:") == (at is .None); if at is .Some(_) { m.holds.push((conn, item)) } }
                 6 => {
@@ -188,7 +328,7 @@ test "at random, every message goes out at most once, in the order shown, or is 
                 _ => { let _ = act(mut t, item, version, .Remove, conn); if at is .Some(i) { let _ = m.list.try_remove(i); m.holds.retain { h => h.1 != item }; m.removed += 1 } }
             }
             m.goes()
-            assert given(t) == m.went && [(w.id, w.version, w.text.clone()) for w in t.waiting()] == m.list
+            assert given(t) == m.went && [(w.id, w.version, w.text.clone()) for w in t.waiting()] == m.list && t.paused() == m.paused
             assert m.went.len() - 1 + m.list.len() + m.removed == wrote
         }
     }

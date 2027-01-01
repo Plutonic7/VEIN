@@ -265,3 +265,107 @@ test "the list is found by its name" {
     list(mut a, [])
     assert a.actions().any({ x => x.key == "waiting" && x.why == "No message waits" })
 }
+
+/// The server tells that the same two messages are paused, after the agent was stopped.
+priv fn with_paused() -> App {
+    let a = with_two()
+    a.threads[1].status = .Idle
+    list_paused(mut a, [waits(3, "look at a\nand b"), waits(4, "then c")])
+    a
+}
+
+priv fn list_paused(mut a: App, all: Vec<proto.Waiting>) {
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: [], queued: [w.text.clone() for w in all], whole: true, waiting: all.clone(), paused: true })), 0)
+}
+
+test "what is sent while messages are paused goes after them, and they are in view" {
+    let a = with_paused()
+    assert talk_of(a).is_listed() && !talk_of(a).listed && talk_of(a).send_label(.Idle) == "Send and go on"
+    does(mut a, .Line("and d"), 0)
+    does(mut a, .Send, 0)
+    assert done(mut a) == ["say t2 and d (seen 4)"]
+    does(mut a, .GoOn, 0)
+    assert done(mut a) == ["queue t2 4.0 GoOn"]
+    a.queue_told("t2", QueueJob { item: 4, version: 0, what: .GoOn }, .Err((proto.ERR_CHANGED, "another message has come meanwhile, so nothing goes on yet")))
+    assert talk_of(a).problem.contains("another message has come")
+    // Without a pause, or while the window does not know of it, nothing is said to go on.
+    let b = with_two()
+    assert !talk_of(b).is_listed() && talk_of(b).send_label(.Working) == "Queue"
+    does(mut b, .GoOn, 0)
+    does(mut b, .Line("and d"), 0)
+    does(mut b, .Send, 0)
+    assert done(mut b) == ["say t2 and d"]
+}
+
+test "the paused list stands open with a button, and Enter sends and goes on" {
+    for wide in [1240.0f32, 640.0] {
+        let a = with_paused()
+        a.resized(wide, 700.0, 0)
+        let w = ui.Scene.open<Msg>(4096, wide, 700.0)
+        let sh = ui.Window.headless(.Dark)
+        redraw_all(mut a, mut w, mut sh)
+        let part = talk_id("t2").child("foot").child("waiting")
+        for key in ["m3", "m4"] { assert rect_of(w, part.child("all").child(key)).h > 10.0 }
+        press(mut w, mut a, part.child("head").child("go on"))
+        assert done(mut a) == ["queue t2 4.0 GoOn"]
+        let .Some(field) = a.message_field() else { assert false; return }
+        w.input_with(mut a, .Focus { id: field }, draw, on)
+        w.input_with(mut a, .Commit { text: "and d" }, draw, on)
+        redraw_all(mut a, mut w, mut sh)
+        w.input_with(mut a, .Key { key: .Enter }, draw, on)
+        assert done(mut a) == ["say t2 and d (seen 4)"]
+        // There is still room to write beside the button.
+        assert rect_of(w, field).w > 80.0
+    }
+}
+
+test "after the end, what was not sent can be copied and removed" {
+    let a = with_paused()
+    a.threads[1].status = .Exited
+    assert talk_of(a).send_label(.Exited) == "Send"
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    do_act(mut a, 3, .Show)
+    redraw_all(mut a, mut w, mut sh)
+    let part = talk_id("t2").child("foot").child("waiting")
+    assert rect_of(w, part.child("head").child("go on")).w == 0.0
+    let row = part.child("all").child("m3").child("do").child("row0")
+    for (key, there) in [("change", false), ("up", false), ("next", false), ("copy", true), ("remove", true)] { assert (rect_of(w, row.child(key)).w > 10.0) == there }
+    press(mut w, mut a, row.child("copy"))
+    assert done(mut a) == ["copy look at a\nand b"]
+}
+
+test "removing a thread asks first if messages wait for it" {
+    let a = with_paused()
+    a.threads[1].status = .Exited
+    a.threads[1].waits = 2
+    a.update(.Remove { id: "t2" }, 0)
+    assert a.dialog == .Unsent { id: "t2" } && done(mut a).is_empty()
+    let w = ui.Scene.open<Msg>(4096, 1240.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    redraw_all(mut a, mut w, mut sh)
+    press(mut w, mut a, ui.key("all").child("unsent").child("center").child("middle").child("panel").child("buttons").child("remove"))
+    assert a.dialog == .None && done(mut a) == ["remove t2"]
+    // With nothing waiting it goes at once.
+    let b = with_paused()
+    b.threads[1].status = .Exited
+    b.update(.Remove { id: "t2" }, 0)
+    assert b.dialog == .None && done(mut b) == ["remove t2"]
+}
+
+test "going on is found by its name" {
+    let a = with_paused()
+    let .Some(x) = a.actions().find({ x => x.key == "go on" }) else { assert false; return }
+    assert x.label == "Go on with the messages that wait" && x.why.is_empty()
+    a.update(x.m.clone(), 0)
+    assert done(mut a) == ["queue t2 4.0 GoOn"]
+    assert with_two().actions().any({ x => x.key == "go on" && x.why == "They are not paused" })
+}
+
+test "the card of an agent says that a text waits behind paused ones" {
+    let a = with_paused()
+    let p = Peek { id: "t2", name: "", from: .Elsewhere, lines: [], sent: true }
+    assert a.peek_says(p).0 == "Sent"
+    a.threads[1].paused = true
+    assert a.peek_says(p).0 == "It waits with others that are paused. Open the conversation to let them go on."
+}

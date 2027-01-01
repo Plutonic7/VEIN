@@ -192,3 +192,88 @@ test "more messages than can wait are refused" {
         assert write_to(mut h, "one more").contains("\"result\":null")
     }
 }
+
+priv fn info(mut h: Hub) -> proto.ThreadInfo { h.infos()[0].clone() }
+
+test "stopping a chat keeps what waits, and everybody can see that it is paused" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-waits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.24.0")
+        defer Hub.close(move h)
+        chat_at_work(mut h, tmp.path())?
+        for text in ["a", "b"] { let _ = write_to(mut h, text) }
+        let _ = by(mut h, 7, "thread.watch", "{}")
+        assert info(mut h).waits == 2 && !info(mut h).paused
+        assert by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}").contains("\"result\":null")
+        turn_ends(mut h, "")
+        assert info(mut h).waits == 2 && info(mut h).paused && given(h) == ["first"]
+        let told = notices_until(mut h, "\"waits\":2,\"paused\":true", 5000)
+        assert told[told.len() - 1].line.contains("\"waits\":2,\"paused\":true")
+        // One that is sent by somebody who has not seen them waits with them, and so does one of an agent.
+        assert by(mut h, 7, "thread.send", "{\"id\":\"t1\",\"text\":\"c\",\"seen\":0}").contains("\"result\":null") && write_to(mut h, "d", "t2").contains("\"result\":null")
+        assert texts(h) == ["a", "b", "c", "d"] && given(h) == ["first"]
+        let early = do_queue(mut h, 7, 4, 0, .GoOn)
+        assert early.contains("-32010") && early.contains("another message has come meanwhile")
+        assert do_queue(mut h, 7, 5, 0, .GoOn).contains("\"text\":\"\"") && given(h) == ["first", "a"] && h.chats[0].info.status == .Working
+        assert info(mut h).waits == 3 && !info(mut h).paused
+    }
+}
+
+test "the next message of an agent ends the pause that an agent made" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for from in ["t2", ""] {
+            let tmp = std.test.TempDir.with_prefix("vein-waits")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.24.0")
+            defer Hub.close(move h)
+            chat_at_work(mut h, tmp.path())?
+            let _ = write_to(mut h, "a", "t2")
+            let _ = by(mut h, 9, "chat.interrupt", std.json.encode(proto.InterruptParams { id: "t1", from: .Some(from.clone()) }))
+            turn_ends(mut h, "")
+            assert info(mut h).paused && write_to(mut h, "b", "t2").contains("\"result\":null")
+            assert info(mut h).paused == from.is_empty() && given(h).len() == if from.is_empty() { 1 } else { 2 }
+        }
+    }
+}
+
+test "when the program ends, what waits stays to be read, and whoever asks is told" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-waits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.24.0")
+        defer Hub.close(move h)
+        chat_at_work(mut h, tmp.path())?
+        let _ = write_to(mut h, "a")
+        assert write_to(mut h, "one", "t2", true, 21).contains("\"result\":null")
+        assert by(mut h, 21, "thread.wait", std.json.encode(proto.WaitParams { id: "t1", until: [.Idle, .Blocked], timeout_ms: 60_000, answer: true, gone_on: true })) == "later"
+        assert by(mut h, 7, "thread.kill", "{\"id\":\"t1\"}").contains("null")
+        let ended = h.due(std.perf.now_ns())
+        assert ended.len() == 1 && ended[0].1.contains("-32004") && ended[0].1.contains("t1 has ended before it got the message")
+        assert info(mut h).status == .Exited && info(mut h).waits == 2 && info(mut h).paused && texts(h) == ["a", "one"]
+        assert by(mut h, 7, "thread.read", "{\"id\":\"t1\"}").contains("2 messages wait, paused")
+        assert do_queue(mut h, 7, 3, 0, .GoOn).contains("-32004") && do_queue(mut h, 7, 2, 1, .Read).contains("\"text\":\"a\"")
+        assert do_queue(mut h, 7, 2, 1, .Remove).contains("\"text\":\"a\"") && given(h) == ["first"] && info(mut h).waits == 1
+    }
+}
+
+test "the first task of a chat that has ended is one thing on its card and in the list" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for on_card in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("vein-waits")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            std.sys.write_text("${tmp.path()}\\claude.cmd", "@findstr nothing-has-this\r\n")?
+            let h = Hub.new("s", "0.24.0")
+            defer Hub.close(move h)
+            let p = proto.RunParams { program: "${tmp.path()}\\claude.cmd", args: [], cwd: "C:\\", chat: true, task: "fix it" }
+            let _ = by(mut h, 9, proto.run_method(p), std.json.encode(p))
+            let _ = by(mut h, 7, "thread.kill", "{\"id\":\"t1\"}")
+            let later = std.perf.now_ns() + 1000 * MS
+            let _ = h.step(later)
+            assert h.chats[0].info.task_waits is .Some(w) && w.stage == .Unsent && texts(h) == ["fix it"]
+            if on_card { let _ = by(mut h, 7, "thread.task", std.json.encode(proto.TaskParams { id: "t1", act: .Drop })) } else { let _ = do_queue(mut h, 7, 1, 1, .Remove) }
+            let _ = h.step(later + 1000 * MS)
+            assert h.chats[0].info.task_waits is .None && h.chats[0].first is .None && texts(h).is_empty()
+        }
+    }
+}

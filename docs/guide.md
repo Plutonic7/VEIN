@@ -243,8 +243,8 @@ restarted; the size of the window itself does not.
 
 Everything else goes to the program in the focused pane. A terminal keeps left, right and F2 as well, so with one of those
 in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it. In a chat, the Tab key leads from the
-message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
-Page Down scroll.
+message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, or leaves the
+change to a message that waits, and Page Up and Page Down scroll.
 
 Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings,
 and the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
@@ -700,7 +700,11 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 - Messages from other agents wait in the same list and say who sent them. You can move and remove them, but not change
   them. If you remove one, `vein ask` ends with an error, and an agent that used `vein send` is told when it next writes to
   that chat. At most 100 messages can wait in one chat.
-- Interrupting the agent drops the messages that wait, and the conversation says so.
+- Interrupting the agent keeps the messages that wait, paused, and so does a turn that ends with an error. The list then
+  stands open. "Go on" lets them go out in their order. The button beside the field says "Send and go on": what you write
+  goes after them. "Send next" only puts one first while they are paused.
+- When the agent has ended, the messages that it never got stay in the list, where you can copy or remove them. They go
+  with the thread, and Vein asks first and says how many there are.
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
   Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.

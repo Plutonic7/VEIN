@@ -104,7 +104,14 @@ try {
     Vein 0 "interrupt $t" | Out-Null
     Vein 0 "wait $t --for idle --timeout 30" | Out-Null
     $seen = Vein 0 "read $t"
-    Check ($seen -match 'Not sent: then this' -and $seen -match 'Stopped') "the interruption was not shown: $seen"
+    Check ($seen -match '1 message waits, paused' -and $seen -match '1\. then this' -and $seen -match 'Stopped') "the interruption was not shown: $seen"
+    Check ((Vein 0 'ls') -match "$t .*1 message waits, paused") 'the list does not say that a message is paused'
+    # The next message of a person lets it go on, before its own text.
+    Vein 0 "send $t `"and now this`"" | Out-Null
+    for ($i = 0; $i -lt 100 -and ($seen = Vein 0 "read $t") -notmatch '> then this'; $i++) { Start-Sleep -Milliseconds 100 }
+    Check ($seen -match '> then this' -and $seen -match '1 message waits\.' -and $seen -match '1\. and now this') "the messages did not go on in their order: $seen"
+    Vein 0 "interrupt $t" | Out-Null
+    Vein 0 "wait $t --for idle --timeout 30" | Out-Null
     Check ((Vein 1 "keys $t enter") -match 'is a chat') 'keys went to a chat'
 
     $agentId = [int](Get-Content (Join-Path $root 'pid.txt'))
