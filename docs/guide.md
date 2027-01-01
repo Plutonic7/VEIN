@@ -120,6 +120,9 @@ while the tab that you see stays. Shift+F10 and the menu key open the menu of wh
 one entry to the next, Enter does it, and Escape closes the menu. A program that asked for every key gets Shift+F10
 itself.
 
+If an agent is removed elsewhere while you type in its pane or in its review, that closes, and a box says so. It has the
+keyboard until you close it, so that the next key is for no other agent.
+
 The menus of an agent, a folder and a space also open the folder: "Show in Explorer", "Open in" your editor, and "Open
 PowerShell here", which starts PowerShell as a thread of Vein in a tab. "Copy path" copies where the folder is, and "Copy
 branch" the branch that git names at that moment. In the menus of a pane and a tab they are behind "Folder…", and in that

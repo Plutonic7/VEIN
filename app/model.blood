@@ -266,6 +266,8 @@ struct App {
     box: SyncBox = SyncBox {},
     /// What `vein` is running for at the moment.
     running: Vec<Job>,
+    /// The agents that the person has removed here, until the server says that they are gone.
+    taken_off: Vec<str>,
     /// How many threads with a worktree and leaders of teams this window has started.
     starts: u64 = 0,
     /// What covers the panes, if anything does.
@@ -405,7 +407,7 @@ struct App {
     shut: Vec<str>,
 }
 
-fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], unseen: [], answered: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
+fn App.new(w: f32, h: f32) -> App { App { threads: [], panes: [], effects: [], later: [], running: [], taken_off: [], unseen: [], answered: [], drafts: [], put_away: [], subs: [], messages: [], abouts: [], guests: [], asks: [], plans: [], fonts: [], editors: [], looks: [], logos: [], spaces: [], fresh: [], bygone: [], waiting: [], stopping: [], homes: [], roots: [], asked: [], sought: [], used: [], finds: [], unfolded: [], shut: [], w, h, metrics: ui.terminal.CellMetrics.default_mono(), code: ui.terminal.CellMetrics.default_mono() } }
 
 /// How large the text of the terminals is.
 fn App.term_pt(a: App) -> f32 { FONT_PT * a.settings.text.to_f32() / 100.0 }
@@ -470,12 +472,13 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         .KeepRunning { id } => a.save_stopped(id)
         .StopNow => a.stop_now(now_ns)
         .Remove { id } => {
+            a.take_off(id)
             // The server can refuse the thread of a leader, and only `vein` passes on why.
             if a.has_tree(id) || (a.team_at(id) is .Some(_)) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
         }
         .PutAway { id } => if a.can_put_away(id) { a.effects.push(.Dismiss { id: id.clone() }) }
         .Discard { keep } => {
-            if a.dialog is .Discard { id, .. } { a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
+            if a.dialog is .Discard { id, .. } { a.take_off(id); a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
@@ -588,6 +591,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
         .Remove { id } => {
+            if done.code != 0 { a.stays_on(id) }
             // The advice after the last semicolon is for the command line. Only work that would be lost has some on
             // what to `use`; what a team does not allow stays so.
             let last: Option<u64> = try done.problem.rfind("; use ")
@@ -670,6 +674,7 @@ fn App.lost(mut a: App, why: str) {
     a.tree_problem = ""
     a.drafts.clear()
     a.running.clear()
+    a.taken_off.clear()
     a.box = SyncBox {}
     a.focus = 0
     a.dialog = .None
@@ -714,6 +719,8 @@ fn sentence(problem: str) -> str {
 priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     // An agent can have changed what it has.
     if info.status == .Exited { a.box.wants_look = true }
+    // The server has refused to remove one that still runs.
+    if info.status != .Exited && !a.running.contains(Job.Remove { id: info.id.clone() }) { a.stays_on(info.id) }
     let was = a.name_of(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     a.heard_of(info.id, now_ns)
@@ -751,6 +758,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
+            let typing = a.typing_to()
             a.threads.retain { t => t.id != id }
             a.homes.retain { h => h.thread != id }
             a.forget_stopping(id)
@@ -766,6 +774,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
             if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             a.drafts.retain { d => d.id != id }
             a.forget_message(id)
+            a.keep_typing(typing, id)
         }
         "agents.sub" => a.know_sub(n.decode_params<proto.SubInfo>()?)
         "agents.about" => a.know_about(n.decode_params<proto.About>()?, now_ns)

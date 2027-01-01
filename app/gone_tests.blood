@@ -1,0 +1,131 @@
+namespace app
+
+priv fn taken_away(mut a: App, id: str) { a.receive(note("thread.removed", "{\"id\":\"$id\"}"), a.now_ns) }
+
+/// Agent `id` is removed elsewhere, and the person reads that a pane or a review has closed. Returns what is wrong then, or nothing.
+fn goes_away(mut a: App, id: str, now_ns: u64) -> str {
+    let typed = a.typing_to().id.clone()
+    a.receive(note("thread.removed", "{\"id\":\"$id\"}"), now_ns)
+    let lost = !typed.is_empty() && (a.thread(typed) is .None) && a.sub(typed) is .None
+    if lost && !a.panes.is_empty() && !(a.dialog is .Notice { .. }) { return "WRONG: what was for $typed goes to ${a.panes[a.focus].id}" }
+    reads_on(mut a, now_ns)
+    ""
+}
+
+/// Closes the box that says so, if it is open.
+fn reads_on(mut a: App, now_ns: u64) { if a.dialog is .Notice { why } && (why.ends_with(" has closed.") || why.ends_with(" is kept.")) { a.update(.CloseDialog, now_ns) } }
+
+/// `t1` and `t2` are beside each other, and what is typed goes to `t2`.
+priv fn typing_in_t2() -> App {
+    let a = three()
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    assert a.typing_in() == a.pane_of("t2")
+    a
+}
+
+priv fn notice_of(a: App) -> str { match a.dialog { .Notice { why } => why.clone(), .None => "", _ => "another box" } }
+
+test "a pane whose agent is removed elsewhere hands no key to the one that takes its place" {
+    let a = typing_in_t2()
+    taken_away(mut a, "t2")
+    assert a.panes[a.focus].id == "t1" && (a.typing_in() is .None) && notice_of(a) == "name-t2 was removed, so its pane has closed."
+    a.tick(SECOND)
+    assert a.typing_in() is .None
+    a.update(.CloseDialog, SECOND)
+    assert a.typing_in() == .Some(0)
+}
+
+test "what somebody else types in, or nobody, needs no box" {
+    for what in ["another", "alone", "behind", "tree", "box", "empty"] {
+        let a = typing_in_t2()
+        match what {
+            "alone" => taken_away(mut a, "t1")
+            "behind" => a.activate(false, 0)
+            "tree" => { a.update(.Tree(.Toggle), 0); a.give_tree_keys(true) }
+            "box" => a.update(.AskStop { id: "t1" }, 0)
+            "empty" => a.update(.Split { at: 1, down: true }, 0)
+            _ => a.set_focus(0, 0)
+        }
+        taken_away(mut a, "t2")
+        assert (if (notice_of(a) == "") == (what != "box") && a.pane_of("t2") is .None { "" } else { what.clone() }) == ""
+    }
+}
+
+test "a pane that the person has closed or whose agent they have removed needs no box" {
+    let a = typing_in_t2()
+    a.update(.Remove { id: "t2" }, 0)
+    taken_away(mut a, "t2")
+    assert notice_of(a) == "" && a.typing_in() == .Some(0) && a.taken_off.is_empty()
+    let b = typing_in_t2()
+    b.update(.ClosePane { at: 1 }, 0)
+    taken_away(mut b, "t2")
+    assert notice_of(b) == "" && b.typing_in() == .Some(0)
+    // With a worktree `vein` does it, and may ask first.
+    let c = typing_in_t2()
+    c.threads[1].tree = .Some(proto.Tree { path: "C:\\trees\\a", repo: "C:\\code", branch: "vein/a", base: "", into: "" })
+    c.update(.Remove { id: "t2" }, 0)
+    c.finished(.Remove { id: "t2" }, done_with(3, "", "it has changes; use --force"), 0)
+    c.tick(0)
+    c.update(.Discard { keep: false }, 0)
+    taken_away(mut c, "t2")
+    assert notice_of(c) == "" && c.typing_in() == .Some(0)
+}
+
+test "one that could not be removed is news when it goes later" {
+    let a = typing_in_t2()
+    a.threads[1].tree = .Some(proto.Tree { path: "C:\\trees\\a", repo: "C:\\code", branch: "vein/a", base: "", into: "" })
+    a.update(.Remove { id: "t2" }, 0)
+    a.finished(.Remove { id: "t2" }, done_with(1, "", "no"), 0)
+    a.tick(0)
+    a.update(.CloseDialog, 0)
+    taken_away(mut a, "t2")
+    assert notice_of(a) == "name-t2 was removed, so its pane has closed."
+    let b = typing_in_t2()
+    b.update(.Remove { id: "t2" }, 0)
+    b.receive(note("thread.changed", std.json.encode(info("t2", .Working))), 0)
+    taken_away(mut b, "t2")
+    assert notice_of(b) != ""
+}
+
+test "a review that closes by itself keeps its keys from the pane behind it" {
+    let a = typing_in_t2()
+    a.start_review("t2")
+    a.update(.Review(.Message("fix: the")), 0)
+    taken_away(mut a, "t1")
+    assert notice_of(a) == "" && (a.review is .Some(_))
+    a.receive(note("thread.changed", std.json.encode(info("t3", .Working))), 0)
+    a.update(.Review(.Close), 0)
+    a.update(.OpenBeside { id: "t3" }, 0)
+    a.start_review("t2")
+    taken_away(mut a, "t2")
+    assert (a.review is .None) && notice_of(a) == "name-t2 was removed, so its review has closed." && a.typing_in() is .None
+    // The person closes it.
+    let b = typing_in_t2()
+    b.start_review("t2")
+    b.update(.Review(.Close), 0)
+    assert notice_of(b) == "" && b.typing_in() == .Some(1)
+}
+
+test "a message that is typed in a chat goes to no other agent either" {
+    let a = idle_chat()
+    a.update(.OpenBeside { id: "t1" }, 0)
+    a.set_focus(a.pane_of("t2") ?? 9, 0)
+    assert a.message_field() is .Some(_)
+    taken_away(mut a, "t2")
+    assert notice_of(a) != "" && (a.typing_in() is .None) && a.message_field() is .None
+}
+
+test "what opens by itself over a review in which somebody has written has no key of theirs" {
+    for wrote in [false, true] {
+        let a = typing_in_t2()
+        a.start_review("t2")
+        if wrote { a.update(.Review(.Message("fix: the")), 0) }
+        a.show_new("t3", 0)
+        assert (a.review is .None) && a.panes[a.focus].id == "t3" && (a.typing_in() is .None) == wrote
+        assert notice_of(a) == (if wrote { "name-t3 has opened, so the review has closed. What you wrote there is kept." } else { "" })
+        a.update(.CloseDialog, 0)
+        a.start_review("t2")
+        assert a.review is .Some(r) && r.message == (if wrote { "fix: the" } else { "" })
+    }
+}
