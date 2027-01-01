@@ -832,7 +832,7 @@ work on one repository without touching each other's files or yours.
   again. If you change a note that was sent, it goes with the next message. After a refresh a note moves with its line. Vein knows the
   line by what stands on it and around it. If that leaves no place or more than one, the note says "this line has changed" and goes to
   no other line that only looks the same. If you change the message and then cancel, your words are kept for the next time, until one
-  of its notes changes, goes or a new one comes. The box says so then.
+  of its notes changes, moves, goes or a new one comes. The box says so then.
 - Notes that were not sent are kept in `%LOCALAPPDATA%\vein\notes.json`. They quote lines of your code, so the file holds code. It is on
   this computer only, in plain text. A note leaves the file when it was sent or you delete it, and there is no time limit before
   that; one that "may not have arrived" stays too. Sent notes stay in the list until you close the window. If the agent of a note is

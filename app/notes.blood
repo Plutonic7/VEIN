@@ -28,8 +28,9 @@ struct Note {
     lost: bool = false,
 }
 
-/// By what a note finds its lines again: the fingerprint of all of them, and those of the nearest two before and after that have a word.
-@derive(Eq, Show, std.Json) struct Beside { print: u64 = 0, before: Vec<u64> = [], after: Vec<u64> = [] }
+/// By what a note finds its lines again: the fingerprint of all of them, and those of the nearest two before and after that have a word,
+/// the nearest first. `above` and `below` are how far away each of those is.
+@derive(Eq, Show, std.Json) struct Beside { print: u64 = 0, before: Vec<u64> = [], after: Vec<u64> = [], above: Vec<u64> = [], below: Vec<u64> = [] }
 
 @derive(Eq, Show)
 enum NoteMsg {
@@ -133,16 +134,19 @@ priv fn Marks.find_beside(mut m: Marks, notes: [Note]) {
 priv fn Marks.near(m: Marks, n: Note) -> (Beside, Vec<u64>) {
     let (out, tried) = (Vec.new<u64>(), Set.new<u64>())
     let told = Beside { print: n.around.print }
-    for after in [false, true] { for p in if after { n.around.after } else { n.around.before } {
-        let at = m.places.lookup(p) ?? []
-        if at.len() > MOST_ALIKE { continue }
-        if after { told.after.push(p) } else { told.before.push(p) }
-        for i in at { for far in 1..NEAR + 1 {
-            if after && i + 1 < n.lines + far { break }
-            let from = if after { i + 1 - n.lines - far } else { i + far }
-            if tried.insert(from) { out.push(from) }
-        } }
-    } }
+    for after in [false, true] {
+        let (beside, away) = if after { (n.around.after.clone(), n.around.below.clone()) } else { (n.around.before.clone(), n.around.above.clone()) }
+        for k in 0..std.num.min(beside.len(), away.len()) {
+            let at = m.places.lookup(beside[k]) ?? []
+            if at.len() > MOST_ALIKE { continue }
+            if after { told.after.push(beside[k]); told.below.push(away[k]) } else { told.before.push(beside[k]); told.above.push(away[k]) }
+            for i in at { for far in 1..NEAR + 1 {
+                if after && i + 1 < n.lines + far { break }
+                let from = if after { i + 1 - n.lines - far } else { i + far }
+                if tried.insert(from) { out.push(from) }
+            } }
+        }
+    }
     (told, out)
 }
 
@@ -167,31 +171,34 @@ priv fn Marks.beside(m: Marks, i: u64, to: u64, after: bool, see: |u64, u64| -> 
 priv fn Marks.around(m: Marks, i: u64, n: u64) -> Beside {
     let out = Beside { print: m.over(i, n) }
     for after in [false, true] {
-        let found: Vec<u64> = []
-        m.beside(i, i + n - 1, after) { at, _ =>
+        let (found, away) = (Vec.new<u64>(), Vec.new<u64>())
+        m.beside(i, i + n - 1, after) { at, far =>
             // An empty line or a bracket stands everywhere.
-            if has_word(m.all[at].text) { found.push(m.body[at]) }
+            if has_word(m.all[at].text) { found.push(m.body[at]); away.push(far) }
             found.len() < LINES_BESIDE
         }
-        if after { out.after = found } else { out.before = found }
+        if after { out.after = found; out.below = away } else { out.before = found; out.above = away }
     }
     out
 }
 
 priv fn has_word(text: str) -> bool { std.bytes.of_str(text).any({ b => b >= 128 || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }) }
 
-/// How well the lines beside these fit to `want`: the nearer one of them is, the better.
-priv fn Marks.fits(m: Marks, i: u64, n: u64, want: Beside) -> u64 {
-    let sum: u64 = 0
+/// How well the lines beside these fit to `want`: the nearer one of them is, the better. They do not at all if on both sides
+/// the one that was nearest has gone or is farther away than it was, because then these are likely to be other lines. One that
+/// says the same as the note's own stands beside its twins too, so it only tells while the number is as it was.
+priv fn Marks.fits(m: Marks, i: u64, n: Note, want: Beside) -> u64 {
+    let (sum, holds, own) = (0u64, false, if m.number_at(i, n) == n.now { [] } else { m.body.slice(i, i + n.lines) })
     for after in [false, true] {
-        let left = if after { want.after.clone() } else { want.before.clone() }
+        let (left, nearest) = if after { (want.after.clone(), want.below.clone()) } else { (want.before.clone(), want.above.clone()) }
         if left.is_empty() { continue }
-        m.beside(i, i + n - 1, after) { at, far =>
-            if left.find_index({ p => p == m.body[at] }) is .Some(k) { let _ = left.try_remove(k); sum += NEAR + 1 - far }
+        let first = left[0]
+        m.beside(i, i + n.lines - 1, after) { at, far =>
+            if left.find_index({ p => p == m.body[at] }) is .Some(k) { let _ = left.try_remove(k); sum += NEAR + 1 - far; holds = holds || (m.body[at] == first && far <= nearest[0] && !own.contains(first)) }
             !left.is_empty()
         }
     }
-    sum
+    if holds { sum } else { 0 }
 }
 
 /// Where in `all` lines stand that begin what one of these notes quotes. There can be many of both, so it looks at each line once.
@@ -217,11 +224,13 @@ priv fn Note.look_for(mut n: Note, m: Marks, starts: Vec<u64>) {
     let knows = !told.before.is_empty() || !told.after.is_empty()
     for i in if knows { near } else { starts } {
         if i + n.lines > m.all.len() || !n.is_quoted_at(m.all, i) || m.over(i, n.lines) != n.around.print { continue }
-        let fits = m.fits(i, n.lines, told)
+        let fits = m.fits(i, n, told)
+        // Nothing around it is as it was, so this is only another line that looks the same. And if no line around it ever told
+        // anything, only its number does.
+        if if knows { fits == 0 } else { m.number_at(i, n) != n.now } { continue }
         if best.is_empty() || fits > most { best = [i]; most = fits } else if fits == most { best.push(i) }
     }
     if best.len() > 1 { best.retain { i => m.number_at(i, n) == n.now } }
-    // Where nothing around it is as it was there is only another line that looks the same, and that is not among these.
     if best.len() != 1 { n.lost = true; return }
     let part = m.all.slice(best[0], best[0] + n.lines)
     n.now = m.number_at(best[0], n)
