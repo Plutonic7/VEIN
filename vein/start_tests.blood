@@ -1,0 +1,87 @@
+namespace vein
+
+/// A repository with one commit and a file that git ignores and that new worktrees get.
+priv fn project_in(dir: str) -> str needs { Needs } fails { std.sys.IoError } {
+    let repo = "$dir\\shop"
+    std.sys.Fs.make_dir_all(repo)?
+    for (name, text) in [(".gitignore", ".env\n"), (".env", "made up\n"), (work.INCLUDE, ".env\n")] { std.sys.write_text("$repo\\$name", text)? }
+    let setup: Vec<Vec<str>> = [["init", "-q", "-b", "main"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "one"]]
+    for args in setup {
+        let git = std.sys.command("git")
+        git.args = args.clone()
+        git.cwd = repo.clone()
+        assert std.sys.Process.run_status(git)?.status == .Code { code: 0 }
+    }
+    repo
+}
+
+/// Takes one connection, says hello and ends it when something is asked. Then it says hello to `more` others.
+priv fn breaks_off(l: std.os.Fd, more: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for n in 0..more + 1 {
+        let c = std.sys.Net.accept(l)?
+        defer std.sys.Net.close_quiet(move c)
+        let got = ""
+        while got.split("\n").len() < (if n == 0 { 3 } else { 2 }) {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Net.recv(c, mut buf)? == 0 { break }
+            let hello = got.is_empty()
+            got.push(std.text.from_utf8_lossy(buf.view_of()))
+            if hello { std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"version\":\"$VERSION\",\"pid\":7}}\n"))? }
+        }
+    }
+}
+
+/// Starts an agent in a worktree of its own at a server that ends the connection. Gives the worktree, or why not.
+priv fn lost_start(repo: str, home: str, still_there: bool) -> str needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
+    let (made, folder) = made_for(repo, work.NewTree { name: "x", base: "", home: home.clone() })?
+    if !std.sys.Fs.exists("$folder\\.env")? { return "no copy" }
+    let c = proto.Client.connect(home)?
+    defer proto.Client.close(move c)
+    // The server goes with its file.
+    if !still_there { std.sys.Fs.remove("$home\\server.json")? }
+    let p = proto.RunParams { program: "cmd.exe", args: [], cwd: folder.clone() }
+    try { start_in(mut c, home, "thread.run", p, .Some(made))?; "started" } catch { proto.ClientError.Broken { .. } => folder.clone(), _ => ? }
+}
+
+test "a start that breaks off takes its worktree back, unless the agent can be in it" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys } {
+        for still_there in [false, true] {
+            let tmp = std.test.TempDir.with_prefix("vein-start")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let home = "${tmp.path()}\\home"
+            std.sys.Fs.make_dir_all(home)?
+            let repo = project_in(tmp.path())?
+            let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l)
+            proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: VERSION }.save(home)?
+            provide { std.sys.Stdio.Capture } {
+                scope {
+                    let server = fork { breaks_off(l, if still_there { 1 } else { 0 })? }
+                    let got: Option<str> = try lost_start(repo, home, still_there)
+                    let _ = std.tasks.Task.join(move server)
+                    let said = std.sys.Stdio.Capture.stderr_text()?
+                    let folder = "$home\\worktrees\\shop\\x"
+                    assert got == .Some(folder.clone())
+                    assert std.sys.Fs.exists(folder)? == still_there && std.sys.Fs.exists("$folder.copied.json")? == still_there
+                    assert said.contains("still at $folder, with copies of .env") == still_there
+                }
+            }
+        }
+    }
+}
+
+test "a worktree that cannot be taken back is named, and the copies in it go" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, hub.HubSys, work.WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-start")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let repo = project_in(tmp.path())?
+        provide { std.sys.Stdio.Capture } {
+            let (made, folder) = made_for(repo, work.NewTree { name: "x", base: "", home: tmp.path().clone() })?
+            // Git cannot remove it from there.
+            made.tree.repo = "$folder\\none"
+            made.take_back(true)
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said.contains("still at $folder\n") && std.sys.Fs.exists(folder)? && !std.sys.Fs.exists("$folder\\.env")?
+        }
+    }
+}

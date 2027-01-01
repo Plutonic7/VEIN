@@ -737,15 +737,21 @@ of. It has the patterns of `.gitignore`, for example:
 ```
 
 - If there is no such file and git ignores a `.env` in the project, the form asks about it once when you tick
-  "In its own git worktree". "Copy them from now on" writes `.worktreeinclude`, and you commit it or not. Vein
-  never changes one that is there.
+  "In its own git worktree". "Copy them from now on" writes `.worktreeinclude` into the main checkout, which the
+  question names if the form has another folder, and you commit it or not. Vein never changes one that is there.
+  About a folder on a network drive nothing is asked.
 - Only files that git ignores are copied, and only from inside the project: no links, nothing behind a link and
   nothing of git's own. A folder that git ignores as a whole, such as `node_modules`, is only copied if it is named
-  itself. At most 200 files and 50 MB are copied.
+  itself. Another repository or a submodule in such a folder is left out. At most 200 files and 50 MB are copied, and
+  what is not done after 20 seconds is left out.
 - Vein says which files it copied and which it did not, and why. What is in them is never shown.
 - If git would show a copy as new in the worktree, Vein takes the copy away again.
 - The copies are deleted with the worktree. Vein keeps the names of the copies and a checksum of each beside the
-  worktree until then, to tell whether one was changed.
+  worktree until then, to tell whether one was changed. If you remove the worktree with git, that list goes the next
+  time that Vein makes a worktree.
+- A changed copy that was renamed is not asked about: for Vein it is an ignored file like any other.
+- If a start fails, its worktree and the copies go again. If Vein cannot do that, or cannot tell whether the agent runs, it
+  says where the worktree is and which copies are in it.
 
 ## The command line
 

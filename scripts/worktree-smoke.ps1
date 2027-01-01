@@ -146,6 +146,30 @@ try {
     Vein 0 "rm $f" | Out-Null
     Check (@(Get-ChildItem $trees -Filter 'keys*').Count -eq 0) 'rm left a copy or the list of them behind'
     Check (-not (Get-ChildItem $env:VEIN_HOME -Recurse -File | Select-String -SimpleMatch 'made-up-value')) 'a value is in a file of Vein'
+    # A changed copy is asked about also if the commit writes its folder in small letters and the disk in capitals.
+    New-Item -ItemType Directory (Join-Path $repo 'web') | Out-Null
+    Set-Content -Encoding ascii (Join-Path $repo 'web\page.txt') 'page'
+    Git $repo 'add web' | Out-Null
+    Git $repo 'commit -q -m web' | Out-Null
+    Rename-Item (Join-Path $repo 'web') 'web-aside'
+    Rename-Item (Join-Path $repo 'web-aside') 'WEB'
+    Set-Content -Encoding ascii (Join-Path $repo 'WEB\.env') 'TOKEN=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.worktreeinclude') '**/.env'
+    $h = [regex]::Match((Vein 0 "run --worktree case --cwd `"$repo`" cmd.exe /d /c exit"), '(?m)^t\d+').Value
+    Vein 0 "wait $h --for exited --timeout 15" | Out-Null
+    $case = Join-Path $trees 'case'
+    Set-Content -Encoding ascii (Join-Path $case 'web\.env') 'TOKEN=another-made-up'
+    $said = Vein 3 "rm $h"
+    Check ($said -match '(?i)changes in web/\.env' -and (Test-Path (Join-Path $case 'web\.env'))) "rm did not ask about a copy in a folder that is written differently: $said"
+
+    # The list of a worktree that was removed with git goes with the next start.
+    Check (Test-Path "$case.copied.json") 'there is no list of the copies'
+    Vein 0 "rm $h --keep" | Out-Null
+    Git $repo "worktree remove --force `"$case`"" | Out-Null
+    $h = [regex]::Match((Vein 0 "run --worktree after --cwd `"$repo`" cmd.exe /d /c exit"), '(?m)^t\d+').Value
+    Check (-not (Test-Path "$case.copied.json")) 'the list of a worktree that is gone stayed'
+    Vein 0 "wait $h --for exited --timeout 15" | Out-Null
+    Vein 0 "rm $h --force" | Out-Null
     # Without that file nothing is copied or said from here on.
     Remove-Item (Join-Path $repo '.worktreeinclude')
 
