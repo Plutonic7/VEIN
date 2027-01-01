@@ -1,0 +1,314 @@
+/// Files that git ignores and that a new worktree has all the same, because `.worktreeinclude` names them.
+///
+/// That file comes with the project, so somebody else may have written it. It only chooses among what git itself says
+/// is ignored in the checkout, and every path is looked at again before something is read or written there.
+namespace work
+
+/// The file at the top of a project that names them, with the patterns of `.gitignore`.
+pub const INCLUDE: str = ".worktreeinclude"
+priv const MAX_INCLUDE: u64 = 65536
+priv const MAX_COPIES: u64 = 200
+priv const MAX_COPIED: u64 = 52428800
+
+/// Why something was left out.
+priv const NOT_NAMED: str = "an ignored folder is copied only if $INCLUDE names it"
+priv const NOT_IGNORED: str = "git does not ignore it"
+priv const IS_LINK: str = "it is a link, or behind one"
+priv const NO_FILE: str = "it is not a plain file"
+priv const NO_NAME: str = "its name could lead somewhere else"
+priv const UNREADABLE: str = "it could not be read, perhaps because another program has it open"
+priv const UNWRITABLE: str = "it could not be written"
+priv const IS_THERE: str = "the new worktree has it already"
+priv const TOO_MANY: str = "at most $MAX_COPIES files are copied"
+priv const TOO_MUCH: str = "at most 50 MB are copied"
+priv const WOULD_SHOW: str = "git would not ignore it in the new worktree"
+priv const NOT_KEPT: str = "Vein could not note what it copied"
+
+/// The files that were copied, as git writes their paths, and what was left out and why. Nothing here has any of their
+/// text.
+@derive(Eq, Show) pub struct Copied { pub files: Vec<str>, pub left: Vec<(str, str)> }
+
+/// What is known of a copy, to see later whether it was changed.
+@derive(Eq, Show, std.Json) priv struct Kept { path: str, len: u64, sum: str }
+
+priv struct Skipped { why: str }
+
+/// Copies into `tree`, which was just made from the checkout that `cwd` is in, what that checkout names, or if it has
+/// no such file what the main one names.
+pub fn copy_into(tree: proto.Tree, cwd: str) -> Copied needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let top = top_of(cwd) ?? tree.repo
+    copy_ignored(if std.sys.Fs.exists("$top\\$INCLUDE") ?? false { top } else { tree.repo.clone() }, tree.path)
+}
+
+/// Copies the ignored files that `.worktreeinclude` in the checkout `top` names into the new worktree `tree`.
+pub fn copy_ignored(top: str, tree: str) -> Copied needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = Copied { files: [], left: [] }
+    let wanted = try { out.choose(top)? } catch {
+        Skipped { why } => { out.left.push((INCLUDE, why.clone())); return out }
+        Problem { message } => { out.left.push((INCLUDE, message.clone())); return out }
+    }
+    if wanted.is_empty() { return out }
+    out.take(top, tree, wanted)
+    out.left.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// The files to copy. What is named and cannot be copied is in `left`.
+priv fn Copied.choose(mut out: Copied, top: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Skipped, Problem } {
+    let path = "$top\\$INCLUDE"
+    if !(std.sys.Fs.exists(path) ?? true) { return [] }
+    let rules = match try read_plain(path, MAX_INCLUDE) {
+        .Ok(b) => std.text.from_utf8_lossy(b.view_of())
+        .Err(s) => fail Skipped { why: if s.why == TOO_MUCH { "it is too long" } else { s.why.clone() } }
+    }
+    let named = names_in(git_raw(top, quiet(["ls-files", "--others", "--ignored", "--exclude-from=$INCLUDE", "-z"]).view_of(), "")?)
+    if named.is_empty() { return [] }
+    let ignored = ignored_in(top)?
+    let wanted: Vec<str> = []
+    let passed: std.Set<str> = std.Set.new()
+    for n in named {
+        // A repository inside this one is given as a folder.
+        if n.ends_with("/") { continue }
+        if ignored.folder_of(n) is .Some(folder) {
+            if names_folder(rules, folder) { wanted.push(n.clone()) } else if passed.insert(folder.clone()) { out.left.push((folder, NOT_NAMED)) }
+        } else if ignored.files.contains(n) { wanted.push(n.clone()) } else { out.left.push((n.clone(), NOT_IGNORED)) }
+    }
+    wanted
+}
+
+/// Copies `wanted`, notes what the copies are, and takes back those that git does not ignore in `tree`.
+fn Copied.take(mut out: Copied, top: str, tree: str, wanted: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let kept: Vec<Kept> = []
+    let room = MAX_COPIED
+    for path in wanted {
+        if kept.len() == MAX_COPIES { out.left.push((path.clone(), TOO_MANY)); continue }
+        try {
+            let k = copy_one(top, tree, path, room)?
+            room -= k.len
+            kept.push(k)
+        } catch { Skipped { why } => out.left.push((path.clone(), why.clone())) }
+    }
+    // One that goes can have been what hid another one.
+    while !kept.is_empty() {
+        let new = match try git_raw(tree, quiet(["ls-files", "--others", "--exclude-standard", "-z"]).view_of(), "") { .Ok(said) => names_in(said), .Err(_) => [k.path.clone() for k in kept] }
+        let shows = [k.path.clone() for k in kept if new.contains(k.path)]
+        if shows.is_empty() { break }
+        for path in shows { drop_copy(tree, path); out.left.push((path.clone(), WOULD_SHOW)) }
+        kept.retain { k => !shows.contains(k.path) }
+    }
+    if kept.is_empty() { return }
+    let noted = try { std.sys.Fs.write_atomic(list_of(tree), std.bytes.of_str(std.json.encode(kept)))?; true } catch { std.sys.IoError { .. } => false }
+    for k in kept { if noted { out.files.push(k.path.clone()) } else { drop_copy(tree, k.path); out.left.push((k.path.clone(), NOT_KEPT)) } }
+}
+
+/// Copies the file `path` of the checkout `top`, if it has at most `room` bytes.
+priv fn copy_one(top: str, tree: str, path: str, room: u64) -> Kept needs { std.sys.Fs } fails { Skipped } {
+    if !is_fit(path) { fail Skipped { why: NO_NAME } }
+    let bytes = read_plain(way(top, path)?, room)?
+    // The way may have changed while it was read.
+    let _ = way(top, path)?
+    write_new(tree, path, bytes.view_of())?
+    Kept { path: path.clone(), len: bytes.len(), sum: sum_of(bytes.view_of()) }
+}
+
+priv fn sum_of(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+/// Where `path` is below `top`, if no link is on the way to it. What is not there is no link.
+priv fn way(top: str, path: str) -> str needs { std.sys.Fs } fails { Skipped } {
+    let at = top.clone()
+    for part in path.split("/") {
+        at = "$at\\$part"
+        if (try std.sys.Fs.stat(at)) is .Ok(s) && s.kind == .Symlink { fail Skipped { why: IS_LINK } }
+    }
+    // Windows knows other ways than links to lead a path elsewhere, and this is what it comes to in the end.
+    let real = "${std.sys.Fs.resolve(top) ?? ""}\\${windows_path(path)}"
+    if (std.sys.Fs.resolve(at) ?? at).lower() != real.lower() { fail Skipped { why: IS_LINK } }
+    at
+}
+
+/// The bytes of a plain file, which is no link and has at most `most` of them.
+priv fn read_plain(path: str, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Skipped } {
+    try {
+        let seen = std.sys.Fs.stat(path)?
+        if seen.kind == .Symlink { fail Skipped { why: IS_LINK } }
+        if seen.kind != .File { fail Skipped { why: NO_FILE } }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let now = std.sys.Fs.stat_fd(fd)?
+        if now.kind != .File || now.file_id() != seen.file_id() { fail Skipped { why: NO_FILE } }
+        if now.len > most { fail Skipped { why: TOO_MUCH } }
+        std.sys.Fs.read_regular_bounded_fd(fd, most)?
+    } catch { std.sys.IoError { .. } => fail Skipped { why: UNREADABLE }, _ => ? }
+}
+
+/// Writes a file that is not there yet, and the folders that it needs.
+priv fn write_new(tree: str, path: str, bytes: [u8]) needs { std.sys.Fs } fails { Skipped } {
+    let _ = way(tree, path)?
+    let parts = [p.clone() for p in path.split("/")]
+    let at = tree.clone()
+    let made: Vec<str> = []
+    for i in 0..parts.len() - 1 {
+        at = "$at\\${parts[i]}"
+        match try std.sys.Fs.create_dir(at) {
+            .Ok(_) => made.push(at.clone())
+            .Err(e) => if e.kind != .Exists { unmake(made); fail Skipped { why: UNWRITABLE } }
+        }
+    }
+    let file = try { way(tree, path)? } catch { Skipped { why } => { unmake(made); fail Skipped { why: why.clone() } } }
+    let fd = try { std.sys.Fs.open(file, .ReadWriteCreateNew)? } catch {
+        e => { unmake(made); fail Skipped { why: if e.kind == .Exists { IS_THERE } else { UNWRITABLE } } }
+    }
+    let whole = try { std.sys.Fs.write_all(fd, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !whole {
+        std.sys.Fs.remove(file) ?? ()
+        unmake(made)
+        fail Skipped { why: UNWRITABLE }
+    }
+}
+
+/// Removes folders that are empty, the innermost first.
+priv fn unmake(made: Vec<str>) needs { std.sys.Fs } { for i in 0..made.len() { std.sys.Fs.remove(made[made.len() - 1 - i]) ?? () } }
+
+/// Deletes the copy `path` in `tree`, and the folders that are empty without it.
+priv fn drop_copy(tree: str, path: str) needs { std.sys.Fs } {
+    let .Ok(file) = try way(tree, path) else { return }
+    std.sys.Fs.remove(file) ?? ()
+    let at = tree.clone()
+    let above: Vec<str> = []
+    let parts = [p.clone() for p in path.split("/")]
+    for i in 0..parts.len() - 1 { at = "$at\\${parts[i]}"; above.push(at.clone()) }
+    // Windows deletes no folder that has something in it.
+    unmake(above)
+}
+
+/// Where Vein keeps what it knows of the copies in the worktree `tree`: beside it, and so in no checkout.
+priv fn list_of(tree: str) -> str { "$tree.copied.json" }
+
+/// The copies that were made in `tree`. `.None` if that cannot be read.
+priv fn kept_in(tree: str) -> Option<Vec<Kept>> needs { std.sys.Fs } {
+    let list = list_of(tree)
+    if !(std.sys.Fs.exists(list) ?? true) { return .Some([]) }
+    try {
+        let all = std.json.decode<Vec<Kept>>(std.sys.Fs.read_text(list)?)?
+        if all.all({ k => is_fit(k.path) }) { .Some(all) } else { .None }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+/// Whether the copy is as it was made. `.None` if it is gone.
+priv fn is_same(tree: str, k: Kept) -> Option<bool> needs { std.sys.Fs } {
+    let .Ok(file) = try way(tree, k.path) else { return .Some(false) }
+    if !(std.sys.Fs.exists(file) ?? true) { return .None }
+    match try read_plain(file, k.len) { .Ok(b) => .Some(sum_of(b.view_of()) == k.sum), .Err(_) => .Some(false) }
+}
+
+/// The copies in `tree` that were changed and that git still ignores: it says nothing about those. `.None` if it is not
+/// known what was copied.
+fn changed_copies(tree: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
+    let .Some(all) = kept_in(tree) else { return .None }
+    let changed = [k.path.clone() for k in all if is_same(tree, k) == .Some(false)]
+    if changed.is_empty() { return .Some([]) }
+    let ignored = ignored_in(tree)?
+    .Some([p.clone() for p in changed if ignored.files.contains(p) || (ignored.folder_of(p) is .Some(_))])
+}
+
+/// Forgets the copies in `tree`, whose folder git has let go of. Those that are still there are deleted, but one that
+/// was changed only if `force`.
+fn drop_copies(tree: str, force: bool) needs { std.sys.Fs } {
+    for k in kept_in(tree) ?? [] { if force || is_same(tree, k) == .Some(true) { drop_copy(tree, k.path) } }
+    std.sys.Fs.remove(list_of(tree)) ?? ()
+}
+
+/// What git ignores in a checkout: files, and folders as a whole.
+priv struct Ignored { files: std.Set<str>, folders: std.Set<str> }
+
+priv fn ignored_in(top: str) -> Ignored needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let out = Ignored { files: std.Set.new(), folders: std.Set.new() }
+    let above: std.Set<str> = std.Set.new()
+    let all = names_in(git_raw(top, quiet(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).view_of(), "")?)
+    for n in all { for f in folders_of(n) { let _ = above.insert(f.clone()) } }
+    for n in all {
+        if !n.ends_with("/") { let _ = out.files.insert(n.clone()); continue }
+        // Git also gives a folder that only happens to have nothing but ignored files, and those after it.
+        let folder = n[0..n.len() - 1].clone()
+        if !above.contains(folder) { let _ = out.folders.insert(folder) }
+    }
+    out
+}
+
+/// The ignored folder that `path` is in.
+priv fn Ignored.folder_of(i: Ignored, path: str) -> Option<str> {
+    for f in folders_of(path) { if i.folders.contains(f) { return .Some(f.clone()) } }
+    .None
+}
+
+/// The folders around `path`, the outermost first.
+priv fn folders_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    for i in 0..whole.len() { if whole.byte(i) == '/' { out.push(whole[0..i].clone()) } }
+    out
+}
+
+/// Whether one of the patterns `rules` has the name of `folder` in it, and not only something that fits it.
+priv fn names_folder(rules: str, folder: str) -> bool {
+    let name = folder.clone()
+    for part in folder.split("/") { name = part.clone() }
+    rules.replace("\r", "").split("\n").any { line =>
+        !line.starts_with("#") && !line.starts_with("!") && line.trim().split("/").any { p => p.lower() == name.lower() }
+    }
+}
+
+/// Whether `path`, as git writes it, can only mean a file below the folder that it starts from, outside of git's own.
+priv fn is_fit(path: str) -> bool {
+    if std.bytes.of_str(path).any({ b => b < 32 || b == 127 || b == '\\' || b == ':' }) { return false }
+    path.split("/").all { p => !p.is_empty() && !p.ends_with(".") && !p.ends_with(" ") && p.lower() != ".git" && !p.lower().starts_with("git~") && !is_device(p) }
+}
+
+/// Whether Windows takes the name for a device, also with something after a dot.
+priv fn is_device(name: str) -> bool {
+    let n = name.split(".")[0].trim().upper()
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].any({ d => d == n }) { return true }
+    ["COM", "LPT"].any { port => ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"].any { d => n == "$port$d" } }
+}
+
+/// The names that git printed with `-z`. Any other sign can be part of one.
+priv fn names_in(said: str) -> Vec<str> { [n.clone() for n in said.split("\0") if !n.is_empty()] }
+
+/// `args` for git, without the programs that a repository can have it run.
+priv fn quiet(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
+/// What git is asked, to learn which files with variables it ignores in the checkout `top`.
+pub fn env_args(top: str) -> Vec<str> {
+    let all: Vec<str> = ["-C", top.clone(), "-c", "core.quotepath=off"]
+    for a in quiet(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z", "--", ":(glob)**/.env", ":(glob)**/.env.*"]) { all.push(a.clone()) }
+    all
+}
+
+/// Those files. Folders that are ignored as a whole are not looked into.
+pub fn env_files(said: str) -> Vec<str> {
+    [n.clone() for n in names_in(said) if is_fit(n) && ("/$n".ends_with("/.env") || "/$n".split("/").any({ p => p.starts_with(".env.") }))]
+}
+
+/// Makes `.worktreeinclude` in the checkout `top`, with these files and no others. One that is there stays as it is.
+pub fn write_include(top: str, files: Vec<str>) needs { std.sys.Fs } fails { Problem } {
+    let text = "# Files that git ignores and that Vein copies into a new worktree. The patterns are those of .gitignore.\n"
+    for f in files {
+        text.push("/")
+        for c in f.chars() {
+            if c == '[' || c == ']' || c == '*' || c == '?' || c == '\\' { text.push("\\") }
+            text.push(std.text.from_scalar(c))
+        }
+        text.push("\n")
+    }
+    let path = "$top\\$INCLUDE"
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    } catch { e => fail Problem { message: if e.kind == .Exists { "$path is there already" } else { "could not write $path: $e" } } }
+}

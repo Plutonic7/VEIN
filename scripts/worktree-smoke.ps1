@@ -125,6 +125,30 @@ try {
     Check ((Git $locked 'show --format= --name-only HEAD') -eq 'b.txt') 'the commit does not have what was shown'
     Check ((Vein 3 "rm $e") -match '1 file') 'rm forgot the file that was left out'
 
+    # Ignored files that the project names go with a worktree, and come to an end with it. The values are made up.
+    Set-Content -Encoding ascii (Join-Path $repo '.gitignore') '.env*', '.worktreeinclude'
+    Git $repo 'add .gitignore' | Out-Null
+    Git $repo 'commit -q -m ignore' | Out-Null
+    Set-Content -Encoding ascii (Join-Path $repo '.env') 'TOKEN=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.env.local') 'OTHER=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.worktreeinclude') '/.env'
+    $said = Vein 0 "run --worktree keys --cwd `"$repo`" cmd.exe /d /c exit"
+    Check ($said -match '(?m)^t\d+\r?$' -and $said -match 'copied 1 ignored file into the worktree: \.env' -and $said -notmatch 'made-up') "run did not say what it copied: $said"
+    $f = [regex]::Match($said, '(?m)^t\d+').Value
+    Vein 0 "wait $f --for exited --timeout 15" | Out-Null
+    $keys = Join-Path $trees 'keys'
+    Check ((Get-Content (Join-Path $keys '.env')) -eq 'TOKEN=made-up-value' -and -not (Test-Path (Join-Path $keys '.env.local'))) 'the wrong files were copied'
+    Check (-not (Git $keys 'status --porcelain')) 'git shows a copy as new'
+    Set-Content -Encoding ascii (Join-Path $keys '.env') 'TOKEN=another-made-up'
+    $said = Vein 3 "rm $f"
+    Check ($said -match 'changes in \.env' -and $said -notmatch 'made-up' -and (Test-Path (Join-Path $keys '.env'))) "rm did not name the copy that was changed: $said"
+    Set-Content -Encoding ascii (Join-Path $keys '.env') 'TOKEN=made-up-value'
+    Vein 0 "rm $f" | Out-Null
+    Check (@(Get-ChildItem $trees -Filter 'keys*').Count -eq 0) 'rm left a copy or the list of them behind'
+    Check (-not (Get-ChildItem $env:VEIN_HOME -Recurse -File | Select-String -SimpleMatch 'made-up-value')) 'a value is in a file of Vein'
+    # Without that file nothing is copied or said from here on.
+    Remove-Item (Join-Path $repo '.worktreeinclude')
+
     # A program outside Vein that has a folder open keeps Windows from deleting it.
     $d = New-Thread four
     $four = Join-Path $trees 'four'
@@ -135,7 +159,7 @@ try {
     } finally { Stop-Process -Id $holder.Id }
 
     Check ((Vein 1 'run --worktree five --cwd "C:\Windows" cmd.exe') -match 'git repository') 'a folder without git was not explained'
-    Write-Output 'ok: worktree, starts at once, diff, commit, push and rm'
+    Write-Output 'ok: worktree, copies of ignored files, starts at once, diff, commit, push and rm'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

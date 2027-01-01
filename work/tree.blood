@@ -5,8 +5,16 @@ priv const MAX_SLUG: u64 = 40
 /// How many times a taken name gets another number.
 priv const TRIES: u64 = 1000
 
-/// Work that would be lost: files that are not committed, and commits that no branch has.
-@derive(Copy, Eq, Show) pub struct Unsaved { pub files: u64, pub commits: u64 }
+/// Work that would be lost: files that are not committed, commits that no branch has, and the copies of ignored files
+/// that were changed since Vein made them. `unsure` says that it is not known which copies there are.
+@derive(Eq, Show) pub struct Unsaved { pub files: u64, pub commits: u64, pub changed: Vec<str> = [], pub unsure: bool = false }
+
+priv fn Unsaved.add(mut u: Unsaved, more: Unsaved) {
+    u.files += more.files
+    u.commits += more.commits
+    for c in more.changed { u.changed.push(c.clone()) }
+    u.unsure = u.unsure || more.unsure
+}
 
 /// A worktree to make. It starts at `base`, or if that is empty at the commit that is checked out,
 /// without what is not committed. It is kept below `home`, the folder for Vein's own files.
@@ -96,27 +104,24 @@ pub fn remove_tree(t: proto.Tree, force: bool) -> Option<str> needs { std.sys.Fs
     if !(std.sys.Fs.exists(t.path) ?? true) {
         // Someone deleted the folder. Git should forget it too, if the repository is still there.
         let _ = git(t.repo, ["worktree", "prune"]) ?? ""
+        drop_copies(t.path, false)
         return .None
     }
     // Without its link to the repository there is nothing git could check or delete.
-    if !is_checkout(t.path) { return .Some(t.path.clone()) }
+    if !is_checkout(t.path) { drop_copies(t.path, force); return .Some(t.path.clone()) }
     if !force {
         let u = unsaved(t.path)?
         // Git calls a folder with nothing but ignored files clean, but another worktree may be in there.
-        for inner in worktrees_below(t)? {
-            let more = unsaved(inner)?
-            u.files += more.files
-            u.commits += more.commits
-        }
-        if u.files > 0 || u.commits > 0 { fail u }
+        for inner in worktrees_below(t)? { u.add(unsaved(inner)?) }
+        if u.files > 0 || u.commits > 0 || !u.changed.is_empty() || u.unsure { fail u }
     }
     let args: Vec<str> = ["worktree", "remove"]
     if force { args.push("--force") }
     args.push(t.path.clone())
     match move try git(t.repo, args.view_of()) {
-        .Ok(_) => .None
+        .Ok(_) => { drop_copies(t.path, force); .None }
         // Windows does not delete what a program has open, but by then git has let go of the rest.
-        .Err(p) => { if is_checkout(t.path) { fail Problem { message: p.message.clone() } }; .Some(t.path.clone()) }
+        .Err(p) => { if is_checkout(t.path) { fail Problem { message: p.message.clone() } }; drop_copies(t.path, force); .Some(t.path.clone()) }
     }
 }
 
@@ -137,14 +142,17 @@ priv fn is_checkout(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
 }
 
 /// Takes back a worktree that `make_tree` has only just made, and its branch.
-pub fn undo_tree(t: proto.Tree) needs { std.sys.Env, std.sys.Process } {
+pub fn undo_tree(t: proto.Tree) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let _ = git(t.repo, ["worktree", "remove", "--force", t.path.clone()]) ?? ""
+    drop_copies(t.path, true)
     let _ = git(t.repo, ["branch", "-q", "-D", t.branch.clone()]) ?? ""
 }
 
-fn unsaved(cwd: str) -> Unsaved needs { std.sys.Env, std.sys.Process } fails { Problem } {
+fn unsaved(cwd: str) -> Unsaved needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Problem } {
     let commits = git(cwd, ["rev-list", "--count", "HEAD", "--not", "--branches", "--tags", "--remotes"])?
-    Unsaved { files: unsaved_files(cwd)?, commits: std.num.parse_u64(commits) ?? 0 }
+    let known = changed_copies(cwd)?
+    let changed: Vec<str> = if known is .Some(all) { all.clone() } else { [] }
+    Unsaved { files: unsaved_files(cwd)?, commits: std.num.parse_u64(commits) ?? 0, changed, unsure: known is .None }
 }
 
 /// How many files have changes that are not committed.

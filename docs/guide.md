@@ -671,7 +671,7 @@ agent gets a second checkout of the repository on a new branch, `vein/NAME`. Sev
 work on one repository without touching each other's files or yours.
 
 - A worktree starts from your last commit. What you have not committed is not in it, and neither are
-  files that git ignores, such as `.env` or `node_modules`.
+  files that git ignores, such as `.env` or `node_modules`, unless the project names them, see below.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder.
@@ -682,10 +682,32 @@ work on one repository without touching each other's files or yours.
 - "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
   came from. If there is one already, you get its link.
 - Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
-  that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
+  that would lose work, Vein asks first. A file that Vein copied there and that was changed since counts as
+  work; other ignored files do not. It never deletes a branch and never force-pushes.
 - After the server has been stopped, its threads are gone but their worktrees are not.
   `git worktree list` shows them, `vein run --cwd DIR` starts an agent in one, and
   `git worktree remove DIR` deletes one.
+
+### Ignored files in a new worktree
+
+A file `.worktreeinclude` at the top of the project names the ignored files that every new worktree gets a copy
+of. It has the patterns of `.gitignore`, for example:
+
+```text
+/.env
+/web/.env.local
+```
+
+- If there is no such file and git ignores a `.env` in the project, the form asks about it once when you tick
+  "In its own git worktree". "Copy them from now on" writes `.worktreeinclude`, and you commit it or not. Vein
+  never changes one that is there.
+- Only files that git ignores are copied, and only from inside the project: no links, nothing behind a link and
+  nothing of git's own. A folder that git ignores as a whole, such as `node_modules`, is only copied if it is named
+  itself. At most 200 files and 50 MB are copied.
+- Vein says which files it copied and which it did not, and why. What is in them is never shown.
+- If git would show a copy as new in the worktree, Vein takes the copy away again.
+- The copies are deleted with the worktree. Vein keeps the names of the copies and a checksum of each beside the
+  worktree until then, to tell whether one was changed.
 
 ## The command line
 

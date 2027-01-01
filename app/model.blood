@@ -98,6 +98,8 @@ enum Msg {
     Folder(str),
     Name(str),
     OwnTree,
+    /// Whether new worktrees get the files that the form asks about.
+    Carry { copy: bool },
     Chat { on: bool },
     Browse,
     Create,
@@ -161,6 +163,13 @@ enum Effect {
     StartServer,
     /// Ask git which repository a folder is in, and give `App.finished` the answer.
     Where { cwd: str },
+    /// Look whether the checkout `top` or the folder `repo` of its repository says which ignored files a new worktree gets, and give
+    /// `App.include_seen` the answer.
+    Include { top: str, repo: str },
+    /// Ask git which files with variables it ignores in `top`, and give `App.finished` the answer.
+    Envs { top: str },
+    /// Write that new worktrees get these files.
+    WriteInclude { top: str, files: Vec<str> },
     /// Ask git which branch is checked out in a folder, in the same way.
     Branch { n: u64, cwd: str },
     /// Run `vein` with these arguments in the background, and give `App.finished` the result.
@@ -328,6 +337,10 @@ struct App {
     tip: Option<Tip> = .None,
     /// Whether the keyboard is in the form's folder.
     typing_folder: bool = true,
+    /// The folder in the form, what is asked about the files there, and the projects where that was answered, by `folder_key`.
+    rested: Option<Rested> = .None,
+    carry: Option<Carry> = .None,
+    env_told: Vec<str> = [],
     /// The messages for commits that were typed in reviews which are closed now, each with its thread.
     put_away: Vec<(str, str)>,
     /// Messages that were not finished when their conversation was closed.
@@ -511,6 +524,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
         }
         .Chat { on } => a.fill({ mut f => f.chat = on })
         .OwnTree => a.fill({ mut f => f.own_tree = !f.own_tree })
+        .Carry { copy } => a.answer_carry(copy)
         .Browse => a.pick_for(.Form)
         .Create => a.create()
         .StartServer => {
@@ -543,6 +557,7 @@ fn App.update(mut a: App, move m: Msg, now_ns: u64) {
 /// Opens the form for a new agent in `folder`.
 priv fn App.ask_new(mut a: App, folder: str) {
     if a.link != .Live || a.dialog != .None { return }
+    a.carry = .None
     a.dialog = .New(Form { folder: folder.clone(), program: a.settings.program.clone(), chat: a.settings.chat })
 }
 
@@ -570,6 +585,7 @@ priv fn App.create(mut a: App) {
             let sized = proto.RunParams { rows: grid.rows.to_u16(), cols: grid.cols.to_u16(), ..p.clone() }
             f.start = 0
             if f.own_tree {
+                a.carry_told()
                 a.starts += 1
                 f.start = a.starts
                 a.cli(.Start { n: f.start }, tree_args(sized))
@@ -600,12 +616,13 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
         .SyncWrite => a.sync_wrote(done)
         .Start { n } => {
             // The form may be about another thread by now, or gone.
-            let .New(old) = a.dialog else { a.notice(done); return }
-            if !old.busy || old.start != n { a.notice(done); return }
+            let rest = a.say_copies(done, now_ns)
+            let .New(old) = a.dialog else { a.notice(rest); return }
+            if !old.busy || old.start != n { a.notice(rest); return }
             if done.code == 0 {
                 a.dialog = .None
                 a.show_new(done.out.trim(), now_ns)
-                a.notice(done)
+                a.notice(rest)
             } else { a.dialog = .New(Form { busy: false, problem: failure(done), ..old.clone() }) }
         }
         .Remove { id } => {
@@ -616,6 +633,7 @@ fn App.finished(mut a: App, job: Job, done: Done, now_ns: u64) {
             if done.code == PROTECTED && last is .Some(at) { a.later.push(.Discard { id: id.clone(), why: done.problem[0..at].clone() }) } else { a.notice(done) }
         }
         .Where { cwd } => a.found_repo(cwd, done, now_ns)
+        .Envs { top } => a.found_envs(top, done)
         .Branch { n, cwd } => a.found_branch(n, cwd, done, now_ns)
         // Nobody waits for this any more.
         .Look { .. } | .Team { .. } | .Decide { .. } => {}
@@ -879,6 +897,7 @@ fn App.tick(mut a: App, now_ns: u64) {
     a.follow_focus(now_ns)
     a.step_asking(now_ns)
     a.step_peek(now_ns)
+    a.step_form(now_ns)
     if a.find_waits(now_ns) { a.stale = true }
     a.end_remark(now_ns)
     a.end_looks(now_ns)
