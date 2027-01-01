@@ -53,11 +53,25 @@ priv fn publish(mut c: proto.Client, id: str, p: work.PrParams) needs { Needs } 
     if left > 0 { std.sys.Stdio.eprintln("vein: ${counted(left, "file")} with changes not committed, so not in the pull request") }
 }
 
-/// Forgets a thread that has ended. Its worktree goes first, so that a refusal changes nothing.
-priv fn remove(mut c: proto.Client, id: str, force: bool, keep: bool) -> u8 needs { Needs } fails { proto.ClientError, work.Problem } {
+/// Another one of `all` that has the worktree of `t`, as those have that share one in a team.
+fn sharer(all: Vec<proto.ThreadInfo>, t: proto.ThreadInfo) -> Option<str> {
+    let .Some(mine) = t.tree else { return .None }
+    for other in all { if other.id != t.id && other.tree is .Some(its) && its.path.lower() == mine.path.lower() { return .Some(other.id.clone()) } }
+    .None
+}
+
+/// Whether `id` leads `t` and a member's program still runs, by `all` threads.
+fn is_needed(id: str, t: proto.Team, all: Vec<proto.ThreadInfo>) -> bool { id == t.id && t.members.any({ m => all.any({ i => i.id == m.thread && i.status != .Exited }) }) }
+
+/// Forgets a thread that has ended. Its worktree goes first, so that a refusal changes nothing, unless another
+/// thread has it too. What the server would refuse because of a team is therefore seen before that.
+priv fn remove(mut c: proto.Client, id: str, force: bool, keep: bool) -> u8 needs { Needs } fails { proto.ClientError, work.Problem, std.sys.IoError } {
     let t = thread(mut c, id)?
-    if t.tree is .Some(tree) && !keep && t.status == .Exited {
-        for other in c.call<proto.NoParams, Vec<proto.ThreadInfo>>("thread.list", proto.NoParams {})? {
+    let all = threads_now(mut c)?
+    if t.status == .Exited && team_of(mut c, id)? is .Some(team) && is_needed(id, team, all) { return protect(proto.members_run(id)) }
+    let shared = sharer(all, t)
+    if t.tree is .Some(tree) && !keep && t.status == .Exited && (shared is .None) {
+        for other in all {
             if other.id != id && other.status != .Exited && is_within(other.cwd, tree.path) {
                 return complain("thread ${other.id} is still running in this worktree; end it first")
             }
@@ -72,6 +86,7 @@ priv fn remove(mut c: proto.Client, id: str, force: bool, keep: bool) -> u8 need
         if left is .Some(path) { std.sys.Stdio.eprintln("vein: the folder $path could not be deleted, perhaps because a program is using it") }
     }
     c.tell("thread.remove", proto.IdParams { id: id.clone() })?
+    if t.tree is .Some(tree) && !keep && shared is .Some(other) { say("the worktree ${tree.path} stays, because $other has it too\n")? }
     0
 }
 

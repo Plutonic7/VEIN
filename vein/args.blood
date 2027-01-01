@@ -10,6 +10,8 @@ pub enum Cmd {
     Read { id: str, lines: u64 },
     /// `from` is the thread that sends it, or empty.
     Send { id: str, text: str, from: str },
+    /// The text comes on stdin, but only an agent of a team may leave it out.
+    SendPiped { id: str, from: str },
     /// Sends `text` and waits for the answer. Without a text it only waits.
     Ask { id: str, text: str, from: str, timeout_ms: u64 },
     Keys { id: str, keys: Vec<str> },
@@ -22,9 +24,11 @@ pub enum Cmd {
     Wait { id: str, until: Vec<proto.Status>, timeout_ms: u64 },
     /// `files` are the ones to show, or none for all.
     Diff { id: str, form: DiffForm, files: Vec<str> },
-    Kill { id: str },
-    /// Commits what the thread changed, if it is still as in `snapshot` or that is empty.
-    Commit { id: str, message: str, snapshot: str },
+    /// `from` is the thread that asks for it, or empty.
+    Kill { id: str, from: str },
+    /// Commits what the thread changed, if it is still as in `snapshot` or that is empty. `from` is the thread
+    /// that asks for it, or empty.
+    Commit { id: str, message: str, snapshot: str, from: str },
     Push { id: str },
     Pr { id: str, title: str, body: str, draft: bool },
     /// Forgets a thread and deletes its worktree: with `force` even if that loses work, and with
@@ -39,6 +43,8 @@ pub enum Cmd {
     Report(ReportForm),
     /// The plan of an agent that leads others.
     Plan(PlanForm),
+    /// A leader and those below it.
+    Team(TeamForm),
     /// How an agent works with others here.
     Guide,
     ServerStatus,
@@ -55,6 +61,10 @@ pub enum Cmd {
 priv const MAX_TIMEOUT_S: u64 = 1_000_000_000
 /// Agents stop a command after some time, Claude Code after two minutes unless told otherwise.
 priv const ASK_S: u64 = 100
+/// Said if `send` has no text. An agent of a team may leave it out.
+const NO_TEXT: str = "send needs a thread id and a text"
+/// How long the text may take to begin on stdin.
+const TEXT_MS: u64 = 5000
 
 /// The command in `args`, or one line saying what is wrong with it. `cwd` is the caller's folder,
 /// which relative folders start from, and `self_id` the thread the caller runs in.
@@ -80,7 +90,8 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
         }
         "send" => {
             if rest.len > 2 { fail Usage { message: "send takes one text; put it in quotes" } }
-            if rest.len < 2 { fail Usage { message: "send needs a thread id and a text" } }
+            if rest.len == 1 && self_id is .Some(me) { return .SendPiped { id: rest[0].clone(), from: me.clone() } }
+            if rest.len < 2 { fail Usage { message: NO_TEXT } }
             .Send { id: rest[0].clone(), text: rest[1].clone(), from: (self_id ?? "").clone() }
         }
         "ask" => {
@@ -130,12 +141,12 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
             if o.words.len() > 1 && form != .Patch { fail Usage { message: "--json and --stat show all files; name files without them" } }
             .Diff { id: o.words[0].clone(), form, files: o.words[1..o.words.len()].to_vec() }
         }
-        "kill" => .Kill { id: single_id(options(rest, [])?)? }
+        "kill" => .Kill { id: single_id(options(rest, [])?)?, from: (self_id ?? "").clone() }
         "commit" => {
             let o = options(rest, ["-m", "--snapshot"])?
             let message = o.last("-m") ?? ""
             if message.trim().is_empty() { fail Usage { message: "commit needs a message: -m TEXT" } }
-            .Commit { id: single_id(o)?, message, snapshot: o.last("--snapshot") ?? "" }
+            .Commit { id: single_id(o)?, message, snapshot: o.last("--snapshot") ?? "", from: (self_id ?? "").clone() }
         }
         "push" => .Push { id: single_id(options(rest, [])?)? }
         "pr" => {
@@ -156,6 +167,7 @@ priv fn command(args: [str], cwd: str, self_id: Option<str>) -> Cmd fails { Usag
         "sync" => .Sync(sync_form(rest)?)
         "report" => .Report(report_form(rest, self_id ?? "")?)
         "plan" => .Plan(plan_form(rest, self_id ?? "")?)
+        "team" => .Team(team_form(rest, cwd, self_id ?? "")?)
         "guide" => { no_words(options(rest, [])?)?; .Guide }
         "server" => {
             if rest.len == 0 { fail Usage { message: "server needs status or stop" } }

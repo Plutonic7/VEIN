@@ -38,7 +38,120 @@ You can also change the agent in the middle of a chat. The conversation, the fol
 An agent can start others, give them tasks, ask them things and wait for them. The agent tree shows who leads whom, what
 each one is doing and which tasks of the plan still wait for others.
 
-![The agent tree: a lead, three helpers and two tasks that wait for them](docs/screenshots/tree.png)
+It asks about everything that is new, gone or different on both sides, then once more before it writes.
+`vein sync --show` only shows this, `--yes` only passes on changes to what is shared already, and
+`--undo` takes back the last sync, except for what has changed since. `--again` also asks about what you
+kept out of some agents before. It needs no server, and only looks
+at your own setup, not at that of a project.
+
+The window has the same behind the sign with two arrows, above the list of threads, or Ctrl+Shift+Y. The
+number beside the sign says how many things differ. The box lists every skill, MCP server and plugin with
+what Claude Code, Codex and Antigravity have of it. "Sync" asks about what differs, shows the changes, and
+writes them when you press "Write". "Later" leaves something as it is and asks again next time. If you
+close the box or the window while it is writing, it goes on. "Undo it" takes back the last sync.
+
+- Skills are copied to `~/.claude/skills` and to `~/.agents/skills`, which Codex and Antigravity read.
+  Once you say yes, Vein adds that folder to Antigravity's `skills.json`, and `--undo` leaves it there. A
+  skill that is a link to another folder can become a real copy. What the link points to stays as it is.
+- A skill that is a git clone is shared without its history, and Vein never replaces or removes the clone
+  itself. Bring that up to date with git.
+- Each agent installs plugins itself, from the same marketplace. Vein never agrees to a command that a
+  marketplace wants to run. Claude Code and Codex then update a plugin on their own. Antigravity gets a
+  copy, which Vein brings up to date. It asks first if that copy was changed or is not from Vein, and
+  `--undo` leaves a changed one alone. Vein names the parts of a plugin that Antigravity does not use.
+- Plugins that come with an agent or an account are left out, and so are those of one project. A plugin
+  from a marketplace on your own computer, or from one branch of a repository, only goes to Antigravity.
+  `--undo` removes a plugin again, but not its marketplace. What you entered in the settings of a plugin,
+  such as a key, is not carried over.
+- Servers of Claude Code are changed with its own command, which does not work inside one of its
+  sessions. Run `vein sync` in a terminal of its own for those. After a change, Claude Code may ask you
+  to sign in to a remote server again.
+- A server that an agent cannot take as it is, for example because it fills in no variables, is left out
+  there, and the plan says why.
+- If a key is written into a server, it is copied with it. The plan shows its name and never its value.
+- What only one agent knows, such as a timeout or that a server is off, stays as it is there. The plan
+  names it, because the server is on and without that setting in the others.
+- An agent that was away, or whose settings could not be read, is asked about when it is back if it still
+  has another version.
+- Only `~/.claude/skills` and `~/.agents/skills` are compared. A skill that is only in `~/.codex/skills`, or
+  a real folder in Antigravity's own folder, is not noticed.
+- Claude Code's command drops settings that it does not know, so they do not come back with `--undo` either.
+- If a sync or an undo is stopped halfway, the next `vein sync` asks what to do about it before anything else.
+- The old and the new version of everything are kept for the last 20 syncs in `sync` in Vein's own
+  folder. With servers, that includes the keys written into them.
+
+## Worktrees and reviews
+
+Tick "In its own git worktree" when you start a thread, or use `vein run --worktree NAME`, and the
+agent gets a second checkout of the repository on a new branch, `vein/NAME`. Several agents can then
+work on one repository without touching each other's files or yours.
+
+- A worktree starts from your last commit. What you have not committed is not in it, and neither are
+  files that git ignores, such as `.env` or `node_modules`.
+- Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
+- "Review" shows everything the thread has changed since it left its branch, committed or not. For a
+  thread without a worktree it shows what is not committed in the thread's folder.
+- "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
+  you see the new state first.
+- A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
+  "left out" with git's reason. The other files can still be reviewed and committed.
+- "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
+  came from. If there is one already, you get its link.
+- Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
+  that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
+- After the server has been stopped, its threads are gone but their worktrees are not.
+  `git worktree list` shows them, `vein run --cwd DIR` starts an agent in one, and
+  `git worktree remove DIR` deletes one.
+
+## The command line
+
+```text
+vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
+vein run --worktree NAME [--base REF] ... <program> [args...]
+vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
+vein ls [--json]
+vein read <id> [--lines N]
+vein ask <id> [<text>] [--timeout SECONDS]
+vein send <id> <text>
+vein keys <id> <key>...
+vein answer <id> <question> <answer>...
+vein interrupt <id>
+vein switch <id> <agent> [--force]
+vein wait <id> [--for idle|blocked|exited]... [--timeout SECONDS]
+vein diff <id> [--json | --stat | FILE...]
+vein sync [--show [--json] | --again | --yes | --undo]
+vein commit <id> -m TEXT [--snapshot ID]
+vein push <id>
+vein pr <id> [--title T] [--body B] [--draft]
+vein kill <id>
+vein rm <id> [--force | --keep]
+vein plan set [FILE]
+vein plan [show] [--json]
+vein plan start TASK [--by ID]
+vein plan done TASK [RESULT]
+vein plan fail TASK [REASON]
+vein plan wait [TASK...] [--any] [--timeout SECONDS]
+vein plan drop
+vein guide
+vein team presets
+vein team new [--preset NAME] [--cwd DIR] [--name JOB] [--chat] [--notes FILE]
+vein team decide <id> <proposal> yes [--model NAME=AGENT/MODEL]...
+vein team decide <id> <proposal> no [WHY]
+vein team propose [FILE] [--timeout SECONDS]
+vein team start NAME [TEXT]
+vein team wait [--timeout SECONDS]
+vein team report TEXT
+vein team stop NAME
+vein team end <id>
+vein team show [<id>] [--json]
+vein team brief
+vein report <key> [--name N] [--agent A] [--parent ID] [--status working|blocked|idle|exited]
+            [--task T] [--result R]
+vein report <key> --to <id> <text>
+vein report <key> --gone
+vein report --lines
+vein server status | stop [--force]
+```
 
 ### Takes you from a change to a pull request
 
@@ -150,6 +263,7 @@ powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vei
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\sync-smoke.ps1      # needs vein.exe
 powershell -ExecutionPolicy Bypass -File scripts\plan-smoke.ps1      # needs vein.exe
+powershell -ExecutionPolicy Bypass -File scripts\team-smoke.ps1      # needs vein.exe and git
 ```
 
 ## Credits
