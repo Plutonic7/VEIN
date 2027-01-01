@@ -28,6 +28,8 @@ enum PeekAct {
     Reply { ask: str, answer: Vec<str> },
     /// Opens the agent in its tab.
     Go,
+    /// Something with its first task, see first_task.blood.
+    First(FirstAct),
 }
 
 /// The card that is open. `lines` is the end of the screen of its agent, or the last answer of a chat.
@@ -74,6 +76,7 @@ fn App.open_peek(mut a: App, id: str, from: PeekFrom) {
     a.asking.peek = Stood {}
     let at = a.beside_peek(from).find_index({ i => i == id }) ?? 0
     a.drop_text()
+    if a.peek is .Some(p) && p.id != id { a.rest_task(p.id) }
     a.peek = .Some(Peek { id: id.clone(), name: one_line(a.name_of(id)), from, at })
     a.dialog = .Peek
     a.stale = true
@@ -97,6 +100,7 @@ fn App.close_peek(mut a: App) {
 /// The same without the keyboard, for when something else opens.
 fn App.leave_peek(mut a: App) {
     a.drop_text()
+    if a.peek is .Some(p) { a.rest_task(p.id) }
     a.peek = .None
     a.asking.peek = Stood {}
     if a.dialog == .Peek { a.dialog = .None }
@@ -122,7 +126,7 @@ priv fn App.beside_peek(a: App, from: PeekFrom) -> Vec<str> {
 priv fn App.step_to_next(mut a: App, back: bool) {
     let .Some(p) = a.peek_shown() else { return }
     // What is written stays in front of whoever has written it.
-    if !a.peek_text().is_empty() { return }
+    if !a.peek_text().is_empty() || (a.task_field() is .Some(_)) { return }
     let all = a.beside_peek(p.from)
     let here = all.find_index { i => i == p.id }
     // In the place of one that has gone stands the next one already.
@@ -176,6 +180,7 @@ priv fn App.peek_act(mut a: App, p: Peek, act: PeekAct, now_ns: u64) {
         .Send => a.tell_agent(p.id)
         .Reply { ask, answer } => if a.is_peek_ready() { a.reply_to(p.id, ask, answer.view_of()) }
         .Go => if a.guest(p.id) is .None { a.leave_peek(); a.update(.Open { id: p.id.clone() }, now_ns) }
+        .First(f) => a.task_act(p.id, f, now_ns)
         .Copy => {}
     }
 }
@@ -187,7 +192,7 @@ fn last_line_from(text: str) -> u64 { match try text.rfind("\n") { .Ok(at) => at
 /// agent's own field, as long as there is any: sending it again would double that.
 priv fn App.write_unsent(mut a: App, id: str, text: str) {
     if text.is_empty() { let _ = a.unsent.remove(id) } else { a.unsent.insert(id.clone(), text.clone()) }
-    if text.is_empty() || a.untaken.lookup(id) != .Some(NOT_ENTERED) { let _ = a.untaken.remove(id) }
+    if text.is_empty() || !(a.untaken.lookup(id) ?? "").starts_with(NO_ENTER) { let _ = a.untaken.remove(id) }
     if a.peek is .Some(p) && p.id == id && p.sent { a.peek = .Some(Peek { sent: false, ..p.clone() }) }
     a.stale = true
 }
@@ -207,13 +212,16 @@ priv fn App.tell_agent(mut a: App, id: str) {
 }
 
 priv const NOT_SENT: str = "It was not sent, because "
-priv const NOT_ENTERED: str = "Enter was not pressed, because the agent has just asked something. The text stands in its own field: look there before you send it again."
+priv const NO_ENTER: str = "Enter was not pressed, because the agent "
 
 /// Why the server has not taken a text. It words that for the command line.
 fn untaken_why(code: i32, message: str) -> str {
     match code {
+        proto.ERR_BLOCKED if message.contains(proto.MAY_BE_ASKING) => "${NOT_SENT}the agent may be asking something. Look in its pane. If it asks nothing, write it there and press Enter."
         proto.ERR_BLOCKED => "${NOT_SENT}the agent has just asked something."
-        proto.ERR_NOT_ENTERED => NOT_ENTERED
+        proto.ERR_NOT_ENTERED if message.contains(proto.MAY_HAVE_BEGUN) => "${NO_ENTER}may be asking something. The text stands in its own field. If it asks nothing, Enter in its pane sends it."
+        proto.ERR_NOT_ENTERED => "${NO_ENTER}has just asked something. The text stands in its own field: look there before you send it again."
+        _ if message.contains(proto.BREAKS_LINES) => "${NOT_SENT}the agent takes each line break for Enter just now. Send it in one line."
         _ => sentence(message)
     }
 }
@@ -240,19 +248,19 @@ fn App.peek_told(mut a: App, id: str, text: str, r: std.Result<(), str>) {
 priv fn both(first: str, then: str) -> str { if then.is_empty() { first.clone() } else if first.is_empty() { then.clone() } else { "$first\n$then" } }
 
 /// The agent on the card, or nothing.
-priv fn carded_id(a: App) -> str { match a.peek_shown() { .Some(p) => p.id.clone(), .None => "" } }
+fn carded_id(a: App) -> str { match a.peek_shown() { .Some(p) => p.id.clone(), .None => "" } }
 
 /// Agent `id` with this name has gone. If it is on the card, that says `why` and keeps what was written.
 fn App.peek_lost(mut a: App, id: str, name: str, why: str) {
     for i in 0..a.telling.len() { if a.telling[i].id == id { a.telling[i].gone = true } }
-    let text = a.unsent.remove(id) ?? ""
+    let text = both(a.take_task_text(id), a.unsent.remove(id) ?? "")
     let _ = a.untaken.remove(id)
     if a.peek_shown() is .Some(p) && p.id == id && p.gone is .None { a.peek = .Some(Peek { gone: .Some((why.clone(), text)), waits: false, ..p }); a.stale = true } else { a.say_dropped(name, text) }
 }
 
 /// The connection was lost, and with it all agents. Nobody knows whether what was on its way has arrived. Returns whether the
 /// card stays, because what was written there can still be copied and the next key was meant for it, and what is to be said
-/// about the texts that were on their way and do not stand there.
+/// about the texts that were on their way or not saved, and do not stand there.
 fn App.peek_cut_off(mut a: App) -> (bool, str) {
     let card = a.peek_shown()
     let others: Vec<str> = []
@@ -267,10 +275,15 @@ fn App.peek_cut_off(mut a: App) -> (bool, str) {
         a.peek_lost(p.id, p.name, if way.is_empty() { "The connection to Vein's server was lost." } else { "The connection to Vein's server was lost before it said whether this has arrived." })
         if !way.is_empty() && a.peek is .Some(q) { a.peek = .Some(Peek { unsure: true, ..q.clone() }) }
     }
+    let unsaved = [one_line(a.name_of(t.id)) for t in a.task_views if t.is_changed() && !(card is .Some(p) && p.gone is .None && p.id == t.id)]
+    a.task_views.clear()
     a.unsent = Map.new()
     a.untaken = Map.new()
     a.telling.clear()
-    (card is .Some(_), if others.is_empty() { "" } else { "What you wrote to ${named_all(others.view_of())} may not have arrived." })
+    let says: Vec<str> = []
+    if !others.is_empty() { says.push("What you wrote to ${named_all(others.view_of())} may not have arrived.") }
+    if !unsaved.is_empty() { says.push("What you changed in the first task of ${named_all(unsaved.view_of())} was not saved.") }
+    (card is .Some(_), std.text.join(says, " "))
 }
 
 /// Something about agent `id` has changed, and so can what its card shows.

@@ -7,16 +7,20 @@ priv const TAKE: u64 = 1048576
 /// What a command is run for. `n` tells the starts apart, because one that nobody waits for any more
 /// can still be under way when the next one begins.
 @derive(Eq, Show)
-enum Job { Start { n: u64 }, Look { id: str }, Where { cwd: str }, Branch { n: u64, cwd: str }, Commit { id: str }, Push { id: str }, Pr { id: str }, Remove { id: str }, SyncLook, SyncWrite, Team { n: u64 }, Decide { id: str, n: u64 } }
+enum Job { Start { n: u64 }, Look { id: str }, Where { cwd: str }, Envs { top: str }, Branch { n: u64, cwd: str }, Commit { id: str }, Push { id: str }, Pr { id: str }, Remove { id: str }, SyncLook, SyncWrite, Team { n: u64 }, Decide { id: str, n: u64 } }
 
 /// How a command ended. `problem` is what it said was wrong, or worth a note, without its name in front.
 @derive(Eq, Show) struct Done { code: u8, out: str, problem: str }
 
 priv linear struct Task { job: Job, child: std.sys.IoChild, out: std.bytes.Bytes, err: std.bytes.Bytes }
 
-linear struct Jobs { priv tasks: Vec<Task> }
+/// What is started and handed to it on a thread of its own. Until `vein` reads that, which can take a while, writing waits.
+priv struct Handing { exe: str, args: Vec<str>, env: Vec<str>, text: str }
+priv linear struct Handed { job: Job, thread: std.sys.Thread<std.Result<std.sys.IoChild, std.sys.IoError>> }
 
-fn Jobs.new() -> Jobs { Jobs { tasks: Vec.new_linear<Task>() } }
+linear struct Jobs { priv tasks: Vec<Task>, priv handing: Vec<Handed> }
+
+fn Jobs.new() -> Jobs { Jobs { tasks: Vec.new_linear<Task>(), handing: Vec.new_linear<Handed>() } }
 
 fn Jobs.start(mut j: Jobs, job: Job, exe: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
     let cmd = std.sys.command(exe)
@@ -26,6 +30,45 @@ fn Jobs.start(mut j: Jobs, job: Job, exe: str, args: Vec<str>) needs { std.sys.P
     how.stdin = .Null
     let child = std.sys.spawn_io(cmd, how)?
     j.tasks.push(Task { job: job.clone(), child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+}
+
+/// The same for a command that gets `text` on stdin, because every program can read its arguments. If it cannot be started,
+/// `step` says so.
+fn Jobs.start_with(mut j: Jobs, job: Job, exe: str, args: Vec<str>, text: str) needs { std.sys.Threads, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let all = Handing { exe: exe.clone(), args: args.clone(), env: own_env(std.sys.Env.vars().view_of()), text: text.clone() }
+    match move std.sys.Thread.spawn(move all, { move h => h.hand_over() }) {
+        .Ok(t) => j.handing.push(Handed { job: job.clone(), thread: move t })
+        .Err(e) => { let std.sys.Thread.SpawnError { error, .. } = move e; fail error }
+    }
+}
+
+priv fn Handing.hand_over(h: Handing) -> std.Result<std.sys.IoChild, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = std.sys.command(h.exe)
+    cmd.args = h.args.clone()
+    cmd.env = .Some(h.env.clone())
+    match move try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(child) => {
+            // If it ends at once, what it says about that is worth more than that it took nothing.
+            child.write_all(std.bytes.of_str(h.text).view_of()) ?? ()
+            child.close_stdin()
+            .Ok(move child)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Takes those that have been handed what they wait for.
+priv fn Jobs.take_handed(mut j: Jobs, mut out: Vec<(Job, Done)>) {
+    let i: u64 = 0
+    while i < j.handing.len() {
+        if !j.handing[i].thread.is_finished() { i += 1; continue }
+        let .Some(h) = j.handing.try_remove(i) else { return }
+        let Handed { job, thread } = move h
+        match move std.sys.Thread.join(move thread) {
+            .Ok(child) => j.tasks.push(Task { job: move job, child: move child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() })
+            .Err(e) => out.push((move job, Done { code: 1, out: "", problem: "vein could not be started: $e" }))
+        }
+    }
 }
 
 /// Hands `text` to `vein sync --answers`, which goes on when the window closes.
@@ -68,6 +111,7 @@ fn own_env(vars: [(str, str)]) -> Vec<str> {
 /// Takes what the commands have written, without waiting, and returns those that have ended.
 fn Jobs.step(mut j: Jobs) -> Vec<(Job, Done)> needs { std.sys.Process } {
     let out: Vec<(Job, Done)> = []
+    j.take_handed(mut out)
     let i: u64 = 0
     while i < j.tasks.len() {
         let code: Option<u8> = match j.tasks[i].child.try_wait() ?? .Some(.Unknown) {
@@ -112,14 +156,20 @@ priv fn problem_in(err: str, code: u8) -> str {
 /// wait for that.
 fn Jobs.finish(move j: Jobs, within_ns: u64) needs { std.sys.Process, std.sys.Clock } {
     let from = std.perf.now_ns()
-    while j.tasks.any({ t => !(t.job is .Look { .. }) && !(t.job is .Where { .. }) && !(t.job is .Branch { .. }) && t.job != .SyncLook && t.job != .SyncWrite }) && std.perf.now_ns() - from < within_ns {
+    while !j.handing.is_empty() && std.perf.now_ns() - from < within_ns {
         let _ = j.step()
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    let Jobs { tasks } = move j
+    while j.tasks.any({ t => !(t.job is .Look { .. }) && !(t.job is .Where { .. }) && !(t.job is .Envs { .. }) && !(t.job is .Branch { .. }) && t.job != .SyncLook && t.job != .SyncWrite }) && std.perf.now_ns() - from < within_ns {
+        let _ = j.step()
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    // What is handed over is read before anything else is done, so this ends.
+    let Jobs { tasks, handing } = move j
+    Vec.drain_with(move handing) { move h => let Handed { thread, .. } = move h; if move std.sys.Thread.join(move thread) is .Ok(child) { std.sys.IoChild.abort(move child) } }
     Vec.drain_with(move tasks) { move t =>
         let Task { job, child, .. } = move t
-        let asks = (job is .Where { .. }) || (job is .Branch { .. })
+        let asks = (job is .Where { .. }) || (job is .Envs { .. }) || (job is .Branch { .. })
         if job != .SyncWrite && !asks { std.sys.IoChild.abort(move child); return }
         match move std.sys.IoChild.detach(move child) {
             .Ok(_) => {}

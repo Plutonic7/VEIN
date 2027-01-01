@@ -254,7 +254,7 @@ need you, then those that ask you something, have failed, work, are busy in the 
 done now is at the end and says why. Before you type, the field shows who needs you and what you chose there last.
 
 The gear above the list opens the settings: the size of everything in the window, the size and the font
-of the text in terminals, brighter grey text, what new threads start with, and the editor. Click a size to type a
+of the text in terminals, brighter grey text, what new threads start with, and the editor. "Edit presets…" is there too, see [Presets](#presets). Click a size to type a
 number. The settings are kept in `settings.json`, in the same folder as Vein's other files, and apply to
 the window only: the agents keep their own.
 
@@ -285,6 +285,82 @@ Limits:
   Vein has started it itself, not in a shell. Any other program can say that it has failed or is busy, but no question
   at the end of its answer is noticed. A chat tells all that its agent does, but commands in the background only of
   Claude Code.
+
+### Presets
+
+A preset is an agent that you start again and again: a name, a program with its arguments, a terminal or a chat, a
+worktree of its own or not, and variables for it. Presets stand above the programs in the form for a new thread. Once
+you choose one, the form shows its whole command and the names of its variables, and starts just that. Folder, name and
+the rest can still be changed there. Ctrl+Shift+P finds each as "Start Reviewer…", which opens the form with it, and in a
+terminal `vein run --as reviewer` starts it at once. A name can be written in small letters there, with a dash for
+each space.
+
+"Save as preset…" in the form makes one of what the form shows, without the folder and the name of the agent. "Edit
+presets…" in the settings is where you change, order and delete them. They are in `presets.json`, in the same folder as
+Vein's other files. Nothing in a project can add or change one, and a program is a name that Windows finds or a whole path.
+If Vein cannot read all of that file, it says so and does not write to it until you have mended or deleted it. If a newer
+Vein has written something there that this one does not know, you can start all of them, but not change them here. And if
+another window or an editor has changed a preset since you opened it, saving is refused and what you typed stays.
+
+A variable is a line such as `MODE=test`. Do not put keys there, because every program that you run can read the file. Save
+a key as a Windows variable and write its name:
+
+```text
+API_KEY=%MY_API_KEY%
+```
+
+- Only a value that is nothing but `%NAME%` is taken from Windows. Everything else is used as it stands there.
+- The value is the one that the window has, or the terminal where you run `vein`. If you have just set the Windows variable,
+  close Vein's window or the terminal and open it again. A start without a variable that it needs is refused and says which.
+- Vein gives the values to the new process and to nothing else. They are not in `vein ls`, in what Vein tells other programs,
+  in its messages, in its files except `presets.json`, or on a command line. The agent itself and what it starts have them,
+  and can show them. Arguments are no place for a key either: every program can read the command line of another.
+- Names that begin with `VEIN_` are refused, because Vein sets those itself. Others, such as `PATH`, take the place of the
+  usual value for this agent only.
+- A chat that goes on with another agent does not have the variables any more.
+- A server from before this version cannot give variables to an agent. Vein then says that the server has to be started
+  again, and starts nothing.
+
+The presets for a team, see below, are others.
+
+### The first task
+
+With an agent chosen, the form for a new thread asks "What is it to do?". Enter makes a new line there, the arrows go from
+line to line, and Ctrl+Enter starts the agent from anywhere in the form. "Start and prepare another", or Ctrl+Shift+Enter,
+leaves the form open for the next agent: its name and its task are empty, and everything else is as it was. If you close
+the form without starting, what you wrote is there when you open it again for the same folder, until the window closes. The
+form says "Kept from the form you closed.", and "Clear" takes the text away. If a start fails after you have closed the form,
+the window says so, and the text is there again. A preset has no task.
+Programs that are no agents have no such field, because they could take the text for a command.
+
+Vein's server keeps the task and gives it to the agent as `vein send` would, once. A chat gets it at once. A terminal gets it
+when it has shown its own empty field for a second and asks nothing. A screen that only stands still is not enough, because the
+agent may still be loading. If it first asks whether you trust the folder, or wants you to sign in, the task waits until you
+have done that.
+
+Vein cannot tell when Aider is ready. The form says so, and you send the task yourself with "Send now".
+
+A task of several lines only goes once the agent takes a paste as one message. As long as it does not, each line would be a
+message of its own, so Vein does not send the task, and "Send now" says why.
+
+Until then the agent "waits with its task" in the list and above its pane. Its card shows the start of the task:
+
+- "Send now" sends it, unless the agent asks something. The card then says why it was not sent, and the task stays.
+- "Edit" shows all of it and holds it until you save or cancel, or until your window closes. If the connection ends before you
+  have saved, the window says that the change is lost.
+- "Drop" takes it away, and asks for a second press.
+
+"First task…" in the menu of the agent opens that card. Answering a question of the agent changes nothing. But if you type
+something else into its terminal, or write to it, the task waits for "Send now", so that nothing is sent in between. What
+stands in the field of the agent then stays there, and the task goes behind it.
+
+"Its first task was not sent" means that the agent has not shown its empty field within 2 minutes or has ended, or that a question came up
+before Enter was pressed. In that last case the text stands in the agent's field, and the card says so. "Its first task may
+not have arrived" means that Vein pressed Enter and saw nothing happen. Look at the agent before you choose "Send again",
+or it can get the task twice. Vein sends nothing a second time by itself.
+
+The task is only in the memory of the server and ends with it. A server from before this version knows no tasks: the form has
+no field for one then, and `vein run --task` says that the server has to be started again.
 
 ## The agent tree
 
@@ -457,7 +533,7 @@ A helper is a member below another member, and levels count how far below the le
 work is a member directly below the leader with all below it. A member rests when it has nothing to do although its task
 is not over. Antigravity has its effort in the name of the model, which Vein adds: with "Everyday" it is medium.
 
-You cannot save presets of your own yet. In all three the leader is Claude Code with `opus`, and you cannot choose
+You cannot save presets for teams yet; those [for agents](#presets) are others. In all three the leader is Claude Code with `opus`, and you cannot choose
 another one yet. The kinds of work are "Hard thinking" and "Reviewing" (Claude Code, `opus`), "Easier tasks"
 (Claude Code, `sonnet`), "Design" (Codex, `gpt-6.3-astra`) and "Small, fast tasks" (Antigravity, `gemini-helium`).
 A member needs the program of its agent, installed and signed in.
@@ -541,7 +617,7 @@ chat as leader.
   with `vein commit`.
 - Antigravity asked before each command, also before those of Vein.
 - Vein showed Codex and Antigravity as idle while they asked about the folder, and Antigravity also while it asked
-  about a command.
+  about a command. Since 0.22.1 Codex is shown as one that needs you there.
 
 The leader hears what members report, which tasks of its plan are done or failed, and which member has ended or rests. If
 you have stopped one, it hears that too. It also hears, after 10 seconds, that a member has stopped with an error, or ended
@@ -705,10 +781,13 @@ agent gets a second checkout of the repository on a new branch, `vein/NAME`. Sev
 work on one repository without touching each other's files or yours.
 
 - A worktree starts from your last commit. What you have not committed is not in it, and neither are
-  files that git ignores, such as `.env` or `node_modules`.
+  files that git ignores, such as `.env` or `node_modules`, unless the project names them, see below.
 - Worktrees are kept in `%LOCALAPPDATA%\vein\worktrees`.
 - "Review" shows everything the thread has changed since it left its branch, committed or not. For a
   thread without a worktree it shows what is not committed in the thread's folder.
+- If you start an agent in a checkout where others were started that have not ended, the form names them above the
+  box for a worktree. The reviews say how many agents were started there and that the changes can be from any of
+  them: Vein cannot know who changed a file. They also count those that have ended, as long as they are in the list.
 - "Commit" commits everything you see. If a file has changed since you looked, nothing is committed and
   you see the new state first.
 - A file that git cannot add, such as one that a program has locked or one called `nul`, is marked
@@ -716,10 +795,38 @@ work on one repository without touching each other's files or yours.
 - "Open pull request" pushes the branch and opens a pull request into the branch that the worktree
   came from. If there is one already, you get its link.
 - Removing a thread that has ended also deletes its worktree, together with ignored files in it. If
-  that would lose work, Vein asks first. It never deletes a branch and never force-pushes.
+  that would lose work, Vein asks first. A file that Vein copied there and that was changed since counts as
+  work; other ignored files do not. It never deletes a branch and never force-pushes.
 - After the server has been stopped, its threads are gone but their worktrees are not.
   `git worktree list` shows them, `vein run --cwd DIR` starts an agent in one, and
   `git worktree remove DIR` deletes one.
+
+### Ignored files in a new worktree
+
+A file `.worktreeinclude` at the top of the project names the ignored files that every new worktree gets a copy
+of. It has the patterns of `.gitignore`, for example:
+
+```text
+/.env
+/web/.env.local
+```
+
+- If there is no such file and git ignores a `.env` in the project, the form asks about it once when you tick
+  "In its own git worktree". "Copy them from now on" writes `.worktreeinclude` into the main checkout, which the
+  question names if the form has another folder, and you commit it or not. Vein never changes one that is there.
+  About a folder on a network drive nothing is asked.
+- Only files that git ignores are copied, and only from inside the project: no links, nothing behind a link and
+  nothing of git's own. A folder that git ignores as a whole, such as `node_modules`, is only copied if it is named
+  itself. Another repository or a submodule in such a folder is left out. At most 200 files and 50 MB are copied, and
+  what is not done after 20 seconds is left out.
+- Vein says which files it copied and which it did not, and why. What is in them is never shown.
+- If git would show a copy as new in the worktree, Vein takes the copy away again.
+- The copies are deleted with the worktree. Vein keeps the names of the copies and a checksum of each beside the
+  worktree until then, to tell whether one was changed. If you remove the worktree with git, that list goes the next
+  time that Vein makes a worktree.
+- A changed copy that was renamed is not asked about: for Vein it is an ignored file like any other.
+- If a start fails, its worktree and the copies go again. If Vein cannot do that, or cannot tell whether the agent runs, it
+  says where the worktree is and which copies are in it.
 
 ## The command line
 
@@ -727,6 +834,8 @@ work on one repository without touching each other's files or yours.
 vein run [--name N] [--cwd DIR] [--cols N] [--rows N] <program> [args...]
 vein run --worktree NAME [--base REF] ... <program> [args...]
 vein run --chat ... claude|codex|agy|grok|cursor-agent|opencode [args...]
+vein run --as PRESET [--name N] [--cwd DIR] [--worktree NAME [--base REF]] [--chat] [TASK]
+vein run --task TEXT | --task-file FILE|- ... <agent> [args...]
 vein ls [--json]
 vein read <id> [--lines N]
 vein ask [--force] <id> [<text>] [--timeout SECONDS]
@@ -777,6 +886,12 @@ $id = vein run claude             # starts the server if needed and prints the t
 vein ask $id "Fix the failing test" --timeout 600
 ```
 
+`vein run --task "Fix the login" claude` starts an agent with its [first task](#the-first-task), and so does
+`vein run --as reviewer "Look at the last commit"`. The command prints the id and does not wait until the task is sent.
+`--task-file FILE` takes the task from a file, and `--task-file -` from stdin. Every program can read the command line of
+another, so use one of these for what others should not see. `vein ls` says if the agent still waits with its task or did not
+get it, and so does `vein wait`.
+
 `vein ask` waits until the agent is ready, sends the text, waits, and prints only the answer. That saves
 an agent that asks another one two commands and most of the text it would have to read. Claude Code tells
 Vein its answer through a hook, and a chat has it anyway. From other programs you get what they printed
@@ -806,14 +921,38 @@ menu that takes single keys, such as `y`, can find one in the text. If two messa
 within half a second of each other, and its menu repeats the words of the first, Vein cannot tell that menu from the first
 message, and the second one can answer it.
 
-In a terminal Vein surely knows only the questions of Claude Code and Codex. Antigravity, Grok Build, Cursor, OpenCode,
+In a terminal Vein surely knows only questions of Claude Code and Codex, and not all of them. Codex is shown as one that needs
+you also when it asks whether to trust the folder, how to sign in, which model to take or in which folder to go on. In any other
+menu of these two, a text is refused too, although no sign shows it: when the line with the pointer has a number, or when keys
+such as `enter select · esc back` stand below it. Nor does one go into a field that is for something else, such as the API key or the
+code with which they sign in. What they have said above their field never matters. So a draft in that field
+that begins with `1.` makes Vein refuse a text as well.
+
+Antigravity, Grok Build, Cursor, OpenCode,
 Copilot, aider and Gemini get no text while the end of their screen looks like a choice: two lines or more that begin with
 a number or a sign such as `❯`, keys side by side such as `[a]` and `[q]` or `enter submit` and `esc dismiss`, or words such
 as `y/n`, `allow` or `esc to` near the cursor. The choices of Grok Build, such as `1 (●) Yes`, count anywhere on the screen. A
 list in an answer with an empty field below it is none. Cursor is known as `cursor-agent` and as `agent`. What it asks before
 it uses an MCP server has never been tried here, so look at it yourself when you send to Cursor. This is a guess on the safe side, and the agent is not shown as one that needs you. Look with
 `vein read t4`; if it asks nothing, `vein send --force t4 "..."` sends the text all the same, and so does
-`vein ask --force`. Into a question that Vein knows, nothing is sent with `--force` either.
+`vein ask --force`. Into a question that Vein knows for certain, nothing is sent with `--force` either.
+
+A text of several lines goes to an agent as one paste. Until the agent has told the terminal that it takes one, which it does when
+it starts, each line break would press Enter, so such a text is refused. Send it in one line, or with `--force`. A program that is
+no agent, such as PowerShell, gets the lines one by one, as you would type them.
+
+A text that comes before Claude Code or Codex has drawn anything waits until the agent shows its empty field. Otherwise its Enter
+could answer the question about the folder that is drawn first. If that question comes, the text is refused. If something else
+stands still on the screen for 2 seconds, the text goes, and after 30 seconds without a field it is refused. Each text has its own 30
+seconds. Keys do not wait. With `--force` a text waits as well, but after its time it is sent. If you stop `vein send` or `vein ask`
+before the text is typed, or close the window that sends it, it is dropped. Only the first task, and what the agents of a team send
+each other, stay.
+
+An agent can print a line before its first question, and a text that comes just then does not wait. So in a new folder, wait for
+the first screen of the agent before you send it something.
+
+Vein knows an agent by the program that it has started. One that you start inside another, as with `ssh` or `wsl` or by typing its
+name in PowerShell, is not protected in this way: a text goes to it whatever it asks.
 
 ```powershell
 $id = vein run --worktree fix-login claude
@@ -859,7 +998,7 @@ and give it on stdin, which is safe from quoting; it gives up if nothing comes t
 first, or letters outside ASCII become `?`. The line helps honest agents. It is no protection, because a program can
 type anything.
 
-`skills/vein/SKILL.md` teaches an agent all this in about 700 words. Copy the folder `skills/vein` to
+`skills/vein/SKILL.md` teaches an agent all this in about 850 words. Copy the folder `skills/vein` to
 `~/.claude/skills`, and `vein sync` offers it to Codex and Antigravity.
 
 ## How it works
@@ -869,8 +1008,8 @@ type anything.
   another folder.
 - Agents get the environment of the server, which Windows starts afresh, plus `VEIN_THREAD` and
   `VEIN_HOME`, and the folder of `vein` at the end of their `PATH`. Variables that you set in the terminal you
-  call `vein run` from do not reach them. Set them for your Windows user, or run the agent through a script that
-  sets them.
+  call `vein run` from do not reach them. Set them for your Windows user, or write them in a
+  [preset](#presets).
 - An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows

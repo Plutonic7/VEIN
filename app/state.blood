@@ -2,13 +2,16 @@
 namespace app
 
 /// `Asks` is an agent whose last answer ended with a question, and `Background` one that only waits for what it has
-/// started. `Failed` is an agent whose turn stopped with an error, and `Broken` a program that has ended with one.
-@derive(Copy, Eq, Show) enum State { NeedsYou, Asks, Failed, Broken, Working, Background, Idle, Ended }
+/// started. `Failed` is an agent whose turn stopped with an error, and `Broken` a program that has ended with one. The first
+/// task of a `Tasked` one is still to come, that of an `Unsent` one goes only when a person sends it, and with `Unsure` nobody
+/// knows whether it has arrived.
+@derive(Copy, Eq, Show) enum State { NeedsYou, Asks, Failed, Broken, Working, Background, Idle, Ended, Tasked, Unsent, Unsure }
 
 fn plain_state(s: proto.Status) -> State { match s { .Blocked => .NeedsYou, .Working => .Working, .Idle => .Idle, .Exited => .Ended } }
 
 /// An older server tells no detail, and then there is only what the status says.
 fn state_of(t: proto.ThreadInfo) -> State {
+    if task_state(t) is .Some(s) { return s }
     match t.detail {
         .Failed => if t.status == .Idle { .Failed } else if t.status == .Exited { .Broken } else { plain_state(t.status) }
         .Asks => if t.status == .Idle { .Asks } else { plain_state(t.status) }
@@ -17,8 +20,28 @@ fn state_of(t: proto.ThreadInfo) -> State {
     }
 }
 
+/// The state that the first task of `t` gives it. A question comes before that, and so does what an agent does for a person
+/// who has typed into it.
+priv fn task_state(t: proto.ThreadInfo) -> Option<State> {
+    let .Some(w) = t.task_waits else { return .None }
+    if t.status == .Blocked || (w.stage == .Held && (t.status == .Working || t.detail == .Asks || t.detail == .Failed)) { return .None }
+    .Some(match w.stage { .Waits | .Held => .Tasked, .Unsent | .InField => .Unsent, .Unclear => .Unsure })
+}
+
+/// How much of a task stands beside the state.
+priv const SOME_OF_TASK: u64 = 60
+
+/// Why `t` is in that state, if it is known: of a first task its start, and the first sentence about it.
+fn why_of(t: proto.ThreadInfo) -> str {
+    if task_state(t) is .None { return t.why.clone() }
+    let .Some(w) = t.task_waits else { return "" }
+    let first = match try w.why.find(". ") { .Ok(at) => w.why[0..at + 1].clone(), .Err(_) => w.why.clone() }
+    let start = in_a_line(w.text, SOME_OF_TASK)
+    if first.is_empty() { start } else { "$start · $first" }
+}
+
 /// How much it matters to a person. Where one sign stands for several agents, it is that of the one with the most.
-fn State.weight(s: State) -> u64 { match s { .NeedsYou => 6, .Asks => 5, .Failed | .Broken => 4, .Working => 3, .Background => 2, .Idle => 1, .Ended => 0 } }
+fn State.weight(s: State) -> u64 { match s { .NeedsYou => 6, .Asks | .Unsent | .Unsure => 5, .Failed | .Broken => 4, .Working | .Tasked => 3, .Background => 2, .Idle => 1, .Ended => 0 } }
 
 /// How urgent thread `t` is for the person, in every list of agents: as much as its state matters, but one that has finished
 /// something that nobody has looked at yet comes before those that work.
@@ -31,7 +54,7 @@ fn App.urgency(a: App, t: proto.ThreadInfo) -> u64 {
 fn State.stands_out(s: State) -> bool { s.weight() > State.Working.weight() }
 
 /// Whether its sign alone does not say enough, so that words are where otherwise there are none.
-fn State.needs_words(s: State) -> bool { match s { .Asks | .Failed | .Broken | .Background => true, _ => false } }
+fn State.needs_words(s: State) -> bool { match s { .Asks | .Failed | .Broken | .Background | .Tasked | .Unsent | .Unsure => true, _ => false } }
 
 fn State.words(s: State) -> str {
     match s {
@@ -43,12 +66,16 @@ fn State.words(s: State) -> str {
         .Background => "busy in the background"
         .Idle => "idle"
         .Ended => "ended"
+        .Tasked => "waits with its task"
+        .Unsent => "its first task was not sent"
+        .Unsure => "its first task may not have arrived"
     }
 }
 
 /// The sign and its colour. Each can be told from the others without the colour: a full drop needs a person, a question
 /// mark over a drop asks, a slash is an error, a pulse is work, a drop that is half full waits for what still runs, an
-/// empty one for nothing, and a coffin has ended.
+/// empty one for nothing, and a coffin has ended. A first task that waits is what is about to be sent, and if only a person can
+/// send it, it is a question.
 fn State.mark(s: State) -> (str, u32) {
     match s {
         .NeedsYou => (SIGN_NEEDS_YOU, AMBER)
@@ -59,6 +86,8 @@ fn State.mark(s: State) -> (str, u32) {
         .Background => (SIGN_BACKGROUND, DIM)
         .Idle => (SIGN_IDLE, DIM)
         .Ended => (SIGN_ENDED, DIM)
+        .Tasked => (SIGN_SEND, DIM)
+        .Unsent | .Unsure => (SIGN_QUESTION, AMBER)
     }
 }
 
@@ -81,7 +110,7 @@ fn raised(text: str) -> str { if text.is_empty() { "" } else { let n = std.text.
 
 /// One or two words for a thread, as long as they take little room.
 fn word_of(t: proto.ThreadInfo) -> str {
-    if t.status != .Exited { return raised(state_of(t).words()) }
+    if t.status != .Exited || (task_state(t) is .Some(_)) { return raised(state_of(t).words()) }
     match t.exit_code {
         .Some(0) => "Ended"
         .Some(code) => "Ended ($code)"
@@ -90,10 +119,10 @@ fn word_of(t: proto.ThreadInfo) -> str {
 }
 
 /// The same for even less room.
-fn short_of(t: proto.ThreadInfo) -> str { match state_of(t) { .Asks => "Asks you", .Background => "Background", _ => word_of(t) } }
+fn short_of(t: proto.ThreadInfo) -> str { match state_of(t) { .Asks => "Asks you", .Background => "Background", .Tasked => "Has a task", .Unsent => "Not sent", .Unsure => "Look at it", _ => word_of(t) } }
 
 /// All that is known of how a thread is doing.
-fn said_of(t: proto.ThreadInfo) -> str { if state_of(t) == .Ended { word_of(t) } else { raised(state_of(t).said(t.why)) } }
+fn said_of(t: proto.ThreadInfo) -> str { if state_of(t) == .Ended { word_of(t) } else { raised(state_of(t).said(why_of(t))) } }
 
 /// How the thread or subagent `id` is doing and why, if it is known.
 fn App.state_at(a: App, id: str) -> Option<(State, str)> {

@@ -125,6 +125,86 @@ try {
     Check ((Git $locked 'show --format= --name-only HEAD') -eq 'b.txt') 'the commit does not have what was shown'
     Check ((Vein 3 "rm $e") -match '1 file') 'rm forgot the file that was left out'
 
+    # Ignored files that the project names go with a worktree, and come to an end with it. The values are made up.
+    Set-Content -Encoding ascii (Join-Path $repo '.gitignore') '.env*', '.worktreeinclude'
+    Git $repo 'add .gitignore' | Out-Null
+    Git $repo 'commit -q -m ignore' | Out-Null
+    Set-Content -Encoding ascii (Join-Path $repo '.env') 'TOKEN=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.env.local') 'OTHER=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.worktreeinclude') '/.env'
+    $said = Vein 0 "run --worktree keys --cwd `"$repo`" cmd.exe /d /c exit"
+    Check ($said -match '(?m)^t\d+\r?$' -and $said -match 'copied 1 ignored file into the worktree: \.env' -and $said -notmatch 'made-up') "run did not say what it copied: $said"
+    $f = [regex]::Match($said, '(?m)^t\d+').Value
+    Vein 0 "wait $f --for exited --timeout 15" | Out-Null
+    $keys = Join-Path $trees 'keys'
+    Check ((Get-Content (Join-Path $keys '.env')) -eq 'TOKEN=made-up-value' -and -not (Test-Path (Join-Path $keys '.env.local'))) 'the wrong files were copied'
+    Check (-not (Git $keys 'status --porcelain')) 'git shows a copy as new'
+    Set-Content -Encoding ascii (Join-Path $keys '.env') 'TOKEN=another-made-up'
+    $said = Vein 3 "rm $f"
+    Check ($said -match 'changes in \.env' -and $said -notmatch 'made-up' -and (Test-Path (Join-Path $keys '.env'))) "rm did not name the copy that was changed: $said"
+    Set-Content -Encoding ascii (Join-Path $keys '.env') 'TOKEN=made-up-value'
+    Vein 0 "rm $f" | Out-Null
+    Check (@(Get-ChildItem $trees -Filter 'keys*').Count -eq 0) 'rm left a copy or the list of them behind'
+    Check (-not (Get-ChildItem $env:VEIN_HOME -Recurse -File | Select-String -SimpleMatch 'made-up-value')) 'a value is in a file of Vein'
+    # A changed copy is asked about also if the commit writes its folder in small letters and the disk in capitals.
+    New-Item -ItemType Directory (Join-Path $repo 'web') | Out-Null
+    Set-Content -Encoding ascii (Join-Path $repo 'web\page.txt') 'page'
+    Git $repo 'add web' | Out-Null
+    Git $repo 'commit -q -m web' | Out-Null
+    Rename-Item (Join-Path $repo 'web') 'web-aside'
+    Rename-Item (Join-Path $repo 'web-aside') 'WEB'
+    Set-Content -Encoding ascii (Join-Path $repo 'WEB\.env') 'TOKEN=made-up-value'
+    Set-Content -Encoding ascii (Join-Path $repo '.worktreeinclude') '**/.env'
+    $h = [regex]::Match((Vein 0 "run --worktree case --cwd `"$repo`" cmd.exe /d /c exit"), '(?m)^t\d+').Value
+    Vein 0 "wait $h --for exited --timeout 15" | Out-Null
+    $case = Join-Path $trees 'case'
+    Set-Content -Encoding ascii (Join-Path $case 'web\.env') 'TOKEN=another-made-up'
+    $said = Vein 3 "rm $h"
+    Check ($said -match '(?i)changes in web/\.env' -and (Test-Path (Join-Path $case 'web\.env'))) "rm did not ask about a copy in a folder that is written differently: $said"
+
+    # The list of a worktree that was removed with git goes with the next start.
+    Check (Test-Path "$case.copied.json") 'there is no list of the copies'
+    Vein 0 "rm $h --keep" | Out-Null
+    Git $repo "worktree remove --force `"$case`"" | Out-Null
+    $h = [regex]::Match((Vein 0 "run --worktree after --cwd `"$repo`" cmd.exe /d /c exit"), '(?m)^t\d+').Value
+    Check (-not (Test-Path "$case.copied.json")) 'the list of a worktree that is gone stayed'
+    Vein 0 "wait $h --for exited --timeout 15" | Out-Null
+    Vein 0 "rm $h --force" | Out-Null
+    # Without that file nothing is copied or said from here on.
+    Remove-Item (Join-Path $repo '.worktreeinclude')
+
+    # A preset gives its program variables, and nobody else hears their values. Those of Windows come from whoever starts it.
+    $fixed = 'made-up-fixed'
+    $taken = 'made-up-taken'
+    $preset = @{ name = 'Env check'; program = 'cmd.exe'; own_tree = $true
+        args = @('/d', '/c', 'set MODE> got.txt& set FROM>> got.txt& echo done& ping -n 4 127.0.0.1 > nul')
+        vars = @(@{ name = 'MODE'; value = $fixed }, @{ name = 'FROM'; value = '%SMOKE_SOURCE%' }) }
+    [IO.File]::WriteAllText((Join-Path $env:VEIN_HOME 'presets.json'), (@{ presets = @($preset) } | ConvertTo-Json -Depth 5))
+    $said = Vein 1 "run --as env-check --cwd `"$repo`""
+    Check ($said -match 'FROM' -and $said -match 'SMOKE_SOURCE' -and $said -notmatch 'made-up') "a variable that is missing was not explained: $said"
+    Check (@(Get-ChildItem $trees -Filter 'env-check*').Count -eq 0) 'a refused start left a worktree'
+    $env:SMOKE_SOURCE = $taken
+    $events = New-Object Diagnostics.ProcessStartInfo $Vein, 'events'
+    $events.UseShellExecute = $false
+    $events.CreateNoWindow = $true
+    $events.RedirectStandardOutput = $true
+    $watch = [Diagnostics.Process]::Start($events)
+    $heard = $watch.StandardOutput.ReadToEndAsync()
+    try {
+        $g = Vein 0 "run --as env-check --cwd `"$repo`""
+        $lines = @(Get-CimInstance Win32_Process | ForEach-Object { "$($_.CommandLine)" })
+        Check (@($lines -match 'got\.txt').Count -gt 0 -and @($lines -match $fixed).Count -eq 0 -and @($lines -match $taken).Count -eq 0) 'a value is on a command line'
+        $said = (Vein 0 'ls') + (Vein 0 'ls --json')
+        Vein 0 "wait $g --for exited --timeout 20" | Out-Null
+        $said += Vein 0 "read $g"
+    } finally { if (-not $watch.HasExited) { $watch.Kill() }; Remove-Item Env:SMOKE_SOURCE }
+    $got = Get-Content -Raw (Join-Path $trees 'env-check\got.txt')
+    Check ($got -match "MODE=$fixed" -and $got -match "FROM=$taken") "the program did not get its variables: $got"
+    Check (($said + $heard.Result) -match 'Env check' -and ($said + $heard.Result) -notmatch 'made-up') 'Vein told a value'
+    $files = @(Get-ChildItem $env:VEIN_HOME -Recurse -File | Where-Object { $_.Name -ne 'presets.json' -and $_.Name -ne 'got.txt' } | Select-String -SimpleMatch 'made-up')
+    Check ($files.Count -eq 0) "a value is in a file of Vein: $($files | ForEach-Object Path)"
+    Vein 0 "rm $g --force" | Out-Null
+
     # A program outside Vein that has a folder open keeps Windows from deleting it.
     $d = New-Thread four
     $four = Join-Path $trees 'four'
@@ -135,7 +215,7 @@ try {
     } finally { Stop-Process -Id $holder.Id }
 
     Check ((Vein 1 'run --worktree five --cwd "C:\Windows" cmd.exe') -match 'git repository') 'a folder without git was not explained'
-    Write-Output 'ok: worktree, starts at once, diff, commit, push and rm'
+    Write-Output 'ok: worktree, copies of ignored files, starts at once, a preset with variables, diff, commit, push and rm'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

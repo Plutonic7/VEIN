@@ -1,0 +1,229 @@
+/// A text that comes before an agent has drawn anything. The other helpers stand in first_task_tests.blood and input_tests.blood.
+namespace hub
+
+priv const SAID: str = "look at the login"
+
+/// Starts `name` that has drawn nothing, and sends it `text`.
+priv fn sent_early(mut h: Hub, dir: str, name: str, text: str, force: bool = false) -> Since
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    let _ = start_silent(mut h, dir, name, "")?
+    let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+    assert send_over(mut h, 1, text, s.now(), force) == "later"
+    s
+}
+/// What the senders have been told since, each in a line of its own.
+priv fn told_since(mut h: Hub) -> str { let all = [l.1.clone() for l in h.sent()]; std.text.join(all, "\n") }
+
+test "a text that comes before Claude Code or Codex has drawn anything waits for its field" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, force, loads) in [("codex", false, false), ("claude", false, true), ("codex", true, true), ("claude", true, false)] {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let s = sent_early(mut h, tmp.path(), name, SAID, force)?
+            s.goes(mut h, 20_000)
+            // Who waits for the agent does not take it for idle.
+            assert entered(h, 0) == "" && h.threads[0].typing is .None && told_since(mut h) == "" && h.threads[0].info.status == .Working
+            if loads { s.draws(mut h, 0, "starting $name ..."); s.goes(mut h, 1500); assert h.threads[0].typing is .None && h.threads[0].info.status == .Working }
+            s.draws(mut h, 0, rested(name))
+            s.goes(mut h, 300)
+            assert entered(h, 0) == SAID && told_since(mut h).contains("\"result\":null")
+        }
+    }
+}
+
+test "a text that comes before the first picture never answers the question in it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (name, asks, sure) in [("claude", TRUSTS, true), ("codex", CODEX_TRUSTS, true), ("codex", CODEX_SIGNS_IN, true), ("codex", CODEX_TAKES_KEY, false), ("codex", CODEX_UPGRADES, true), ("codex", CODEX_FOLDER, true)] {
+            for force in [false, true] {
+                if force && !sure { continue }
+                for loads in [false, true] {
+                    let tmp = std.test.TempDir.with_prefix("vein-early")?
+                    defer std.test.TempDir.close_quiet(move tmp)
+                    let h = Hub.new("s", "0.23.0")
+                    defer Hub.close(move h)
+                    let s = sent_early(mut h, tmp.path(), name, SAID, force)?
+                    s.goes(mut h, 1000)
+                    if loads { s.draws(mut h, 0, "starting $name ..."); s.goes(mut h, 1000) }
+                    s.draws(mut h, 0, asks)
+                    s.goes(mut h, 4000)
+                    let told = told_since(mut h)
+                    assert (if entered(h, 0) == "" && h.threads[0].typing is .None && h.threads[0].queue.is_empty() && told.contains("-32006") { "" } else { "$name $force $loads: $told, at $asks" }) == ""
+                }
+            }
+        }
+    }
+}
+
+test "if the field of the agent is not known by its look, a text goes once its screen stands still" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-early")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.23.0")
+        defer Hub.close(move h)
+        let s = sent_early(mut h, tmp.path(), "claude", SAID)?
+        for n in 0..8u64 { s.draws(mut h, 0, "\x1b[2J\x1b[HWelcome, $n"); s.goes(mut h, 1000); assert h.threads[0].typing is .None && entered(h, 0) == "" }
+        s.goes(mut h, 1500)
+        assert entered(h, 0) == SAID && told_since(mut h).contains("\"result\":null")
+    }
+}
+
+test "after 30 seconds without a field a text is refused, and says why" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (draws, force) in [(false, false), (true, false), (false, true)] {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let s = sent_early(mut h, tmp.path(), "codex", SAID, force)?
+            for n in 0..29u64 { if draws { s.draws(mut h, 0, "\x1b[2J\x1b[HLoading $n") }; s.goes(mut h, 1000) }
+            assert told_since(mut h) == "" && entered(h, 0) == ""
+            if draws { s.draws(mut h, 0, "\x1b[2J\x1b[HLoading") }
+            s.goes(mut h, 1500)
+            let told = told_since(mut h)
+            if force { assert entered(h, 0) == SAID; continue }
+            assert told.contains("30 seconds") && told.contains("was not sent") && !told.contains("vein send") && entered(h, 0) == "" && h.threads[0].queue.is_empty()
+        }
+    }
+}
+
+test "several texts before the first picture go in their order, and one of several lines goes as one" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for pastes in [true, false] {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let s = sent_early(mut h, tmp.path(), "claude", "one\ntwo")?
+            assert send_over(mut h, 2, "three", s.now()) == "later"
+            s.goes(mut h, 1000)
+            assert told_since(mut h) == ""
+            s.draws(mut h, 0, "${if pastes { "\x1b[?2004h" } else { "" }}${rested("claude")}")
+            s.goes(mut h, 200)
+            let first = told_since(mut h)
+            if pastes { assert first.contains("\"result\":null") && entered(h, 0) == "one\ntwo" } else { assert first.contains("takes each line break for Enter") }
+            s.draws(mut h, 0, rested("claude"))
+            s.goes(mut h, 1500)
+            assert entered(h, 0) == "three" && "$first ${told_since(mut h)}".contains("\"result\":null,\"id\":2")
+        }
+    }
+}
+
+test "the keys of a person do not wait behind such a text" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-early")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.23.0")
+        defer Hub.close(move h)
+        let s = sent_early(mut h, tmp.path(), "codex", SAID)?
+        let _ = ask_over(mut h, 3, "thread.keys", "{\"id\":\"t1\",\"keys\":[\"down\"]}", s.now() / MS)
+        s.goes(mut h, 100)
+        assert h.threads[0].queue.len() == 1 && h.threads[0].queue[0].text == SAID && h.threads[0].typing is .None
+    }
+}
+
+test "a text for an agent whose look is not known, or that has drawn something, goes at once as before" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for name in ["grok", "claude"] {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let _ = start_silent(mut h, tmp.path(), name, "")?
+            let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+            if name == "claude" { s.draws(mut h, 0, "ready") }
+            assert send_over(mut h, 1, SAID, s.now()) == "later"
+            s.goes(mut h, 200)
+            assert entered(h, 0) == SAID
+        }
+    }
+}
+
+/// A claude that has drawn nothing, and the clock for it.
+priv fn blank(mut h: Hub, dir: str) -> Since
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } fails { std.sys.IoError } {
+    let _ = start_silent(mut h, dir, "claude", "")?
+    Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+}
+
+test "each text that waits for a picture has its own 30 seconds, and only a forced one goes after them" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        // Each with when it comes, and whether with --force. They end 30 seconds later.
+        let orders: Vec<Vec<(u64, bool)>> = [[(0, true), (0, false)], [(0, false), (20, true)], [(0, false), (29, false)], [(0, true), (10, false), (20, true)], [(0, false), (0, true), (29, true)]]
+        for order in orders {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let s = blank(mut h, tmp.path())?
+            let told = ["" for _ in order]
+            for second in 0..62u64 {
+                for i in 0..order.len() { if order[i].0 == second { assert send_over(mut h, i + 1, "text $i", s.now(), order[i].1) == "later" } }
+                s.goes(mut h, 1000)
+                for l in h.sent() { told[l.0 - 1] = l.1.clone() }
+                for i in 0..order.len() {
+                    let said = told[i].clone()
+                    let right = if second < order[i].0 + 29 { said.is_empty() } else if second < order[i].0 + 31 { true } else if order[i].1 { said.contains("\"result\":null") } else { said.contains("within 30 seconds") }
+                    assert (if right { "" } else { "text $i of $order after $second s: $said" }) == ""
+                }
+            }
+            assert h.threads[0].queue.is_empty()
+        }
+    }
+}
+
+test "a text that still waits goes with the connection of its sender, and sent again it comes once" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for force in [false, true] {
+            let tmp = std.test.TempDir.with_prefix("vein-early")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.23.0")
+            defer Hub.close(move h)
+            let s = blank(mut h, tmp.path())?
+            for key in [1u64, 2, 3] { assert send_over(mut h, key, if key == 2 { "other" } else { SAID }, s.now(), force) == "later"; if key == 1 { s.goes(mut h, 500); h.forget(1) } }
+            assert h.threads[0].queue.len() == 2
+            s.draws(mut h, 0, rested("claude"))
+            s.goes(mut h, 200)
+            assert entered(h, 0) == "other"
+            s.draws(mut h, 0, rested("claude"))
+            // What was begun to be typed is finished.
+            while h.threads[0].typing is .None && s.ms < 9000 { s.goes(mut h, 50) }
+            h.forget(3)
+            s.goes(mut h, 300)
+            assert entered(h, 0) == SAID && h.threads[0].queue.is_empty() && h.threads[0].enter_due_ns is .None
+        }
+    }
+}
+
+test "a first task, and what a team writes to each other, outlive their sender" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for (from, answer, stays) in [("t1", false, true), ("t1", true, false), ("", false, false)] {
+            let h = led(3, CREW)
+            defer Hub.close(move h)
+            let _ = bring(mut h, "t1", "design")
+            assert step_until(mut h, "thread.read", "t2", ">")
+            let at = h.find("t2") ?? 9
+            h.threads[at].term.feed(std.bytes.of_str("\x1b[2J\x1b[H"))
+            h.threads[at].drawn = false
+            h.threads[at].info.agent = "claude"
+            let s = Since { start_ns: std.perf.now_ns(), ms: 0 }
+            assert ask_over(mut h, 7, "thread.send", std.json.encode(proto.SendParams { id: "t2", text: SAID, from: from.clone(), answer }), s.now() / MS).contains("later") || h.threads[at].queue.len() == 1
+            h.forget(7)
+            assert h.threads[at].queue.len() == if stays { 1 } else { 0 }
+        }
+        let tmp = std.test.TempDir.with_prefix("vein-early")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.23.0")
+        defer Hub.close(move h)
+        let _ = start_silent(mut h, tmp.path(), "claude", SAID)?
+        let s = Since { start_ns: h.threads[0].started_ns, ms: 1600 }
+        // One that waits, so that the task waits behind it.
+        assert send_over(mut h, 1, "other", s.now()) == "later"
+        s.draws(mut h, 0, "starting claude ...")
+        let _ = ask_over(mut h, 7, "thread.task", std.json.encode(proto.TaskParams { id: "t1", act: .Send }), s.now() / MS)
+        assert h.threads[0].queue.len() == 2
+        h.forget(7)
+        assert h.threads[0].queue.len() == 2 && h.threads[0].queue[1].is_task
+    }
+}

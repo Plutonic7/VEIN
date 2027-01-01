@@ -1,0 +1,48 @@
+/// Where a file that is open really is. A path says only where it was when somebody last looked.
+namespace work
+
+@derive(Copy) @repr(transparent) struct Ptr { priv addr: u64 }
+
+pub shareable extern service WorkSys {
+    priv fn final_path(file: u64, @ptr mut into: [u16], units: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW"
+    priv fn open(@ptr path: [u16], access: u32, share: u32, security: Option<Ptr>, how: u32, flags: u32, like: Option<Ptr>) -> u64 = "CreateFileW"
+    priv fn close(handle: u64) -> i32 = "CloseHandle"
+}
+
+/// The longest path that Windows knows, in units of two bytes.
+priv const MAX_UNITS: u64 = 32768
+/// Others can read, write and delete a folder meanwhile.
+priv const SHARE_ALL: u32 = 7
+priv const OPEN_EXISTING: u32 = 3
+/// Without this Windows opens no folder.
+priv const FOLDERS_TOO: u32 = 0x0200_0000
+
+/// The path of what is open as `handle`, with every link on the way followed. `.None` if Windows does not say.
+priv fn path_of(handle: u64) -> Option<str> needs { WorkSys } {
+    let data: Vec<u16> = Vec.filled(MAX_UNITS, 0)
+    let n = WorkSys.final_path(handle, mut data.items.slice_mut(0, MAX_UNITS), MAX_UNITS.to_u32(), 0).to_u64()
+    if n == 0 || n >= MAX_UNITS { return .None }
+    (try std.sys.utf16_slice_to_utf8(data[0..n])).ok()
+}
+
+/// The path of the open file `fd`.
+fn final_path(fd: std.os.Fd) -> Option<str> needs { WorkSys } {
+    let found = std.os.with_win32_handle(fd.borrow()) { handle => path_of(handle) }
+    found ?? .None
+}
+
+/// The path of a folder.
+fn final_folder(path: str) -> Option<str> needs { WorkSys } {
+    let whole = if path.starts_with("\\\\") { path.clone() } else { "\\\\?\\$path" }
+    let handle = WorkSys.open(std.sys.utf8_to_utf16_nul(whole).view_of(), 0, SHARE_ALL, .None, OPEN_EXISTING, FOLDERS_TOO, .None)
+    if handle == std.os.WIN_INVALID_HANDLE { return .None }
+    defer { let _ = WorkSys.close(handle) }
+    path_of(handle)
+}
+
+/// Whether the open file `fd` is the one that git calls `path` in the folder `top`, and not one that a link led to. If
+/// Windows does not say where the folder is, as on some disks, only the look at the path before it counts.
+fn is_below(fd: std.os.Fd, top: str, path: str) -> bool needs { WorkSys } {
+    let .Some(base) = final_folder(top) else { return true }
+    if final_path(fd) is .Some(real) { real.lower() == "$base\\${windows_path(path)}".lower() } else { false }
+}

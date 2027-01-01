@@ -1,0 +1,201 @@
+namespace proto
+
+/// A made-up value that has to be nowhere but in the new process and in the file.
+priv const MARKED: str = "made-up-7f3a"
+
+priv fn var_of(name: str, value: str) -> Var { Var { name: name.clone(), value: value.clone() } }
+
+priv fn reviewer() -> AgentPreset {
+    AgentPreset { name: "Code review", program: "claude", args: ["--model", "opus"], chat: true, own_tree: true, vars: [var_of("API_KEY", "%MY_KEY%"), var_of("MODE", MARKED)] }
+}
+
+/// What is wrong with the one that `change` makes of a good one.
+priv fn fault_with(change: |mut AgentPreset| -> ()) -> str {
+    let p = reviewer()
+    change(mut p)
+    p.fault()
+}
+
+priv fn one_var(name: str, value: str) -> str { fault_with { mut p => p.vars = [var_of(name, value)] } }
+
+/// The start that `p` is where the variables `env` are set.
+priv fn start_of(p: AgentPreset, env: Vec<(str, str)>) -> std.Result<RunParams, str> { resolved(p) { name => if env.find_index({ e => e.0 == name }) is .Some(i) { .Some(env[i].1.clone()) } else { .None } } }
+
+priv fn read_from(text: str) -> AgentPresets { AgentPresets.parse(text, "C:\\v\\presets.json") }
+
+test "presets are written and read again, and a file that is not there has none" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert AgentPresets.load(dir.path()) == AgentPresets { all: [] }
+        let .Ok(one) = AgentPresets.change(dir.path(), .Put { p: reviewer(), was: .None }) else { assert false; return }
+        assert one.all == [reviewer()] && AgentPresets.load(dir.path()) == one
+        assert std.sys.Fs.read_text(dir.join("presets.json")?)?.contains("\"name\": \"Code review\"")
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a file that cannot be read is said and never written over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("presets.json")?
+        let good = std.json.encode(reviewer())
+        for text in ["[", "[]", "{}", "{\"preset\": [$good]}", "{\"Presets\": [$good]}", "{\"presets\": null}", "{\"presets\": [$good]} x", "{\"presets\": [$good]}{}", "{\"presets\": [], \"presets\": [$good]}", "{\"presets\": [{\"name\": \"x\", \"program\": \"codex\", \"args\": [\"a\"], \"args\": [\"b\"]}]}", "{\"presets\": 3}", "{\"presets\": [$good, {\"name\": \"x\"}]}", "{\"presets\": [$good, $good]}", "{\"presets\": [$good] "] {
+            std.sys.write_text(path, text)?
+            let got = AgentPresets.load(dir.path())
+            assert got.problem.contains(path) && !got.problem.contains(MARKED)
+            let .Err(why) = AgentPresets.change(dir.path(), .Drop { was: reviewer() }) else { assert false; return }
+            assert why == got.problem && std.sys.Fs.read_text(path)? == text
+        }
+    }
+}
+
+test "what makes sense in a file counts beside what does not" {
+    let good = std.json.encode(reviewer())
+    let got = read_from("\u{feff}{\"presets\": [3, $good, {\"name\": \"tests\", \"program\": \"codex\", \"later\": 1}, {\"name\": \"CODE-review\", \"program\": \"codex\"}]}")
+    assert [p.name.clone() for p in got.all] == ["Code review", "tests"] && got.all[1] == AgentPreset { name: "tests", program: "codex" }
+    assert got.problem == "2 of the presets in C:\\v\\presets.json cannot be used; the first is number 1: it is not written as a preset"
+    for text in ["{\"presets\": []}", "", " \r\n", "\u{feff}"] { assert read_from(text) == AgentPresets { all: [] } }
+}
+
+test "a file of a newer Vein is used and never written" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("presets.json")?
+        let good = std.json.encode(reviewer())
+        for text in ["{\"presets\": [$good], \"$MARKED\": 2}", "{\"presets\": [$good, {\"name\": \"tests\", \"program\": \"codex\", \"$MARKED\": \"x\"}]}", "{\"presets\": [$good, {\"name\": \"tests\", \"program\": \"codex\", \"vars\": [{\"name\": \"A\", \"value\": \"1\", \"$MARKED\": true}]}]}"] {
+            std.sys.write_text(path, text)?
+            let got = AgentPresets.load(dir.path())
+            assert got.problem.is_empty() && got.all[0] == reviewer() && got.locked.contains("newer Vein") && !got.locked.contains(MARKED)
+            for what in [PresetChange.Drop { was: reviewer() }, PresetChange.Put { p: AgentPreset { name: "new", program: "codex" }, was: .None }] {
+                assert AgentPresets.change(dir.path(), what) == .Err(got.locked.clone()) && std.sys.Fs.read_text(path)? == text
+            }
+        }
+    }
+}
+
+test "what another window has changed meanwhile is not written over" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let tests = AgentPreset { name: "tests", program: "codex" }
+        for p in [reviewer(), tests.clone()] { assert AgentPresets.change(home, .Put { p: p.clone(), was: .None }) is .Ok(_) }
+        // Both windows have opened the same one, and the other was faster.
+        let theirs = AgentPreset { args: ["--model", "sonnet"], ..reviewer() }
+        assert AgentPresets.change(home, .Put { p: theirs.clone(), was: .Some(reviewer()) }) is .Ok(_)
+        let mine = AgentPreset { chat: false, ..reviewer() }
+        for what in [PresetChange.Put { p: mine.clone(), was: .Some(reviewer()) }, PresetChange.Drop { was: reviewer() }] {
+            let .Err(why) = AgentPresets.change(home, what) else { assert false; return }
+            assert why.starts_with("Code review is another one by now") && !why.contains(MARKED) && AgentPresets.load(home).all == [theirs.clone(), tests.clone()]
+        }
+        // What they do to another one is no reason to refuse.
+        assert AgentPresets.change(home, .Put { p: AgentPreset { own_tree: true, ..tests.clone() }, was: .Some(tests.clone()) }) is .Ok(_)
+        assert AgentPresets.change(home, .Drop { was: theirs.clone() }) is .Ok(_)
+        let .Err(gone) = AgentPresets.change(home, .Put { p: mine.clone(), was: .Some(theirs.clone()) }) else { assert false; return }
+        assert gone.starts_with("Code review is not there any more") && AgentPresets.load(home).all.len() == 1
+    }
+}
+
+test "a file that has become another one between reading and writing stays" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-presets")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("presets.json")?
+        let new = AgentPresets { all: [reviewer()] }
+        // None was there.
+        std.sys.write_text(path, "{\"presets\": []}")?
+        assert !new.take_place(dir.path(), "")? && std.sys.Fs.read_text(path)? == "{\"presets\": []}"
+        assert new.take_place(dir.path(), "{\"presets\": []}")? && AgentPresets.load(dir.path()) == new
+        std.sys.Fs.remove(path)?
+        assert !new.take_place(dir.path(), "{\"presets\": []}")? && new.take_place(dir.path(), "")?
+    }
+}
+
+test "a name is found however it is written, and is there only once" {
+    let a = AgentPresets { all: [reviewer(), AgentPreset { name: "tests", program: "codex" }] }
+    for name in ["Code review", "code-review", "CODE REVIEW"] { assert a.named(name) is .Some(p) && p == reviewer() }
+    assert a.named("codereview") is .None && a.named("") is .None
+    assert a.changed(.Put { p: AgentPreset { name: "code-Review", program: "codex" }, was: .None }) == .Err("there is a preset called Code review already")
+    assert a.changed(.Put { p: AgentPreset { name: "Code review", ..a.all[1].clone() }, was: .Some(a.all[1].clone()) }) is .Err(_)
+    // It can be written in another way, and keeps its place.
+    let .Ok(b) = a.changed(.Put { p: AgentPreset { name: "code-review", ..reviewer() }, was: .Some(reviewer()) }) else { assert false; return }
+    assert [p.name.clone() for p in b.all] == ["code-review", "tests"]
+}
+
+test "presets change their places and go" {
+    let a = AgentPresets { all: [AgentPreset { name: n.clone(), program: "codex" } for n in ["a", "b", "c"]] }
+    let names: fn(std.Result<AgentPresets, str>) -> str = { r => match r { .Ok(p) => std.text.join([x.name.clone() for x in p.all], ""), .Err(why) => why.clone() } }
+    assert names(a.changed(.Move { name: "c", up: true })) == "acb" && names(a.changed(.Move { name: "a", up: false })) == "bac"
+    assert names(a.changed(.Move { name: "a", up: true })) == "abc" && names(a.changed(.Move { name: "c", up: false })) == "abc"
+    assert names(a.changed(.Drop { was: AgentPreset { name: "b", program: "codex" } })) == "ac" && names(a.changed(.Drop { was: AgentPreset { name: "x", program: "codex" } })).starts_with("x is not there any more")
+    let full = AgentPresets { all: [AgentPreset { name: "p$n", program: "codex" } for n in 0..30] }
+    assert names(full.changed(.Put { p: reviewer(), was: .None })) == "there are 30 presets already, and no more fit"
+    assert full.changed(.Put { p: reviewer(), was: .Some(AgentPreset { name: "p3", program: "codex" }) }) is .Ok(_)
+}
+
+test "a preset with a name, a program or arguments that nobody could check is refused" {
+    assert reviewer().fault().is_empty()
+    for name in ["", " a", "a  b", "a\nb", "a\u{202e}b", "x".repeat(41)] { assert fault_with({ mut p => p.name = name.clone() }).contains("name") }
+    // One that depends on a folder would be another program in each project.
+    for program in ["", "tool\\a.exe", ".\\a.exe", "..\\a.exe", "\\a.exe", "C:a.exe", "./a", "a\"b", "a\nb", "-x", "--worktree"] { assert fault_with({ mut p => p.program = program.clone() }).contains("program") }
+    for program in ["claude", "C:\\my tools\\a.exe", "C:/a.cmd", "\\\\box\\share\\a.exe"] { assert fault_with({ mut p => p.program = program.clone() }).is_empty() }
+    for bad in ["a\"b", "a\nb", "a\u{0}b"] { assert fault_with({ mut p => p.args = [bad.clone()] }).contains("argument") }
+    assert fault_with({ mut p => p.args = ["x".repeat(9000)] }).contains("long")
+    // That one is meant for a program that can be a chat.
+    assert fault_with({ mut p => p.args = [""] }).is_empty()
+}
+
+test "a variable that Vein uses itself is refused, whatever its spelling" {
+    for name in ["VEIN_THREAD", "vein_home", "Vein_x", "VEIN_"] { assert one_var(name, "1") == "Vein uses names that begin with VEIN_ itself, such as $name" }
+    for name in ["PATH", "PATHEXT", "ComSpec", "SystemRoot", "ProgramFiles(x86)", "a.b-c", "VEIN", "MYVEIN_X"] { assert one_var(name, "1").is_empty() }
+    for name in ["", "A B", "A%B", "ä", "A\u{0}", "\u{2165}EIN_HOME", "A\tB"] { assert one_var(name, "1").contains("name of a variable") }
+    assert fault_with({ mut p => p.vars = [var_of("Mode", "1"), var_of("MODE", "2")] }) == "MODE is there twice"
+    assert fault_with({ mut p => p.vars = [var_of("V$n", "") for n in 0..33] }).contains("32")
+}
+
+test "no fault says a value" {
+    assert one_var("A", "$MARKED\n") == "the value of A has a line break or another character that cannot be seen; save it as a Windows variable and write its name"
+    for (name, value) in [("A", "$MARKED\u{0}"), ("VEIN_A", MARKED), ("A B", MARKED), ("A B=$MARKED", ""), ("=$MARKED", ""), ("A", "$MARKED${"x".repeat(40000)}")] { let why = one_var(name, value); assert !why.is_empty() && !why.contains(MARKED) }
+}
+
+test "what is shown of a preset or a start has the names of its variables and no value" {
+    let .Ok(run) = start_of(reviewer(), [("MY_KEY", MARKED)]) else { assert false; return }
+    assert run.vars[0].value == MARKED && run.vars[1].value == MARKED
+    for text in ["${reviewer()}", "$run", "${AgentPresets { all: [reviewer()] }}", "${PresetChange.Put { p: reviewer(), was: .Some(reviewer()) }}"] { assert text.contains("API_KEY") && text.contains("MODE") && !text.contains(MARKED) }
+}
+
+test "a start has all of its preset, and the values of Windows variables" {
+    let .Ok(run) = start_of(reviewer(), [("Path", "x"), ("MY_KEY", "made-up=1%")]) else { assert false; return }
+    assert run.program == "claude" && run.args == ["--model", "opus"] && run.chat && run.name == "Code review" && run.cwd.is_empty()
+    assert run.vars == [var_of("API_KEY", "made-up=1%"), var_of("MODE", MARKED)]
+}
+
+test "only a value that is nothing but a name is taken from Windows" {
+    for (value, want) in [("100%", ""), ("%", ""), ("%%", ""), ("a%B%", ""), ("%A%B%", ""), ("a%20b%20", ""), ("%MY_KEY%", "MY_KEY"), ("%ProgramFiles(x86)%", "ProgramFiles(x86)"), ("", "")] { assert var_of("X", value).taken_from() == want }
+    let .Ok(run) = start_of(AgentPreset { vars: [var_of("X", "a%MY_KEY%"), var_of("Y", "")], ..reviewer() }, [("MY_KEY", "v")]) else { assert false; return }
+    assert run.vars == [var_of("X", "a%MY_KEY%"), var_of("Y", "")]
+}
+
+test "a start without one of its Windows variables is refused with its name" {
+    for (name, value) in [("OTHER", "1"), ("MY_KEY", ""), ("MY_KEYS", MARKED)] {
+        assert start_of(reviewer(), [(name.clone(), value.clone())]) == .Err("API_KEY takes its value from the Windows variable MY_KEY, which is not set here. A program does not see a variable that is newer than itself, so open the window or the terminal again once it is set")
+    }
+    // A value has to go over the connection, and what is too long would end that.
+    let .Err(why) = start_of(reviewer(), [("MY_KEY", "$MARKED${"x".repeat(200_000)}")]) else { assert false; return }
+    assert why.contains("too long") && !why.contains(MARKED)
+}
+
+test "a name that says key or password wants no value of its own" {
+    for name in ["API_KEY", "github_token", "My.Secret", "DB_PASSWORD"] { assert var_of(name, "x").is_open_secret() && !var_of(name, "%X%").is_open_secret() && !var_of(name, "").is_open_secret() }
+    assert !var_of("MODE", "x").is_open_secret()
+}
+
+test "only a start with variables needs a server that knows them" {
+    assert run_method(RunParams { program: "x", args: [], cwd: "" }) == "thread.run" && run_method(RunParams { program: "x", args: [], cwd: "", vars: [var_of("A", "1")] }) == "thread.run_with_vars"
+    assert run_method(RunParams { program: "x", args: [], cwd: "", task: "go", vars: [var_of("A", "1")] }) == "thread.run_with_task"
+    // An older window says nothing of variables.
+    assert std.json.decode<RunParams>("{\"program\":\"x\",\"args\":[],\"cwd\":\"C:\\\\\"}")?.vars.is_empty()
+}

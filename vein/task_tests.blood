@@ -1,0 +1,109 @@
+namespace vein
+
+priv fn run_of(words: Vec<str>) -> std.Result<Cmd, str> {
+    let all: Vec<str> = ["run"]
+    for w in words { all.push(w.clone()) }
+    parse(all, "C:\\code", .None)
+}
+
+test "a start takes a task as text or from a file" {
+    assert run_of(["--task", "Fix the login", "claude", "--task"]) is .Ok(.Run(p)) && p.task == "Fix the login" && p.args == ["--task"]
+    assert run_of(["--task-file", "a b.md", "claude"]) is .Ok(.RunFor { run, file }) && file == "a b.md" && run.task.is_empty() && run.program == "claude"
+    assert run_of(["--chat", "--task-file", "-", "codex"]) is .Ok(.RunFor { run, file }) && file == "-" && run.chat
+    assert run_of(["--worktree", "fix", "--task", "Go", "claude"]) is .Ok(.RunInTree { run, file, .. }) && run.task == "Go" && file is .None
+    assert run_of(["--worktree", "fix", "--task-file", "-", "claude"]) is .Ok(.RunInTree { file, .. }) && file == .Some("-")
+    // One that starts with a dash or a slash is a task like any other.
+    assert run_of(["--task", "--help", "claude"]) is .Ok(.Run(p)) && p.task == "--help"
+}
+
+test "a preset takes its task behind its name" {
+    assert run_of(["--as", "reviewer", "Look at the last commit"]) is .Ok(.RunAs(f)) && f.preset == "reviewer" && f.run.task == "Look at the last commit" && f.run.program.is_empty()
+    assert run_of(["--as", "reviewer", "--task", "-x"]) is .Ok(.RunAs(f)) && f.run.task == "-x"
+    assert run_of(["--as", "reviewer", "--task-file", "t.md"]) is .Ok(.RunAs(f)) && f.file == .Some("t.md")
+    assert run_of(["--as", "reviewer", "Look", "at"]) is .Err(why) && why.contains("put it in quotes")
+    assert run_of(["--as", "reviewer", "--task", "a", "b"]) is .Err(why) && why.contains("one task")
+    assert run_of(["--as", "reviewer", "--task-file", "a", "b"]) is .Err(why) && why.contains("one task")
+    assert run_of(["--as", "reviewer", ""]) is .Err(why) && why == "the task is empty"
+    let all = proto.AgentPresets { all: [proto.AgentPreset { name: "reviewer", program: "claude" }, proto.AgentPreset { name: "tests", program: "python" }] }
+    let .Ok(.RunAs(f)) = run_of(["--as", "reviewer", "Look"]) else { assert false; return }
+    assert start_as(f, all, { _ => .None }) is .Ok((run, _)) && run.task == "Look" && run.program == "claude"
+}
+
+test "a task that cannot be one is wrong usage" {
+    for bad in ["", " \n"] { assert run_of(["--task", bad.clone(), "claude"]) is .Err(why) && why == "the task is empty" }
+    assert run_of(["--task", "a", "--task-file", "b", "claude"]) is .Err(why) && why.contains("one task")
+    assert run_of(["--task"]) is .Err(_) && run_of(["--task", "a"]) is .Err(_)
+    assert run_of(["--task", "x".repeat(1_000_000), "claude"]) is .Err(why) && why == "the task is too long"
+    assert run_of(["--task", "a", "python", "x.py"]) is .Err(why) && why.contains("python") && why.contains("agent")
+    assert run_of(["--task-file", "a", "python"]) is .Err(_) && run_of(["--task", "a", "C:\\tools\\Claude.CMD"]) is .Ok(_)
+    // The window hands the task over with the variables.
+    assert run_of(["--worktree", "fix", "--start-stdin", "--task", "a", "claude"]) is .Err(_)
+}
+
+test "a file gives the task as the person wrote it" {
+    provide { std.sys.Host, std.sys.FsSys, hub.HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-task")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}\\task.md"
+        std.sys.write_text(path, "\u{feff}Fix the login.\r\n\r\n  - keep the tests\r\n\r\n")?
+        assert read_task(path) == .Ok("Fix the login.\n\n  - keep the tests")
+        std.sys.write_text(path, "\r\n")?
+        assert read_task(path) == .Err("the task is empty")
+        std.sys.write_text(path, "x".repeat(1_000_000))?
+        assert read_task(path) == .Err("the task is too long")
+        assert read_task("${dir.path()}\\none.md") is .Err(why) && why.contains("none.md")
+    }
+}
+
+/// What `vein run` with `p` says to a server that answers with `answers`: its code, what it says and what the server gets.
+priv fn run_with(p: proto.RunParams, answers: Vec<str>) -> (Option<u8>, str, Vec<str>) needs { Needs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.test.TempDir.with_prefix("vein-task")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.20.0" }.save(dir.path())?
+    let out: (Option<u8>, str, Vec<str>) = (.None, "", [])
+    provide { std.sys.Stdio.Capture } {
+        scope {
+            let server = fork { stand_in_server(l, answers)? }
+            let code: Option<u8> = try run_here(p, dir.path(), "C:\\")
+            let got: Vec<str> = match move std.tasks.Task.join(move server) { .Ok(v) => v, .Err(_) => [] }
+            out = (code, std.sys.Stdio.Capture.stderr_text()?, got)
+        }
+    }
+    out
+}
+
+test "a server that knows no tasks is never told to start without one" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys, ProcessSys } {
+        let info = std.json.encode(proto.ThreadInfo { id: "t1", name: "x", agent: "claude", cwd: "C:\\", status: .Working })
+        let p = proto.RunParams { program: "claude", args: [], cwd: "C:\\", task: "Fix it" }
+        let (code, said, got) = run_with(p, ["{\"version\":\"0.20.0\",\"pid\":7}"])?
+        assert code == .Some(FAILED) && said.contains("server stop") && !got.any({ l => l.contains("thread.run") })
+        let (code, said, got) = run_with(p, ["{\"version\":\"0.21.0\",\"pid\":7,\"tasks\":true}", info.clone()])?
+        assert code == .Some(0) && said.is_empty() && got.any({ l => l.contains("thread.run_with_task") && l.contains("Fix it") })
+        let (code, _, _) = run_with(proto.RunParams { task: "", ..p.clone() }, ["{\"version\":\"0.20.0\",\"pid\":7}", info])?
+        assert code == .Some(0)
+    }
+}
+
+priv fn with(stage: proto.TaskStage, why: str) -> str {
+    row(proto.ThreadInfo { id: "t3", name: "tests", agent: "codex", cwd: "C:\\x", status: .Idle, task_waits: .Some(proto.TaskWaits { stage, text: "Fix it", why: why.clone() }) }, "")
+}
+
+test "a start says at once if the agent does not get its task by itself" {
+    for (program, task, chat, says) in [("aider", "Fix it", false, true), ("C:\\tools\\aider.exe", "Fix it", false, true), ("aider", " ", false, false), ("claude", "Fix it", false, false), ("codex", "Fix it", true, false)] {
+        assert unready_words(proto.RunParams { program: program.clone(), args: [], cwd: "C:\\x", task: task.clone(), chat }).contains("Vein cannot tell when Aider is ready") == says
+    }
+    // A message with the same words would leave the task where it is, and it could go a second time.
+    let words = unready_words(proto.RunParams { program: "aider", args: [], cwd: "C:\\x", task: "Fix it" })
+    assert words.contains("Send now") && words.contains("vein read") && !words.contains("vein send")
+}
+
+test "a task that waits or was not sent stands in vein ls" {
+    assert with(.Waits, "").ends_with("C:\\x  waits with its task")
+    assert with(.Held, "Someone has typed.").ends_with("C:\\x  waits with its task: Someone has typed.")
+    assert with(.Unsent, "The agent has ended.").ends_with("C:\\x  its first task was not sent: The agent has ended.")
+    assert with(.InField, "Enter was not pressed.").ends_with("C:\\x  its first task was not sent: Enter was not pressed.")
+    assert with(.Unclear, "Look there.").ends_with("C:\\x  its first task may not have arrived: Look there.")
+}
