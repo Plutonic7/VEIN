@@ -72,6 +72,11 @@ If a thread in any space needs you, it says that instead, and "Open next" opens 
 A tab is called by its agents until you give it a name: press twice on it, or F2 when it has the keyboard. Enter takes the
 name, and Escape leaves the old one. Without a name it is called by its agents again.
 
+If two names in the row, or two in one folder of the list, would look alike because they are cut, each keeps the part in
+which they differ: "Implement… tests" and "Implement… docs". Two that are the same have the part of the folder behind them
+that tells them apart, such as "review · shop", or else the id of the agent. A name that is cut stays as it is while agents
+work. The tip has all of it.
+
 To give an agent another name, choose "Rename" in its menu or in that of its pane, or "Rename agent" in the field that
 finds things. You type the name in the list, in the agent's row, or in a box if it has no row there at that moment.
 Enter or a press elsewhere takes the name, and Escape leaves the old one. It is one line of at most 80 characters, and
