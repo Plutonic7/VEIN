@@ -10,7 +10,7 @@ priv const MAX_BYTES: u64 = 8_000_000
 const MAX_PIECE: u64 = 900_000
 /// A question that is longer than this as JSON cannot be shown, and is refused.
 priv const MAX_QUESTION: u64 = 600_000
-/// How many waiting messages are shown, and how much of each.
+/// How many waiting messages are told to older windows, and how much of each.
 priv const MAX_WAITING: u64 = 20
 priv const MAX_PREVIEW: u64 = 1000
 /// How many lines of plain text are kept.
@@ -52,7 +52,8 @@ pub struct Talk {
     opens: Vec<Open>,
     priv asked: u64 = 0,
     priv out: Vec<str>,
-    priv queue: Vec<str>,
+    /// The messages that wait, see queue.blood.
+    queue: Queue,
     priv phase: Phase = .Starting,
     /// The tool calls that have not ended, each as the agent's id and the entry.
     tools: Vec<(str, u64)>,
@@ -124,7 +125,7 @@ pub fn Agent.args(a: Agent) -> Vec<str> {
 
 /// Starts a conversation, with the first lines ready to be sent.
 pub fn Talk.new(agent: Agent, cwd: str) -> Talk {
-    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: [], tools: [], refused: [], calls: [], patches: [], plain: [] }
+    let t = Talk { agent, cwd: cwd.clone(), entries: [], revs: [], opens: [], out: [], queue: Queue {}, tools: [], refused: [], calls: [], patches: [], plain: [] }
     match agent { .Claude => t.claude_hello(), .Codex => t.codex_hello(), _ => t.acp_hello() }
     t
 }
@@ -145,20 +146,17 @@ pub fn Talk.take(mut t: Talk, line: str) {
 }
 
 /// Sends a message, or keeps it until the agent is done with the one before.
-pub fn Talk.say(mut t: Talk, text: str) {
-    t.queue.push(text.clone())
-    if t.phase == .Ready { t.next_turn() }
-}
+/// It comes from a person who has seen all that waits.
+pub fn Talk.say(mut t: Talk, text: str) { let _ = t.enqueue(text, "", "", .Some(t.queue.next_id)) }
 
-/// Whether the agent was given the message `text`, which is in the conversation then.
-pub fn Talk.has_said(t: Talk, text: str) -> bool { t.entries.any({ e => e.kind == .Person && e.text == cut(text, MAX_TEXT) }) }
-
-/// Ends the turn, takes back the questions, and drops the messages that are waiting.
-pub fn Talk.interrupt(mut t: Talk) {
-    t.drop_queue()
+/// Ends the turn and takes back the questions. If a person wants that, all that waits is paused, and what comes after it. If it is the
+/// agent or script `by`, only what persons wrote is, and what `by` itself has waiting is dropped.
+pub fn Talk.interrupt(mut t: Talk, by: Option<str> = .None) {
+    match by { .None => t.queue.pause_all(), .Some(from) => { t.queue.drop_from(from); t.queue.pause_persons() } }
+    t.queue.settle()
     // An agent can also ask between turns, for something that runs in the background.
     while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
-    if t.phase != .Busy || t.stopping { return }
+    if t.phase != .Busy || t.stopping { t.next_turn(); return }
     t.stopping = true
     match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt(), _ => t.acp_interrupt() }
 }
@@ -198,7 +196,8 @@ priv fn fits(a: proto.Ask, answer: [str]) -> bool {
 /// The program has ended, and `why` says how.
 pub fn Talk.ended(mut t: Talk, why: str) {
     t.opens.clear()
-    t.drop_queue()
+    t.over = true
+    t.queue.rev += 1
     t.stop_tools()
     t.writing = .None
     t.phase = .Ready
@@ -223,11 +222,12 @@ pub fn Talk.leave(mut t: Talk) { t.leaving = true; t.loose = false }
 /// Whether the agent may still be doing something that a person has allowed, although it has no turn.
 pub fn Talk.is_loose(t: Talk) -> bool { t.loose }
 
-/// The agent stays after all, and `why` says why. It does not get what was meant for the other one.
+/// The agent stays after all, and `why` says why. What persons wrote was meant for the other one, so it is paused.
 pub fn Talk.stay(mut t: Talk, why: str) {
-    t.drop_queue()
+    t.queue.pause_persons()
     t.leaving = false
     t.note(why)
+    t.next_turn()
 }
 
 /// Whether the agent has said that it can take a message.
@@ -257,7 +257,10 @@ pub fn Talk.take_over(mut t: Talk, old: Talk, id: str) {
     t.vein_id = id.clone()
     t.note("Switched from ${old.program()} to ${t.program()}.")
     for e in own { t.note(e.text) }
-    for text in old.queue { t.say(text) }
+    t.queue = old.queue.clone()
+    // Whoever follows the conversation has heard of the changes until now.
+    t.queue.rev += 1
+    t.next_turn()
 }
 
 /// The names of the agents that have said or done something, in the order in which they came.
@@ -275,9 +278,6 @@ pub fn Talk.status(t: Talk) -> proto.Status { if !t.opens.is_empty() { .Blocked 
 /// The question that is open. Others wait behind it.
 pub fn Talk.ask(t: Talk) -> Option<proto.Ask> { if t.opens.is_empty() { .None } else { .Some(t.opens[0].asks[t.opens[0].given.len()].clone()) } }
 
-/// The messages that wait for the agent to be done.
-pub fn Talk.queued(t: Talk) -> Vec<str> { t.queue.clone() }
-
 /// The newest revision.
 pub fn Talk.revision(t: Talk) -> u64 { t.rev }
 
@@ -290,20 +290,19 @@ pub fn Talk.since(t: Talk, rev: u64) -> (u64, u64, Vec<proto.Entry>) {
 }
 
 /// How much of a conversation someone has been told.
-pub struct Seen { rev: u64 = 0, ask: str = "", queued: Vec<str>, whole: bool = false }
+/// `list` is the revision of the messages that wait, if any have been told.
+pub struct Seen { rev: u64 = 0, ask: str = "", list: Option<u64> = .None, whole: bool = false }
 
-pub fn Seen.new() -> Seen { Seen { queued: [] } }
+pub fn Seen.new() -> Seen { Seen {} }
 
 /// What is new since `seen`, for thread `id`, or `.None`. Entries come in the order in which they
 /// changed. If they do not all fit in one message, the next call has more.
 pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
     let ask = t.ask()
     let ask_id = match ask { .Some(a) => a.id.clone(), .None => "" }
-    let queued: Vec<str> = []
-    for i in 0..std.num.min(t.queue.len(), MAX_WAITING) { queued.push(cut(t.queue[i], MAX_PREVIEW)) }
     let changed: Vec<u64> = []
     for i in 0..t.entries.len() { if t.revs[i] > seen.rev { changed.push(i) } }
-    if changed.is_empty() && seen.whole && seen.ask == ask_id && seen.queued == queued { return .None }
+    if changed.is_empty() && seen.whole && seen.ask == ask_id && seen.list == .Some(t.queue.rev) { return .None }
     changed.sort_by { a, b => t.revs[a].cmp(t.revs[b]) }
     let news = proto.ChatNews { id: id.clone(), first: if t.entries.is_empty() { t.next_n } else { t.entries[0].n }, entries: [], queued: [], whole: true }
     let size: u64 = 0
@@ -315,13 +314,19 @@ pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
         news.entries.push(t.entries[i].clone())
     }
     // The question and the messages that wait get a message of their own if they do not fit either.
-    if !news.entries.is_empty() && size + std.json.encode(ask).len() + std.json.encode(queued).len() > MAX_PIECE { news.whole = false }
+    let same = seen.list == .Some(t.queue.rev)
+    let waiting = if same { [] } else { t.waiting() }
+    let queued = [cut(text, MAX_PREVIEW) for text in t.queued().view_of()[0..std.num.min(t.queue.items.len(), MAX_WAITING)]]
+    if !news.entries.is_empty() && size + std.json.encode(ask).len() + std.json.encode(queued).len() + std.json.encode(waiting).len() > MAX_PIECE { news.whole = false }
     seen.whole = news.whole
     if news.whole {
         seen.ask = ask_id
-        seen.queued = queued.clone()
+        seen.list = .Some(t.queue.rev)
         news.ask = ask
         news.queued = queued
+        news.waiting = waiting
+        news.same = same
+        news.paused = t.paused()
     }
     .Some(news)
 }
@@ -476,6 +481,8 @@ fn Talk.turn_over(mut t: Talk, problem: str, stopped: bool = false) {
     t.writing = .None
     if t.stopping { t.note("Stopped.") } else { t.trouble(problem) }
     t.failed = if problem.is_empty() || stopped || t.stopping { .None } else { .Some(problem.clone()) }
+    // Whoever stopped it has paused what waited then. What came since was written after that.
+    if !t.stopping && (stopped || !problem.is_empty()) { t.queue.pause_persons() }
     t.stopping = false
     t.loose = false
     t.phase = .Ready
@@ -484,19 +491,19 @@ fn Talk.turn_over(mut t: Talk, problem: str, stopped: bool = false) {
     t.next_turn()
 }
 
-priv fn Talk.next_turn(mut t: Talk) {
-    if t.queue.is_empty() || t.leaving { return }
-    let text = t.queue.try_remove(0) ?? ""
+/// Sends the next message that waits, if the agent can take one and nothing keeps it.
+fn Talk.next_turn(mut t: Talk) {
+    t.queue.settle()
+    if t.phase != .Ready || t.leaving || t.over { return }
+    let .Some(item) = t.queue.next() else { return }
+    let text = "${item.head}${item.text}"
     let before = if t.owes { t.history() } else { "" }
     let n = t.add(.Person, "", text)
     if t.owes { t.told_n = n }
+    t.queue.sent.push(Sent { id: item.id, from: item.from.clone(), text: item.text.clone(), n })
     text = "$before$text"
     t.phase = .Busy
     t.spoke = false
     t.failed = .None
     match t.agent { .Claude => t.claude_say(text), .Codex => t.codex_say(text), _ => t.acp_say(text) }
-}
-
-priv fn Talk.drop_queue(mut t: Talk) {
-    for text in std.mem.replace(mut t.queue, []) { t.note("Not sent: $text") }
 }

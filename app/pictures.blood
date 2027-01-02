@@ -1,0 +1,84 @@
+/// Pictures that were pasted for agents, as files in the data folder of Vein. They go with the agent, and after 30 days.
+namespace app
+
+/// What Windows had on the clipboard: a file, or the lines of a bitmap below their header.
+enum Picture { Png(Vec<u8>), Dib(Vec<u8>) }
+
+priv const PICTURES: str = "pictures"
+const MOST_PICTURE: u64 = 20 * 1024 * 1024
+priv const MOST_OF_ONE: u64 = 200 * 1024 * 1024
+priv const PICTURE_DAYS: i64 = 30
+priv const DAY_NS: i64 = 86_400_000_000_000
+priv const PNG_SIGN: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+priv fn number_in(b: [u8], at: u64, n: u64) -> u64 { let out: u64 = 0; for i in 0..n { out = out | (b[at + i].to_u64() << (8 * i)) }; out }
+
+/// The same as a file, or nothing if it is broken.
+fn png_of(p: Picture) -> Option<Vec<u8>> {
+    match p {
+        .Png(b) => if b.len() > 8 && b.slice(0, 8) == PNG_SIGN.to_vec() { .Some(b.clone()) } else { .None }
+        .Dib(b) => {
+            if b.len() < 40 { return .None }
+            let (size, bits, how, used) = (number_in(b.view_of(), 0, 4), number_in(b.view_of(), 14, 2), number_in(b.view_of(), 16, 4), number_in(b.view_of(), 32, 4))
+            if size < 40 || size > 1024 || used > 256 { return .None }
+            let masks: u64 = if size != 40 { 0 } else if how == 3 { 12 } else if how == 6 { 16 } else { 0 }
+            let colors: u64 = if used == 0 && bits <= 8 { 1 << bits } else { used }
+            let start = 14 + size + masks + colors * 4
+            let file = std.bytes.Bytes.with_capacity(b.len() + 14)
+            file.push_str("BM")
+            file.push_u32_le((b.len() + 14).to_u32())
+            file.push_u32_le(0)
+            file.push_u32_le(start.to_u32())
+            file.push_bytes(b.view_of())
+            let .Ok(all) = try image.decode(file.view_of(), image.Caps.default()) else { return .None }
+            // Many programs leave the fourth byte of each point empty and mean a picture that nobody sees through.
+            let seen = false
+            let i: u64 = 3
+            while i < all.pixels.len() && !seen { seen = all.pixels[i] != 0; i += 4 }
+            if !seen { i = 3; while i < all.pixels.len() { all.pixels[i] = 255; i += 4 } }
+            match try image.png_encode(all) { .Ok(png) => .Some(png.clone()), .Err(_) => .None }
+        }
+    }
+}
+
+priv fn is_thread_id(id: str) -> bool { !id.is_empty() && id.len() < 24 && !std.bytes.of_str(id).any({ b => !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') }) }
+priv fn is_ours(e: std.sys.DirEntry) -> bool { e.kind == .File && e.name.starts_with("picture-") && e.name.ends_with(".png") }
+priv fn folder_of_pictures(home: str, id: str) -> str { std.path.join_in(.Windows, std.path.join_in(.Windows, home, PICTURES), id) }
+
+/// Removes the pictures of agent `id`, `all` or those that are too old, and returns how many bytes are left. Only what Vein has written
+/// there is removed.
+priv fn clear_pictures(home: str, id: str, all: bool, now_ns: i64) -> u64 needs { std.sys.Fs } {
+    let dir = folder_of_pictures(home, id)
+    let .Ok(what) = try std.sys.Fs.lstat(dir) else { return 0 }
+    if what.kind != .Dir { return 0 }
+    let .Ok(there) = try std.sys.Fs.list(dir) else { return 0 }
+    let left: u64 = 0
+    for e in there {
+        if !is_ours(e) { continue }
+        let path = std.path.join_in(.Windows, dir, e.name)
+        let .Ok(s) = try std.sys.Fs.lstat(path) else { continue }
+        if all || now_ns - s.modified.ns > PICTURE_DAYS * DAY_NS { let gone = try std.sys.Fs.remove(path); if gone.is_ok() { continue } }
+        left += s.len
+    }
+    // A folder that has anything else in it stays, and an empty one that cannot go does no harm.
+    if left == 0 && ((try std.sys.Fs.remove(dir)) is .Err(_)) { return 0 }
+    left
+}
+
+/// Removes the pictures of the agent `id`, which is gone, or without one the old ones of all.
+fn drop_pictures(home: str, id: str, now_ns: i64) needs { std.sys.Fs } {
+    if !id.is_empty() { if is_thread_id(id) { let _ = clear_pictures(home, id, true, now_ns) }; return }
+    let .Ok(all) = try std.sys.Fs.list(std.path.join_in(.Windows, home, PICTURES)) else { return }
+    for e in all { if is_thread_id(e.name) { let _ = clear_pictures(home, e.name, false, now_ns) } }
+}
+
+/// Writes the picture for agent `id`, and returns its path.
+fn keep_picture(home: str, id: str, p: Picture, now_ns: i64) -> std.Result<str, str> needs { std.sys.Fs } {
+    if !is_thread_id(id) { return .Err("The picture was not kept: nobody is there to get it.") }
+    let .Some(png) = png_of(p) else { return .Err("The picture on the clipboard cannot be read.") }
+    if png.len() > MOST_PICTURE { return .Err("The picture is larger than 20 MB, so it was not kept.") }
+    let dir = folder_of_pictures(home, id)
+    if clear_pictures(home, id, false, now_ns) + png.len() > MOST_OF_ONE { return .Err("The pictures of this agent take 200 MB. They are in $dir.") }
+    let path = std.path.join_in(.Windows, dir, "picture-$now_ns.png")
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(path, png.view_of())?; .Ok(path) } catch { std.sys.IoError { kind, .. } => .Err("The picture was not kept: ${reason_of(kind)}") }
+}

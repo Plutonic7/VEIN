@@ -1,7 +1,7 @@
 /// The `vein` command. Answers go to stdout and problems to stderr, so scripts can use both.
 namespace vein
 
-priv const VERSION: str = "0.24.0"
+priv const VERSION: str = "0.25.0"
 /// The one version whose server does not know about worktrees.
 priv const BEFORE_TREES: str = "0.1.0"
 const OLD_SERVER: str = "the running server is from an older version; stop it with vein server stop --force first"
@@ -135,7 +135,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             let text = c.call<proto.ReadParams, proto.TextResult>("thread.read", proto.ReadParams { id: id.clone(), lines })?.text
             say("$text\n")?
         }
-        .Send { id, text, from, force } => c.tell("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), force })?
+        .Send { id, text, from, force } => send(mut c, proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), force })?
         .SendPiped { id, from, force } => {
             if std.sys.Stdio.is_tty(0) || (team_of(mut c, from)? is .None) { return misused(NO_TEXT) }
             if !hub.input_comes(TEXT_MS) { return misused("no text has come on stdin; pipe it in, or give it in quotes: vein send $id \"...\"") }
@@ -146,12 +146,12 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             // PowerShell puts a mark before it, and each shell the end of a line after it.
             text = text.replace("\u{feff}", "").replace("\r\n", "\n").trim_end().clone()
             if text.is_empty() { return misused("the text is empty") }
-            c.tell("thread.send", proto.SendParams { id: id.clone(), text, from: from.clone(), force })?
+            send(mut c, proto.SendParams { id: id.clone(), text, from: from.clone(), force })?
         }
         .Ask { id, text, from, timeout_ms, force } => return ask_agent(mut c, id, text, from, timeout_ms, force)?
         .Keys { id, keys } => c.tell("thread.keys", proto.KeysParams { id: id.clone(), keys: keys.clone() })?
         .Answer { id, ask, answer } => c.tell("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?
-        .Interrupt { id } => c.tell("chat.interrupt", proto.IdParams { id: id.clone() })?
+        .Interrupt { id, from } => c.tell("chat.interrupt", proto.InterruptParams { id: id.clone(), from: .Some(from.clone()) })?
         .Switch { id, program, force } => {
             if !proto.has_switch(c.version) { return complain(OLD_SERVER) }
             let info = c.call<proto.SwitchParams, proto.ThreadInfo>("thread.switch", proto.SwitchParams { id: id.clone(), program: proto.find_program(program, std.sys.cwd()?), force })?
@@ -161,8 +161,10 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
             let p = proto.WaitParams { id: id.clone(), until: until.clone(), timeout_ms }
             let r = c.call<proto.WaitParams, proto.WaitResult>("thread.wait", p)?
             say("${status_name(r.info.status)}\n")?
-            if r.timed_out { return TIMED_OUT }
+            let waits = rest_words(r.info)
+            if !waits.is_empty() { std.sys.Stdio.eprintln("vein: $waits") }
             if r.info.task_waits is .Some(_) { std.sys.Stdio.eprintln("vein: $id ${task_words(r.info)}") }
+            if r.timed_out { return TIMED_OUT }
         }
         .Diff { id, form, files } => return show_diff(mut c, id, form, files)?
         .Kill { id, from } => c.tell("thread.kill", proto.KillParams { id: id.clone(), from: .Some(from.clone()) })?
@@ -172,7 +174,7 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
         }
         .Push { id } => say("${work.push(folder_of(thread(mut c, id)?))?}\n")?
         .Pr { id, title, body, draft } => publish(mut c, id, work.PrParams { title: title.clone(), body: body.clone(), into: "", draft })?
-        .Remove { id, force, keep } => return remove(mut c, id, force, keep)?
+        .Remove { id, force, keep, unsent } => return remove(mut c, id, force, keep, unsent)?
         .Report(form) => return tell_of(mut c, form)?
         .Plan(form) => return plan(mut c, form)?
         .ServerStatus => say("running\n")?
@@ -182,19 +184,77 @@ priv fn ask(mut c: proto.Client, cmd: Cmd) -> u8 needs { Needs } fails { proto.C
     0
 }
 
-/// Sends `text`, unless it is empty, once the agent is ready, and prints what it answers.
+/// Sends a message, and prints what becomes of it if it does not go to the agent at once.
+priv fn send(mut c: proto.Client, p: proto.SendParams) needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let .Some(r) = c.call<proto.SendParams, Option<proto.SendResult>>("thread.send", p)? else { return }
+    for n in r.notes { std.sys.Stdio.eprintln("vein: $n") }
+    let words = sent_words(p.id, r)
+    if !words.is_empty() { say("$words\n")? }
+}
+
+/// What becomes of a message to chat `id`, or nothing if the agent has it.
+fn sent_words(id: str, r: proto.SendResult) -> str {
+    let place = if r.ahead == 0 { "it is the next one" } else { "${counted(r.ahead, "message")} ${if r.ahead == 1 { "goes" } else { "go" }} before it" }
+    match r.becomes {
+        .Goes => ""
+        .Waits => "the message waits until $id is done; $place"
+        .Paused => "the message waits, but $id is paused: a person has stopped it. It goes once a person lets it go on in the window. Do not send it again"
+        .Held => "the message waits, because a person is changing one ${if r.ahead == 0 { "there" } else { "before it" }}. Do not send it again"
+    }
+}
+
+/// What is to be known of the messages that still wait for chat `t`, or nothing. Those that go by themselves are no news while it works.
+fn rest_words(t: proto.ThreadInfo) -> str {
+    if t.status == .Exited { return if t.waits == 0 { "" } else { "${t.id} never got ${counted(t.waits, "message")}; see vein read ${t.id}" } }
+    if t.paused > 0 { "${counted(t.paused, "message")} for ${t.id} ${if t.paused == 1 { "is" } else { "are" }} paused until a person lets ${if t.paused == 1 { "it" } else { "them" }} go on" }
+    else if t.waits > 0 && t.status == .Idle { "a person is changing a message for ${t.id}, so ${counted(t.waits, "message")} still ${if t.waits == 1 { "waits" } else { "wait" }}" } else { "" }
+}
+
+/// Whether `id` is a chat that keeps a list of messages that wait and can take one now, also while it works.
+priv fn takes_now(mut c: proto.Client, id: str) -> bool needs { std.sys.Net } fails { proto.ClientError } {
+    if !c.lists { return false }
+    let t = thread(mut c, id)?
+    t.chat && (t.status == .Working || t.status == .Idle)
+}
+
+/// Sends `text`, unless it is empty, once the agent is ready, and prints what it answers. A chat has a list for it, where the person sees
+/// it until then.
 priv fn ask_agent(mut c: proto.Client, id: str, text: str, from: str, timeout_ms: u64, force: bool = false) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
     let until = std.perf.now_ns() + timeout_ms * 1_000_000
     if !text.is_empty() {
-        let ready = wait_answer(mut c, id, until, .Ready)?
+        let p = proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true, force }
+        if takes_now(mut c, id)? {
+            let sent = try c.call_until<proto.SendParams, Option<proto.SendResult>>("thread.send", p, until)
+            match sent {
+                .Ok(.Some(.Some(r))) => {
+                    for n in r.notes { std.sys.Stdio.eprintln("vein: $n") }
+                    if r.becomes == .Paused || r.becomes == .Held { std.sys.Stdio.eprintln("vein: ${sent_words(id, r)}") }
+                    return hear(mut c, id, from, until)?
+                }
+                .Ok(_) => return stopped(TIMED_OUT, "$id has not answered in time; look with vein read $id whether it has the message before you send it again")
+                // A question has come up since, which is told below.
+                .Err(e) => if !(e is .Refused { code, .. } && code == proto.ERR_BLOCKED) { fail e }
+            }
+        }
+        let ready = wait_answer(mut c, id, until, .Ready, from)?
         if ready.text is .None && !ready.timed_out { return complain(OLD_SERVER) }
         if ready.timed_out { return stopped(TIMED_OUT, "$id is still busy; the message was not sent") }
         if ready.info.status != .Idle { return tell_answer(ready, "The message was not sent.", asks_in_team(mut c, ready, from)?)? }
         // The server drops what is still to be sent once this connection closes.
-        let sent = c.tell_until("thread.send", proto.SendParams { id: id.clone(), text: text.clone(), from: from.clone(), answer: true, force }, until)?
-        if !sent { return stopped(TIMED_OUT, "$id has not taken the message in time, so it is not sent any more, unless it was just being typed; look with vein read $id before you send it again") }
+        let sent = c.call_until<proto.SendParams, Option<proto.SendResult>>("thread.send", p, until)?
+        if sent is .None { return stopped(TIMED_OUT, "$id has not taken the message in time, so it is not sent any more, unless it was just being typed; look with vein read $id before you send it again") }
     }
-    let r = wait_answer(mut c, id, until, .Said)?
+    hear(mut c, id, from, until)?
+}
+
+/// Waits for the answer to the last message, and prints it.
+priv fn hear(mut c: proto.Client, id: str, from: str, until: u64) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError } {
+    let r = wait_answer(mut c, id, until, .Said, from)?
+    if r.own is .Some(how) {
+        let kept = "$id has not got the message yet, which ${match how { .Paused => "is paused until a person lets it go on", .Held => "waits while a person changes one there", _ => "waits until $id is done with others" }}. Do not send it again; vein ask $id waits for its answer"
+        if r.timed_out { return stopped(TIMED_OUT, kept) }
+        if r.info.status == .Blocked { return tell_answer(r, "It has not got your message yet, so do not send that again.", asks_in_team(mut c, r, from)?)? }
+    }
     if r.timed_out { return stopped(TIMED_OUT, "$id is still working; vein ask $id waits for its answer") }
     if r.text is .None { return complain(OLD_SERVER) }
     if r.unclear { return stopped(FAILED, "the answer of $id to this cannot be told from what it has said to others; vein read $id shows its screen") }
@@ -209,11 +269,11 @@ priv fn asks_in_team(mut c: proto.Client, r: proto.WaitResult, from: str) -> boo
 /// What `vein ask` waits for: that the agent is ready for its message, or what it says.
 @derive(Copy, Eq) priv enum For { Ready, Said }
 
-priv fn wait_answer(mut c: proto.Client, id: str, until_ns: u64, what: For) -> proto.WaitResult needs { std.sys.Net } fails { proto.ClientError } {
+priv fn wait_answer(mut c: proto.Client, id: str, until_ns: u64, what: For, from: str) -> proto.WaitResult needs { std.sys.Net } fails { proto.ClientError } {
     let now = std.perf.now_ns()
     // 0 would wait for ever.
     let left = if until_ns > now { (until_ns - now) / 1_000_000 + 1 } else { 1 }
-    c.call<proto.WaitParams, proto.WaitResult>("thread.wait", proto.WaitParams { id: id.clone(), until: [.Idle, .Blocked], timeout_ms: left, answer: true, gone_on: what == .Said, to_send: what == .Ready })?
+    c.call<proto.WaitParams, proto.WaitResult>("thread.wait", proto.WaitParams { id: id.clone(), until: [.Idle, .Blocked], timeout_ms: left, answer: true, gone_on: what == .Said, to_send: what == .Ready, from: .Some(from.clone()) })?
 }
 
 /// Prints what the agent said, and on stderr what is to be done if it is not ready for more.
@@ -248,8 +308,11 @@ fn status_name(s: proto.Status) -> str {
 fn row(t: proto.ThreadInfo, self_id: str) -> str {
     let parent = t.parent ?? ""
     let whose = if t.id == self_id { "  (you)" } else if parent.is_empty() { "" } else if parent == self_id { "  (yours)" } else { "  (from $parent)" }
-    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}${if t.task_waits is .None { "" } else { "  ${task_words(t)}" }}"
+    "${padded(t.id, 5)} ${padded(status_name(t.status), 8)} ${padded(t.name, 16)} ${padded(t.agent, 8)} ${t.cwd}$whose${detail_words(t)}${waiting_words(t)}${if t.task_waits is .None { "" } else { "  ${task_words(t)}" }}"
 }
+
+/// How many messages wait for `t`.
+priv fn waiting_words(t: proto.ThreadInfo) -> str { if t.waits == 0 { "" } else { "  ${if t.waits == 1 { "1 message waits" } else { "${t.waits} messages wait" }}${chat.paused_words(t.waits, t.paused)}" } }
 
 /// What the state of `t` leaves open, and why.
 priv fn detail_words(t: proto.ThreadInfo) -> str {

@@ -17,6 +17,8 @@ pub linear struct Hub {
     priv version: str,
     /// Where the server keeps its state. Empty when there is no server around the hub.
     priv home: str,
+    /// A random name that no other server has, also not the next one here.
+    priv name: str,
     threads: Vec<Thread>,
     /// The conversations. They share their numbers with the threads in terminals.
     chats: Vec<Chat>,
@@ -76,7 +78,7 @@ priv struct Wait {
 struct Sender { conn: u64, thread: str, told_ns: u64 }
 
 pub fn Hub.new(token: str, version: str, home: str = "") -> Hub {
-    Hub { token: token.clone(), version: version.clone(), home: home.clone(), threads: Vec.new_linear<Thread>(), chats: Vec.new_linear<Chat>(), switches: Vec.new_linear<Switch>(), waits: [], senders: [], watchers: [], viewers: [], followers: [], agent_watchers: [], subs: [], said: [], abouts: Abouts.new(), guests: Guests.new(), asks: Asks.new(), plans: Plans.new(), teams: Teams.new(), announced: [], waiting: [] }
+    Hub { token: token.clone(), version: version.clone(), home: home.clone(), name: "", threads: Vec.new_linear<Thread>(), chats: Vec.new_linear<Chat>(), switches: Vec.new_linear<Switch>(), waits: [], senders: [], watchers: [], viewers: [], followers: [], agent_watchers: [], subs: [], said: [], abouts: Abouts.new(), guests: Guests.new(), asks: Asks.new(), plans: Plans.new(), teams: Teams.new(), announced: [], waiting: [] }
 }
 
 /// Ends every thread's program.
@@ -102,6 +104,7 @@ pub fn Hub.step(mut h: Hub, now_ns: u64) -> u64 needs { pty.PtySys, std.os.Libc,
     }
     for i in 0..h.chats.len() {
         total += h.chats[i].pump()
+        h.see_sent(i, now_ns)
         h.chats[i].look()
         let is_busy = h.chats[i].info.status != .Idle
         h.chats[i].turn.rests(is_busy, now_ns)
@@ -192,6 +195,7 @@ pub fn Hub.forget(mut h: Hub, key: u64) {
     for i in 0..h.threads.len() { h.threads[i].awaited.forgets(key); h.threads[i].forget_sender(key) }
     h.forget_team_waits(key)
     h.forget_editor(key)
+    h.forget_in_chats(key)
 }
 
 /// To be called when `w` was answered. If its caller sends a message now, the others wait until that has come.
@@ -212,13 +216,14 @@ priv fn Hub.must_wait(h: Hub, w: Wait, now_ns: u64) -> bool {
 /// reach another status, so it ends every wait.
 fn Hub.outcome(h: Hub, w: Wait, now_ns: u64) -> Option<str> {
     let .Some(info) = h.info_of(w.thread) else { return .Some(error_line(w.request, no_thread(w.thread))) }
-    let is_answered = w.gone_on && h.find(w.thread) is .Some(at) && (h.threads[at].awaited.answer(w.message) is .Some(_) || (w.is_own && h.threads[at].awaited.is_lost(w.message)))
-    let reached = is_answered || info.status == .Exited || (w.until.contains(info.status) && !(info.status == .Idle && (h.has_task_ahead(w.thread) || h.must_wait(w, now_ns))))
+    if h.cut_short(w) is .Some(why) { return .Some(error_line(w.request, why)) }
+    let is_answered = w.gone_on && ((h.answer_in_chat(w) is .Some(_)) || h.find(w.thread) is .Some(at) && (h.threads[at].awaited.answer(w.message) is .Some(_) || (w.is_own && h.threads[at].awaited.is_lost(w.message))))
+    let reached = is_answered || info.status == .Exited || (w.until.contains(info.status) && !(info.status == .Idle && (h.has_task_ahead(w.thread) || h.must_wait(w, now_ns) || h.is_still_waiting(w) || h.is_held_up(w.thread))))
     let late = match w.deadline_ns { .Some(d) => now_ns >= d, .None => false }
     if !late && (!reached || (w.answer && h.is_telling(w, now_ns))) { return .None }
     let said: Option<str> = if w.answer && reached { h.answer_of(w) } else { .None }
     let unclear = w.answer && reached && said is .None
-    .Some(result_line(w.request, proto.WaitResult { info: h.shown(w.thread) ?? info, timed_out: !reached, text: if unclear { .Some("") } else { said }, unclear }))
+    .Some(result_line(w.request, proto.WaitResult { info: h.shown(w.thread) ?? info, timed_out: !reached, text: if unclear { .Some("") } else { said }, unclear, own: h.own_of(w) }))
 }
 
 fn Hub.find_chat(h: Hub, id: str) -> Option<u64> { h.chats.find_index { c => c.info.id == id } }

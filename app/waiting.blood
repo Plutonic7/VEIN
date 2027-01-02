@@ -1,0 +1,270 @@
+/// The messages that wait in a conversation, and what the person does with them. The server owns them: the window only asks, and what
+/// the person has written stays here until the server has taken it.
+namespace app
+
+/// What can be done with one that waits. `Show` opens it, or closes it again.
+@derive(Copy, Eq, Show) enum WaitAct { Show, Change, Up, Down, Next, Remove, Copy }
+
+/// What the server was asked to do with message `item`. What it answers is copied if `copy` is set.
+@derive(Eq, Show) struct QueueJob { item: u64, version: u64, what: proto.QueueDo, copy: bool = false }
+
+/// The message that is being changed in the field. `was` is its text when that began, and `lines` and `line` are the new message
+/// that was being written there before.
+@derive(Eq, Show) struct Edit { item: u64, version: u64, was: str, lines: Vec<str>, line: str }
+
+/// A change that was not finished when its conversation was closed.
+@derive(Eq, Show) struct Unsaved { item: u64, version: u64, text: str }
+
+/// What the server is to do with message `item` if the person chooses `act`, or what is done without it.
+fn TalkView.wait_act(mut t: TalkView, id: str, item: u64, act: WaitAct) -> Option<Effect> {
+    let .Some(at) = t.waiting.find_index({ w => w.id == item }) else { return .None }
+    let w = t.waiting[at].clone()
+    let is_edited = t.edit is .Some(e) && e.item == item
+    let job = QueueJob { item, version: w.version, what: .Read }
+    match act {
+        .Show => {
+            t.shown = if t.shown == item { 0 } else { item }
+            if t.shown == 0 || !t.lacks_rest(w) { return .None }
+            t.asked_whole = .Some((item, w.version))
+        }
+        .Copy => if t.lacks_rest(w) { job.copy = true } else { return .Some(.Copy { text: t.whole_of(w) }) }
+        .Change => {
+            if (t.edit is .Some(_)) || t.asked_for > 0 || !w.from.is_empty() { return .None }
+            t.asked_for = item
+            job.what = .Hold
+        }
+        .Up => job.what = .Up
+        .Down => job.what = .Down
+        .Next => job.what = .Next
+        .Remove => if is_edited { return .None } else { job.what = .Remove }
+    }
+    t.problem = ""
+    .Some(.Queue { id: id.clone(), job })
+}
+
+/// Whether the server has more of `w` than is known here.
+priv fn TalkView.lacks_rest(t: TalkView, w: proto.Waiting) -> bool { w.cut && !(t.whole is .Some((item, version, _)) && item == w.id && version == w.version) }
+
+/// The text of `w`, as much of it as is known.
+fn TalkView.whole_of(t: TalkView, w: proto.Waiting) -> str { if t.whole is .Some((item, version, text)) && item == w.id && version == w.version { text.clone() } else { w.text.clone() } }
+
+/// Whether `act` would move message `at`. What is paused stays below what is not.
+fn TalkView.can_move(t: TalkView, at: u64, act: WaitAct) -> bool {
+    let to = if act == .Down { at + 1 } else if at > 0 { at - 1 } else { return false }
+    to < t.waiting.len() && t.waiting[to].paused == t.waiting[at].paused
+}
+
+/// Asks for the rest of the message that is open, if another window has changed it into a long one.
+fn App.read_again(mut a: App, id: str) {
+    let out: Vec<Effect> = []
+    a.talk_with(id) { mut t =>
+        let .Some(at) = t.waiting.find_index({ w => w.id == t.shown }) else { return }
+        let w = t.waiting[at].clone()
+        if !t.lacks_rest(w) || t.asked_whole == .Some((w.id, w.version)) { return }
+        t.asked_whole = .Some((w.id, w.version))
+        out.push(.Queue { id: id.clone(), job: QueueJob { item: w.id, version: w.version, what: .Read } })
+    }
+    for e in move out { a.effects.push(move e) }
+}
+
+/// Puts the text of message `item` into the field, and what was being written there aside.
+priv fn TalkView.begin_edit(mut t: TalkView, item: u64, version: u64, was: str, text: str) {
+    t.edit = .Some(Edit { item, version, was: was.clone(), lines: t.lines.clone(), line: t.line.clone() })
+    t.set_draft(text)
+    t.menu = .None
+}
+
+priv fn TalkView.set_draft(mut t: TalkView, text: str) {
+    t.lines = [l.clone() for l in text.replace("\r\n", "\n").split("\n")]
+    t.line = t.lines.pop() ?? ""
+}
+
+/// Ends the change, and brings back what was being written before it. Gives the text that the field had.
+fn TalkView.end_edit(mut t: TalkView) -> str {
+    let text = t.draft()
+    if t.edit is .Some(e) { t.lines = e.lines.clone(); t.line = e.line.clone() }
+    t.edit = .None
+    t.leave_ns = .None
+    text
+}
+
+/// Whether leaving the change would drop something that the person has to agree to first. The second press of a double press was not
+/// meant as an answer.
+fn TalkView.stays_first(mut t: TalkView, now_ns: u64, double_ns: u64) -> bool {
+    let .Some(e) = t.edit else { return false }
+    if t.draft().trim() == e.was.trim() || (t.leave_ns is .Some(ns) && now_ns >= ns + double_ns) { return false }
+    if t.leave_ns is .None { t.leave_ns = .Some(now_ns) }
+    true
+}
+
+/// Sends the change. If the server does not take it any more, `App.queue_told` brings it back.
+fn TalkView.save(mut t: TalkView, id: str) -> Option<Effect> {
+    let .Some(e) = t.edit.clone() else { return .None }
+    let text = t.draft()
+    if text.trim().is_empty() { t.problem = "An empty message cannot be saved. Leave it as it was, and then remove it."; return .None }
+    if std.json.encode(text).len() > MAX_MESSAGE { t.problem = "The message is too long to be sent."; return .None }
+    let _ = t.end_edit()
+    t.problem = ""
+    .Some(.Queue { id: id.clone(), job: QueueJob { item: e.item, version: e.version, what: .Change { text } } })
+}
+
+/// The message stays as it was, and may go out again.
+fn TalkView.leave_edit(mut t: TalkView, id: str) -> Option<Effect> {
+    let .Some(e) = t.edit.clone() else { return .None }
+    let _ = t.end_edit()
+    t.problem = ""
+    .Some(no_hold(id, e.item, e.version))
+}
+
+priv fn no_hold(id: str, item: u64, version: u64) -> Effect { Effect.Queue { id: id.clone(), job: QueueJob { item, version, what: .LetGo } } }
+
+/// Puts a text that the server has not taken before what has been typed since. It never gets into a message that is being changed.
+fn TalkView.give_back(mut t: TalkView, text: str) {
+    if t.edit is .Some(e) {
+        let aside = e.clone()
+        put_back(text, mut aside.lines, mut aside.line)
+        t.edit = .Some(aside)
+    } else { put_back(text, mut t.lines, mut t.line) }
+}
+
+/// Takes the list that the server has told. A change to a message that is not in it any more cannot be saved there.
+fn TalkView.set_waiting(mut t: TalkView, all: Vec<proto.Waiting>) {
+    t.waiting = all.clone()
+    if !all.any({ w => w.id == t.shown }) { t.shown = 0 }
+    let .Some(e) = t.edit.clone() else { return }
+    if all.any({ w => w.id == e.item }) { return }
+    let text = t.end_edit()
+    if text.trim() == e.was.trim() { t.problem = "The message that you were changing does not wait any more."; return }
+    t.give_back(text)
+    t.problem = LOST_CHANGE
+}
+
+priv const LOST_CHANGE: str = "The message that you were changing does not wait any more. What you wrote stands here."
+
+/// Asks that a message stays, if the person was changing it when this conversation was closed.
+fn App.resume_edit(mut a: App, id: str) {
+    let out: Vec<Effect> = []
+    a.talk_with(id) { mut t =>
+        let .Some(u) = t.unsaved.clone() else { return }
+        if t.asked_for > 0 || (t.edit is .Some(_)) { return }
+        if t.waiting.find_index({ w => w.id == u.item }) is .Some(at) {
+            t.asked_for = u.item
+            out.push(.Queue { id: id.clone(), job: QueueJob { item: u.item, version: t.waiting[at].version, what: .Hold } })
+        } else {
+            t.unsaved = .None
+            t.give_back(u.text)
+            t.problem = LOST_CHANGE
+        }
+    }
+    for e in move out { a.effects.push(move e) }
+}
+
+/// What is kept of the conversation `id` while it is not open. A message that is being changed there may go out.
+fn App.put_by(mut a: App, id: str) {
+    let out: Vec<Effect> = []
+    let kept: Vec<Draft> = []
+    a.talk_with(id) { mut t =>
+        if t.edit.clone() is .Some(e) {
+            out.push(no_hold(id, e.item, e.version))
+            let text = t.end_edit()
+            if text.trim() != e.was.trim() { t.unsaved = .Some(Unsaved { item: e.item, version: e.version, text }) }
+        }
+        let reply = t.unsent()
+        if !t.draft().is_empty() || (reply is .Some(_)) || (t.unsaved is .Some(_)) { kept.push(Draft { id: id.clone(), lines: t.lines.clone(), line: t.line.clone(), reply, unsaved: t.unsaved.clone() }) }
+    }
+    for e in move out { a.effects.push(move e) }
+    for k in kept { a.drafts.retain { d => d.id != id }; a.drafts.push(k.clone()) }
+}
+
+/// The server's answer to `Effect.Queue`: all of the message, or the code and the words of a refusal.
+fn App.queue_told(mut a: App, id: str, job: QueueJob, r: std.Result<str, (i32, str)>) {
+    if job.what == .LetGo { return }
+    if job.what is .Change { text } { a.arrived(id, text, job.item) }
+    a.stale = true
+    match r {
+        .Ok(text) => match job.what {
+            .Hold => a.held(id, job, text)
+            .Read => if job.copy { a.effects.push(.Copy { text: text.clone() }) } else { a.talk_with(id) { mut t => t.whole = .Some((job.item, job.version, text.clone())) } }
+            _ => {}
+        }
+        .Err((code, why)) => a.queue_refused(id, job, code, why)
+    }
+}
+
+/// Message `job.item` stays until it is saved or left. If nobody is there any more to change it, it may go.
+priv fn App.held(mut a: App, id: str, job: QueueJob, text: str) {
+    let used = false
+    a.talk_with(id) { mut t =>
+        if t.asked_for != job.item { return }
+        used = true
+        t.asked_for = 0
+        let before = t.unsaved.clone()
+        t.unsaved = .None
+        let .Some(u) = before else { t.begin_edit(job.item, job.version, text, text); return }
+        t.begin_edit(job.item, job.version, text, u.text)
+        if u.version != job.version { t.problem = "This message has been changed meanwhile. If you save, yours takes its place." }
+    }
+    if !used { a.effects.push(no_hold(id, job.item, job.version)) }
+}
+
+priv fn App.queue_refused(mut a: App, id: str, job: QueueJob, code: i32, why: str) {
+    if job.what is .Change { text } {
+        if a.came_back_late(id, text) { return }
+        if a.pane_of(id) is .None { a.keep_for_later(id, text) }
+        a.talk_with(id) { mut t => t.give_back(text); t.problem = "${sentence(why)} What you wrote is kept in the field." }
+        // The server still keeps it for the change that it did not take.
+        if code == proto.ERR_CHANGED { a.effects.push(no_hold(id, job.item, job.version)) }
+        return
+    }
+    a.talk_with(id) { mut t =>
+        // Nobody has asked for that by hand if it is not open any more.
+        if job.what == .Read && !job.copy && t.shown != job.item { return }
+        t.problem = why.clone()
+        if job.what != .Hold || t.asked_for != job.item { return }
+        t.asked_for = 0
+        if t.unsaved is .Some(u) { t.give_back(u.text); t.problem = "${sentence(why)} What you wrote is kept in the field." }
+        t.unsaved = .None
+    }
+}
+
+/// What is said above the field about the messages that wait, or nothing.
+fn TalkView.waiting_line(t: TalkView) -> str {
+    if t.queued.is_empty() { return "" }
+    let first = clean(t.queued[0]).split("\n")[0].clone()
+    let n = std.num.max(t.queued.len(), t.waiting.len())
+    let line = if n == 1 { "Waits until ${t.until()}: $first" } else { "$n messages wait until ${t.until()}. The next one: $first" }
+    if t.waiting.is_empty() { "${sentence(line)} This server is older and cannot show or change them." } else { line }
+}
+
+/// What the first message waits for. Another window that is changing it keeps it also once the agent is done.
+fn TalkView.until(t: TalkView) -> str { if !t.waiting.is_empty() && t.waiting[0].held && t.edit is .None && t.asked_for == 0 { "another window is done with ${if t.waiting.len() == 1 { "it" } else { "the first one" }}" } else { "the agent is done" } }
+
+/// What is said above the list, if messages in it are paused.
+fn TalkView.paused_line(t: TalkView) -> str {
+    let (n, some) = (t.waiting.len(), t.waiting.count({ w => w.paused }))
+    if some < n { return "$n messages wait, $some of them paused. What you send goes after all of them." }
+    "Paused. ${if n == 1 { "1 message waits" } else { "$n messages wait" }}. What you send goes after ${if n == 1 { "it" } else { "them" }}."
+}
+
+/// Opening the list of the messages that wait for the agent in the focused pane.
+fn App.waiting_action(a: App, id: str) -> Action {
+    let there = if a.pane_of(id) is .Some(at) && a.panes[at].talk is .Some(t) { if !t.waiting.is_empty() { "" } else if t.queued.is_empty() { "No message waits" } else { "This server is older and cannot show them" } } else { "Not a conversation" }
+    Action { key: "waiting", label: "Messages that wait", sign: SIGN_CHAT, why: there, m: about(id, .List) }
+}
+
+/// What the button beside the field does now.
+fn TalkView.send_label(t: TalkView, status: proto.Status) -> str { if t.edit is .Some(_) { "Save" } else if t.paused && status != .Exited { "Send and go on" } else if status == .Working { "Queue" } else { "Send" } }
+
+/// Whether the list is open. During a change the field needs the room. What is paused is always in view, so that the person sees what goes before the next message.
+fn TalkView.is_listed(t: TalkView) -> bool { (t.listed || t.paused) && !t.waiting.is_empty() && t.edit is .None }
+
+/// The newest message that waits.
+fn TalkView.newest(t: TalkView) -> u64 { let id: u64 = 0; for w in t.waiting { id = std.num.max(id, w.id) }; id }
+
+/// Letting the messages for the agent in the focused pane go on.
+fn App.go_on_action(a: App, id: str) -> Action {
+    let is_paused = a.pane_of(id) is .Some(at) && a.panes[at].talk is .Some(t) && t.paused
+    let over = a.thread(id) is .Some(n) && a.threads[n].status == .Exited
+    let asks = a.pane_of(id) is .Some(at) && a.panes[at].talk is .Some(t) && t.ask is .Some(_)
+    Action { key: "go on", label: "Go on with the messages that wait", sign: SIGN_SEND, why: if over { "It has ended" } else if is_paused && asks { "It asks something, and that comes first" } else if is_paused { "" } else { "They are not paused" }, m: about(id, .GoOn) }
+}

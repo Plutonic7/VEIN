@@ -5,8 +5,9 @@ namespace app
 @derive(Eq, Show)
 enum FirstAct { Send, Edit, Copy, Write(LinesMsg), Save, Leave, Drop }
 
-/// What the server was asked to do with a task. `Leave` takes back that it is being changed.
-@derive(Copy, Eq, Show) enum TaskJob { Send, Read, Copy, Save, Leave, Drop }
+/// What the server was asked to do with a task. `Leave` takes back that it is being changed, and `Hold` says it again after a lost
+/// connection.
+@derive(Copy, Eq, Show) enum TaskJob { Send, Read, Copy, Save, Leave, Drop, Hold }
 
 /// What the person does with the task of agent `id`. `edit` is the text that they change, and `was` what the server had then.
 /// `job` is what the server has not answered yet, and `drop_ns` when dropping it was asked first.
@@ -25,6 +26,9 @@ priv fn App.keep_view(mut a: App, t: TaskView) {
     a.task_views.push(t.clone())
     a.stale = true
 }
+
+/// Whether the first task of agent `id` stands in the list of its chat, where it is changed like every other message there.
+priv fn App.is_task_listed(a: App, id: str) -> bool { a.thread(id) is .Some(at) && a.threads[at].chat && a.threads[at].waits > 0 && a.threads[at].task_waits is .Some(w) && w.stage == .Held }
 
 /// Whether the person has changed the text that they see.
 fn TaskView.is_changed(t: TaskView) -> bool { t.edit is .Some(l) && l.text.trim() != t.was.trim() }
@@ -45,7 +49,7 @@ fn App.task_act(mut a: App, id: str, act: FirstAct, now_ns: u64) {
     if t.job is .Some(_) { return }
     if act == .Leave { a.leave_task(id); return }
     if act == .Copy && t.edit is .Some(l) { a.effects.push(.Copy { text: l.text.clone() }); return }
-    if a.first_task(id) is .None { return }
+    if a.first_task(id) is .None || a.is_task_listed(id) { return }
     t.problem = ""
     let p = proto.TaskParams { id: id.clone(), act: .Edit }
     match act {
@@ -73,6 +77,12 @@ priv fn App.leave_task(mut a: App, id: str) {
     if a.first_task(id) is .Some(_) && !t.was.is_empty() { a.effects.push(.Task { job: .Leave, p: proto.TaskParams { id: id.clone(), act: .Edit, text: t.was.clone(), was: t.was.clone() } }) }
 }
 
+/// The person goes on with the text `l` for the task of agent `id`, which was `was`. The server is to keep it from going out.
+fn App.resume_task(mut a: App, id: str, was: str, l: Lines) {
+    a.keep_view(TaskView { id: id.clone(), edit: .Some(l.clone()), was: was.clone(), job: .Some(.Hold) })
+    a.effects.push(.Task { job: .Hold, p: proto.TaskParams { id: id.clone(), act: .Edit } })
+}
+
 /// The card of agent `id` closes. What was changed stays, and is there when it opens again.
 fn App.rest_task(mut a: App, id: str) {
     let t = a.task_view(id)
@@ -88,6 +98,7 @@ fn App.task_told(mut a: App, id: str, job: TaskJob, r: std.Result<str, (i32, str
         .Ok(text) => match job {
             .Read => { t.edit = .Some(Lines.of(text)); t.was = text.clone() }
             .Copy => a.effects.push(.Copy { text: text.clone() })
+            .Hold => { if text.trim() != t.was.trim() { t.problem = "Another window has changed the task meanwhile. Save to put yours in its place." }; t.was = text.clone() }
             .Save => { t.edit = .None; t.was = "" }
             .Send => { if a.peek is .Some(p) && p.id == id { a.peek = .Some(Peek { sent: true, news: true, ..p.clone() }) } }
             .Drop | .Leave => {}
@@ -113,7 +124,7 @@ priv fn App.task_refused(a: App, id: str, job: TaskJob, code: i32, why: str) -> 
         proto.ERR_NOT_ENTERED => ""
         proto.ERR_BUSY => if why.contains("not shown anything") { "The agent has not shown anything yet, so the task waits." } else { "It is being sent." }
         proto.ERR_CHANGED => "Another window has changed the task meanwhile. Save again to put yours in its place."
-        proto.ERR_STALE => if job == .Save { "The agent has its task already, so this change does not reach it." } else { "It does not wait any more." }
+        proto.ERR_STALE => if job == .Save || job == .Hold { "The agent has its task already, so this change does not reach it." } else { "It does not wait any more." }
         _ => sentence(why)
     }
 }
@@ -185,6 +196,7 @@ fn draw_first_task(a: App, p: Peek, room: f32, most: f32, mut v: ui.View<Msg>) {
             if t.edit is .None && waits is .Some(w) { v.text_box("start", clean(w.text), .Fill, .Hug, words(mut v, 13.0, TEXT)) }
         }
         if t.edit is .Some(l) { draw_written(a, mut v, "text $id", "First task", l, .Card { id: id.clone() }, room - 2.0 * TASK_PAD, edit_h(most)) }
+        if t.edit is .None && a.is_task_listed(id) { return }
         let free = t.job is .None
         let ended = a.thread(id) is .Some(at) && a.threads[at].status == .Exited
         v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>

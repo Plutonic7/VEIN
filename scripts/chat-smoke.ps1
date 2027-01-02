@@ -96,15 +96,22 @@ try {
     Check ((Vein 0 "ask $t --timeout 30") -eq 'Answer: allow') 'ask did not print just the answer'
     Vein 0 "send $t `"work for ever`"" | Out-Null
     Check ((Vein 124 "ask $t --timeout 1") -match 'still working') 'ask did not give up'
-    Check ((Vein 124 "ask $t more --timeout 1") -match 'was not sent') 'ask sent a message to a busy agent'
+    Check ((Vein 124 "ask $t more --timeout 1") -match 'Do not send it again') 'ask did not say that its message waits'
     Vein 0 "interrupt $t" | Out-Null
 
     Vein 0 "send $t `"work for ever`"" | Out-Null
-    Vein 0 "send $t `"then this`"" | Out-Null
+    Check ((Vein 0 "send $t `"then this`"") -match 'it is the next one') 'send did not say that the message waits'
+    Check ((Vein 0 'ls') -match "$t .*1 message waits") 'the list does not say that a message waits'
     Vein 0 "interrupt $t" | Out-Null
     Vein 0 "wait $t --for idle --timeout 30" | Out-Null
     $seen = Vein 0 "read $t"
-    Check ($seen -match 'Not sent: then this' -and $seen -match 'Stopped') "the interruption was not shown: $seen"
+    # What the same sender had waiting is dropped with it.
+    Check ($seen -match 'Stopped' -and $seen -notmatch 'then this' -and $seen -notmatch 'waits') "the interruption was not shown: $seen"
+    Check ((Vein 0 "send $t `"and now this`"") -eq '') 'send said something of a message that went out at once'
+    for ($i = 0; $i -lt 100 -and ($seen = Vein 0 "read $t") -notmatch '> and now this'; $i++) { Start-Sleep -Milliseconds 100 }
+    Check ($seen -match '> and now this') "the next message did not go out: $seen"
+    Vein 0 "interrupt $t" | Out-Null
+    Vein 0 "wait $t --for idle --timeout 30" | Out-Null
     Check ((Vein 1 "keys $t enter") -match 'is a chat') 'keys went to a chat'
 
     $agentId = [int](Get-Content (Join-Path $root 'pid.txt'))
