@@ -74,6 +74,7 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
     dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
+    accept_files(sh.host_handle())
     let w = Win {
         sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(), asked: Vec.new_linear<std.sys.Thread<FromDisk>>(),
     }
@@ -82,6 +83,7 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     w.app.keeps_files = !w.home.is_empty()
     w.app.draft_seed = try { proto.new_token()? } catch { std.os.Errno { .. } => "${std.sys.Process.pid()} ${std.sys.Clock.wall().ns} ${std.perf.now_ns()}" }
     w.app.drafts_shelf.ask(std.perf.now_ns())
+    if !w.home.is_empty() { w.ask(.DropPictures { home: w.home.clone(), id: "" }) }
     w.apply()
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
@@ -399,6 +401,8 @@ priv fn Win.hear(mut w: Win) {
             .NotesKept { how, now } => w.app.notes_kept(how, now, std.perf.now_ns())
             .Include { top, there } => w.app.include_seen(top, there)
             .DraftsRead(f) => w.app.drafts_read(f, std.perf.now_ns())
+            .PictureKept { to, path, problem } => w.app.picture_kept(to, path, problem, std.perf.now_ns())
+            .PicturesDropped => {}
             .DraftsKept { w: asked, r } => w.app.drafts_written(asked, r, std.perf.now_ns())
         }
         w.dirty = true
@@ -412,7 +416,9 @@ priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.s
         w.app.dialog = .Drafts(DraftsBox { times, ..b.clone() })
         w.dirty = true
     }
+    let gone = std.mem.replace(mut w.app.without_pictures, [])
     if w.home.is_empty() { return }
+    for id in gone { w.ask(.DropPictures { home: w.home.clone(), id: id.clone() }) }
     if w.app.drafts_shelf.looks(std.perf.now_ns()) { w.ask(.ReadDrafts { home: w.home.clone() }) }
     if w.app.drafts_to_keep(std.perf.now_ns()) is .Some(what) { w.ask(.KeepDrafts { home: w.home.clone(), w: what }) }
     if w.app.seen_shelf.looks(std.perf.now_ns()) { w.ask(.ReadSeen { home: w.home.clone() }) }
@@ -445,7 +451,7 @@ priv fn Win.select_number(mut w: Win) {
 priv fn Win.focus_sync(mut w: Win) { if !w.app.stale && !w.dirty && w.app.sync_goes(mut w.scene) { w.dirty = true } }
 
 /// Does what the settings say, and keeps them, if they have changed.
-priv fn Win.apply(mut w: Win) needs { std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
+priv fn Win.apply(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Process, ui.WindowHost, Win32 } {
     defer w.load_logos()
     let want = w.app.settings.clone()
     if want != w.shown {
@@ -463,7 +469,7 @@ priv fn Win.apply(mut w: Win) needs { std.sys.Fs, std.sys.Process, ui.WindowHost
 }
 
 /// Makes everything in the window `size` percent of its usual size. The window itself stays as it is.
-priv fn Win.set_size(mut w: Win, size: u64) needs { ui.WindowHost, Win32 } {
+priv fn Win.set_size(mut w: Win, size: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     let host = w.sh.host_handle()
     let old = w.sh.ui_scale()
     let was = window_rect(host)
@@ -514,6 +520,27 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
     }
 }
 
+/// Has the picture on the clipboard written to a file for agent `id`, if there is one and it can get it. True if that is so.
+priv fn Win.paste_picture(mut w: Win, id: str, on_card: bool) -> bool needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, Win32 } {
+    if w.home.is_empty() || !has_picture() || !w.app.takes_picture(id) { return false }
+    match picture_on_clipboard(w.sh.host_handle()) {
+        .Ok(p) => w.ask(.KeepPicture { home: w.home.clone(), to: w.app.picture_for(id, on_card), p: move p })
+        .Err(why) => w.app.say(why, std.perf.now_ns())
+    }
+    w.dirty = true
+    true
+}
+
+/// Gives the files that were dropped on the window to the agent there.
+priv fn Win.take_drop(mut w: Win) needs { Win32 } {
+    let .Some(d) = files_dropped(w.sh.host_handle()) else { return }
+    let (wide, high) = window_inside(w.sh.host_handle())
+    let (x, y) = (d.x.to_f32() * w.app.w / std.num.max(wide, 1).to_f32(), d.y.to_f32() * w.app.h / std.num.max(high, 1).to_f32())
+    let on_card = w.scene.rect_of(peek_id()) is .Some(r) && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+    w.app.dropped(d, x, y, on_card, std.perf.now_ns())
+    w.dirty = true
+}
+
 /// Does what the window can do alone, and returns the effects that need the server.
 fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
     let out: Vec<Effect> = []
@@ -522,7 +549,10 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
         for e in move now {
             match move e {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
-                .Paste { id } => if w.app.pane_of(id) is .Some(at) && w.sh.clipboard_read() is .Some(text) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
+                .Paste { id } => {
+                    let text = w.sh.clipboard_read() ?? ""
+                    if text.is_empty() { w.paste_picture(id, false) } else if w.app.pane_of(id) is .Some(at) { w.app.input(at, .Paste(text), std.perf.now_ns()) }
+                }
                 .OpenUrl { url } => open_url(url)
                 .Look { n, folder, program, file } => w.ask(.Folder { n, folder, program, file })
                 .Seek { n, paths } => w.ask(.Files { n, paths })
@@ -549,6 +579,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys
         w.sh.poll(wait, mut into)
     }
     for i in 0..n { w.route(events.get(i)); w.app.chose_hand() }
+    w.take_drop()
     if n < EVENTS && (w.app.outline is .Some(_)) { w.app.settle_outline(std.perf.now_ns()) }
     // The library does not tell of the menu key. It is looked at in front of other windows too, or one that is held down there
     // would count here. A press that is over before the next look is missed.
@@ -695,7 +726,7 @@ priv fn Win.tell_peek(mut w: Win) needs { ui.WindowHost } {
 priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.app.stale || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
 
 /// Gives one event to the part of the window it is for.
-priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { ui.WindowHost, Win32 } {
+priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     let now = std.perf.now_ns()
     let ev = ui.engine.HostEvent { t_ns: now, ..raw }
     w.app.heed(ev)
@@ -821,7 +852,7 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
     hold_window(w.sh.host_handle(), twice)
 }
 
-priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost } {
+priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     // A key can only lead to a cross that has been drawn.
     if (ev.kind == ui.engine.EV_KEY && w.app.end_rest()) || w.app.is_pad_behind(w.scene) { w.draw_frame() }
     w.ready_find()
@@ -847,6 +878,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
             }
         } else if w.app.peek_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) && w.app.peek_shown() is .Some(p) {
             let text = w.sh.clipboard_read() ?? ""
+            if text.is_empty() && w.paste_picture(p.id, true) { return }
             if text.contains("\n") {
                 w.app.update(.Peek(.To { id: p.id.clone(), act: .Paste(text) }), now_ns)
                 w.dirty = true
@@ -864,6 +896,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         }
         if w.app.message_field() is .Some(id) && id == w.scene.focused() && is_letter(ev, 'v') && shortcut(ev, AtHand { clipboard: true }) == .Some(.Paste) {
             let text = w.sh.clipboard_read() ?? ""
+            if text.is_empty() && w.paste_picture(w.app.panes[w.app.focus].id.clone(), false) { return }
             if text.contains("\n") {
                 w.app.update(.Talk { id: w.app.panes[w.app.focus].id.clone(), sub: .Paste(text) }, now_ns)
                 w.dirty = true
@@ -875,7 +908,7 @@ priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { 
         return
     }
     if w.app.is_second_escape(ev) { w.app.edge_back(now_ns); w.dirty = true; return }
-    let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && !(w.sh.clipboard_read() ?? "").is_empty()
+    let has_text = is_letter(ev, 'v') && ev.kind == ui.engine.EV_KEY && (!(w.sh.clipboard_read() ?? "").is_empty() || (has_picture() && w.app.takes_picture(w.app.panes[at].id)))
     if shortcut(ev, AtHand { selection: w.app.has_selection(), clipboard: has_text, panes, spaces }) is .Some(s) {
         // The scene has the same key, and also puts the caret in the form.
         if s == .NewThread { w.to_controls(ev) } else { w.app.press_shortcut(ev, s, now_ns) }

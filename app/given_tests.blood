@@ -1,0 +1,114 @@
+namespace app
+
+priv fn says_last(a: App) -> str { match a.remark { .Some(r) => r.text.clone(), .None => "" } }
+priv fn drop_of(files: Vec<str>) -> Drop { Drop { files: files.clone(), count: files.len(), x: 0, y: 0 } }
+priv fn center_of(a: App, id: str) -> (f32, f32) { let r = a.areas()[a.pane_of(id) ?? 99]; (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+priv fn drops_on(mut a: App, id: str, files: Vec<str>) { let (x, y) = center_of(a, id); a.dropped(drop_of(files), x, y, false, S) }
+
+test "each program gets a path in quotes that it reads as one word" {
+    let odd = "C:\\it's $(calc) `x` %PATH% & b!.txt"
+    let want: [(Shell, str); 4] = [
+        (.Words, "\"C:\\it's $(calc) `x` %PATH% & b!.txt\"")
+        (.PowerShell, "'C:\\it''s $(calc) `x` %PATH% & b!.txt'")
+        (.Cmd, "\"C:\\it's $(calc) `x` \"^%\"PATH\"^%\" & b!.txt\"")
+        (.Posix, "'C:\\it'\\''s $(calc) `x` %PATH% & b!.txt'")
+    ]
+    for (to, text) in want { assert written_path(odd, to) == .Some(text.clone()) }
+    // Nobody knows what an unknown program makes of these.
+    assert written_path(odd, .Unknown) is .None && written_path("C:\\a b.txt", .Unknown) == .Some("\"C:\\a b.txt\"")
+    // PowerShell takes the quotes of a text program like its own.
+    assert written_path("C:\\a\u{2019}; calc.txt", .PowerShell) == .Some("'C:\\a\u{2019}\u{2019}; calc.txt'")
+}
+
+test "no program gets a name that has more in it than is seen" {
+    for name in ["", "C:\\a\nb", "C:\\a\rb", "C:\\a\tb", "C:\\a\u{1b}[2J", "C:\\a\u{7}", "C:\\a\u{2028}b", "C:\\a\u{e0041}", "C:\\a\"b"] { for to in [Shell.Words, .PowerShell, .Cmd, .Posix, .Unknown] { assert written_path(name, to) is .None } }
+    for name in ["C:\\Übung\\東京 🦇.png", "\\\\server\\share\\a  b.txt"] { assert written_path(name, .Words) == .Some("\"$name\"") }
+}
+
+test "programs are told apart by their name" {
+    for (name, want) in [("claude", Shell.Words), ("C:\\x\\codex.cmd", .Words), ("aider", .Words), ("pwsh.exe", .PowerShell), ("PowerShell.exe", .PowerShell), ("cmd.exe", .Cmd), ("C:\\Git\\bin\\bash.exe", .Posix), ("python.exe", .Unknown)] {
+        assert shell_of(proto.ThreadInfo { agent: name.clone(), ..info("t1", .Idle) }) == want
+    }
+}
+
+test "files that are dropped on a chat stand in its field, and nothing is sent" {
+    let a = at_s1()
+    types_to_t2(mut a, "see ")
+    drops_on(mut a, "t2", ["C:\\a b.txt", "C:\\c.txt"])
+    assert field_of_t2(a) == "see \"C:\\a b.txt\" \"C:\\c.txt\" " && sent_as_keys(mut a).is_empty()
+}
+
+/// What goes to a terminal or an agent.
+priv fn sent_as_keys(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in a.effects { match e { .Input { bytes, .. } => out.push(bytes.to_str() ?? "?"), .Say { .. } | .Tell { .. } | .Queue { .. } => out.push("sent"), _ => {} } }
+    a.effects.clear()
+    out
+}
+
+test "files that are dropped on a shell are written there without Enter, and the pane gets the keyboard" {
+    let a = at_s1()
+    a.update(.Open { id: "t3" }, S)
+    let _ = sent_as_keys(mut a)
+    drops_on(mut a, "t3", ["C:\\a'b.txt"])
+    let keys = std.text.join(sent_as_keys(mut a), "")
+    assert keys.contains("'C:\\a''b.txt' ") && !keys.contains("\r") && !keys.contains("\n") && a.panes[a.focus].id == "t3"
+}
+
+test "one bad name, too many files or a wrong place write nothing and say why" {
+    let a = at_s1()
+    drops_on(mut a, "t2", ["C:\\a.txt", "C:\\b\u{7}.txt"])
+    assert field_of_t2(a).is_empty() && says_last(a).starts_with("Nothing was written")
+    a.dropped(Drop { files: ["C:\\a.txt"], count: 51, x: 0, y: 0 }, 400.0, 300.0, false, S)
+    assert field_of_t2(a).is_empty() && says_last(a) == "Nothing was written: at most 50 files can be dropped at once."
+    a.dropped(drop_of(["C:\\a.txt"]), 2.0, 300.0, false, S)
+    assert field_of_t2(a).is_empty() && says_last(a) == "Files can be dropped on the pane of an agent."
+    a.update(.NewThread, S)
+    drops_on(mut a, "t2", ["C:\\a.txt"])
+    assert field_of_t2(a).is_empty() && says_last(a) == "Close the box before you drop files on a pane."
+    a.update(.CloseDialog, S)
+    a.threads[1].status = .Exited
+    drops_on(mut a, "t2", ["C:\\a.txt"])
+    assert field_of_t2(a).is_empty() && says_last(a) == "It has ended."
+}
+
+test "files on a card go into its field, and beside it nowhere" {
+    let a = at_s1()
+    writes_to(mut a, "t1", "look: ")
+    let (x, y) = center_of(a, "t2")
+    a.dropped(drop_of(["C:\\a.txt"]), x, y, true, S)
+    assert a.peek_text() == "look: \"C:\\a.txt\" "
+    a.dropped(drop_of(["C:\\a.txt"]), x, y, false, S)
+    assert a.peek_text() == "look: \"C:\\a.txt\" " && field_of_t2(a).is_empty()
+}
+
+test "a picture is for agents only, and goes to the one it was pasted for" {
+    let a = at_s1()
+    assert a.takes_picture("t1") && a.takes_picture("t2") && !a.takes_picture("t3") && !a.takes_picture("t9")
+    let to = a.picture_for("t2", false)
+    a.picture_kept(to, "C:\\p.png", "", S)
+    assert field_of_t2(a) == "\"C:\\p.png\" "
+    a.picture_kept(to, "", "The disk is full.", S)
+    assert says_last(a) == "The disk is full." && field_of_t2(a) == "\"C:\\p.png\" "
+    // On another server the same number is somebody else.
+    a.server_name = "s2"
+    a.picture_kept(to, "C:\\q.png", "", S)
+    assert says_last(a) == "The picture was not given to anybody. It is in C:\\q.png." && field_of_t2(a) == "\"C:\\p.png\" "
+}
+
+test "the pictures of an agent go when it is removed" {
+    let a = at_s1()
+    a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 2 * S)
+    assert a.without_pictures == ["t2"]
+}
+
+priv fn name_of_units(units: Vec<u32>) -> Option<str> {
+    let raw = std.buf.filled<u8>(64, 0)
+    for i in 0..units.len() { raw.set(i * 2, (units[i] & 255).to_u8()); raw.set(i * 2 + 1, (units[i] >> 8).to_u8()) }
+    name_in(raw, units.len())
+}
+
+test "a dropped name is read as it is, and a broken one not at all" {
+    assert name_of_units([0x43, 0x3a, 0xdc]) == .Some("C:Ü") && name_of_units([0xd83e, 0xdd87]) == .Some("🦇") && name_of_units([]) == .Some("")
+    assert name_of_units([0xd83e]) is .None && name_of_units([0xdd87]) is .None && name_of_units([0xd83e, 0x41]) is .None && name_of_units([0xd83e, 0xd83e]) is .None
+}

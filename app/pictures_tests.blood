@@ -1,0 +1,60 @@
+namespace app
+
+/// A bitmap of two points across and one down as Windows has it, red and blue, with `alpha` as the fourth byte.
+priv fn bitmap(alpha: u8, masks: bool = false) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in [40u32, 2, 1] { b.push_u32_le(n) }
+    b.push_u16_le(1)
+    b.push_u16_le(32)
+    b.push_u32_le(if masks { 3 } else { 0 })
+    for n in [8u32, 0, 0, 0, 0] { b.push_u32_le(n) }
+    if masks { for m in [0xff0000u32, 0xff00, 0xff] { b.push_u32_le(m) } }
+    for x in [0u8, 0, 255, alpha, 255, 0, 0, alpha] { b.push_byte(x) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "a bitmap becomes a picture that can be seen, also if its fourth bytes are empty" {
+    for masks in [false, true] {
+        let .Some(png) = png_of(.Dib(bitmap(0, masks))) else { assert false; return }
+        let all = image.decode(png.view_of(), image.Caps.default())?
+        assert (all.w, all.h) == (2, 1) && all.pixels == [255, 0, 0, 255, 0, 0, 255, 255]
+        assert png_of(.Png(png.clone())) == .Some(png)
+    }
+}
+
+test "what is no picture becomes none, whatever its header says" {
+    assert png_of(.Png(std.bytes.of_str("<html>no picture"))) is .None && png_of(.Png([])) is .None
+    let good = bitmap(255)
+    for n in 0..good.len() { let _ = png_of(.Dib(good.slice(0, n))) }
+    assert png_of(.Dib(good.slice(0, 20))) is .None && png_of(.Dib(good.slice(0, 42))) is .None
+    // Each byte of the header can be anything.
+    for at in 0..40u64 { for v in [0u8, 1, 127, 255] { let bad = good.clone(); bad[at] = v; let _ = png_of(.Dib(bad)) } }
+}
+
+test "a picture is a file of its agent, goes with it or after 30 days, and nothing else is removed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-pictures")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let now = std.sys.Clock.wall().ns
+        let .Ok(one) = keep_picture(home, "t1", .Dib(bitmap(255)), now) else { assert false; return }
+        let .Ok(two) = keep_picture(home, "t2", .Dib(bitmap(255)), now) else { assert false; return }
+        assert one.ends_with("picture-$now.png") && one.ends_with("\\pictures\\t1\\picture-$now.png") && std.sys.Fs.read(one)? == (png_of(.Dib(bitmap(255))) ?? [])
+        // Something of the person lies beside it.
+        let own = std.path.join_in(.Windows, std.path.parent_in(.Windows, two)?, "mine.png")
+        std.sys.write_text(own, "x")?
+        drop_pictures(home, "t1", now)
+        assert !std.sys.Fs.exists(one)? && std.sys.Fs.exists(two)?
+        let day: i64 = 86_400_000_000_000
+        drop_pictures(home, "", now + 29 * day)
+        assert std.sys.Fs.exists(two)?
+        drop_pictures(home, "", now + 31 * day)
+        assert !std.sys.Fs.exists(two)? && std.sys.Fs.exists(own)?
+        // No name leads out of the folder.
+        for bad in ["", "..", "t1/a2", "..\\x", "T1"] { assert keep_picture(home, bad, .Dib(bitmap(255)), now).is_err() }
+        drop_pictures(home, "..", now)
+        assert std.sys.Fs.exists(own)?
+        assert keep_picture(home, "t3", .Png([1, 2, 3]), now) == .Err("The picture on the clipboard cannot be read.")
+        assert !std.sys.Fs.exists(std.path.join_in(.Windows, std.path.join_in(.Windows, home, "pictures"), "t3"))?
+    }
+}

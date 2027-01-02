@@ -47,6 +47,8 @@ tells whoever sent it, and `app/waiting.blood` is the list above the field.
 | What can be done, with its keys | `app/actions.blood`, `app/shortcuts.blood` |
 | Colours, fonts, buttons | `app/look.blood` |
 | Stopping agents | `app/stopping.blood`, the only file of the window that ends any |
+| Text from one agent to another | `app/pass_on.blood`, `app/quote.blood` |
+| Dropped files and pasted pictures | `app/given.blood`, `app/pictures.blood`, the end of `app/windows.blood` |
 | Text that was not sent | `app/drafts.blood`, `app/drafts_file.blood` |
 | Teams and plans | `hub/teams.blood`, `hub/plan.blood`, `vein/team.blood` |
 | The help, the guide, what agents are told | `vein/help.blood`, `docs/guide.md`, `skills/vein/SKILL.md` |

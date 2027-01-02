@@ -249,7 +249,7 @@ restarted; the size of the window itself does not.
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
-| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
+| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first. An agent gets a picture as a file |
 
 Everything else goes to the program in the focused pane. A terminal keeps left, right and F2 as well, so with one of those
 in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it. In a chat, the Tab key leads from the
@@ -751,6 +751,18 @@ last answer. The field that finds agents then asks which one is to get it, those
 field of that agent's chat, or on its card if it runs in a terminal: as a quote, below a line that says whose it is, its folder and its
 branch. You can change it there, and nothing is sent before you press Enter. Agents that have ended, and those to which Vein cannot
 write, are not in the list.
+
+### Files and pictures
+
+Drop files on a pane, and their paths are written there, in quotes that fit its program and with a space at the end. That is so in a
+terminal, in the field of a chat and on an open card. At most 50 go at once. A name with signs that cannot be seen is refused, and
+so is one that an unknown program could take for a command. Vein copies nothing.
+
+With a picture on the clipboard and no text, Ctrl+V in the pane of an agent, in the field of a chat or on a card saves it as a PNG
+file and writes the path. In other programs Ctrl+V stays theirs. The pictures are in `%LOCALAPPDATA%\vein\pictures`, each at most 20
+MB and 200 MB for each agent. They are removed with the agent, or after 30 days. Vein looks at a picture on the clipboard only when you paste.
+
+Nothing of this presses Enter.
 
 ### What you have written and not sent
 
