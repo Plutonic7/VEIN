@@ -69,28 +69,33 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, std.sys.FsSys, std.os.Libc, ui.WindowHost, Win32 } { run() }
 }
 
-fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
-    let sh = ui.Window.open(START_W, START_H, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: MIN_W, min_h_pt: MIN_H })
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } {
+    let asked = match only_asked(std.os.args().view_of()) { .Ok(id) => id.clone(), .Err(why) => { std.sys.Stdio.eprintln(why); return 2 } }
+    let only: Option<Only> = match asked { .Some(id) => .Some(Only { id: id.clone(), pid: std.sys.Process.pid(), name: id.clone() }), .None => .None }
+    let (wide, high) = if only is .Some(_) { (ONLY_W, ONLY_H) } else { (START_W, START_H) }
+    let (least_w, least_h) = if only is .Some(_) { (ONLY_MIN_W, ONLY_MIN_H) } else { (MIN_W, MIN_H) }
+    let sh = ui.Window.open(wide, high, "Vein", .Dark, .Standard { start_hidden: false, unified_toolbar: true, min_w_pt: least_w, min_h_pt: least_h })
     if !sh.is_open() { return 1 }
     load_fonts(mut sh)
     dress_window(sh.host_handle(), beside_me("fonts\\vein.ico"))
     accept_files(sh.host_handle())
     let w = Win {
-        sh: move sh, scene: ui.Scene.open<Msg>(4096, START_W, START_H), app: App.new(START_W, START_H), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(), asked: Vec.new_linear<std.sys.Thread<FromDisk>>(),
+        sh: move sh, scene: ui.Scene.open<Msg>(4096, wide, high), app: App.new(wide, high), tracker: ui.terminal.InputTracker.new(), alerts: Alerts.new(), asked: Vec.new_linear<std.sys.Thread<FromDisk>>(),
     }
+    w.app.only = only
     w.home = proto.home_dir(std.sys.cwd() ?? ".") ?? ""
     if !w.home.is_empty() { w.kept = Settings.load(w.home); w.app.settings = w.kept.clone() }
     w.app.keeps_files = !w.home.is_empty()
     w.app.draft_seed = try { proto.new_token()? } catch { std.os.Errno { .. } => "${std.sys.Process.pid()} ${std.sys.Clock.wall().ns} ${std.perf.now_ns()}" }
     w.app.drafts_shelf.ask(std.perf.now_ns())
-    if !w.home.is_empty() { w.ask(.DropPictures { home: w.home.clone(), id: "" }) }
+    if !w.home.is_empty() && !w.is_only() { w.ask(.DropPictures { home: w.home.clone(), id: "" }) }
     w.apply()
     w.app.double_ns = double_press_ns()
     w.app.home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     w.app.windows = windows_folder()
     w.app.note_seed = try { proto.new_token()? } catch { std.os.Errno { .. } => "${std.perf.now_ns()} ${w.home}" }
-    w.app.seen_shelf.ask(std.perf.now_ns())
-    w.app.notes_shelf.ask(std.perf.now_ns())
+    // What is never read is never written either.
+    if !w.is_only() { w.app.seen_shelf.ask(std.perf.now_ns()); w.app.notes_shelf.ask(std.perf.now_ns()) }
     while !w.quit {
         // Starting a server takes a second or two, and the window should not look dead meanwhile.
         w.draw_frame()
@@ -119,30 +124,45 @@ fn run() -> u8 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, 
     0
 }
 
+/// Whether this window shows one agent and nothing else, see only.blood.
+priv fn Win.is_only(w: Win) -> bool { w.app.only is .Some(_) }
+
+/// Connects to the server. Only the main window starts one, because a new one has other agents.
+priv fn Win.connect(w: Win, home: str) -> proto.Client
+needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { proto.StartError, proto.ClientError } {
+    if !w.is_only() { return proto.ensure_server(home, server_exe())? }
+    let c = proto.Client.connect(home)?
+    if !c.windows { proto.Client.close(move c); fail proto.StartError.Failed { detail: "Vein's server is from an older version, which has no windows for one agent." } }
+    move c
+}
+
 /// Runs the window with a connection, until the window closes. Fails when the connection does.
 fn Win.live(mut w: Win) -> str
 needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, Win32 } fails { proto.StartError, proto.ClientError } {
     let .Some(home) = proto.home_dir(std.sys.cwd() ?? ".") else { fail proto.StartError.Failed { detail: "Neither VEIN_HOME nor LOCALAPPDATA is set." } }
-    let c = proto.ensure_server(home, server_exe())?
+    let c = w.connect(home)?
     w.app.server = c.version.clone()
     w.app.tasks = c.tasks
+    w.app.gives_windows = c.windows
     w.app.server_name = c.server.clone()
     let knows_limits = c.limits
     let process = match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }
     w.app.server_run = process.clone()
     // The name stays over a restart if agents are asleep, and with it the ids mean the same ones. An older server has none.
     w.app.meet_server(if c.server.is_empty() { process.clone() } else { c.server.clone() }, std.perf.now_ns())
-    w.app.saved = Saved.load(home)
+    w.app.saved = if w.is_only() { .None } else { Saved.load(home) }
     // A window from before kept the process.
     if w.app.saved is .Some(old) && !process.is_empty() && old.server == process { w.app.saved = .Some(Saved { server: w.app.server_id.clone(), ..old.clone() }) }
     let s = proto.Session.start(move c)?
     defer proto.Session.close(move s)
     let jobs = Jobs.new()
     defer Jobs.finish(move jobs, CLOSING_NS)
+    // Before anything else, so that the list already says in which window the agent is.
+    let owns: i64 = if w.app.only is .Some(o) { s.post("window.own", proto.OwnParams { id: o.id.clone(), pid: o.pid })? } else { 0 }
     let list = s.post("thread.watch", proto.NoParams {})?
-    let agents = s.post("agents.watch", proto.NoParams {})?
+    let agents: i64 = if w.is_only() { 0 } else { s.post("agents.watch", proto.NoParams {})? }
     // No answer has this number.
-    let limits: i64 = if knows_limits { s.post("limits.show", proto.NoParams {})? } else { -1 }
+    let limits: i64 = if knows_limits && !w.is_only() { s.post("limits.show", proto.NoParams {})? } else { -1 }
     let started: i64 = 0
     // Those for a PowerShell in a folder, and the agents for which that is.
     let shells: Vec<(i64, str)> = []
@@ -169,6 +189,7 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
             match e {
                 .Note(n) => w.app.receive(n, std.perf.now_ns())
                 .Answer { id, result } => {
+                    if id == owns && result.error() is .Some(e) { fail proto.ClientError.Refused { code: e.code, message: e.message.clone() } }
                     if id == list { w.app.set_threads(proto.result_of<Vec<proto.ThreadInfo>>(result)?.clone(), std.perf.now_ns()) }
                     if id == agents {
                         match try proto.result_of<proto.Agents>(result) { .Ok(all) => w.app.set_agents(all, std.perf.now_ns()), .Err(e) => w.app.no_agents(e) }
@@ -230,9 +251,10 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
             w.app.finished(job, move done, std.perf.now_ns())
             if job == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
         }
-        if w.app.link == .Live { w.alert() }
-        if w.app.next_git(std.perf.now_ns()) is .Some(q) { w.ask(.Git { ask: q, vars: std.sys.Env.vars() }) }
-        if w.app.next_hub(std.perf.now_ns(), is_in_front(w.sh.host_handle())) is .Some(q) { w.ask(.Hub { ask: q, vars: std.sys.Env.vars() }) }
+        // Git, GitHub, and what the main window keeps and tells are not for a window with one agent.
+        if w.app.link == .Live { if w.is_only() { w.show_title() } else { w.alert() } }
+        if !w.is_only() && w.app.next_git(std.perf.now_ns()) is .Some(q) { w.ask(.Git { ask: q, vars: std.sys.Env.vars() }) }
+        if !w.is_only() && w.app.next_hub(std.perf.now_ns(), is_in_front(w.sh.host_handle())) is .Some(q) { w.ask(.Hub { ask: q, vars: std.sys.Env.vars() }) }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
         if w.app.to_save() is .Some(kept) { kept.save(home) }
         for e in w.take_effects() {
@@ -484,7 +506,8 @@ priv fn Win.apply(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs
         w.app.measure(metrics(w.sh, w.app.term_pt(), TERM), metrics(w.sh, FONT_PT, MONO), std.perf.now_ns())
         w.dirty = true
     }
-    if w.app.settings != w.kept {
+    // A window with one agent keeps nothing of this.
+    if w.app.settings != w.kept && !w.is_only() {
         w.kept = w.app.settings.clone()
         w.app.unsaved = w.home.is_empty() || !w.kept.save(w.home)
         w.dirty = true
@@ -504,7 +527,8 @@ priv fn Win.set_size(mut w: Win, size: u64) needs { std.sys.Process, std.sys.Thr
     if was is .Some(r) { place_window(host, r) }
     let by = old / w.sh.ui_scale()
     let (across, down) = (w.app.w * by, w.app.h * by)
-    let _ = w.sh.set_min_size(std.num.min<f32>(MIN_W, across - 1.0), std.num.min<f32>(MIN_H, down - 1.0))
+    let (least_w, least_h) = if w.is_only() { (ONLY_MIN_W, ONLY_MIN_H) } else { (MIN_W, MIN_H) }
+    let _ = w.sh.set_min_size(std.num.min<f32>(least_w, across - 1.0), std.num.min<f32>(least_h, down - 1.0))
     w.x *= by
     w.y *= by
     if w.app.pressed is .Some(.Border { .. } | .Edge) { w.app.pressed = .None }
@@ -519,9 +543,10 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Follow { id } => { let _ = s.post("chat.follow", proto.IdParams { id: id.clone() })? }
         .Detach { id } => { let _ = s.post("thread.detach", proto.IdParams { id: id.clone() })? }
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
+        .GiveBack { id } => { let _ = s.post("window.give_back", proto.IdParams { id: id.clone() })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Wake { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Queue { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Wake { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Queue { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } | .OwnWindow { .. } => {}
     }
 }
 
@@ -529,12 +554,19 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
 fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
     let host = w.sh.host_handle()
     let in_view: Vec<str> = if is_in_front(host) { w.app.in_view() } else { [] }
+    let in_front = !in_view.is_empty()
+    // Who looks at the own window of an agent needs no word of it here.
+    for id in w.app.outs_of(process_in_front()) { in_view.push(id.clone()) }
     w.app.saw(in_view.view_of())
     for a in w.alerts.step(w.app.threads.view_of(), in_view.view_of(), std.perf.now_ns(), w.app.open_proposals(), w.app.awaiting_team()) {
         w.app.alerted(a.id)
         flash_window(host)
     }
-    w.app.note_answers(w.alerts.rested.view_of(), !in_view.is_empty())
+    w.app.note_answers(w.alerts.rested.view_of(), in_front)
+    w.show_title()
+}
+
+priv fn Win.show_title(mut w: Win) needs { ui.WindowHost } {
     let title = w.app.title()
     if title != w.title {
         let _ = w.sh.set_title(title)
@@ -570,6 +602,7 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
     while !w.app.effects.is_empty() {
         let now = std.mem.replace(mut w.app.effects, [])
         for e in move now {
+            if w.app.only is .Some(o) && !e.is_for_one(o.id) { continue }
             match move e {
                 .Copy { text } => { let _ = w.sh.clipboard_write(text) }
                 .Paste { id } => {
@@ -584,6 +617,10 @@ fn Win.take_effects(mut w: Win) -> Vec<Effect> needs { std.sys.Threads, std.sys.
                 .Start { program, args, .. } => {
                     let problem = start_or_say(program, args)
                     if !problem.is_empty() { w.app.say(problem, std.perf.now_ns()) }
+                }
+                .OwnWindow { id } => {
+                    let problem = start_or_say(std.sys.Process.self_path() ?? beside_me("vein-app.exe"), only_args(id), w.home)
+                    if !problem.is_empty() { w.app.opening = .None; w.app.say(problem, std.perf.now_ns()) }
                 }
                 .PickFolder => { w.app.picked(pick_folder(w.sh.host_handle()), std.perf.now_ns()); w.dirty = true }
                 other => out.push(move other)
@@ -761,7 +798,7 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Process,
     if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
         ui.engine.EV_QUIT => w.app.close_window(now)
-        ui.engine.EV_FOCUS => { w.app.activate(true, now); w.app.notes_shelf.ask(now); if !w.app.filed.is_empty() { w.app.drafts_shelf.ask(now) }; w.dirty = true }
+        ui.engine.EV_FOCUS => { w.app.activate(true, now); if !w.is_only() { w.app.notes_shelf.ask(now) }; if !w.app.filed.is_empty() { w.app.drafts_shelf.ask(now) }; w.dirty = true }
         ui.engine.EV_BLUR => { w.app.activate(false, now); w.to_pane(ev, w.app.focus, now); w.dirty = true }
         ui.engine.EV_RESIZE => {
             w.app.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, now)
