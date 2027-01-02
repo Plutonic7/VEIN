@@ -2,7 +2,6 @@
 /// it, and about its subagents, and in a team also what it may run without asking.
 namespace hub
 
-priv const HOOKS_FILE: str = "claude-hooks.json"
 
 /// Whether `program` gets hooks. Claude Code takes one `--settings`, and a person's own comes first.
 fn takes_hooks(program: str, args: [str]) -> bool {
@@ -51,30 +50,53 @@ priv fn allowed(exe: str, role: Role, access: proto.Access) -> Vec<str> {
 
 /// Settings for Claude Code that run `exe` when a turn begins or ends or something happens to a subagent.
 /// Claude Code does not wait for it, and shows the agent nothing of it: `vein hook` prints nothing. In a team
-/// they also say what it may run without asking.
-fn hooks_text(exe: str, role: Role = .None, access: proto.Access = .Ask) -> str {
+/// they also say what it may run without asking. With `limits` Vein is its status line too, which shows nothing: only there does
+/// Claude Code tell how much of its limits is used.
+fn hooks_text(exe: str, role: Role = .None, access: proto.Access = .Ask, limits: bool = false) -> str {
     let run = "\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(exe)},\"args\":[\"hook\"],\"async\":true}]"
     let rules: Vec<str> = []
     // On Windows Claude Code has a tool for each of these shells.
     for c in allowed(exe, role, access) { for tool in ["Bash", "PowerShell"] { rules.push("$tool($c:*)") } }
     let allow = if rules.is_empty() { "" } else { ",\"permissions\":{\"allow\":${std.json.encode(rules)}}" }
-    "{\"hooks\":{\"UserPromptSubmit\":[{$run}],\"SubagentStart\":[{$run}],\"SubagentStop\":[{$run}],\"Stop\":[{$run}],\"StopFailure\":[{$run}],\"PostToolUse\":[{\"matcher\":\"Agent|SendMessage\",$run}]}$allow}"
+    let line = if limits { ",\"statusLine\":{\"type\":\"command\",\"command\":${std.json.encode("${vein_path(exe)} status-line")}}" } else { "" }
+    "{\"hooks\":{\"UserPromptSubmit\":[{$run}],\"SubagentStart\":[{$run}],\"SubagentStop\":[{$run}],\"Stop\":[{$run}],\"StopFailure\":[{$run}],\"PostToolUse\":[{\"matcher\":\"Agent|SendMessage\",$run}]}$allow$line}"
 }
 
 /// The file for agents with `role` that may do `access`. Outside of teams there is one for all.
-priv fn settings_file(role: Role, access: proto.Access) -> str {
-    let who = match role { .None => return HOOKS_FILE, .Leader => "leader", .Lead => "lead", .Helper => "helper" }
-    "claude-hooks-$who${match access { .Ask => "", .Edit => "-edit", .Read => "-read" }}.json"
+priv fn settings_file(role: Role, access: proto.Access, limits: bool) -> str {
+    let end = if limits { "-limits" } else { "" }
+    let who = match role { .None => return "claude-hooks$end.json", .Leader => "leader", .Lead => "lead", .Helper => "helper" }
+    "claude-hooks-$who${match access { .Ask => "", .Edit => "-edit", .Read => "-read" }}$end.json"
 }
 
 /// The arguments that `program` gets before its own, which are none if it can do without: it should
 /// start in any case.
-fn hook_args(program: str, args: [str], home: str, role: Role = .None, access: proto.Access = .Ask) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+fn hook_args(program: str, args: [str], home: str, role: Role = .None, access: proto.Access = .Ask, limits: bool = false) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
     if home.is_empty() || !takes_hooks(program, args) { return [] }
-    let path = std.path.join(home, settings_file(role, access))
+    let path = std.path.join(home, settings_file(role, access, limits))
     // Claude Code can be a batch file.
     if unsafe_in([path.clone()]) is .Some(_) { return [] }
     let exe = own_path()
-    if exe.is_empty() || (try std.sys.Fs.write_atomic(path, std.bytes.of_str(hooks_text(exe, role, access)))) is .Err(_) { return [] }
+    if exe.is_empty() || (try std.sys.Fs.write_atomic(path, std.bytes.of_str(hooks_text(exe, role, access, limits)))) is .Err(_) { return [] }
     ["--settings", path]
+}
+
+/// Whether a person has a status line of their own in any settings that count in the folder `cwd`. `config` is where Claude Code keeps
+/// those for all folders. Settings that cannot be read may have one.
+fn has_status_line(config: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let files: Vec<str> = [std.path.join(config, "settings.json")]
+    let at = cwd.clone()
+    loop {
+        for name in ["settings.json", "settings.local.json"] { files.push(std.path.join(std.path.join(at, ".claude"), name)) }
+        let up = std.path.parent_in(std.path.host_flavor(), at) ?? ""
+        if up.is_empty() || up.len() >= at.len() { break }
+        at = up
+    }
+    for f in files {
+        let text = try { std.sys.Fs.read_text(f)? } catch { std.sys.IoError { kind, .. } => if kind == .NotFound || kind == .NotDir { "" } else { return true }, std.Malformed { .. } => return true }
+        if text.trim().is_empty() { continue }
+        let raw = std.bytes.of_str(text.replace("\u{feff}", ""))
+        if try { std.json.Cursor.new(raw.view_of()).opt_field("statusLine")? is .Some(_) } catch { std.json.Bad { .. } => true } { return true }
+    }
+    false
 }

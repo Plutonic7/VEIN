@@ -1,0 +1,110 @@
+/// What the files say in which Codex keeps its conversations: which were begun in a folder, and how much of the limits is used. Its
+/// sign-in file is never opened.
+namespace hub
+
+/// How many folders, one for each day, are searched for a conversation. An agent that has run for longer shows Codex's own list.
+priv const MOST_DAYS: u64 = 31
+/// The first line has what Codex was told at the start, which is long.
+priv const FIRST_LINE: u64 = 1_048_576
+/// How much of the end of a file is searched for the limits.
+priv const LAST_PART: u64 = 262_144
+
+/// The folders of the last days on which Codex has begun a conversation, the newest first.
+priv fn days_of(codex_home: str, most: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if codex_home.is_empty() { return out }
+    for y in below(std.path.join(codex_home, "sessions"), true) { for m in below(y, true) { for d in below(m, true) {
+        out.push(d.clone())
+        if out.len() == most { return out }
+    } } }
+    out
+}
+
+/// The folders or files in `folder`, the last name first.
+priv fn below(folder: str, folders: bool) -> Vec<str> needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => return [] }
+    let names = [e.name.clone() for e in all if (e.kind == .Dir) == folders && (folders || e.name.ends_with(".jsonl"))]
+    names.sort()
+    [std.path.join(folder, names[names.len() - 1 - i]) for i in 0..names.len()]
+}
+
+/// The conversations that a person has begun in a terminal in the folder `cwd` since `started`, in seconds since 1970.
+fn codex_began(codex_home: str, cwd: str, started: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for day in days_of(codex_home, MOST_DAYS) {
+        for file in below(day, false) {
+            // One that was not written since is older.
+            if changed_at(file) < started { continue }
+            if begun_in(first_line_of(file)) is .Some((id, folder, at)) && at >= started && same_folder(folder, cwd) && is_agent_id(id) && !out.contains(id) { out.push(id.clone()) }
+        }
+    }
+    out
+}
+
+priv fn same_folder(a: str, b: str) -> bool { plain_folder(a) == plain_folder(b) }
+
+priv fn plain_folder(p: str) -> str {
+    let out = std.text.lower(p.replace("/", "\\").replace("\\\\?\\", ""))
+    while out.ends_with("\\") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+priv fn changed_at(file: str) -> u64 needs { std.sys.Fs } {
+    let s = try { std.sys.Fs.lstat(file)? } catch { std.sys.IoError { .. } => return 0 }
+    if s.modified.ns > 0 { (s.modified.ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+/// Up to `most` bytes of `file`, from its start or its end.
+priv fn part_of(file: str, most: u64, end: bool) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        let len = std.sys.Fs.lstat(file)?.len
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        let _ = std.sys.Fs.read_at(fd, if end && len > most { len - most } else { 0 }, most, mut buf)?
+    } catch { std.sys.IoError { .. } => {} }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn first_line_of(file: str) -> str needs { std.sys.Fs } { part_of(file, FIRST_LINE, false).split("\n")[0].clone() }
+
+/// The id, the folder and the time of the conversation whose file begins with `line`, if a person has begun it in a terminal. That of
+/// a subagent has more than a word as its source.
+priv fn begun_in(line: str) -> Option<(str, str, u64)> {
+    let raw = std.bytes.of_str(line)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        if c.str_or("type", "")? != "session_meta" { return .None }
+        let p = c.field("payload")?
+        if p.str_or("originator", "")? != "codex-tui" { return .None }
+        if p.opt_field("source")? is .Some(s) && !(s.kind()? is .Str) { return .None }
+        let at = std.time.parse_rfc3339(p.str_or("timestamp", "")?)?
+        .Some((p.field("id")?.as_str()?, p.field("cwd")?.as_str()?, if at.ns > 0 { (at.ns / 1_000_000_000).to_u64() } else { 0 }))
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => .None }
+}
+
+/// The limits that Codex wrote last, from the file that changed last, with its path. `.None` if that is still `known`, as it was at `known_at`.
+fn codex_told(codex_home: str, known: str, known_at: u64) -> Option<(proto.AgentLimits, str)> needs { std.sys.Fs } {
+    let newest = ""
+    let at: u64 = 0
+    // A conversation stays in the folder of the day on which it was begun.
+    for day in days_of(codex_home, 3) { for file in below(day, false) { let t = changed_at(file); if t > at { newest = file.clone(); at = t } } }
+    if newest.is_empty() || (newest == known && at == known_at) { return .None }
+    let lines = part_of(newest, LAST_PART, true).split("\n")
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i]
+        if !line.contains("\"rate_limits\"") { continue }
+        if limits_in(line) is .Some(l) { return .Some((proto.AgentLimits { at, ..l.clone() }, newest)) }
+    }
+    .None
+}
+
+priv fn limits_in(line: str) -> Option<proto.AgentLimits> {
+    let raw = std.bytes.of_str(line)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        // What an agent has read or written can have these words too.
+        if c.str_or("type", "")? != "event_msg" || c.field("payload")?.str_or("type", "")? != "token_count" { return .None }
+        match c.field("payload")?.opt_field("rate_limits")? { .Some(l) => chat.codex_limits(l)?, .None => .None }
+    } catch { std.json.Bad { .. } => .None }
+}

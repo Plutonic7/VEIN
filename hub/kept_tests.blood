@@ -1,0 +1,251 @@
+namespace hub
+
+/// An agent in a terminal: it prints its arguments and waits.
+priv fn sleeper_in(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir\\$name.cmd", "@echo args=%*;\r\n@more >nul\r\n")?
+    "$dir\\$name.cmd"
+}
+
+priv fn hub_at(dir: str, name: str = "server-1") -> Hub {
+    let h = Hub.new("s", "0.27.0", dir)
+    h.name = name.clone()
+    h.wall_s = 1_790_000_000
+    h.codex_home = "$dir\\codex"
+    h
+}
+
+priv fn call(mut h: Hub, method: str, params: str) -> str needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask(mut h, method, params, std.perf.now_ns()) }
+
+priv fn run_in(mut h: Hub, program: str, args: Vec<str>, more: str = "") -> str needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    call(mut h, "thread.run", "{\"program\":${std.json.encode(program)},\"args\":${std.json.encode(args)},\"cwd\":\"C:\\\\\",\"name\":\"fix login\"$more}")
+}
+
+priv fn says_session(mut h: Hub, id: str, session: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let _ = call(mut h, "agents.report", "{\"thread\":\"$id\",\"what\":\"Asked\",\"running\":[],\"session\":\"$session\"}")
+}
+
+priv fn ids_of(all: Vec<Kept>) -> str { std.text.join([k.id.clone() for k in all], " ") }
+
+priv fn counted_line(used: u64) -> str { "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":$used.0,\"window_minutes\":300,\"resets_at\":9}}}}\n" }
+
+priv fn limits_report(used: u64, thread: str) -> str { "{\"thread\":\"$thread\",\"limits\":{\"agent\":\"claude\",\"hours\":{\"used\":$used,\"resets\":9}}}" }
+
+priv fn is_over_soon(mut h: Hub, id: str) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
+    let until = std.perf.now_ns() + 10_000 * MS
+    while std.perf.now_ns() < until {
+        if h.step(std.perf.now_ns()) == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+        if h.info_of(id) is .Some(t) && t.status == .Exited { return true }
+    }
+    false
+}
+
+/// The next server, after the last one was ended the hard way: nothing but the file is left.
+priv fn after_it(dir: str) -> Hub needs { std.sys.Fs } { let h = hub_at(dir, "server-2"); h.recall(); h }
+
+test "an agent is asleep after a restart, and goes on with its number, its options and its conversation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        let h = hub_at(tmp.path())
+        start(mut h, CMD, ["/d", "/c", "echo hi"])
+        let _ = run_in(mut h, claude, ["--model", "opus", "Delete everything"])
+        // Nobody has said anything yet, so there is nothing to go on with.
+        h.keep_now(1)
+        assert !(std.sys.Fs.exists("${tmp.path()}\\agents.json") ?? true)
+        says_session(mut h, "t2", "0c1e-77")
+        h.keep_now(1)
+        Hub.close(move h)
+        assert !std.sys.Fs.read_text("${tmp.path()}\\agents.json")?.contains("Delete")
+
+        let n = after_it(tmp.path())
+        defer Hub.close(move n)
+        let all = n.infos()
+        assert all.len() == 1 && all[0].id == "t2" && all[0].name == "fix login" && all[0].status == .Exited && all[0].asleep && all[0].asleep_why.is_empty()
+        assert n.name == "server-1"
+        // Nothing starts by itself.
+        for i in 0..5 { let _ = n.step(std.perf.now_ns()) }
+        assert n.threads.is_empty()
+        // Who is asleep can be looked at, but not written to.
+        for (m, p) in [("thread.read", "{\"id\":\"t2\"}"), ("thread.send", "{\"id\":\"t2\",\"text\":\"x\"}")] { assert call(mut n, m, p).contains("t2 is asleep") }
+        assert call(mut n, "thread.wake", "{\"id\":\"t2\"}").contains("\"id\":\"t2\"")
+        assert step_until(mut n, "thread.read", "t2", "--resume") && call(mut n, "thread.read", "{\"id\":\"t2\"}").contains("opus") && !call(mut n, "thread.read", "{\"id\":\"t2\"}").contains("Delete")
+        assert n.infos().len() == 1 && !n.infos()[0].asleep
+        assert call(mut n, "thread.wake", "{\"id\":\"t2\"}").contains("t2 is not asleep")
+        // No number is given twice.
+        start(mut n, CMD, ["/d", "/c", "echo hi"])
+        assert n.infos()[1].id == "t3"
+        // It is there after the next restart too, although it has not said anything since.
+        n.keep_now(2)
+        let third = after_it(tmp.path())
+        defer Hub.close(move third)
+        assert third.infos().len() == 1 && third.asleep[0].session == "0c1e-77" && third.asleep[0].args == ["--model", "opus"]
+    }
+}
+
+test "one that was stopped stays away, and one that Windows has ended with the server does not" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        std.sys.write_text("${tmp.path()}\\short\\claude.cmd", "@exit /b 1\r\n") ?? ()
+        std.sys.Fs.make_dir_all("${tmp.path()}\\short")?
+        std.sys.write_text("${tmp.path()}\\short\\claude.cmd", "@exit /b 1\r\n")?
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        for p in [claude.clone(), "${tmp.path()}\\short\\claude.cmd"] { let _ = run_in(mut h, p, []) }
+        says_session(mut h, "t1", "a-1")
+        says_session(mut h, "t2", "a-2")
+        assert is_over_soon(mut h, "t2")
+        let now = std.perf.now_ns()
+        assert ids_of(h.keeping(now)) == "t1 t2"
+        assert ids_of(h.keeping(now + 61_000 * MS)) == "t1"
+        let _ = call(mut h, "thread.kill", "{\"id\":\"t1\"}")
+        assert is_over_soon(mut h, "t1")
+        assert h.keeping(now).is_empty()
+    }
+}
+
+test "what cannot be woken by a press says why, and keeps no secret" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        let h = hub_at(tmp.path())
+        let _ = run_in(mut h, claude, ["--no-shell=s3cret"])
+        let _ = run_in(mut h, claude, [], ",\"vars\":[{\"name\":\"API_KEY\",\"value\":\"s3cret\"}]")
+        says_session(mut h, "t1", "a-1")
+        says_session(mut h, "t2", "a-2")
+        // It could be taken for an option.
+        says_session(mut h, "t2", "--help")
+        h.keep_now(1)
+        Hub.close(move h)
+        assert !std.sys.Fs.read_text("${tmp.path()}\\agents.json")?.contains("s3cret")
+        let n = after_it(tmp.path())
+        defer Hub.close(move n)
+        assert n.infos()[0].asleep_why.contains("--no-shell") && n.infos()[1].asleep_why.contains("variables of its own")
+        assert call(mut n, "thread.wake", "{\"id\":\"t1\"}").contains("cannot be woken") && n.threads.is_empty() && n.asleep[1].session == "a-2"
+        // It can be renamed and let go.
+        let _ = call(mut n, "thread.rename", "{\"id\":\"t1\",\"name\":\"old\"}")
+        assert n.infos()[0].name == "old"
+        for id in ["t1", "t2"] { let _ = call(mut n, "thread.remove", "{\"id\":\"$id\"}") }
+        assert n.infos().is_empty()
+        n.keep_now(2)
+        // With nobody asleep the next one begins anew.
+        let last = after_it(tmp.path())
+        defer Hub.close(move last)
+        assert last.name == "server-2" && last.infos().is_empty()
+        start(mut last, CMD, ["/d", "/c", "echo hi"])
+        assert last.infos()[0].id == "t1"
+    }
+}
+
+test "no conversation is open in two programs, and a folder that is gone is said" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let .Some(k) = origin_of("t5", proto.RunParams { program: claude.clone(), args: [], cwd: "C:\\" }, 7) else { assert false; return }
+        h.asleep = [Kept { session: "a-1", ..k.clone() }, Kept { id: "t6", session: "a-2", cwd: "C:\\no-such-folder-xyz", ..k.clone() }]
+        let _ = run_in(mut h, claude, [])
+        says_session(mut h, "t1", "a-1")
+        assert call(mut h, "thread.wake", "{\"id\":\"t5\"}").contains("t1 has this conversation already")
+        assert call(mut h, "thread.wake", "{\"id\":\"t6\"}").contains("error") && h.asleep.len() == 2
+        assert call(mut h, "thread.wake", "{\"id\":\"t9\"}").contains("no thread t9")
+    }
+}
+
+priv fn begins(id: str, cwd: str, at: str, more: str = "\"originator\":\"codex-tui\",\"source\":\"cli\"") -> str {
+    "{\"timestamp\":\"$at\",\"type\":\"session_meta\",\"payload\":{\"id\":\"$id\",\"timestamp\":\"$at\",\"cwd\":${std.json.encode(cwd)},$more}}\n"
+}
+
+test "the conversation of Codex is found if there is no doubt" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-codex")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let day = "${tmp.path()}\\sessions\\2026\\12\\31"
+        std.sys.Fs.make_dir_all(day)?
+        let since = (std.time.parse_rfc3339("2026-12-31T10:00:00Z")?.ns / 1_000_000_000).to_u64()
+        assert codex_began(tmp.path(), "C:\\code", since).is_empty() && codex_began("", "C:\\code", since).is_empty()
+        std.sys.write_text("$day\\rollout-1.jsonl", begins("old", "C:\\code", "2026-12-31T09:59:00Z"))?
+        std.sys.write_text("$day\\rollout-2.jsonl", begins("other", "C:\\web", "2026-12-31T10:01:00Z"))?
+        std.sys.write_text("$day\\rollout-3.jsonl", begins("sub", "C:\\code", "2026-12-31T10:01:00Z", "\"originator\":\"codex-tui\",\"source\":{\"subagent\":\"x\"}"))?
+        std.sys.write_text("$day\\rollout-4.jsonl", begins("desk", "C:\\code", "2026-12-31T10:01:00Z", "\"originator\":\"Codex Desktop\",\"source\":\"vscode\""))?
+        std.sys.write_text("$day\\rollout-5.jsonl", "nothing")?
+        assert codex_began(tmp.path(), "C:\\code", since).is_empty()
+        std.sys.write_text("$day\\rollout-6.jsonl", "${begins("mine", "c:\\Code\\", "2026-12-31T10:02:00.5Z")}{\"type\":\"x\"}\n")?
+        assert codex_began(tmp.path(), "C:\\code", since) == ["mine"]
+        std.sys.write_text("$day\\rollout-7.jsonl", begins("second", "C:\\code", "2026-12-31T10:03:00Z"))?
+        assert codex_began(tmp.path(), "C:\\code", since).len() == 2
+    }
+}
+
+/// The arguments that the stand-in in `t1` has printed.
+priv fn shown_args(mut h: Hub) -> str { h.threads[0].text(40).replace("\"", "").replace("args=", "").split(";")[0].trim().clone() }
+
+test "Codex in a terminal goes on with its conversation, or shows its own list" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-codex")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let codex = sleeper_in(tmp.path(), "codex")?
+        let day = "${tmp.path()}\\codex\\sessions\\2027\\01\\15"
+        std.sys.Fs.make_dir_all(day)?
+        let h = hub_at(tmp.path())
+        h.wall_s = 1_700_000_000
+        let _ = run_in(mut h, codex, ["-m", "x", "Go"])
+        h.keep_now(1)
+        Hub.close(move h)
+        let none = after_it(tmp.path())
+        assert none.infos().is_empty()
+        Hub.close(move none)
+        std.sys.write_text("$day\\rollout-1.jsonl", begins("c-1", "C:\\", "2024-01-15T10:00:00Z"))?
+        let one = after_it(tmp.path())
+        assert one.asleep[0].session == "c-1"
+        let _ = call(mut one, "thread.wake", "{\"id\":\"t1\"}")
+        assert step_until(mut one, "thread.read", "t1", "c-1")
+        assert shown_args(mut one) == "resume -m x c-1"
+        Hub.close(move one)
+        std.sys.write_text("$day\\rollout-2.jsonl", begins("c-2", "C:\\", "2026-12-01T11:00:00Z"))?
+        let two = after_it(tmp.path())
+        defer Hub.close(move two)
+        let _ = call(mut two, "thread.wake", "{\"id\":\"t1\"}")
+        assert step_until(mut two, "thread.read", "t1", ";") && shown_args(mut two) == "resume -m x"
+    }
+}
+
+test "the limits of Codex come from the file that changed last, and only from what Codex itself wrote there" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vein-codex")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let day = "${tmp.path()}\\sessions\\2026\\12\\31"
+        std.sys.Fs.make_dir_all(day)?
+        assert codex_told(tmp.path(), "", 0) is .None
+        std.sys.write_text("$day\\rollout-1.jsonl", "${"{\"x\":1}\n".repeat(50_000)}${counted_line(70)}${counted_line(71)}{\"type\":\"response_item\",\"payload\":{\"text\":\"\\\"rate_limits\\\"\"}}\n")?
+        let .Some((l, file)) = codex_told(tmp.path(), "", 0) else { assert false; return }
+        assert l.hours == .Some(proto.Limit { used: 71, resets: 9 }) && file.ends_with("rollout-1.jsonl")
+        // It is not read again as long as nothing was written.
+        assert codex_told(tmp.path(), file, l.at) is .None
+    }
+}
+
+test "the windows hear of limits when they change" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-limits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let _ = run_in(mut h, sleeper_in(tmp.path(), "claude")?, [])
+        let _ = call(mut h, "thread.watch", "{}")
+        let _ = h.notices()
+        let _ = call(mut h, "limits.report", limits_report(42, "t1"))
+        assert h.notices().any({ n => n.line.contains("limits.changed") && n.line.contains("42") })
+        for (used, thread) in [(42u64, "t1"), (50u64, "t9")] { let _ = call(mut h, "limits.report", limits_report(used, thread)) }
+        assert !h.notices().any({ n => n.line.contains("limits.changed") })
+        // The week stays when only the hours are told.
+        h.take_limits(proto.AgentLimits { agent: "claude", week: .Some(proto.Limit { used: 5, resets: 99 }), at: h.wall_s })
+        let _ = call(mut h, "limits.report", limits_report(43, "t1"))
+        assert call(mut h, "limits.show", "{}").contains("\"used\":43") && call(mut h, "limits.show", "{}").contains("\"used\":5")
+    }
+}

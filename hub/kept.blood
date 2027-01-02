@@ -1,0 +1,158 @@
+/// The agents that go on after a restart: what is written down of those that run, and waking those that the last server had.
+namespace hub
+
+priv const KEPT_FILE: str = "agents.json"
+/// Windows ends the agents before the server when it shuts down. So one that has ended by itself counts as running for this long.
+priv const LINGER_MS: u64 = 60_000
+priv const KEEP_NS: u64 = 500_000_000
+/// How long until the file is tried again that could not be written.
+priv const AGAIN_NS: u64 = 5_000_000_000
+
+/// What is written down of an agent. `args` are its options without its messages, `cant` is why it cannot be woken by a press, or empty,
+/// and `session` is what its program calls the conversation. Codex can have none, and then shows its own list. `started` is in seconds
+/// since 1970.
+@derive(Eq, Show, std.Json)
+pub struct Kept {
+    id: str, name: str, agent: str, program: str, args: Vec<str>, cant: str = "", cwd: str, chat: bool = false,
+    tree: Option<proto.Tree> = .None, parent: Option<str> = .None, started: u64, session: str = "", vars: bool = false
+}
+
+/// The file. `name` is that of the server, and `next` the number of its next thread.
+@derive(Eq, std.Json) struct KeptFile { name: str, next: u64, agents: Vec<Kept> }
+
+/// What was written last, and when it is looked at again.
+struct Keeping { written: str = "", next_ns: u64 = 0 }
+
+fn is_asleep(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id is asleep since a restart; a person can wake it in the window or with vein wake $id") }
+
+/// What is kept of thread `id` that is started with `p` at `wall_s`, or nothing if it cannot go on later.
+fn origin_of(id: str, p: proto.RunParams, wall_s: u64) -> Option<Kept> {
+    let agent = proto.agent_name(p.program)
+    let k = Kept { id: id.clone(), name: p.name.clone(), agent: agent.clone(), program: p.program.clone(), args: [], cwd: p.cwd.clone(), chat: p.chat, tree: p.tree.clone(), parent: p.parent.clone(), started: wall_s }
+    match carried(agent, p.args.view_of()) {
+        .No => return .None
+        .Yes(args) => k.args = args.clone()
+        .Odd(what) => k.cant = "It was started with $what, which Vein does not write down."
+    }
+    k.vars = !p.vars.is_empty()
+    if k.vars { k.cant = "It was started with variables of its own, which Vein does not write down." }
+    .Some(move k)
+}
+
+fn Kept.info(k: Kept) -> proto.ThreadInfo {
+    proto.ThreadInfo {
+        id: k.id.clone(), name: name_for(k.name, k.agent), agent: k.agent.clone(), cwd: k.cwd.clone(), status: .Exited, parent: k.parent.clone(), tree: k.tree.clone(), chat: k.chat
+        asleep: true, asleep_why: k.cant.clone()
+    }
+}
+
+/// Whether there is a conversation to go on with. Codex in a terminal does not tell, so the next server looks for it.
+priv fn Kept.can_go_on(k: Kept) -> bool { !k.session.is_empty() || (k.agent == "codex" && !k.chat) }
+
+fn Hub.sleeper(h: Hub, id: str) -> Option<proto.ThreadInfo> { match h.asleep.find_index({ k => k.id == id }) { .Some(at) => .Some(h.asleep[at].info()), .None => .None } }
+
+/// The agent in `thread` has said what it calls its conversation.
+fn Hub.has_session(mut h: Hub, thread: str, session: str) {
+    if !is_agent_id(session) || session.starts_with("-") { return }
+    if h.find(thread) is .Some(at) { if h.threads[at].origin is .Some(k) && k.session != session { h.threads[at].origin = .Some(Kept { session: session.clone(), ..k.clone() }) } }
+    if h.find_chat(thread) is .Some(at) { if h.chats[at].origin is .Some(k) && k.session != session { h.chats[at].origin = .Some(Kept { session: session.clone(), ..k.clone() }) } }
+}
+
+/// Those that would be asleep if the server ended now.
+fn Hub.keeping(mut h: Hub, now_ns: u64) -> Vec<Kept> {
+    let all = [k.clone() for k in h.asleep]
+    for i in 0..h.threads.len() {
+        let over = h.threads[i].info.status == .Exited
+        if over && h.threads[i].over_ns == 0 { h.threads[i].over_ns = now_ns }
+        if over && (h.threads[i].killed || ms_between(h.threads[i].over_ns, now_ns) >= LINGER_MS) { h.threads[i].origin = .None }
+        if h.threads[i].origin is .Some(k) && k.can_go_on() { all.push(Kept { name: h.threads[i].info.name.clone(), ..k.clone() }) }
+    }
+    for i in 0..h.chats.len() {
+        let over = h.chats[i].info.status == .Exited
+        if over && h.chats[i].over_ns == 0 { h.chats[i].over_ns = now_ns }
+        if over && (h.chats[i].killed || ms_between(h.chats[i].over_ns, now_ns) >= LINGER_MS) { h.chats[i].origin = .None }
+        let .Some(k) = h.chats[i].origin else { continue }
+        let told = h.chats[i].talk.conversation()
+        let now = Kept { name: h.chats[i].info.name.clone(), session: if told.is_empty() { k.session.clone() } else { told }, ..k.clone() }
+        if now.can_go_on() { all.push(move now) }
+    }
+    all.sort_by({ x, y => number_of(x.id).cmp(number_of(y.id)) })
+    all
+}
+
+/// Writes down what has changed, now and then.
+fn Hub.keep(mut h: Hub, now_ns: u64) needs { std.sys.Fs } {
+    if now_ns < h.kept.next_ns { return }
+    h.kept.next_ns = now_ns + KEEP_NS
+    h.keep_now(now_ns)
+}
+
+fn Hub.keep_now(mut h: Hub, now_ns: u64) needs { std.sys.Fs } {
+    if h.home.is_empty() { return }
+    let file = KeptFile { name: h.name.clone(), next: h.next_id, agents: h.keeping(now_ns) }
+    // Without anyone to wake, the next server begins anew.
+    if file.agents.is_empty() { if h.kept.written.is_empty() { return }; file.name = ""; file.next = 1 }
+    let text = std.json.encode(file)
+    if text == h.kept.written { return }
+    if (try std.sys.Fs.write_atomic(std.path.join(h.home, KEPT_FILE), std.bytes.of_str(text))) is .Err(_) { h.kept.next_ns = now_ns + AGAIN_NS; return }
+    h.kept.written = text
+}
+
+/// Takes over the agents of the last server, asleep, with its name and its numbers, so that whoever knows one of them still means the same.
+fn Hub.recall(mut h: Hub) needs { std.sys.Fs } {
+    if h.home.is_empty() { return }
+    let file = try { std.json.decode<KeptFile>(std.sys.Fs.read_text(std.path.join(h.home, KEPT_FILE))?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return }
+    let next = file.next
+    for k in file.agents {
+        if !k.id.starts_with("t") || number_of(k.id) == 0 || h.asleep.any({ o => o.id == k.id }) { continue }
+        next = std.num.max<u64>(next, number_of(k.id) + 1)
+        let now = k.clone()
+        if k.agent == "codex" && !k.chat {
+            let all = codex_began(h.codex_home, k.cwd, k.started)
+            if !k.session.is_empty() && !all.contains(k.session) { all.push(k.session.clone()) }
+            // Nothing was ever said to it.
+            if all.is_empty() { continue }
+            now.session = if all.len() == 1 { all[0].clone() } else { "" }
+        }
+        h.asleep.push(move now)
+    }
+    if h.asleep.is_empty() { return }
+    h.kept.written = "?"
+    h.next_id = next
+    if !file.name.is_empty() { h.name = file.name.clone() }
+}
+
+/// Forgets an agent that is asleep. Returns whether there was one.
+fn Hub.let_sleep(mut h: Hub, id: str) -> bool {
+    let .Some(at) = h.asleep.find_index({ k => k.id == id }) else { return false }
+    let _ = h.asleep.try_remove(at)
+    true
+}
+
+/// Starts the program of an agent that is asleep, so that it goes on with its conversation. Nothing is said to it.
+fn Hub.wake(mut h: Hub, p: proto.WakeParams, now_ns: u64) -> proto.ThreadInfo
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
+    let .Some(at) = h.asleep.find_index({ k => k.id == p.id }) else {
+        fail if h.info_of(p.id) is .Some(_) { jsonrpc.RpcError.new(proto.ERR_BUSY, "thread ${p.id} is not asleep") } else { no_thread(p.id) }
+    }
+    let k = h.asleep[at].clone()
+    if !k.cant.is_empty() { fail jsonrpc.RpcError.new(proto.ERR_SPAWN, "thread ${p.id} cannot be woken. ${k.cant}") }
+    // Two programs would both write it.
+    if h.who_has(k.session) is .Some(other) { fail jsonrpc.RpcError.new(proto.ERR_BUSY, "thread $other has this conversation already") }
+    let run = proto.RunParams {
+        program: k.program.clone(), args: resumed(k.agent, k.chat, k.args, k.session), cwd: k.cwd.clone(), name: k.name.clone(), parent: k.parent.clone()
+        rows: p.rows, cols: p.cols, tree: k.tree.clone(), chat: k.chat
+    }
+    let info = h.begin(k.id, run, .Some(Kept { started: h.wall_s, ..k.clone() }), now_ns)?
+    if k.chat && h.find_chat(k.id) is .Some(c) { h.chats[c].talk.goes_on(k.session) }
+    let _ = h.let_sleep(k.id)
+    info
+}
+
+/// The thread whose program has the conversation `session` open.
+priv fn Hub.who_has(h: Hub, session: str) -> Option<str> {
+    if session.is_empty() { return .None }
+    for t in h.threads { if t.info.status != .Exited && t.origin is .Some(k) && k.session == session { return .Some(t.info.id.clone()) } }
+    for c in h.chats { if c.info.status != .Exited && ((c.origin is .Some(k) && k.session == session) || c.talk.conversation() == session) { return .Some(c.info.id.clone()) } }
+    .None
+}
