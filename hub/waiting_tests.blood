@@ -17,6 +17,13 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
 priv fn write_to(mut h: Hub, text: str, from: str = "", answer: bool = false, conn: u64 = 9) -> str
 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { by(mut h, conn, "thread.send", std.json.encode(proto.SendParams { id: "t1", text: text.clone(), from: from.clone(), answer })) }
 
+/// What becomes of a message, as its sender is told.
+priv fn fate_of(line: str) -> proto.SendResult { read_fate(line) ?? proto.SendResult { becomes: .Goes, ahead: 99 } }
+priv fn read_fate(line: str) -> proto.SendResult fails { jsonrpc.Error } {
+    let r = jsonrpc.parse_response(line.replace("now {", "{"))?
+    r.decode_result<proto.SendResult>()?
+}
+
 /// The turn of the chat ends with the answer `text`.
 priv fn turn_ends(mut h: Hub, text: str) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, HubSys } {
     h.chats[0].talk.take(says_done(text))
@@ -29,7 +36,7 @@ priv fn chat_at_work(mut h: Hub, dir: str) needs { pty.PtySys, std.os.Libc, std.
     let _ = by(mut h, 9, "thread.run", chat_params("$dir\\claude.cmd"))
     start(mut h, CMD, ["/d", "/k"])
     h.chats[0].talk.take(IS_READY)
-    assert write_to(mut h, "first").contains("\"result\":null") && h.chats[0].info.status == .Working
+    assert fate_of(write_to(mut h, "first")) == proto.SendResult { becomes: .Goes } && h.chats[0].info.status == .Working
 }
 
 priv fn texts(h: Hub) -> Vec<str> { [w.text.clone() for w in h.chats[0].talk.waiting()] }
@@ -84,24 +91,124 @@ test "a window that goes while it changes a message leaves it as it was" {
     }
 }
 
-test "an agent whose message was removed is told so once" {
+test "an agent whose message was removed is told so once, and its next one is taken" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         let tmp = std.test.TempDir.with_prefix("vein-waits")?
         defer std.test.TempDir.close_quiet(move tmp)
         let h = Hub.new("s", "0.24.0")
         defer Hub.close(move h)
         chat_at_work(mut h, tmp.path())?
-        for (text, from) in [("mine", ""), ("look at a", "t2"), ("look at b", "t2")] { assert write_to(mut h, text, from).contains("\"result\":null") }
+        for (text, from) in [("mine", ""), ("look at a", "t2"), ("look at b", "t2")] { assert fate_of(write_to(mut h, text, from)).becomes == .Waits }
         assert h.chats[0].talk.waiting()[1].from == "t2" && h.chats[0].talk.queued()[1].starts_with("[Message from t2 ")
         // Nobody has heard it yet.
         assert h.said.is_empty() && do_queue(mut h, 7, 3, 1, .Hold).contains("was written by another agent")
         let _ = do_queue(mut h, 7, 2, 1, .Remove)
         let _ = do_queue(mut h, 7, 3, 1, .Remove)
-        let told = write_to(mut h, "look at c", "t2")
-        assert told.contains("-32007") && told.contains("look at a") && told.contains("was removed") && texts(h) == ["look at b"]
-        assert write_to(mut h, "look at c", "t2").contains("\"result\":null") && texts(h) == ["look at b", "look at c"]
+        assert fate_of(write_to(mut h, "look at c", "t2")) == proto.SendResult { becomes: .Waits, ahead: 1, notes: ["your message \"look at a\" was removed before t1 got it"] }
+        assert fate_of(write_to(mut h, "look at d", "t2")).notes.is_empty() && texts(h) == ["look at b", "look at c", "look at d"]
         turn_ends(mut h, "")
         assert h.said.len() == 1 && h.said[0].message.text == "look at b" && h.said[0].message.from == "t2"
+    }
+}
+
+test "whoever sends hears what becomes of it, and idle means that nothing goes by itself" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for how in ["stop", "error", "held"] {
+            let tmp = std.test.TempDir.with_prefix("vein-waits")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let h = Hub.new("s", "0.24.0")
+            defer Hub.close(move h)
+            chat_at_work(mut h, tmp.path())?
+            let _ = by_window(mut h, "mine", 0)
+            if how == "stop" { let _ = by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}") }
+            if how == "held" { let _ = do_queue(mut h, 7, 2, 1, .Hold) }
+            if how == "error" { h.chats[0].talk.take(FAILED_TURN); let _ = h.step(std.perf.now_ns()) } else { turn_ends(mut h, "") }
+            let sent = fate_of(write_to(mut h, "please", "t2", false, 21))
+            assert sent == match how { "stop" => proto.SendResult { becomes: .Paused, ahead: 1 }, "held" => proto.SendResult { becomes: .Held, ahead: 1 }, _ => proto.SendResult { becomes: .Goes } }
+            let waited = by(mut h, 21, "thread.wait", std.json.encode(proto.WaitParams { id: "t1", until: [.Idle], timeout_ms: 60_000 }))
+            if how == "stop" { assert waited.contains("\"waits\":2,\"paused\":2") && waited.contains("\"timed_out\":false"); continue }
+            assert waited == "later" && h.due(std.perf.now_ns()).is_empty()
+            if how == "held" { let _ = do_queue(mut h, 7, 2, 1, .LetGo); turn_ends(mut h, ""); assert given(h)[1] == "mine" && given(h)[2].ends_with("please") }
+            turn_ends(mut h, "")
+            assert h.due(std.perf.now_ns()).len() == 1
+            if how == "error" { assert texts(h) == ["mine"] && info(mut h).paused == 1 }
+        }
+    }
+}
+
+priv const FAILED_TURN: str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Overloaded\"}"
+
+/// A person writes in a window, and has seen the messages up to `seen`.
+priv fn by_window(mut h: Hub, text: str, seen: u64) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { by(mut h, 7, "thread.send", std.json.encode(proto.SendParams { id: "t1", text: text.clone(), seen: .Some(seen) })) }
+
+test "a person's stop is told to those whose messages it pauses" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-waits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.24.0")
+        defer Hub.close(move h)
+        chat_at_work(mut h, tmp.path())?
+        let _ = write_to(mut h, "a", "t2")
+        for _ in 0..2 { let _ = by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}") }
+        let next = fate_of(write_to(mut h, "b", "t2"))
+        assert next.becomes == .Paused && next.notes.len() == 1 && next.notes[0].contains("a person has stopped t1")
+        assert fate_of(write_to(mut h, "c", "t2")).notes.is_empty()
+    }
+}
+
+test "vein ask without a text never gets an older answer while its message waits or was removed" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-waits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = Hub.new("s", "0.24.0")
+        defer Hub.close(move h)
+        chat_at_work(mut h, tmp.path())?
+        let wait = std.json.encode(proto.WaitParams { id: "t1", until: [.Idle, .Blocked], timeout_ms: 60_000, answer: true, gone_on: true, from: .Some("t2") })
+        for text in ["one", "two"] { assert fate_of(write_to(mut h, text, "t2", true, 21)).becomes == .Waits }
+        // The one who asked has given up, and asks again from another connection.
+        h.forget(21)
+        let _ = by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}")
+        turn_ends(mut h, "Old answer.")
+        assert by(mut h, 22, "thread.wait", wait) == "later" && h.due(std.perf.now_ns()).is_empty()
+        let late = h.due(std.perf.now_ns() + 61_000 * MS)
+        assert late.len() == 1 && late[0].1.contains("\"timed_out\":true") && late[0].1.contains("\"own\":\"Paused\"")
+        // Somebody else has nothing there, so the last answer is meant.
+        assert by(mut h, 23, "thread.wait", wait.replace("\"t2\"", "\"t3\"")).contains("Old answer.")
+        assert by(mut h, 22, "thread.wait", wait) == "later" && do_queue(mut h, 7, 3, 0, .GoOn).contains("result")
+        turn_ends(mut h, "Answer one.")
+        turn_ends(mut h, "Answer two.")
+        let got = h.due(std.perf.now_ns())
+        assert got.len() == 1 && got[0].1.contains("Answer two.")
+        // One that is removed is told once, and after that the last answer is all there is.
+        let _ = write_to(mut h, "three", "", false, 24)
+        let _ = write_to(mut h, "four", "t2", false, 24)
+        assert do_queue(mut h, 7, 5, 1, .Remove).contains("four")
+        turn_ends(mut h, "Answer three.")
+        assert by(mut h, 25, "thread.wait", wait).contains("was removed before t1 got it") && by(mut h, 25, "thread.wait", wait).contains("Answer three.")
+        assert fate_of(write_to(mut h, "five", "t2")).notes.is_empty()
+    }
+}
+
+test "a first task that is held or paused says so" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        for how in ["held", "stop"] {
+            let tmp = std.test.TempDir.with_prefix("vein-waits")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            std.sys.write_text("${tmp.path()}\\claude.cmd", "@findstr nothing-has-this\r\n")?
+            let h = Hub.new("s", "0.24.0")
+            defer Hub.close(move h)
+            let p = proto.RunParams { program: "${tmp.path()}\\claude.cmd", args: [], cwd: "C:\\", chat: true, task: "fix it" }
+            let _ = by(mut h, 9, proto.run_method(p), std.json.encode(p))
+            let _ = if how == "held" { do_queue(mut h, 7, 1, 1, .Hold) } else { by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}") }
+            h.chats[0].talk.take(IS_READY)
+            let later = std.perf.now_ns() + 1000 * MS
+            let _ = h.step(later)
+            assert given(h).is_empty() && info(mut h).task_waits is .Some(w) && w.stage == .Held && w.text == "fix it" && w.why.contains(if how == "held" { "is changing it" } else { "are paused" })
+            let _ = if how == "held" { do_queue(mut h, 7, 1, 1, .LetGo) } else { do_queue(mut h, 7, 1, 0, .GoOn) }
+            let _ = h.step(later + 1000 * MS)
+            assert given(h) == ["fix it"] && info(mut h).task_waits is .None && h.chats[0].first is .None
+        }
     }
 }
 
@@ -114,13 +221,13 @@ test "vein ask gets the answer to its own message, or hears that it was removed"
         chat_at_work(mut h, tmp.path())?
         let wait = std.json.encode(proto.WaitParams { id: "t1", until: [.Idle, .Blocked], timeout_ms: 60_000, answer: true, gone_on: true })
         for (conn, text) in [(21u64, "one"), (22u64, "two"), (23u64, "three")] {
-            assert write_to(mut h, text, "t2", true, conn).contains("\"result\":null") && by(mut h, conn, "thread.wait", wait) == "later"
+            assert write_to(mut h, text, "t2", true, conn).contains("\"becomes\"") && by(mut h, conn, "thread.wait", wait) == "later"
         }
         assert do_queue(mut h, 7, 3, 1, .Remove).contains("two")
         let ended = h.due(std.perf.now_ns())
         assert ended.len() == 1 && ended[0].0 == 22 && ended[0].1.contains("-32007") && ended[0].1.contains("was removed before t1 got it")
         // It has heard of it, so the next message from there is taken.
-        assert write_to(mut h, "four", "t2").contains("\"result\":null")
+        assert write_to(mut h, "four", "t2").contains("\"becomes\"")
         // The last one is held, so the agent rests, but that one has no answer yet.
         assert do_queue(mut h, 7, 4, 1, .Up).contains("three")
         turn_ends(mut h, "")
@@ -143,7 +250,7 @@ test "whoever asks waits on while the message is kept from going out" {
         defer Hub.close(move h)
         chat_at_work(mut h, tmp.path())?
         let _ = write_to(mut h, "mine")
-        assert do_queue(mut h, 7, 2, 1, .Hold).contains("mine") && write_to(mut h, "one", "t2", true, 21).contains("\"result\":null")
+        assert do_queue(mut h, 7, 2, 1, .Hold).contains("mine") && write_to(mut h, "one", "t2", true, 21).contains("\"becomes\"")
         assert by(mut h, 21, "thread.wait", std.json.encode(proto.WaitParams { id: "t1", until: [.Idle, .Blocked], timeout_ms: 60_000, answer: true, gone_on: true })) == "later"
         turn_ends(mut h, "Old answer.")
         assert h.chats[0].info.status == .Idle && h.due(std.perf.now_ns()).is_empty()
@@ -186,10 +293,10 @@ test "more messages than can wait are refused" {
         let h = Hub.new("s", "0.24.0")
         defer Hub.close(move h)
         chat_at_work(mut h, tmp.path())?
-        for i in 0..chat.MOST_WAITING { assert write_to(mut h, "m$i").contains("\"result\":null") }
+        for i in 0..chat.MOST_WAITING { assert write_to(mut h, "m$i").contains("\"becomes\"") }
         assert write_to(mut h, "one more").contains("100 messages wait for t1 already") && texts(h).len() == 100
         turn_ends(mut h, "")
-        assert write_to(mut h, "one more").contains("\"result\":null")
+        assert write_to(mut h, "one more").contains("\"becomes\"")
     }
 }
 
@@ -204,23 +311,23 @@ test "stopping a chat keeps what waits, and everybody can see that it is paused"
         chat_at_work(mut h, tmp.path())?
         for text in ["a", "b"] { let _ = write_to(mut h, text) }
         let _ = by(mut h, 7, "thread.watch", "{}")
-        assert info(mut h).waits == 2 && !info(mut h).paused
+        assert info(mut h).waits == 2 && info(mut h).paused == 0
         assert by(mut h, 7, "chat.interrupt", "{\"id\":\"t1\"}").contains("\"result\":null")
         turn_ends(mut h, "")
-        assert info(mut h).waits == 2 && info(mut h).paused && given(h) == ["first"]
-        let told = notices_until(mut h, "\"waits\":2,\"paused\":true", 5000)
-        assert told[told.len() - 1].line.contains("\"waits\":2,\"paused\":true")
+        assert info(mut h).waits == 2 && info(mut h).paused == 2 && given(h) == ["first"]
+        let told = notices_until(mut h, "\"waits\":2,\"paused\":2", 5000)
+        assert told[told.len() - 1].line.contains("\"waits\":2,\"paused\":2")
         // One that is sent by somebody who has not seen them waits with them, and so does one of an agent.
-        assert by(mut h, 7, "thread.send", "{\"id\":\"t1\",\"text\":\"c\",\"seen\":0}").contains("\"result\":null") && write_to(mut h, "d", "t2").contains("\"result\":null")
+        assert by(mut h, 7, "thread.send", "{\"id\":\"t1\",\"text\":\"c\",\"seen\":0}").contains("\"becomes\":\"Paused\"") && write_to(mut h, "d", "t2").contains("\"becomes\"")
         assert texts(h) == ["a", "b", "c", "d"] && given(h) == ["first"]
         let early = do_queue(mut h, 7, 4, 0, .GoOn)
         assert early.contains("-32010") && early.contains("another message has come meanwhile")
         assert do_queue(mut h, 7, 5, 0, .GoOn).contains("\"text\":\"\"") && given(h) == ["first", "a"] && h.chats[0].info.status == .Working
-        assert info(mut h).waits == 3 && !info(mut h).paused
+        assert info(mut h).waits == 3 && info(mut h).paused == 0
     }
 }
 
-test "the next message of an agent ends the pause that an agent made" {
+test "vein interrupt drops what its own sender has waiting, and pauses only what persons wrote" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
         for from in ["t2", ""] {
             let tmp = std.test.TempDir.with_prefix("vein-waits")?
@@ -228,11 +335,14 @@ test "the next message of an agent ends the pause that an agent made" {
             let h = Hub.new("s", "0.24.0")
             defer Hub.close(move h)
             chat_at_work(mut h, tmp.path())?
-            let _ = write_to(mut h, "a", "t2")
+            let _ = by_window(mut h, "mine", 0)
+            for (text, who) in [("script", ""), ("a", "t2")] { let _ = write_to(mut h, text, who) }
             let _ = by(mut h, 9, "chat.interrupt", std.json.encode(proto.InterruptParams { id: "t1", from: .Some(from.clone()) }))
+            assert texts(h) == [if from.is_empty() { "a" } else { "script" }, "mine"] && info(mut h).paused == 1
             turn_ends(mut h, "")
-            assert info(mut h).paused && write_to(mut h, "b", "t2").contains("\"result\":null")
-            assert info(mut h).paused == from.is_empty() && given(h).len() == if from.is_empty() { 1 } else { 2 }
+            assert fate_of(write_to(mut h, "b", "t2")).becomes == .Waits
+            for _ in 0..2 { turn_ends(mut h, "") }
+            assert given(h).len() == 3 && texts(h) == ["mine"] && info(mut h).paused == 1 && info(mut h).status == .Idle
         }
     }
 }
@@ -245,12 +355,12 @@ test "when the program ends, what waits stays to be read, and whoever asks is to
         defer Hub.close(move h)
         chat_at_work(mut h, tmp.path())?
         let _ = write_to(mut h, "a")
-        assert write_to(mut h, "one", "t2", true, 21).contains("\"result\":null")
+        assert write_to(mut h, "one", "t2", true, 21).contains("\"becomes\"")
         assert by(mut h, 21, "thread.wait", std.json.encode(proto.WaitParams { id: "t1", until: [.Idle, .Blocked], timeout_ms: 60_000, answer: true, gone_on: true })) == "later"
         assert by(mut h, 7, "thread.kill", "{\"id\":\"t1\"}").contains("null")
         let ended = h.due(std.perf.now_ns())
         assert ended.len() == 1 && ended[0].1.contains("-32004") && ended[0].1.contains("t1 has ended before it got the message")
-        assert info(mut h).status == .Exited && info(mut h).waits == 2 && info(mut h).paused && texts(h) == ["a", "one"]
+        assert info(mut h).status == .Exited && info(mut h).waits == 2 && info(mut h).paused == 2 && texts(h) == ["a", "one"]
         assert by(mut h, 7, "thread.read", "{\"id\":\"t1\"}").contains("2 messages wait, paused")
         assert do_queue(mut h, 7, 3, 0, .GoOn).contains("-32004") && do_queue(mut h, 7, 2, 1, .Read).contains("\"text\":\"a\"")
         assert do_queue(mut h, 7, 2, 1, .Remove).contains("\"text\":\"a\"") && given(h) == ["first"] && info(mut h).waits == 1

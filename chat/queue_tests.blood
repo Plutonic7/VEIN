@@ -127,6 +127,16 @@ test "the list is told when it changes, and long messages are cut in it" {
     while full.news("t1", mut all) is .Some(m) { assert std.json.encode(m).len() < 1_000_000; if m.whole { assert m.waiting.len() == MOST_WAITING } }
 }
 
+test "the list is not told again while it is the same" {
+    let t = with_waiting(["a"])
+    let seen = Seen.new()
+    assert t.news("t1", mut seen) is .Some(n) && !n.same && n.waiting.len() == 1
+    t.take("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hm.\"}]}}")
+    assert t.news("t1", mut seen) is .Some(m) && m.same && m.waiting.is_empty() && m.queued == ["a"] && !m.entries.is_empty()
+    t.say("b")
+    assert t.news("t1", mut seen) is .Some(l) && !l.same && l.waiting.len() == 2
+}
+
 test "the next agent gets what waits, with its ids and while it is held" {
     let old = with_waiting(["a", "b"])
     assert act(mut old, 2, 1, .Hold) == "a"
@@ -182,32 +192,90 @@ test "what is sent while paused goes last, and lets all go on only if the person
     assert !t.paused() && texts(t) == ["a", "b", "c"]
     for _ in 0..3 { t.take(TURN_DONE) }
     assert given(t) == ["first", "a", "b", "c"]
-    // An older window cannot show the pause, and a person at a command line cannot see it.
+    // A program that does not say what was seen is no window, so a person's stop holds for it too.
     let u = with_waiting(["a"])
     u.interrupt()
     u.take(TURN_DONE)
-    u.say("b")
-    assert !u.paused() && given(u) == ["first", "a"] && texts(u) == ["b"]
+    let script = u.enqueue("b")
+    assert texts(u) == ["a", "b"] && given(u) == ["first"] && u.becomes(script) == proto.SendResult { becomes: .Paused, ahead: 1 }
 }
 
-test "an agent ends only the pause of an agent" {
-    for by_agent in [true, false] {
-        let t = with_waiting(["a"])
-        t.interrupt(by_agent)
-        t.take(TURN_DONE)
-        assert t.paused()
-        let _ = t.enqueue("b", "t2")
-        assert t.paused() != by_agent && given(t).len() == if by_agent { 2 } else { 1 }
-    }
+test "a person's stop pauses all, also what agents send afterwards" {
+    let t = with_waiting([])
+    t.interrupt()
+    t.take(TURN_DONE)
+    assert !t.paused()
+    let id = t.enqueue("b", "t2")
+    assert t.paused() && given(t) == ["first"] && t.becomes(id).becomes == .Paused && t.waiting()[0].paused
+    // What a person sends who has seen it lets all go on, and so does one who has nothing in front.
+    let _ = t.enqueue("c", "", "", .Some(id))
+    assert !t.paused() && given(t) == ["first", "b"] && texts(t) == ["c"]
+    let u = with_waiting([])
+    u.interrupt()
+    u.take(TURN_DONE)
+    u.say("on")
+    u.take(TURN_DONE)
+    let _ = u.enqueue("b", "t2")
+    assert given(u) == ["first", "on", "b"]
+}
+
+test "the stop of an agent pauses only what persons wrote, and drops what it has waiting itself" {
+    let t = with_waiting(["mine"])
+    let own = t.enqueue("own", "t2")
+    let _ = t.enqueue("other", "t3")
+    let _ = t.enqueue("script")
+    t.interrupt(.Some("t2"))
+    assert t.fate(own) == .Removed && texts(t) == ["other", "script", "mine"] && [w.paused for w in t.waiting()] == [false, false, true] && t.paused_count() == 1
+    for _ in 0..3 { t.take(TURN_DONE) }
+    assert given(t) == ["first", "other", "script"] && texts(t) == ["mine"] && t.status() == .Idle
+    // The next of them goes past it, and does not let it go.
+    let next = t.enqueue("next", "t2")
+    assert given(t)[3] == "next" && t.becomes(next).becomes == .Goes && t.paused()
+    // A command line outside Vein drops only what such ones sent.
+    let u = with_waiting(["mine"])
+    let _ = u.enqueue("script")
+    let _ = u.enqueue("other", "t3")
+    u.interrupt(.Some(""))
+    assert texts(u) == ["other", "mine"]
     // A person's stop is stronger, in both orders.
     for first in [true, false] {
-        let t = with_waiting(["a"])
-        t.interrupt(first)
-        t.interrupt(!first)
-        t.take(TURN_DONE)
-        let _ = t.enqueue("b", "t2")
-        assert t.paused()
+        let v = with_waiting(["a"])
+        v.interrupt(if first { .Some("t3") } else { .None })
+        v.interrupt(if first { .None } else { .Some("t3") })
+        v.take(TURN_DONE)
+        let id = v.enqueue("b", "t2")
+        assert v.becomes(id).becomes == .Paused && given(v) == ["first"]
     }
+}
+
+test "nothing goes past a message that is held, whoever wrote it" {
+    let t = with_waiting(["mine"])
+    assert act(mut t, 2, 1, .Hold) == "mine"
+    t.take(TURN_FAILED)
+    let id = t.enqueue("b", "t2")
+    assert texts(t) == ["mine", "b"] && given(t) == ["first"] && t.becomes(id) == proto.SendResult { becomes: .Held, ahead: 1 } && t.is_held_up()
+    // Afterwards the person's stays, paused, and the other one goes.
+    assert act(mut t, 2, 1, .LetGo) == "mine" && given(t) == ["first", "b"] && texts(t) == ["mine"] && !t.is_held_up()
+}
+
+test "the list shows what goes past above what is paused, and nothing is moved across" {
+    let t = with_waiting(["a", "b"])
+    t.interrupt(.Some("t9"))
+    let _ = t.enqueue("x", "t2")
+    let _ = t.enqueue("y", "t2")
+    assert texts(t) == ["x", "y", "a", "b"]
+    assert act(mut t, 2, 1, .Up) == "a" && act(mut t, 5, 1, .Down) == "y" && texts(t) == ["x", "y", "a", "b"]
+    assert act(mut t, 3, 1, .Next) == "b" && texts(t) == ["x", "y", "b", "a"]
+    // One more of an agent does not keep the person from going on, because it goes before that anyway.
+    assert act(mut t, 3, 1, .GoOn) == "" && [w.paused for w in t.waiting()] == [false, false, false, false] && texts(t) == ["x", "y", "b", "a"]
+}
+
+test "nothing goes on while the agent asks something" {
+    let t = with_waiting(["a"])
+    t.interrupt()
+    t.take(TURN_DONE)
+    t.take("{\"type\":\"control_request\",\"request_id\":\"r\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"rm a\"},\"tool_use_id\":\"x\"}}")
+    assert t.status() == .Blocked && act(mut t, 2, 0, .GoOn) == "no: Asks" && t.paused() && given(t) == ["first"]
 }
 
 test "an error that ends the turn pauses what waits" {
@@ -215,13 +283,11 @@ test "an error that ends the turn pauses what waits" {
     t.take(TURN_FAILED)
     assert t.paused() && texts(t) == ["a"] && given(t) == ["first"] && t.problem() is .Some(_)
     let _ = t.enqueue("b", "t2")
-    assert t.paused()
-    // If only agents have written, the next of them goes on, because nobody else may be there.
+    assert t.paused() && given(t) == ["first", "b"] && texts(t) == ["a"]
+    // What agents have sent goes on by itself, because nobody else may be there.
     let u = with_waiting([])
     let _ = u.enqueue("x", "t2")
     u.take(TURN_FAILED)
-    assert u.paused() && given(u) == ["first"]
-    let _ = u.enqueue("y", "t2")
     assert !u.paused() && given(u) == ["first", "x"]
     // With nothing waiting, there is nothing to pause.
     let v = with_waiting([])
@@ -263,22 +329,48 @@ test "the list says that it is paused, and so does the text of the conversation"
 
 priv fn queue_dice(mut seed: u64, below: u64) -> u64 { seed = (seed * 1103515245 + 12345) % 2147483648; seed / 65536 % below }
 
-/// What should be in the list: the id, the version and the text of each.
-priv struct Model { list: Vec<(u64, u64, str)>, holds: Vec<(u64, u64)>, went: Vec<str>, removed: u64 = 0, busy: bool = true, stops: bool = false, paused: bool = false, over: bool = false }
+/// What should be in the list, where `who` is the thread that sent it, or "person". `pause` is who is paused: "", "persons" or "all".
+priv struct Due { id: u64, version: u64 = 1, text: str, who: str }
+priv struct Model { list: Vec<Due>, holds: Vec<(u64, u64)>, went: Vec<str>, removed: u64 = 0, busy: bool = true, stops: bool = false, pause: str = "", over: bool = false, leaves: bool = false }
+
+priv fn Model.keeps(m: Model, d: Due) -> bool { m.pause == "all" || (m.pause == "persons" && d.who == "person") }
+priv fn Model.held(m: Model, id: u64) -> bool { m.holds.any({ h => h.1 == id }) }
+priv fn Model.newer(m: Model, item: u64) -> bool { m.list.any({ d => d.id > item && m.keeps(d) }) }
+priv fn Model.trouble(mut m: Model) { if m.pause.is_empty() && m.list.any({ d => d.who == "person" }) { m.pause = "persons" } }
+priv fn Model.drop_at(mut m: Model, at: u64) { let id = m.list[at].id; let _ = m.list.try_remove(at); m.holds.retain { h => h.1 != id }; m.removed += 1 }
+
+/// Between two that are held, those that may go stand first.
+priv fn Model.sorted(mut m: Model) {
+    if m.pause == "persons" && !m.list.any({ d => d.who == "person" }) { m.pause = "" }
+    if m.pause != "persons" { return }
+    let (out, go, stay): (Vec<Due>, Vec<Due>, Vec<Due>) = ([], [], [])
+    for d in m.list {
+        if !m.held(d.id) { if m.keeps(d) { stay.push(d.clone()) } else { go.push(d.clone()) }; continue }
+        for x in go { out.push(x.clone()) }
+        for x in stay { out.push(x.clone()) }
+        go.clear()
+        stay.clear()
+        out.push(d.clone())
+    }
+    for x in go { out.push(x.clone()) }
+    for x in stay { out.push(x.clone()) }
+    m.list = out
+}
 
 /// The first one goes out if nothing keeps it.
 priv fn Model.goes(mut m: Model) {
-    if m.list.is_empty() { m.paused = false }
-    if m.busy || m.paused || m.over || m.list.is_empty() || m.holds.any({ h => h.1 == m.list[0].0 }) { return }
-    m.went.push(m.list[0].2.clone())
+    m.sorted()
+    if m.busy || m.over || m.leaves || m.list.is_empty() || m.keeps(m.list[0]) || m.held(m.list[0].id) { return }
+    m.went.push(m.list[0].text.clone())
     let _ = m.list.try_remove(0)
     m.busy = true
-    if m.list.is_empty() { m.paused = false }
+    m.stops = false
 }
 
 test "at random, every message goes out at most once, in the order shown, or is still there" {
     let seed: u64 = 77
-    for round in 0..200 {
+    let (switches, passes): (u64, u64) = (0, 0)
+    for round in 0..300 {
         let t = with_waiting([])
         let m = Model { list: [], holds: [], went: ["first"] }
         let wrote: u64 = 0
@@ -286,34 +378,59 @@ test "at random, every message goes out at most once, in the order shown, or is 
             let conn = queue_dice(mut seed, 3)
             // Also one that has gone out or was removed.
             let item = 2 + queue_dice(mut seed, std.num.max(wrote, 1))
-            let at = m.list.find_index({ x => x.0 == item })
-            let version = match at { .Some(i) => m.list[i].1, .None => 1 }
-            match queue_dice(mut seed, 15) {
-                0 | 1 => { let id = t.enqueue("m$wrote"); if !m.over { m.paused = false }; m.list.push((id, 1, "m$wrote")); wrote += 1 }
+            let at = m.list.find_index({ x => x.id == item })
+            let version = match at { .Some(i) => m.list[i].version, .None => 1 }
+            let theirs = at is .Some(i) && !["person", ""].to_vec().contains(m.list[i].who)
+            let who = ["t2", "t3", ""][queue_dice(mut seed, 3)].clone()
+            match queue_dice(mut seed, 19) {
+                0 | 1 => { let id = 2 + wrote; t.say("m$wrote"); if !m.over { m.pause = "" }; m.list.push(Due { id, text: "m$wrote", who: "person" }); wrote += 1 }
                 2 | 3 => { t.take(TURN_DONE); m.busy = false; m.stops = false }
-                10 => { t.take(TURN_FAILED); m.busy = false; if !m.stops { m.paused = !m.list.is_empty() }; m.stops = false }
-                11 => { t.interrupt(); m.stops = m.busy; m.paused = m.paused || !m.list.is_empty() }
+                10 => { t.take(TURN_FAILED); m.busy = false; if !m.stops { m.trouble() }; m.stops = false }
+                11 => { t.interrupt(); m.stops = m.busy; m.pause = "all" }
                 12 => {
                     let got = act(mut t, item, 0, .GoOn)
-                    let new = m.list.any({ x => x.0 > item })
-                    assert got == if m.over { "no: Over" } else if new { "no: Newer" } else { "" }
-                    if got.is_empty() { m.paused = false }
+                    assert got == if m.over { "no: Over" } else if m.newer(item) { "no: Newer" } else { "" }
+                    if got.is_empty() { m.pause = "" }
                 }
                 13 => {
                     // Written by a person who saw the messages up to `item`.
-                    let all = !m.list.any({ x => x.0 > item })
+                    let all = !m.newer(item)
                     let id = t.enqueue("m$wrote", "", "", .Some(item))
-                    if all && !m.over { m.paused = false }
-                    m.list.push((id, 1, "m$wrote"))
+                    if all && !m.over { m.pause = "" }
+                    m.list.push(Due { id, text: "m$wrote", who: "person" })
                     wrote += 1
                 }
-                14 => if step > 40 { t.ended(""); m.over = true; m.busy = false; m.paused = true }
+                14 => if step > 40 { t.ended(""); m.over = true; m.busy = false }
+                15 | 16 => { let id = t.enqueue("m$wrote", who); m.list.push(Due { id, text: "m$wrote", who }); if m.pause == "persons" { passes += 1 }; wrote += 1 }
+                17 => {
+                    t.interrupt(.Some(who.clone()))
+                    while m.list.find_index({ d => d.who == who }) is .Some(i) { m.drop_at(i) }
+                    m.stops = m.busy
+                    m.trouble()
+                }
+                18 => if !m.busy && !m.over {
+                    switches += 1
+                    t.leave()
+                    m.leaves = true
+                    let id = t.enqueue("m$wrote", who)
+                    m.list.push(Due { id, text: "m$wrote", who })
+                    wrote += 1
+                    m.goes()
+                    assert given(t) == m.went
+                    if switches % 2 == 0 { t.stay("It stays."); m.trouble() } else {
+                        let next = Talk.new(.Claude, "C:\\code")
+                        next.take(IS_READY)
+                        next.take_over(t, "t1")
+                        t = next
+                    }
+                    m.leaves = false
+                }
                 4 => { t.forget(conn); m.holds.retain { h => h.0 != conn } }
-                5 => { let got = act(mut t, item, version, .Hold, conn); assert got.starts_with("no:") == (at is .None); if at is .Some(_) { m.holds.push((conn, item)) } }
+                5 => { let got = act(mut t, item, version, .Hold, conn); assert got.starts_with("no:") == (at is .None || theirs); if at is .Some(_) && !theirs { m.holds.push((conn, item)) } }
                 6 => {
                     let got = act(mut t, item, version, .Change { text: "m$step changed" }, conn)
-                    assert got.starts_with("no:") == (at is .None)
-                    if at is .Some(i) { m.list[i] = (item, version + 1, "m$step changed"); m.holds.retain { h => h != (conn, item) } }
+                    assert got.starts_with("no:") == (at is .None || theirs)
+                    if at is .Some(i) && !theirs { m.list[i].version += 1; m.list[i].text = "m$step changed"; m.holds.retain { h => h != (conn, item) } }
                 }
                 7 => { let _ = act(mut t, item, version, .LetGo, conn); m.holds.retain { h => h != (conn, item) } }
                 8 => { let _ = act(mut t, item, version, .Next, conn); if at is .Some(i) && m.list.try_remove(i) is .Some(x) { m.list.insert(0, x) ?? () } }
@@ -325,11 +442,19 @@ test "at random, every message goes out at most once, in the order shown, or is 
                         if m.list.try_remove(i) is .Some(x) { m.list.insert(to, x) ?? () }
                     }
                 }
-                _ => { let _ = act(mut t, item, version, .Remove, conn); if at is .Some(i) { let _ = m.list.try_remove(i); m.holds.retain { h => h.1 != item }; m.removed += 1 } }
+                _ => { let _ = act(mut t, item, version, .Remove, conn); if at is .Some(i) { m.drop_at(i) } }
             }
             m.goes()
-            assert given(t) == m.went && [(w.id, w.version, w.text.clone()) for w in t.waiting()] == m.list && t.paused() == m.paused
+            assert given(t) == m.went && [(w.id, w.version, w.text.clone(), w.paused) for w in t.waiting()] == [(d.id, d.version, d.text.clone(), m.over || m.keeps(d)) for d in m.list]
             assert m.went.len() - 1 + m.list.len() + m.removed == wrote
+            // What the sender of each is told is what the list shows.
+            let kept = false
+            for i in 0..m.list.len() {
+                kept = kept || m.held(m.list[i].id)
+                let told = t.becomes(m.list[i].id)
+                assert told.ahead == i && told.becomes == if m.over || m.keeps(m.list[i]) { proto.Becomes.Paused } else if kept { proto.Becomes.Held } else { proto.Becomes.Waits }
+            }
         }
     }
+    assert switches > 100 && passes > 100
 }

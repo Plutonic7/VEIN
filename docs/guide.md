@@ -699,11 +699,13 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
   writing in the field comes back then. If the window closes or loses its connection, the message stays as it was and goes
   out when it is its turn, and [what you wrote is kept](#what-you-have-written-and-not-sent). If a change comes too late, the window says so and keeps what you wrote in the field.
 - Messages from other agents wait in the same list and say who sent them. You can move and remove them, but not change
-  them. If you remove one, `vein ask` ends with an error, and an agent that used `vein send` is told when it next writes to
-  that chat. At most 100 messages can wait in one chat.
-- Interrupting the agent keeps the messages that wait, paused, and so does a turn that ends with an error. The list then
+  them. If you remove one, `vein ask` ends with an error, an agent that leads a team hears it with its news, and any other when it
+  next writes to that chat. At most 100 messages can wait in one chat.
+- Interrupting the agent pauses all that waits, also what agents and scripts send afterwards, and they are told. The list then
   stands open. "Go on" lets them go out in their order. The button beside the field says "Send and go on": what you write
   goes after them. "Send next" only puts one first while they are paused.
+- After an error, a switch that failed, or `vein interrupt` from an agent or script, only what you wrote is paused. Messages of agents
+  and scripts go on by themselves, so the list shows them above yours, which say "Paused".
 - When the agent has ended, the messages that it never got stay in the list, where you can copy or remove them. They go
   with the thread, and Vein asks first and says how many there are.
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
@@ -883,7 +885,7 @@ vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
-vein rm <id> [--force | --keep]
+vein rm <id> [--force | --keep] [--unsent]
 vein plan set [FILE]
 vein plan [show] [--json]
 vein plan start TASK [--by ID]
@@ -930,6 +932,12 @@ after the message, which can include parts of their screen such as the line wher
 also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
 prints no answer, says so and ends with code 1. One case it cannot see: if several messages reach Claude Code during
 one turn, and it answers some of them there and a later one after it, all of them get the later answer.
+
+A chat keeps a list of messages that wait, so `vein ask` puts its text there at once, and you see it above the field. `vein send`
+prints what becomes of a text that the chat does not get at once: it waits for its turn, it is paused because a person has stopped
+the chat, or a person is changing one before it. Neither is to be sent again. `vein ask t1` without a text then waits for the answer
+to that one and never prints an older answer. `vein wait` says what is paused, and a chat does not count as idle while something
+only waits for a person who is changing it. `vein interrupt` drops what the same sender has waiting there.
 
 `vein ask t1` without a text prints what the agent said last. When an error stops the turn, that is the answer, with
 code 0, and `vein ls` says that the agent has failed. Questions that several callers ask one agent are taken one after

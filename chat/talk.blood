@@ -146,14 +146,17 @@ pub fn Talk.take(mut t: Talk, line: str) {
 }
 
 /// Sends a message, or keeps it until the agent is done with the one before.
-pub fn Talk.say(mut t: Talk, text: str) { let _ = t.enqueue(text) }
+/// It comes from a person who has seen all that waits.
+pub fn Talk.say(mut t: Talk, text: str) { let _ = t.enqueue(text, "", "", .Some(t.queue.next_id)) }
 
-/// Ends the turn and takes back the questions. The messages that wait stay, paused. `by_agent` is whether an agent asks for it.
-pub fn Talk.interrupt(mut t: Talk, by_agent: bool = false) {
-    t.queue.pause_by(if by_agent { .Agent } else { .Person })
+/// Ends the turn and takes back the questions. If a person wants that, all that waits is paused, and what comes after it. If it is the
+/// agent or script `by`, only what persons wrote is, and what `by` itself has waiting is dropped.
+pub fn Talk.interrupt(mut t: Talk, by: Option<str> = .None) {
+    match by { .None => t.queue.pause_all(), .Some(from) => { t.queue.drop_from(from); t.queue.pause_persons() } }
+    t.queue.settle()
     // An agent can also ask between turns, for something that runs in the background.
     while t.opens.try_remove(0) is .Some(o) { t.refuse(o, STOPPED) }
-    if t.phase != .Busy || t.stopping { return }
+    if t.phase != .Busy || t.stopping { t.next_turn(); return }
     t.stopping = true
     match t.agent { .Claude => t.claude_interrupt(), .Codex => t.codex_interrupt(), _ => t.acp_interrupt() }
 }
@@ -194,7 +197,7 @@ priv fn fits(a: proto.Ask, answer: [str]) -> bool {
 pub fn Talk.ended(mut t: Talk, why: str) {
     t.opens.clear()
     t.over = true
-    t.pause_after_trouble()
+    t.queue.rev += 1
     t.stop_tools()
     t.writing = .None
     t.phase = .Ready
@@ -219,11 +222,12 @@ pub fn Talk.leave(mut t: Talk) { t.leaving = true; t.loose = false }
 /// Whether the agent may still be doing something that a person has allowed, although it has no turn.
 pub fn Talk.is_loose(t: Talk) -> bool { t.loose }
 
-/// The agent stays after all, and `why` says why. What waits was meant for the other one, so it is paused.
+/// The agent stays after all, and `why` says why. What persons wrote was meant for the other one, so it is paused.
 pub fn Talk.stay(mut t: Talk, why: str) {
-    t.pause_after_trouble()
+    t.queue.pause_persons()
     t.leaving = false
     t.note(why)
+    t.next_turn()
 }
 
 /// Whether the agent has said that it can take a message.
@@ -286,8 +290,8 @@ pub fn Talk.since(t: Talk, rev: u64) -> (u64, u64, Vec<proto.Entry>) {
 }
 
 /// How much of a conversation someone has been told.
-/// `list` is the revision of the messages that wait.
-pub struct Seen { rev: u64 = 0, ask: str = "", list: u64 = 0, whole: bool = false }
+/// `list` is the revision of the messages that wait, if any have been told.
+pub struct Seen { rev: u64 = 0, ask: str = "", list: Option<u64> = .None, whole: bool = false }
 
 pub fn Seen.new() -> Seen { Seen {} }
 
@@ -298,7 +302,7 @@ pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
     let ask_id = match ask { .Some(a) => a.id.clone(), .None => "" }
     let changed: Vec<u64> = []
     for i in 0..t.entries.len() { if t.revs[i] > seen.rev { changed.push(i) } }
-    if changed.is_empty() && seen.whole && seen.ask == ask_id && seen.list == t.queue.rev { return .None }
+    if changed.is_empty() && seen.whole && seen.ask == ask_id && seen.list == .Some(t.queue.rev) { return .None }
     changed.sort_by { a, b => t.revs[a].cmp(t.revs[b]) }
     let news = proto.ChatNews { id: id.clone(), first: if t.entries.is_empty() { t.next_n } else { t.entries[0].n }, entries: [], queued: [], whole: true }
     let size: u64 = 0
@@ -310,16 +314,18 @@ pub fn Talk.news(t: Talk, id: str, mut seen: Seen) -> Option<proto.ChatNews> {
         news.entries.push(t.entries[i].clone())
     }
     // The question and the messages that wait get a message of their own if they do not fit either.
-    let waiting = t.waiting()
+    let same = seen.list == .Some(t.queue.rev)
+    let waiting = if same { [] } else { t.waiting() }
     let queued = [cut(text, MAX_PREVIEW) for text in t.queued().view_of()[0..std.num.min(t.queue.items.len(), MAX_WAITING)]]
     if !news.entries.is_empty() && size + std.json.encode(ask).len() + std.json.encode(queued).len() + std.json.encode(waiting).len() > MAX_PIECE { news.whole = false }
     seen.whole = news.whole
     if news.whole {
         seen.ask = ask_id
-        seen.list = t.queue.rev
+        seen.list = .Some(t.queue.rev)
         news.ask = ask
         news.queued = queued
         news.waiting = waiting
+        news.same = same
         news.paused = t.paused()
     }
     .Some(news)
@@ -476,7 +482,7 @@ fn Talk.turn_over(mut t: Talk, problem: str, stopped: bool = false) {
     if t.stopping { t.note("Stopped.") } else { t.trouble(problem) }
     t.failed = if problem.is_empty() || stopped || t.stopping { .None } else { .Some(problem.clone()) }
     // Whoever stopped it has paused what waited then. What came since was written after that.
-    if !t.stopping && (stopped || !problem.is_empty()) { t.pause_after_trouble() }
+    if !t.stopping && (stopped || !problem.is_empty()) { t.queue.pause_persons() }
     t.stopping = false
     t.loose = false
     t.phase = .Ready
@@ -487,6 +493,7 @@ fn Talk.turn_over(mut t: Talk, problem: str, stopped: bool = false) {
 
 /// Sends the next message that waits, if the agent can take one and nothing keeps it.
 fn Talk.next_turn(mut t: Talk) {
+    t.queue.settle()
     if t.phase != .Ready || t.leaving || t.over { return }
     let .Some(item) = t.queue.next() else { return }
     let text = "${item.head}${item.text}"

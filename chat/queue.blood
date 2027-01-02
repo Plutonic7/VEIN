@@ -1,5 +1,5 @@
 /// The messages that wait for an agent, in the order in which it gets them. Each goes out at most once, never while somebody
-/// changes it, and nothing goes past one that is held.
+/// changes it, and nothing goes past one that is held. What is not paused stands above what is, so that they go out in the order shown.
 namespace chat
 
 /// The most messages that can wait in one chat.
@@ -9,15 +9,17 @@ priv const MAX_LISTED: u64 = 30_000
 /// How many of those that were removed are still known as such.
 priv const MAX_REMOVED: u64 = 1000
 
-/// One message that waits. `head` is what Vein puts before the text, and `from` the thread that sent it, or empty for a person.
-struct Item { id: u64, version: u64 = 1, text: str, head: str = "", from: str = "" }
+/// One message that waits. `head` is what Vein puts before the text, and `from` the thread that sent it, or empty if it was none.
+/// `by_person` is whether a person wrote it in a window. All else comes from an agent or a script.
+struct Item { id: u64, version: u64 = 1, text: str, head: str = "", from: str = "", by_person: bool }
 
 /// `holds` are the connections that change a message, each with its id, and `rev` counts what has changed. `removed` are those that
 /// somebody took away, and `sent` those that went out since `Talk.take_sent`.
 struct Queue { items: Vec<Item> = [], rev: u64 = 0, next_id: u64 = 1, holds: Vec<(u64, u64)> = [], removed: Vec<u64> = [], sent: Vec<Sent> = [], pause: Pause = .No }
 
-/// Whether the messages wait although the agent could take one, and who ended the turn before. An agent only ends the pause of an agent.
-@derive(Copy, Eq) enum Pause { No, Agent, Person }
+/// What waits although the agent could take it: after a person's stop all, also what is sent afterwards. After an error, a failed
+/// switch or the stop of an agent only what persons wrote, because nobody else may be there to let the rest go on.
+@derive(Copy, Eq) enum Pause { No, Persons, All }
 
 /// A message that has gone out, and the entry that it is in the conversation.
 pub struct Sent { pub id: u64, pub from: str, pub text: str, pub n: u64 }
@@ -26,19 +28,33 @@ pub struct Sent { pub id: u64, pub from: str, pub text: str, pub n: u64 }
 @derive(Copy, Eq, Show) pub enum Fate { Waits, Gone, Removed }
 
 /// Why nothing was done with a message: it has gone out, somebody has removed it, its text is another one by now, it is the
-/// message of another agent, or its new text is empty. To go on, a newer one has come meanwhile, or the agent has ended.
-@derive(Copy, Eq, Show) pub enum Refusal { Gone, Removed, Changed, NotYours, Empty, Newer, Over }
+/// message of another agent, or its new text is empty. To go on, a newer one has come meanwhile, the agent has ended, or it asks something.
+@derive(Copy, Eq, Show) pub enum Refusal { Gone, Removed, Changed, NotYours, Empty, Newer, Over, Asks }
 
-/// Whether the messages wait although the agent could take one.
-pub fn Talk.paused(t: Talk) -> bool { t.queue.pause != .No }
+/// Whether any message waits although the agent could take it, and how many do.
+pub fn Talk.paused(t: Talk) -> bool { t.paused_count() > 0 }
+pub fn Talk.paused_count(t: Talk) -> u64 { t.queue.items.count { i => t.is_paused(i) } }
+
+/// Nothing goes out after the end.
+priv fn Talk.is_paused(t: Talk, i: Item) -> bool { t.over || t.queue.keeps(i) }
+
+/// Whether something would go out by itself if nobody changed a message just now.
+pub fn Talk.is_held_up(t: Talk) -> bool { t.at_rest() && t.queue.items.any({ i => !t.is_paused(i) }) }
+
+/// What becomes of message `item`.
+pub fn Talk.becomes(t: Talk, item: u64) -> proto.SendResult {
+    let .Some(at) = t.queue.items.find_index({ i => i.id == item }) else { return proto.SendResult { becomes: .Goes } }
+    let is_kept = t.queue.items.view_of()[0..at + 1].any({ i => t.queue.is_held(i.id) })
+    proto.SendResult { becomes: if t.is_paused(t.queue.items[at]) { .Paused } else if is_kept { .Held } else { .Waits }, ahead: at }
+}
 
 /// Puts a message at the end, or sends it if nothing keeps it. Gives its id. `seen` is the newest message that the person saw in front
-/// of it, and `.None` if they could not see any. With all of them seen, this one ends a pause.
+/// of it, and `.None` if no window has sent it. With all of them seen, this one ends a pause.
 pub fn Talk.enqueue(mut t: Talk, text: str, from: str = "", head: str = "", seen: Option<u64> = .None) -> u64 {
-    if t.ends_pause(from, seen) { t.queue.pause = .No }
+    if !t.over && seen is .Some(n) && !t.queue.has_newer(n) { t.queue.pause = .No }
     let id = t.queue.next_id
     t.queue.next_id += 1
-    t.queue.items.push(Item { id, text: text.clone(), head: head.clone(), from: from.clone() })
+    t.queue.items.push(Item { id, text: text.clone(), head: head.clone(), from: from.clone(), by_person: seen is .Some(_) })
     t.queue.rev += 1
     t.next_turn()
     id
@@ -75,24 +91,15 @@ pub fn Talk.queue_do(mut t: Talk, conn: u64, item: u64, version: u64, what: prot
     text
 }
 
-priv fn Talk.ends_pause(t: Talk, from: str, seen: Option<u64>) -> bool {
-    if t.over { return false }
-    if !from.is_empty() { return t.queue.pause == .Agent }
-    match seen { .Some(n) => !t.queue.has_newer(n), .None => true }
-}
-
-/// Ends the pause, if nothing waits that is newer than `item`, or if that is 0.
+/// Ends the pause, if nothing is paused that is newer than `item`, or if that is 0.
 priv fn Talk.go_on(mut t: Talk, item: u64) fails { Refusal } {
     if t.over { fail .Over }
+    if !t.opens.is_empty() { fail .Asks }
     if item > 0 && t.queue.has_newer(item) { fail .Newer }
     t.queue.pause = .No
     t.queue.rev += 1
     t.next_turn()
 }
-
-/// Keeps what waits after a turn that did not end well, until somebody has looked. If only agents have written, the next of them may
-/// be all who looks.
-fn Talk.pause_after_trouble(mut t: Talk) { t.queue.pause_by(if t.queue.items.any({ i => i.from.is_empty() }) { .Person } else { .Agent }) }
 
 /// How many messages wait.
 pub fn Talk.waits(t: Talk) -> u64 { t.queue.items.len() }
@@ -118,7 +125,7 @@ pub fn Talk.waiting(t: Talk) -> Vec<proto.Waiting> {
     let most = MAX_LISTED / std.num.max(t.queue.items.len(), 1)
     [proto.Waiting {
         id: i.id, version: i.version, text: i.text[0..std.text.floor_char_boundary(i.text, std.num.min(i.text.len(), most))].clone(), from: i.from.clone()
-        cut: i.text.len() > most, held: t.queue.is_held(i.id)
+        cut: i.text.len() > most, held: t.queue.is_held(i.id), paused: t.is_paused(i)
     } for i in t.queue.items]
 }
 
@@ -144,13 +151,34 @@ priv fn Queue.place(q: Queue, item: u64, version: Option<u64>) -> u64 fails { Re
 /// What another agent wrote goes out under its name, so nobody else may write it.
 priv fn Queue.check_own(q: Queue, at: u64) fails { Refusal } { if !q.items[at].from.is_empty() { fail .NotYours } }
 
-priv fn Queue.has_newer(q: Queue, item: u64) -> bool { q.items.any({ i => i.id > item }) }
+/// Whether the pause keeps `i`.
+priv fn Queue.keeps(q: Queue, i: Item) -> bool { q.pause == .All || (q.pause == .Persons && i.by_person) }
 
-/// With nothing waiting there is nothing to pause: what comes next was written after the stop.
-fn Queue.pause_by(mut q: Queue, who: Pause) {
-    if q.items.is_empty() || q.pause == .Person { return }
-    q.pause = who
+/// Whether the pause keeps anything newer than `item`. All else goes by itself anyway.
+priv fn Queue.has_newer(q: Queue, item: u64) -> bool { q.items.any({ i => i.id > item && q.keeps(i) }) }
+
+/// A person has stopped the agent.
+fn Queue.pause_all(mut q: Queue) { q.pause = .All; q.rev += 1 }
+
+/// Keeps what persons wrote, until one of them has looked. If there is none of that, what comes next was written afterwards.
+fn Queue.pause_persons(mut q: Queue) {
+    if q.pause != .No || !q.items.any({ i => i.by_person }) { return }
+    q.pause = .Persons
     q.rev += 1
+}
+
+/// Takes away what sender `from` has waiting, unless a person wrote it in a window.
+fn Queue.drop_from(mut q: Queue, from: str) {
+    while q.items.find_index({ i => !i.by_person && i.from == from }) is .Some(at) { q.take_away(at); q.rev += 1 }
+}
+
+/// Puts what is not paused above what is, but nothing past a message that is held.
+priv fn Queue.sort_out(mut q: Queue) {
+    if q.pause != .Persons { return }
+    let to: u64 = 0
+    for at in 0..q.items.len() {
+        if q.is_held(q.items[at].id) { to = at + 1 } else if !q.keeps(q.items[at]) { q.move_to(at, to); to += 1 }
+    }
 }
 
 priv fn Queue.is_held(q: Queue, item: u64) -> bool { q.holds.any({ h => h.1 == item }) }
@@ -162,14 +190,18 @@ fn Queue.take_away(mut q: Queue, at: u64) {
     q.holds.retain { h => h.1 != i.id }
     q.removed.push(i.id)
     if q.removed.len() > MAX_REMOVED { let _ = q.removed.try_remove(0) }
-    if q.items.is_empty() { q.pause = .No }
 }
 
-/// Takes the first one, unless it is held or all are paused.
+/// Takes the first one, unless it is held or paused.
 fn Queue.next(mut q: Queue) -> Option<Item> {
-    if q.items.is_empty() || q.pause != .No || q.is_held(q.items[0].id) { return .None }
+    q.settle()
+    if q.items.is_empty() || q.keeps(q.items[0]) || q.is_held(q.items[0].id) { return .None }
     q.rev += 1
-    let first = q.items.try_remove(0)
-    if q.items.is_empty() { q.pause = .No }
-    first
+    q.items.try_remove(0)
+}
+
+/// To be called after each change, also while nothing can go out.
+fn Queue.settle(mut q: Queue) {
+    if q.pause == .Persons && !q.items.any({ i => i.by_person }) { q.pause = .No }
+    q.sort_out()
 }

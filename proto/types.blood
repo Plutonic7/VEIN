@@ -44,9 +44,9 @@ pub struct ThreadInfo {
     pub why: str = "",
     /// Its first task, until it has that.
     pub task_waits: Option<TaskWaits> = .None,
-    /// How many messages wait for it, and whether they are paused, if it is a chat.
+    /// How many messages wait for it, and how many of them are paused, if it is a chat.
     pub waits: u64 = 0,
-    pub paused: bool = false,
+    pub paused: u64 = 0,
 }
 
 /// How it stands with the first task of an agent. `Waits` is until the agent is ready, and then it goes by itself. With all
@@ -147,9 +147,9 @@ pub struct RunParams {
 }
 
 @derive(Eq, std.Json) pub struct HelloParams { pub token: str }
-/// An older server does not say that it knows first `tasks`, nor what tells it from every other one: `server` is a random name that it
+/// An older server does not say that it knows first `tasks`, that its chats have `lists` of messages that wait, nor what tells it from every other one: `server` is a random name that it
 /// has as long as it runs. The next one counts its threads from the beginning again.
-@derive(Eq, Show, std.Json) pub struct HelloResult { pub version: str, pub pid: u32, pub tasks: bool = false, pub server: str = "" }
+@derive(Eq, Show, std.Json) pub struct HelloResult { pub version: str, pub pid: u32, pub tasks: bool = false, pub server: str = "", pub lists: bool = false }
 @derive(Eq, Show, std.Json) pub struct IdParams { pub id: str }
 /// Every client may give a thread another name. The server makes it fit to be shown: one line of at most `MAX_NAME`
 /// characters, with what nobody would see written out. An empty one gives back the usual name, that of the program.
@@ -161,9 +161,15 @@ pub struct RunParams {
 /// `from` is the thread that sends it, or empty for a person. With `answer` it waits for what the agent says.
 /// `force` sends it also if the agent may be asking something, but not if it surely does.
 /// `seen` is the newest message that the person saw waiting in front of this one, or 0. If that is all of them, a pause ends with this
-/// message. A program that does not say has no way to end a pause, so its person's message always does.
+/// message. Only a window can say that. What comes without it counts as sent by an agent or a script, also if `from` is empty.
 @derive(Eq, Show, std.Json) pub struct SendParams { pub id: str, pub text: str, pub from: str = "", pub answer: bool = false, pub force: bool = false, pub seen: Option<u64> = .None }
-/// `from` is as in `KillParams`.
+/// What becomes of a message to a chat: it goes to the agent now, waits for its turn, is paused until a person lets it go on, or waits
+/// because somebody is changing it or one before it.
+@derive(Copy, Eq, Show, std.Json) pub enum Becomes { Goes, Waits, Paused, Held }
+/// What `thread.send` answers for a chat. `ahead` is how many wait before it, and `notes` what its sender has not heard yet of earlier
+/// ones. Older servers, and those of a terminal, answer nothing.
+@derive(Eq, Show, std.Json) pub struct SendResult { pub becomes: Becomes, pub ahead: u64 = 0, pub notes: Vec<str> = [] }
+/// `from` is the thread that asks for it, empty for a command outside of Vein, and `.None` for the person at a window.
 @derive(Eq, Show, std.Json) pub struct InterruptParams { pub id: str, pub from: Option<str> = .None }
 @derive(Eq, Show, std.Json) pub struct KeysParams { pub id: str, pub keys: Vec<str> }
 
@@ -190,12 +196,16 @@ pub struct WaitParams {
     pub gone_on: bool = false,
     /// Whether the caller sends a message as soon as the agent is idle. Of these, one at a time is told so.
     pub to_send: bool = false,
+    /// The thread that waits for the answer, or empty outside of Vein. If its last message to a chat still waits there, the answer is
+    /// the one to that.
+    pub from: Option<str> = .None,
 }
 
 /// `text` is what the agent has said since it was last sent a message, or what it asks now. If the agent went on with
 /// another message at once and `WaitParams.gone_on` is set, it is what it said before that, and `info` has it at work.
-/// If it is `unclear` what of all that was said is the answer, `text` is empty.
-@derive(Eq, Show, std.Json) pub struct WaitResult { pub info: ThreadInfo, pub timed_out: bool, pub text: Option<str> = .None, pub unclear: bool = false }
+/// If it is `unclear` what of all that was said is the answer, `text` is empty. `own` is how it stands with the message whose answer
+/// is waited for, as long as the agent of a chat has not got it.
+@derive(Eq, Show, std.Json) pub struct WaitResult { pub info: ThreadInfo, pub timed_out: bool, pub text: Option<str> = .None, pub unclear: bool = false, pub own: Option<Becomes> = .None }
 @derive(Copy, Eq, Show, std.Json) pub struct StopParams { pub force: bool = false }
 
 /// How many characters the name of a thread has at most.
@@ -250,13 +260,13 @@ pub struct Ask { pub id: str, pub title: str, pub text: str, pub choices: Vec<Ch
 
 /// A message that waits for the agent of a chat. Its `id` never changes, and its `version` does with its text. `from` is the
 /// thread that sent it, or empty for a person. If it is `cut`, `text` is only its start, and `QueueDo.Read` has the rest. While it is
-/// `held`, somebody changes it, and neither it nor what stands behind it goes out.
+/// `held`, somebody changes it, and neither it nor what stands behind it goes out. One that is `paused` stays until a person lets it go on.
 @derive(Eq, Show, std.Json)
-pub struct Waiting { pub id: u64, pub version: u64, pub text: str, pub from: str = "", pub cut: bool = false, pub held: bool = false }
+pub struct Waiting { pub id: u64, pub version: u64, pub text: str, pub from: str = "", pub cut: bool = false, pub held: bool = false, pub paused: bool = false }
 
 /// What a person does with a message that waits. `Hold` keeps it from going out until the same connection sends `Change` or `LetGo`, or
 /// closes. `Next` puts it first, which interrupts nothing. `GoOn` ends the pause of all. Its item is the newest that the person has seen, and
-/// if a newer one waits by now, it is refused. With item 0 that is not asked.
+/// if a newer one is paused by now, it is refused. With item 0 that is not asked.
 @derive(Eq, Show, std.Json)
 pub enum QueueDo { Hold, Read, Change { text: str }, LetGo, Up, Down, Next, Remove, GoOn }
 
@@ -267,9 +277,10 @@ pub enum QueueDo { Hold, Read, Change { text: str }, LetGo, Up, Down, Next, Remo
 /// What is new in a conversation: the entries that have changed, by number, and the first one that is
 /// still kept. Unless it is `whole`, more follows at once, and `ask`, `queued` and `waiting` mean nothing yet. `waiting` are the
 /// messages that wait, in the order in which they go out. Older servers and windows only know `queued`, which has the start of each.
-/// If they are `paused`, the agent was stopped, has failed or has ended, and none goes out before somebody lets them go on.
+/// If any are `paused`, the agent was stopped, has failed or has ended, and those do not go out before a person lets them go on. If
+/// `waiting` is the `same` as told before, it is empty here.
 @derive(Eq, Show, std.Json)
-pub struct ChatNews { pub id: str, pub first: u64, pub entries: Vec<Entry>, pub ask: Option<Ask> = .None, pub queued: Vec<str>, pub whole: bool, pub waiting: Vec<Waiting> = [], pub paused: bool = false }
+pub struct ChatNews { pub id: str, pub first: u64, pub entries: Vec<Entry>, pub ask: Option<Ask> = .None, pub queued: Vec<str>, pub whole: bool, pub waiting: Vec<Waiting> = [], pub paused: bool = false, pub same: bool = false }
 
 /// `ask` names the question, so that an answer that comes too late does not go to the next one.
 @derive(Eq, Show, std.Json) pub struct AnswerParams { pub id: str, pub ask: str, pub answer: Vec<str> }
