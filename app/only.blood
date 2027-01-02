@@ -1,0 +1,193 @@
+/// The window that shows one agent and nothing else, and what the main window does meanwhile. The server says who is in such a window
+/// (`ThreadInfo.window`), and that ends with the connection of the window, however that ends. So the agent is always somewhere. Nothing
+/// here stops or starts an agent: the small window only lets through what showing and answering need.
+namespace app
+
+/// That this window is one of these: for agent `id`, which was called `name` last, in process `pid`. It is `over` once the agent can be
+/// shown elsewhere again.
+@derive(Eq, Show) struct Only { id: str, pid: u32, name: str = "", over: bool = false }
+
+/// Agent `id` was in its window until now, and what was written there can come into the file of the drafts a little later. It is looked
+/// for from the first step with a server on.
+@derive(Eq, Show) struct TextsDue { id: str, until_ns: Option<u64> = .None, next_ns: u64 = 0 }
+
+/// How large such a window is at first, and at least.
+const ONLY_W: f32 = 900.0
+const ONLY_H: f32 = 640.0
+const ONLY_MIN_W: f32 = 380.0
+const ONLY_MIN_H: f32 = 220.0
+priv const ONLY_FLAG: str = "--only"
+/// How long a window has to open before the person can ask for it again.
+priv const OPENS_NS: u64 = 5_000_000_000
+/// For how long and how often the texts of a window that has closed are looked for.
+priv const TEXTS_COME_NS: u64 = 10_000_000_000
+priv const LOOK_AGAIN_NS: u64 = 1_000_000_000
+
+/// What the program was started with: nothing for the main window, and an agent for one that only shows that. An error if it is neither.
+fn only_asked(args: [str]) -> std.Result<Option<str>, str> {
+    if args.len == 0 || args[0] != ONLY_FLAG { return .Ok(.None) }
+    if args.len != 2 { return .Err("$ONLY_FLAG needs the id of an agent") }
+    let id = args[1]
+    let named = id.len() > 1 && id.starts_with("t") && std.bytes.of_str(id[1..id.len()]).all({ b => b >= '0' && b <= '9' })
+    if named { .Ok(.Some(id.clone())) } else { .Err("$id is not the id of an agent") }
+}
+
+/// The arguments for the window of agent `id`.
+fn only_args(id: str) -> Vec<str> { [ONLY_FLAG.clone(), id.clone()] }
+
+/// The variables `env` for a program of Vein with its files in `home`. Another folder than that of this window would change what a path
+/// means that is not whole.
+fn env_at(move env: Vec<str>, home: str) -> Vec<str> {
+    if home.is_empty() { return env }
+    let out = [v.clone() for v in env if !v.upper().starts_with("VEIN_HOME=")]
+    out.push("VEIN_HOME=$home")
+    out
+}
+
+/// How wide the list at the left and the strip at the right are. A window with one agent has neither.
+fn App.side_w(a: App) -> f32 { if a.only is .Some(_) { 0.0 } else { SIDE_W } }
+fn App.strip_w(a: App) -> f32 { if a.only is .Some(_) { 0.0 } else { STRIP_W } }
+
+/// Whether agent `id` is in another window, so that this one leaves it alone.
+fn App.is_out(a: App, id: str) -> bool {
+    if a.only is .Some(o) { return o.over && o.id == id }
+    a.thread(id) is .Some(at) && (a.threads[at].window is .Some(_))
+}
+
+/// The agents whose own window is that of process `pid`.
+fn App.outs_of(a: App, pid: u32) -> Vec<str> { [t.id.clone() for t in a.threads if t.window == .Some(pid)] }
+
+/// Giving agent `id` a window of its own, or taking it back from there. Nothing if the server does not know how, or if `id` is none.
+fn App.window_action(a: App, id: str) -> Option<Action> {
+    let .Some(at) = a.thread(id) else { return .None }
+    if !a.gives_windows || (a.only is .Some(_)) { return .None }
+    if a.is_out(id) { return .Some(Action { key: "from window", label: "Bring it back from its window", sign: SIGN_UNZOOM, why: a.server_why(), m: Msg.GiveBack { id: id.clone() } }) }
+    let why = if a.threads[at].asleep { "It is asleep" } else { a.server_why() }
+    .Some(Action { key: "window", label: "Open in its own window", sign: SIGN_RESTORE, why, m: Msg.OwnWindow { id: id.clone() } })
+}
+
+fn App.open_window(mut a: App, id: str, now_ns: u64) {
+    if !(a.window_action(id) is .Some(x) && x.key == "window" && x.why.is_empty()) { return }
+    // It takes a moment, and a second one would only say that there is one already.
+    if a.opening is .Some((who, ns)) && who == id && now_ns < ns + OPENS_NS { return }
+    a.opening = .Some((id.clone(), now_ns))
+    a.effects.push(.OwnWindow { id: id.clone() })
+}
+
+/// The server has told something of agent `id`, which was `out` before. If it is in a window of its own now, this one leaves it, with what
+/// was begun here kept for later. If it is not any more, its pane starts again, and what was written there is looked for.
+fn App.follow_window(mut a: App, id: str, out: bool) {
+    let now = a.is_out(id)
+    if out != now { a.stale = true; if a.opening is .Some((who, _)) && who == id { a.opening = .None } }
+    if out && !now { a.await_texts(id) }
+    if now && a.pane_of(id) is .Some(at) && a.panes[at].started { a.let_go(at) }
+}
+
+/// Pane `at` shows its agent no longer.
+priv fn App.let_go(mut a: App, at: u64) {
+    a.leave(at)
+    a.panes[at].talk = .None
+    a.panes[at].term.selection = .None
+    a.panes[at].started = false
+    a.stale = true
+}
+
+fn App.await_texts(mut a: App, id: str) {
+    a.handed.retain { h => h.id != id }
+    a.handed.push(TextsDue { id: id.clone() })
+}
+
+/// The connection is gone, and so are the windows of the agents. What was written there is looked for once there is a server again.
+fn App.expect_texts(mut a: App) { if a.only is .None { for t in a.threads.clone() { if a.is_out(t.id) { a.await_texts(t.id) } } } }
+
+/// Has the file of the drafts read while texts can still come.
+fn App.step_handed(mut a: App, now_ns: u64) {
+    if a.handed.is_empty() || a.link != .Live || !a.keeps_files { return }
+    let asks = false
+    for i in 0..a.handed.len() {
+        if a.handed[i].until_ns is .None { a.handed[i].until_ns = .Some(now_ns + TEXTS_COME_NS) }
+        if now_ns >= a.handed[i].next_ns { a.handed[i].next_ns = now_ns + LOOK_AGAIN_NS; asks = true }
+    }
+    a.handed.retain { h => h.until_ns is .Some(until) && now_ns < until }
+    if asks { a.drafts_shelf.ask(now_ns) }
+}
+
+/// Takes what is in the file for those agents. It goes to its place as after a restart: it leaves the file first, so that no other window
+/// takes it too.
+fn App.take_handed(mut a: App, all: Vec<KeptDraft>) {
+    for d in all {
+        if d.server != a.server_name || !a.handed.any({ h => h.id == d.thread }) { continue }
+        if a.filed.contains(d.key) || a.drafts_gone.contains(d.key) || a.kept_drafts.any({ k => k.key == d.key }) { continue }
+        a.filed.push(d.key)
+        a.kept_drafts.push(d.clone())
+        a.drafts_due = true
+    }
+}
+
+/// This window is for agent `o.id`, and these are the threads of the server.
+fn App.show_only(mut a: App, threads: Vec<proto.ThreadInfo>, now_ns: u64) {
+    let .Some(o) = a.only.clone() else { return }
+    a.link = .Live
+    a.stale = true
+    let .Some(at) = threads.find_index({ t => t.id == o.id }) else { a.close_window(now_ns); return }
+    a.threads = [threads[at].clone()]
+    a.only = .Some(Only { name: one_line(threads[at].name), ..o.clone() })
+    if a.pane_of(o.id) is .None { a.show_in(.One { id: o.id.clone() }, o.id, now_ns) }
+}
+
+/// Takes what this window needs of a notification. Returns whether it has done with it: what is of other agents is not for it.
+fn App.hears_only(mut a: App, n: jsonrpc.Notification, now_ns: u64) -> bool fails { jsonrpc.RpcError } {
+    let .Some(o) = a.only.clone() else { return false }
+    match n.method {
+        "thread.changed" => {
+            let t = n.decode_params<proto.ThreadInfo>()?
+            if t.id != o.id || a.threads.is_empty() { return true }
+            a.threads[0] = t.clone()
+            a.only = .Some(Only { name: one_line(t.name), ..o })
+            a.stale = true
+            if t.window != .Some(o.pid) { a.end_only(now_ns) }
+            true
+        }
+        // The agent stays in `threads`, because what was written to it is kept with its name.
+        "thread.removed" => { if n.decode_params<proto.IdParams>()?.id == o.id { a.end_only(now_ns) }; true }
+        "chat.news" | "thread.output" | "thread.screen" => false
+        _ => true
+    }
+}
+
+/// The agent is not in this window any more, which closes once it has kept what was written here.
+priv fn App.end_only(mut a: App, now_ns: u64) {
+    let .Some(o) = a.only.clone() else { return }
+    if o.over { return }
+    a.only = .Some(Only { over: true, ..o.clone() })
+    if a.pane_of(o.id) is .Some(at) { a.let_go(at) }
+    a.close_window(now_ns)
+}
+
+/// Whether a window with one agent does this. What is about others, the list, files of the main window or the life of an agent is not for it.
+fn Msg.is_for_one(m: Msg) -> bool {
+    match m {
+        .Talk { .. } | .CopyText(_) | .OpenLink { .. } | .NamedFile { .. } | .CopyFrom { .. } | .CopyExactly { .. } | .PasteInto { .. } | .Menu { .. } | .Chosen { .. } | .StepMenu { .. } => true
+        .CloseDialog | .PressBeside | .Drafts(_) | .Focus { .. } | .ClosePane { .. } | .Press(_) | .CloseWindow => true
+        _ => false
+    }
+}
+
+fn Shortcut.is_for_one(s: Shortcut) -> bool { s == .Copy || s == .Paste || s == .Larger || s == .Smaller || s == .Standard || s == .ClosePane }
+
+/// The same for what it asks of the server, the disk and Windows. This is the last gate: whatever else asks for it, no agent is stopped,
+/// started, removed or renamed from here, and no other one is touched.
+fn Effect.is_for_one(e: Effect, own: str) -> bool {
+    match e {
+        .Attach { id, .. } | .Follow { id } | .Detach { id } | .Say { id, .. } | .Answer { id, .. } | .Interrupt { id } | .Queue { id, .. } | .Input { id, .. } | .Resize { id, .. } | .Paste { id } => id == own
+        // The program of this one opens a file, and is an editor or Explorer.
+        .Copy { .. } | .OpenUrl { .. } | .Look { .. } | .Seek { .. } | .Start { .. } => true
+        _ => false
+    }
+}
+
+/// The entries of a menu that this window can do.
+fn App.entries_here(a: App, all: Vec<Entry>) -> Vec<Entry> {
+    if a.only is .None { return all.clone() }
+    [Entry { apart: false, ..e.clone() } for e in all if e.m.is_for_one()]
+}

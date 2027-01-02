@@ -150,6 +150,10 @@ enum Msg {
     PassOn(PassMsg),
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
+    /// Opens a window that shows only thread `id`, or takes it back from there, see only.blood. And closing this window.
+    OwnWindow { id: str },
+    GiveBack { id: str },
+    CloseWindow,
 }
 
 enum Effect {
@@ -212,6 +216,9 @@ enum Effect {
     Cli { job: Job, args: Vec<str> },
     /// Give `vein sync` what a person said yes to.
     Sync { answers: str },
+    /// Start a window that shows only this agent, and ask the server to take it from there.
+    OwnWindow { id: str },
+    GiveBack { id: str },
 }
 
 @derive(Eq, Show) enum Link { Starting, Live, Lost { why: str } }
@@ -456,6 +463,11 @@ struct App {
     server: str = "",
     /// Whether that one knows first tasks.
     tasks: bool = false,
+    /// The same for windows of agents. If this is one, `only` says of whom. See only.blood for these.
+    gives_windows: bool = false,
+    only: Option<Only> = .None,
+    opening: Option<(str, u64)> = .None,
+    handed: Vec<TextsDue> = [],
     /// What was written in forms that closed without starting anything, each with the key of its folder, the last one at the end.
     task_drafts: Vec<(str, Lines)> = [],
     /// The tasks that went with starts which are not over, in their order, each with the number of its start, or 0 for one that the
@@ -553,6 +565,7 @@ fn App.grey(a: App) -> u32 { if a.settings.bright { 0xddd2d0 } else { GREY } }
 fn App.dim(a: App) -> u32 { if a.settings.bright { 0xcdc1c0 } else { DIM } }
 
 fn App.update(mut a: App, move m: Msg, now_ns: u64) {
+    if a.only is .Some(_) && !m.is_for_one() { return }
     a.do_update(move m, now_ns)
     a.chose_hand()
 }
@@ -574,7 +587,7 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
         .Open { id } => { a.note_used("agent $id"); a.open(id, false, now_ns); a.show_opened(id, now_ns) }
         .OpenBeside { id } => { a.note_used("agent $id"); a.open(id, true, now_ns); a.show_opened(id, now_ns) }
         .OpenInTab { id } => { a.note_used("agent $id"); a.open_in_tab(id, now_ns); a.show_opened(id, now_ns) }
-        .ClosePane { at } => a.close_pane(at, now_ns)
+        .ClosePane { at } => if a.only is .Some(_) { a.close_window(now_ns) } else { a.close_pane(at, now_ns) }
         .ShowTab { at } => a.press_tab(at, now_ns)
         .TabBeside { at, back } => { a.step_tab(at, back, now_ns); a.on_tab = true }
         .NewTab => a.new_tab(now_ns)
@@ -683,6 +696,9 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
         .Drafts(sub) => a.drafts_msg(sub, now_ns)
         .PassOn(sub) => a.pass_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
+        .OwnWindow { id } => a.open_window(id, now_ns)
+        .GiveBack { id } => if a.is_out(id) { a.effects.push(.GiveBack { id: id.clone() }) }
+        .CloseWindow => a.close_window(now_ns)
     }
 }
 
@@ -913,6 +929,7 @@ fn App.lost(mut a: App, why: str) {
     if !notes.is_empty() { unsure = "${if unsure.is_empty() { "" } else { "$unsure " }}Your notes to ${named_all(notes.view_of())} may not have arrived." }
     // While it is known whose it is.
     a.end_review()
+    a.expect_texts()
     a.tasks_sent.clear()
     a.panes.clear()
     a.layout = .None
@@ -960,7 +977,7 @@ fn App.alerted(mut a: App, id: str) { if !a.unseen.contains(id) { a.unseen.push(
 fn App.saw(mut a: App, ids: [str]) { a.unseen.retain { u => !ids.any({ id => id == u }) } }
 
 /// The title of the window, with how many threads are waiting to be looked at.
-fn App.title(a: App) -> str { if a.unseen.is_empty() { "Vein" } else { "(${a.unseen.len()}) Vein" } }
+fn App.title(a: App) -> str { if a.only is .Some(o) { "${o.name} · Vein" } else if a.unseen.is_empty() { "Vein" } else { "(${a.unseen.len()}) Vein" } }
 
 /// Why a request failed, for a person to read.
 fn reason(e: proto.ClientError) -> str {
@@ -987,10 +1004,12 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     // The server has refused to remove one that still runs.
     if info.status != .Exited && !a.running.contains(Job.Remove { id: info.id.clone() }) { a.stays_on(info.id) }
     let was = a.name_of(info.id)
+    let out = a.is_out(info.id)
     if a.thread(info.id) is .Some(at) { a.threads[at] = info.clone() } else { a.threads.push(info.clone()) }
     a.heard_of(info.id, now_ns)
     a.peek_news(info.id)
     a.task_news(info.id)
+    a.follow_window(info.id, out)
     if a.pane_of(info.id) is .Some(at) { a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.
@@ -1006,6 +1025,7 @@ fn App.set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64)
 }
 
 priv fn App.do_set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_ns: u64) {
+    if a.only is .Some(_) { a.show_only(threads, now_ns); return }
     a.threads = move threads
     a.link = .Live
     a.heard_of("", now_ns)
@@ -1036,10 +1056,12 @@ fn App.receive(mut a: App, n: jsonrpc.Notification, now_ns: u64) {
 }
 
 priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonrpc.RpcError } {
+    if a.only is .Some(_) && a.hears_only(n, now_ns)? { return }
     match n.method {
         "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
+            if a.is_out(id) { a.await_texts(id) }
             // While it is known whether the person removes it.
             a.set_texts_aside(id)
             // Who removes an agent knows that it goes.
@@ -1143,12 +1165,11 @@ fn App.tick(mut a: App, now_ns: u64) {
 }
 
 priv fn App.do_tick(mut a: App, now_ns: u64) {
-    a.house(now_ns)
-    a.order_fresh(now_ns)
+    // A window with one agent has no list and no spaces.
+    if a.only is .None { a.house(now_ns); a.order_fresh(now_ns); a.look_for_sync(now_ns); a.step_handed(now_ns) }
     a.close_lost_menu()
     a.keep_naming()
     a.keep_held()
-    a.look_for_sync(now_ns)
     a.fade(now_ns)
     a.step_next(now_ns)
     a.step_turns(now_ns)
@@ -1284,7 +1305,7 @@ fn App.caret_rect(a: App, at: u64) -> ui.Rect {
 }
 
 /// Whether pane `at` shows a terminal, or will once more is known about its thread.
-fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
+fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) && !a.is_out(a.panes[at].id) }
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
@@ -1305,6 +1326,7 @@ fn App.shortcut(mut a: App, s: Shortcut, now_ns: u64) {
 }
 
 priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
+    if a.only is .Some(_) && !s.is_for_one() { return }
     // Whoever cannot read what is open needs these now.
     match s {
         .Larger => { a.resize_contents(stepped(a.settings.size, true, .Window)); return }
@@ -1412,7 +1434,7 @@ fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id
 fn App.main_area(a: App) -> ui.Rect { a.area_beside(a.taken_by_edge()) }
 
 /// The same if the view at the right edge takes `taken` points of it.
-fn App.area_beside(a: App, taken: f32) -> ui.Rect { ui.Rect { x: SIDE_W, y: TOP_H, w: std.num.max<f32>(a.room() - taken, 0.0), h: std.num.max<f32>(a.h - TOP_H, 0.0) } }
+fn App.area_beside(a: App, taken: f32) -> ui.Rect { ui.Rect { x: a.side_w(), y: TOP_H, w: std.num.max<f32>(a.room() - taken, 0.0), h: std.num.max<f32>(a.h - TOP_H, 0.0) } }
 
 /// Whether pane `at` has a place in the window at the moment.
 fn App.is_shown(a: App, at: u64) -> bool { match a.alone { .Some(id) => a.panes[at].id == id, .None => true } }
@@ -1580,11 +1602,11 @@ fn App.leave(mut a: App, at: u64) {
     a.effects.push(.Detach { id })
 }
 
-/// Asks the server for what pane `at` shows, once it is known what kind of thread that is.
+/// Asks the server for what pane `at` shows, once it is known what kind of thread that is. Not while it is in a window of its own.
 fn App.start(mut a: App, at: u64) {
     let id = a.panes[at].id.clone()
     let is_sub = a.sub(id) is .Some(_)
-    if a.panes[at].started || (a.thread(id) is .None && !is_sub) { return }
+    if a.panes[at].started || a.is_out(id) || (a.thread(id) is .None && !is_sub) { return }
     a.panes[at].started = true
     if is_sub || a.threads[a.thread(id) ?? 0].chat {
         let talk = TalkView.new(a.panes[at].w)
