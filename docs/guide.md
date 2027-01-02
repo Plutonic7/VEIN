@@ -756,7 +756,8 @@ write, are not in the list.
 
 Drop files on a pane, and their paths are written there, in quotes that fit its program and with a space at the end. That is so in a
 terminal, in the field of a chat and on an open card. At most 50 go at once. A name with signs that cannot be seen is refused, and
-so is one that an unknown program could take for a command. Vein copies nothing.
+so is one that an unknown program could take for a command. An agent in a terminal that is asking something gets no path. Vein copies
+nothing.
 
 With a picture on the clipboard and no text, Ctrl+V in the pane of an agent, in the field of a chat or on a card saves it as a PNG
 file and writes the path. In other programs Ctrl+V stays theirs. The pictures are in `%LOCALAPPDATA%\vein\pictures`, each at most 20
