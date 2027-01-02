@@ -9,7 +9,8 @@ Vein is two programs. `vein.exe` is the command line and the server behind it. `
  agents ── vein … ────┘   one line each       └─ a chat (pipes): claude, codex, or ACP
 ```
 
-Closing the window ends no agent, because they belong to the server. The server never asks anything of another host.
+Closing the window ends no agent, because they belong to the server. The server never asks anything of another host. The window
+asks GitHub through `gh`, if a person has turned that on for a project.
 
 ## The seven packages
 
@@ -47,6 +48,8 @@ tells whoever sent it, and `app/waiting.blood` is the list above the field.
 | What can be done, with its keys | `app/actions.blood`, `app/shortcuts.blood` |
 | Colours, fonts, buttons | `app/look.blood` |
 | Stopping agents | `app/stopping.blood`, the only file of the window that ends any |
+| Worktrees: who changes the same file, what is still to be merged | `app/after.blood`, `app/merge.blood`, `work/standing.blood` |
+| Pull requests and checks on GitHub | `app/pulls.blood`, `work/hub_page.blood` |
 | Text from one agent to another | `app/pass_on.blood`, `app/quote.blood` |
 | Dropped files and pasted pictures | `app/given.blood`, `app/pictures.blood`, the end of `app/windows.blood` |
 | Text that was not sent | `app/drafts.blood`, `app/drafts_file.blood` |

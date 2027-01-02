@@ -18,7 +18,7 @@ $App = (Resolve-Path $App).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ("vein-after-" + [Guid]::NewGuid().ToString('N'))
 $home_ = Join-Path $root 'home'
 $file = Join-Path $home_ 'window.json'
-$before = $env:VEIN_HOME; $thread = $env:VEIN_THREAD
+$path = $env:PATH; $before = $env:VEIN_HOME; $thread = $env:VEIN_THREAD
 $window = $null
 
 Add-Type -AssemblyName System.Drawing
@@ -161,6 +161,25 @@ try {
     & $Vein kill $ids['tidy readme'] | Out-Null
     & $Vein wait $ids['tidy readme'] --for exited | Out-Null
 
+    # A gh that writes down every call and answers from files. It is a program, because Vein starts it without a shell.
+    $hub = Join-Path $root 'hub'; New-Item -ItemType Directory $hub | Out-Null
+    Add-Type -OutputType ConsoleApplication -OutputAssembly (Join-Path $hub 'gh.exe') -TypeDefinition @"
+using System; using System.IO;
+class Gh { static int Main(string[] a) {
+  string d = AppDomain.CurrentDomain.BaseDirectory;
+  File.AppendAllText(d + "calls.txt", string.Join(" ", a) + "\n");
+  string f = d + a[0] + "-" + a[1] + ".txt";
+  if (!File.Exists(f)) { Console.Error.WriteLine("nothing here"); return 1; }
+  using (Stream o = Console.OpenStandardOutput()) { byte[] b = File.ReadAllBytes(f); o.Write(b, 0, b.Length); }
+  return 0; } }
+"@
+    $calls = Join-Path $hub 'calls.txt'
+    git -C $shop remote add origin https://github.example.invalid/o/shop.git
+    $last = git -C $trees['add tests'] rev-parse HEAD
+    [IO.File]::WriteAllText((Join-Path $hub 'pr-list.txt'), '[{"number":39,"url":"https://github.example.invalid/o/shop/pull/39","headRefName":"vein/add-tests","headRefOid":"' + $last + '","isCrossRepository":false,"state":"OPEN","isDraft":false,"reviewDecision":"","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.example.invalid/o/shop/actions/runs/7/job/22"}]}]')
+    [IO.File]::WriteAllText((Join-Path $hub 'run-view.txt'), "build`tRun tests`t2027-01-02T07:19:55.1234567Z cart.test.ts: expected 4, got 5`nbuild`tRun tests`t2027-01-02T07:19:56.1234567Z ##[error]Process completed with exit code 1.`n")
+    $env:PATH = "$hub;$env:PATH"
+
     # A project is looked at once in 30 seconds, so all of them rest before that.
     Wait-Until { -not (@(& $Vein ls --json | ConvertFrom-Json) | ForEach-Object { $_ } | Where-Object { $_.status -notin 'idle', 'exited' }) } 'the agents to rest' | Out-Null
     $window = Start-Process -FilePath $App -PassThru
@@ -201,9 +220,27 @@ try {
     Press 452 536
     Wait-Until { (@(& $Vein read $ids['speed up']) -join "`n").Contains('read: Merging your branch vein/speed-up into main would conflict in:') } 'the agent to be asked' | Out-Null
 
+    # GitHub has not been asked anything until a person wants it. The changes of "add tests" ask for that.
+    Press 100 246; Start-Sleep -Milliseconds 500
+    Press 1480 169; Start-Sleep -Milliseconds 2000
+    Save-Step '7-question'
+    if (Test-Path $calls) { throw "GitHub was asked before that was turned on: $(Get-Content $calls)" }
+    Press 1082 117
+    Wait-Until { (Test-Path $calls) -and (Get-Content $calls | Where-Object { $_ -like 'pr list *' }) } 'GitHub to be asked' | Out-Null
+    Start-Sleep -Milliseconds 800
+    Save-Step '8-checks'
+    # The log of what failed is shown first, and goes to the agent with "Send".
+    Press 1260 117; Start-Sleep -Milliseconds 1500
+    Save-Step '9-failed'
+    if (-not (Get-Content $calls | Where-Object { $_ -eq 'run view --job 22 --log-failed' })) { throw 'the log was not read' }
+    if ((@(& $Vein read $ids['add tests']) -join "`n").Contains('read:')) { throw 'the log went to the agent before "Send"' }
+    Press 452 581
+    Wait-Until { $said = @(& $Vein read $ids['add tests']) -join "`n"; $said.Contains('read: A check of your pull request #39 has failed') -and $said.Contains('cart.test.ts: expected 4, got 5') } 'the log to reach the agent' | Out-Null
+    if (Get-Content $calls | Where-Object { $_ -notlike 'pr list *' -and $_ -notlike 'run view *' }) { throw "gh was asked for something else: $(Get-Content $calls)" }
+
     [void][VeinAfter.Win]::PostMessage($window.MainWindowHandle, 0x10, [IntPtr]0, [IntPtr]0)
     if (-not $window.WaitForExit(5000)) { throw 'the window did not close within 5 seconds' }
-    Write-Output 'ok: each worktree said how its work stands, an agent was asked about its conflict, and only the merged one was tidied up, and only without new work'
+    Write-Output 'ok: each worktree said how its work stands, an agent was asked about its conflict, and only the merged one was tidied up, only without new work, and GitHub was asked only after that was turned on'
     $code = 0
 } catch {
     Write-Output "FAILED: $_"
@@ -212,7 +249,7 @@ try {
     $ErrorActionPreference = 'Continue'
     if ($window -and -not $window.HasExited) { Stop-Process -Id $window.Id -Confirm:$false }
     if (Test-Path (Join-Path $home_ 'server.json')) { & $Vein server stop --force }
-    $env:VEIN_HOME = $before; $env:VEIN_THREAD = $thread
+    $env:PATH = $path; $env:VEIN_HOME = $before; $env:VEIN_THREAD = $thread
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 }
 exit $code

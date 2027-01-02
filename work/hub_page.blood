@@ -1,0 +1,240 @@
+/// What GitHub says about pull requests, through `gh` and the account that is signed in there. This only ever reads.
+namespace work
+
+@derive(Copy, Eq, Show) pub enum PullState { Open, Draft, Merged, Closed }
+/// What all the checks of a pull request say together.
+@derive(Copy, Eq, Show) pub enum Checks { Nothing, Running, Failed, Passed }
+@derive(Copy, Eq, Show) pub enum Decision { Nothing, Approved, Changes }
+
+/// A check that has failed, and the number of its job if GitHub ran it itself and has a log of it.
+@derive(Eq, Show) pub struct FailedCheck { pub name: str, pub job: str }
+
+/// A pull request from the branch `head`, whose last commit is `last`. One from a `fork` can have the name of a branch of this
+/// repository without having anything to do with it.
+@derive(Eq, Show)
+pub struct Pull { pub number: u64, pub url: str, pub head: str, pub last: str, pub fork: bool, pub state: PullState, pub checks: Checks, pub decision: Decision, pub failed: Vec<FailedCheck> }
+
+/// What somebody else wrote: a person, or a check. `place` says where in the files, if that is known.
+@derive(Eq, Show) pub struct Theirs { pub author: str, pub place: str, pub text: str }
+
+/// A worktree of a repository, with the branch that is checked out there and its last commit.
+@derive(Eq, Show) pub struct Head { pub path: str, pub branch: str, pub commit: str }
+
+/// So long GitHub may take, and so long for a log.
+priv const LIST_NS: u64 = 30_000_000_000
+priv const READ_NS: u64 = 60_000_000_000
+/// So many lines and bytes of a log are of use, and so many bytes of one line or of one comment.
+priv const LOG_LINES: u64 = 200
+priv const LOG_MOST: u64 = 60_000
+priv const LINE_MOST: u64 = 500
+priv const COMMENT_MOST: u64 = 4000
+
+priv const COMMENTS: str = "query($$owner:String!,$$name:String!,$$n:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$n){comments(last:30){nodes{author{login} body isMinimized}} reviews(last:30){nodes{author{login} body isMinimized}} reviewThreads(last:50){nodes{isResolved path line comments(last:10){nodes{author{login} body isMinimized}}}}}}}"
+
+priv fn ask_hub(vars: Vec<(str, str)>, top: str, args: Vec<str>, most_ns: u64) -> str needs { std.sys.Process } fails { Problem } {
+    let out = outcome(vars, "gh", args, top, [("GH_PROMPT_DISABLED", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("NO_COLOR", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_PAGER", "")], most_ns)?
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail Problem { message: complaint("gh", out) }
+}
+
+/// The newest pull requests of the repository `top`, whatever became of them.
+pub fn pull_requests(top: str, vars: Vec<(str, str)>) -> Vec<Pull> needs { std.sys.Process } fails { Problem } {
+    let fields = "number,url,headRefName,headRefOid,isCrossRepository,state,isDraft,reviewDecision,statusCheckRollup"
+    let said = ask_hub(vars, top, ["pr", "list", "--state", "all", "--limit", "50", "--json", fields], LIST_NS)?
+    let .Some(all) = pulls_in(said) else { fail Problem { message: "gh gave an answer that Vein cannot read" } }
+    all
+}
+
+/// The pull requests in what `gh` has printed, or nothing if that is no list. One without a number or a branch is left out, and what
+/// else is missing counts as unknown.
+fn pulls_in(text: str) -> Option<Vec<Pull>> {
+    let raw = std.bytes.of_str(text)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        if c.kind()? != .Array { return .None }
+        let out: Vec<Pull> = []
+        while c.next_elem()? is .Some(e) { if pull_in(e) is .Some(p) { out.push(p.clone()) } }
+        .Some(out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn word_at(c: std.json.Cursor, key: str) -> str { (c.opt_str(key) ?? .None) ?? "" }
+priv fn flag_at(c: std.json.Cursor, key: str) -> bool { (c.opt_bool(key) ?? .None) ?? false }
+priv fn number_at(c: std.json.Cursor, key: str) -> u64 { (c.opt_u64(key) ?? .None) ?? 0 }
+
+priv fn pull_in(c: std.json.Cursor) -> Option<Pull> {
+    let (number, head) = (number_at(c, "number"), word_at(c, "headRefName"))
+    if number == 0 || head.is_empty() { return .None }
+    let (checks, failed) = checks_in(c)
+    .Some(Pull {
+        number, head, url: word_at(c, "url"), last: word_at(c, "headRefOid"), fork: flag_at(c, "isCrossRepository"), checks, failed
+        state: match word_at(c, "state") { "MERGED" => .Merged, "CLOSED" => .Closed, _ => if flag_at(c, "isDraft") { .Draft } else { .Open } }
+        decision: match word_at(c, "reviewDecision") { "APPROVED" => .Approved, "CHANGES_REQUESTED" => .Changes, _ => .Nothing }
+    })
+}
+
+/// One that has failed counts more than those that still run, and those more than the ones that have passed.
+priv fn checks_in(c: std.json.Cursor) -> (Checks, Vec<FailedCheck>) {
+    let failed: Vec<FailedCheck> = []
+    let (runs, passed) = (false, false)
+    if (c.opt_field("statusCheckRollup") ?? .None) is .Some(found) {
+        let list = found
+        while (list.next_elem() ?? .None) is .Some(e) {
+            // What GitHub runs itself has a status and a conclusion, and what others report only a state.
+            let (status, state) = (word_at(e, "status"), word_at(e, "state"))
+            let said = if !state.is_empty() { state } else if status == "COMPLETED" { word_at(e, "conclusion") } else { "PENDING" }
+            match said {
+                "SUCCESS" => passed = true
+                "NEUTRAL" | "SKIPPED" | "STALE" | "CANCELLED" | "" => {}
+                "PENDING" | "EXPECTED" => runs = true
+                _ => {
+                    let name = word_at(e, "name")
+                    failed.push(FailedCheck { name: if name.is_empty() { word_at(e, "context") } else { name }, job: job_in(word_at(e, "detailsUrl")) })
+                }
+            }
+        }
+    }
+    (if !failed.is_empty() { .Failed } else if runs { .Running } else if passed { .Passed } else { .Nothing }, failed)
+}
+
+/// The number of the job in a link like `https://github.com/o/r/actions/runs/1/job/2`, or empty.
+priv fn job_in(url: str) -> str {
+    if !url.contains("/actions/runs/") { return "" }
+    let at = url.find("/job/") catch { NotFound { .. } => return "" }
+    let out = ""
+    for b in std.bytes.of_str(url[at + 5..]) { if b < '0' || b > '9' { break }; out.push("${(b - '0').to_u64()}") }
+    out
+}
+
+/// The worktrees of the repository `top`.
+pub fn heads(top: str, vars: Vec<(str, str)>) -> Vec<Head> needs { std.sys.Process } fails { Problem } {
+    let out = git_with(vars, top, ["worktree", "list", "--porcelain", "-z"], "", LIST_NS, true)?
+    if !(out.status is .Code { code: 0 }) { fail Problem { message: complaint("git", out) } }
+    heads_in(out.stdout)
+}
+
+fn heads_in(text: str) -> Vec<Head> {
+    let all: Vec<Head> = []
+    for line in text.split("\0") {
+        if line.starts_with("worktree ") { all.push(Head { path: windows_path(line[9..].clone()), branch: "", commit: "" }); continue }
+        if all.is_empty() { continue }
+        let at = all.len() - 1
+        if line.starts_with("HEAD ") { all[at].commit = line[5..].clone() }
+        if line.starts_with("branch refs/heads/") { all[at].branch = line[18..].clone() }
+    }
+    all
+}
+
+/// Which of `all` is the one for the work in `h`: an open one, and else the newest. One that is over counts only while its last commit
+/// is that of the worktree, because a branch can go on after it, and one from a fork only if it is the same commit or was the one
+/// before, `had`.
+pub fn pull_for(all: Vec<Pull>, h: Head, had: u64 = 0) -> Option<Pull> {
+    if h.branch.is_empty() { return .None }
+    let best: Option<Pull> = .None
+    for p in all {
+        let (same, open) = (p.last == h.commit && !h.commit.is_empty(), p.state == .Open || p.state == .Draft)
+        if p.head != h.branch || (!open && !same) || (p.fork && !same && p.number != had) { continue }
+        if best is .Some(b) { let was = b.state == .Open || b.state == .Draft; if (was && !open) || (was == open && b.number > p.number) { continue } }
+        best = .Some(p.clone())
+    }
+    best
+}
+
+/// How the log of the first check that has failed ends. Without one, what is known about it.
+pub fn failed_log(top: str, p: Pull, vars: Vec<(str, str)>) -> Theirs needs { std.sys.Process } fails { Problem } {
+    let .Some(f) = p.failed.get_cloned(p.failed.find_index({ c => !c.job.is_empty() }) ?? 0) else { fail Problem { message: "no check has failed" } }
+    if f.job.is_empty() { fail Problem { message: "${f.name} has no log on GitHub" } }
+    let text = end_of_log(ask_hub(vars, top, ["run", "view", "--job", f.job.clone(), "--log-failed"], READ_NS)?)
+    if text.is_empty() { fail Problem { message: "the log of ${f.name} is empty" } }
+    Theirs { author: f.name.clone(), place: "", text }
+}
+
+/// The last lines of a log up to the last error that is marked as one, because what follows is only tidied up. They come without the
+/// names of job and step and the time that `gh` and GitHub put before each.
+fn end_of_log(text: str) -> str {
+    let all = text.replace("\r\n", "\n").split("\n")
+    let end = all.len()
+    for i in 0..all.len() { if all[i].contains("##[error]") { end = i + 1 } }
+    while end > 1 && all[end - 1].is_empty() { end -= 1 }
+    let out: Vec<str> = []
+    let size: u64 = 0
+    while end > 0 && out.len() < LOG_LINES {
+        end -= 1
+        let line = log_line(all[end])
+        size += line.len() + 1
+        if size > LOG_MOST { break }
+        out.push(line)
+    }
+    out.reverse()
+    std.text.join(out, "\n").trim_end().clone()
+}
+
+priv fn log_line(text: str) -> str {
+    let line = text.clone()
+    let parts = text.split("\t")
+    if parts.len() > 2 { line = text[parts[0].len() + parts[1].len() + 2..].clone() }
+    line = line.replace("\u{FEFF}", "")
+    let first = line.split(" ")[0].clone()
+    if first.len() >= 20 && first.ends_with("Z") && first.byte(4) == '-' && first.byte(10) == 'T' { line = if line.len() > first.len() { line[first.len() + 1..].clone() } else { "" } }
+    cut_to(line, LINE_MOST)
+}
+
+/// At most `most` bytes of `text`, with a sign that there was more.
+priv fn cut_to(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+/// What was written about a pull request: comments, reviews, and remarks on lines that are not resolved.
+pub fn comments(top: str, p: Pull, vars: Vec<(str, str)>) -> Vec<Theirs> needs { std.sys.Process } fails { Problem } {
+    let said = ask_hub(vars, top, ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", "n=${p.number}", "-f", "query=$COMMENTS"], READ_NS)?
+    let .Some(all) = comments_in(said) else { fail Problem { message: "gh gave an answer that Vein cannot read" } }
+    all
+}
+
+fn comments_in(text: str) -> Option<Vec<Theirs>> {
+    let raw = std.bytes.of_str(text)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        let pull = c.field("data")?.field("repository")?.field("pullRequest")?
+        let out: Vec<Theirs> = []
+        for key in ["comments", "reviews"] { add_comments(pull.field(key)?, "", mut out)? }
+        let threads = pull.field("reviewThreads")?.field("nodes")?
+        while threads.next_elem()? is .Some(t) {
+            if flag_at(t, "isResolved") { continue }
+            let (path, line) = (word_at(t, "path"), number_at(t, "line"))
+            add_comments(t.field("comments")?, if line == 0 { path } else { "$path, line $line" }, mut out)?
+        }
+        .Some(out)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn add_comments(c: std.json.Cursor, place: str, mut out: Vec<Theirs>) fails { std.json.Bad } {
+    let nodes = c.field("nodes")?
+    while nodes.next_elem()? is .Some(n) {
+        let text = word_at(n, "body").replace("\r\n", "\n").trim().clone()
+        if text.is_empty() || flag_at(n, "isMinimized") { continue }
+        // Somebody whose account is gone has no name.
+        let who = match n.opt_field("author")? { .Some(a) => word_at(a, "login"), .None => "" }
+        out.push(Theirs { author: if who.is_empty() { "somebody" } else { who }, place: place.clone(), text: cut_to(text, COMMENT_MOST) })
+    }
+}
+
+/// The host of the remote that the repository `top` pushes to, or empty.
+pub fn hub_host(top: str, vars: Vec<(str, str)>) -> str needs { std.sys.Process } {
+    for name in ["origin", "upstream"] {
+        let out = try git_with(vars, top, ["remote", "get-url", name.clone()], "", LIST_NS, true)
+        if out is .Ok(o) && o.status is .Code { code: 0 } { return host_in(o.stdout.trim()) }
+    }
+    ""
+}
+
+/// The host in `https://host/…`, `ssh://git@host:22/…` or `git@host:…`, in small letters, or empty for a folder.
+pub fn host_in(url: str) -> str {
+    let rest = url.clone()
+    let scheme = url.find("://") catch { NotFound { .. } => 0 }
+    if scheme > 0 { rest = url[scheme + 3..].clone() } else if !url.contains("@") || !url.contains(":") { return "" }
+    let end = rest.len()
+    for i in 0..rest.len() { let b = rest.byte(i); if b == '/' || b == '\\' || b == '?' || b == '#' { end = i; break } }
+    rest = rest[0..end].clone()
+    // What stands before the last @ is a name, which can look like a host.
+    let parts = rest.split("@")
+    parts[parts.len() - 1].split(":")[0].lower()
+}

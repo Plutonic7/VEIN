@@ -3,9 +3,9 @@
 namespace app
 
 /// What is to be done next with the work in a worktree.
-@derive(Copy, Eq, Show) enum NextStep { Review, OpenPr, AskAgent, TidyUp }
+@derive(Copy, Eq, Show) enum NextStep { Review, OpenPr, OnGitHub, AskAgent, TidyUp }
 
-fn NextStep.label(s: NextStep) -> str { match s { .Review => "Review", .OpenPr => "Open pull request…", .AskAgent => "Ask its agent…", .TidyUp => "Tidy up…" } }
+fn NextStep.label(s: NextStep) -> str { match s { .Review => "Review", .OpenPr => "Open pull request…", .OnGitHub => "Open on GitHub", .AskAgent => "Ask its agent…", .TidyUp => "Tidy up…" } }
 
 @derive(Eq, Show)
 enum MergeMsg {
@@ -29,6 +29,8 @@ struct TreeWork {
     rests: bool = true,
     due: bool = true,
     now: Option<work.Standing> = .None,
+    /// Its pull request, if GitHub is asked about the project.
+    pull: Option<work.Pull> = .None,
 }
 
 /// All worktrees of Vein, also those whose agents have ended.
@@ -81,7 +83,7 @@ fn App.next_stand(mut a: App) -> Option<GitAsk> {
     let .Some(i) = at else { return .None }
     a.after.stands[i].due = false
     a.after.asks = true
-    .Some(.Standing { key: a.after.stands[i].key.clone(), tree: a.after.stands[i].tree.clone() })
+    .Some(.Standing { key: a.after.stands[i].key.clone(), tree: a.after.stands[i].tree.clone(), merged: a.merged_at(a.after.stands[i].key) })
 }
 
 /// Git has said how the work in the worktree `key` stands. Nothing is said about one of which it could not tell.
@@ -104,18 +106,20 @@ fn App.stand_said(mut a: App, key: str, r: std.Result<work.Standing, str>, now_n
 fn App.to_merge(a: App) -> Vec<TreeWork> {
     if !a.is_by_turn() { return [] }
     let here = a.only_here()
-    [s.clone() for s in a.after.stands if s.rests && (s.now is .Some(now) && now != .Nothing) && a.thread(s.id) is .Some(_) && a.is_among(here, s.id)]
+    [TreeWork { pull: a.pulls.by.lookup(s.key), ..s.clone() } for s in a.after.stands if s.rests && (s.now is .Some(now) && now != .Nothing) && a.thread(s.id) is .Some(_) && a.is_among(here, s.id)]
 }
 
 fn TreeWork.step(s: TreeWork) -> Option<NextStep> {
     let .Some(now) = s.now else { return .None }
-    match now { .Unsaved { .. } | .MayBeMerged => .Some(.Review), .Ahead { .. } => .Some(.OpenPr), .Conflicts { .. } => .Some(.AskAgent), .Merged => .Some(.TidyUp), .Nothing => .None }
+    match now { .Unsaved { .. } | .MayBeMerged => .Some(.Review), .Ahead { pushed, .. } => .Some(if !(s.pull is .Some(p) && !is_over(p)) { .OpenPr } else if pushed { .OnGitHub } else { .Review }), .Conflicts { .. } => .Some(.AskAgent), .Merged => .Some(.TidyUp), .Nothing => .None }
 }
 
 fn TreeWork.into(s: TreeWork) -> str { if s.tree.into.is_empty() { "the main branch" } else { one_line(unhidden(s.tree.into)) } }
 
 /// What its row says.
-fn TreeWork.says(s: TreeWork) -> str {
+fn TreeWork.says(s: TreeWork) -> str { "${s.stands()}${match s.pull { .Some(p) => " · #${p.number} ${pull_words(p)}", .None => "" }}" }
+
+priv fn TreeWork.stands(s: TreeWork) -> str {
     let .Some(now) = s.now else { return "" }
     match now {
         .Unsaved { files } => "${counted(files, "file")} not committed"
@@ -161,6 +165,7 @@ priv fn App.do_step(mut a: App, s: TreeWork, step: NextStep, now_ns: u64) {
     match step {
         .Review => a.open_changes(s.id, now_ns)
         .OpenPr => { a.open_changes(s.id, now_ns); a.on_review { mut r => r.wants_pr = true }; a.offer_pr(now_ns) }
+        .OnGitHub => a.pulls_msg(.Open { id: s.id.clone() }, now_ns)
         .AskAgent => {
             let text = s.asks()
             a.tip = .None

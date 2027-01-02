@@ -492,6 +492,29 @@ does, for what you say yes to.
 - In a terminal, only Claude Code tells what it was asked and what it said. Of other agents Vein knows what
   `vein send` and `vein ask` sent them. A chat has both for every agent.
 
+### Pull requests and checks
+
+Vein can show how the pull request of a worktree stands on GitHub. This is off at first. The review of an agent asks once for each
+project: "Show pull requests of this project?" With "Show", Vein asks GitHub through `gh`, with your account, about this project
+once a minute while the window is in front, and every five minutes otherwise. It does not ask while all pull requests of the
+worktrees are merged or closed and nobody works there. With "No" it does not ask you again. To turn it off, open the settings: "Pull
+requests" lists the projects.
+
+The row of the agent then has the number and a sign, and the tip and the review say it in words: checks run, failed or passed,
+approved or changes wanted, merged or closed.
+
+| Button in the review | What it does |
+|---|---|
+| Open on GitHub | Opens the pull request in the browser |
+| Show what failed… | Reads the end of the log of the first failed check, up to 200 lines |
+| Comments… | Reads the comments, the reviews and the remarks on lines that are not resolved |
+
+What others wrote is shown to you first, as the whole message that your agent would get, between fences and with its author. It goes
+to the agent only when you press "Send", and you can change it before. Vein only reads: it writes no comments and runs no check again.
+
+"To merge" uses this too. Work with an open pull request has "Open on GitHub" as its next step, and a pull request that was merged by
+a squash counts as merged, as long as the worktree has no commit after it.
+
 ### Agents from other tools
 
 `vein report` puts agents that Vein did not start into the tree, so that a script or another tool can show
