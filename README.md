@@ -116,7 +116,8 @@ The [guide](docs/guide.md#the-window) has the rest.
 - Chats with Cursor, Grok Build and OpenCode have only been tested with a stand-in that speaks their protocol.
 - In a terminal, only Claude Code and Codex are recognised by what they show. Any other program counts as idle after
   two quiet seconds, unless it says itself how it is going.
-- Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does.
+- Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does. Claude Code
+  and Codex are then asleep, and go on with their conversation once you press "Wake".
 - The server listens on `127.0.0.1` only and contacts no other host. The agents talk to their own providers, as always.
 - The window asks GitHub about pull requests only for projects where you have turned that on. It does so through `gh`, with your
   account, and only reads. Opening a pull request also goes through `gh`, when you press that button.

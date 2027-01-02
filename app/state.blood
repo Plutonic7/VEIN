@@ -4,13 +4,15 @@ namespace app
 /// `Asks` is an agent whose last answer ended with a question, and `Background` one that only waits for what it has
 /// started. `Failed` is an agent whose turn stopped with an error, and `Broken` a program that has ended with one. The first
 /// task of a `Tasked` one is still to come, that of an `Unsent` one goes only when a person sends it, and with `Unsure` nobody
-/// knows whether it has arrived. A `Paused` one would be idle, but messages wait for it until a person lets them go on.
-@derive(Copy, Eq, Show) enum State { NeedsYou, Asks, Failed, Broken, Working, Background, Idle, Ended, Tasked, Unsent, Unsure, Paused }
+/// knows whether it has arrived. A `Paused` one would be idle, but messages wait for it until a person lets them go on. One that is
+/// `Asleep` ran until the server ended, and goes on once a person wakes it.
+@derive(Copy, Eq, Show) enum State { NeedsYou, Asks, Failed, Broken, Working, Background, Idle, Ended, Tasked, Unsent, Unsure, Paused, Asleep }
 
 fn plain_state(s: proto.Status) -> State { match s { .Blocked => .NeedsYou, .Working => .Working, .Idle => .Idle, .Exited => .Ended } }
 
 /// An older server tells no detail, and then there is only what the status says.
 fn state_of(t: proto.ThreadInfo) -> State {
+    if t.asleep { return .Asleep }
     if task_state(t) is .Some(s) { return s }
     match t.detail {
         .Failed => if t.status == .Idle { .Failed } else if t.status == .Exited { .Broken } else { plain_state(t.status) }
@@ -36,6 +38,7 @@ priv const SOME_OF_TASK: u64 = 60
 
 /// Why `t` is in that state, if it is known: of a first task its start, and the first sentence about it.
 fn why_of(t: proto.ThreadInfo) -> str {
+    if t.asleep { return t.asleep_why.clone() }
     if task_state(t) is .None {
         if t.status != .Idle || t.paused == 0 { return t.why.clone() }
         let all = paused_in(t)
@@ -48,7 +51,7 @@ fn why_of(t: proto.ThreadInfo) -> str {
 }
 
 /// How much it matters to a person. Where one sign stands for several agents, it is that of the one with the most.
-fn State.weight(s: State) -> u64 { match s { .NeedsYou => 6, .Asks | .Unsent | .Unsure => 5, .Failed | .Broken => 4, .Working | .Tasked => 3, .Background | .Paused => 2, .Idle => 1, .Ended => 0 } }
+fn State.weight(s: State) -> u64 { match s { .NeedsYou => 6, .Asks | .Unsent | .Unsure => 5, .Failed | .Broken => 4, .Working | .Tasked => 3, .Background | .Paused => 2, .Idle | .Asleep => 1, .Ended => 0 } }
 
 /// How urgent thread `t` is for the person, in every list of agents: as much as its state matters, but one that has finished
 /// something that nobody has looked at yet comes before those that work.
@@ -61,7 +64,7 @@ fn App.urgency(a: App, t: proto.ThreadInfo) -> u64 {
 fn State.stands_out(s: State) -> bool { s.weight() > State.Working.weight() }
 
 /// Whether its sign alone does not say enough, so that words are where otherwise there are none.
-fn State.needs_words(s: State) -> bool { match s { .Asks | .Failed | .Broken | .Background | .Tasked | .Unsent | .Unsure | .Paused => true, _ => false } }
+fn State.needs_words(s: State) -> bool { match s { .Asks | .Failed | .Broken | .Background | .Tasked | .Unsent | .Unsure | .Paused | .Asleep => true, _ => false } }
 
 fn State.words(s: State) -> str {
     match s {
@@ -77,12 +80,13 @@ fn State.words(s: State) -> str {
         .Unsent => "its first task was not sent"
         .Unsure => "its first task may not have arrived"
         .Paused => "its messages are paused"
+        .Asleep => "asleep"
     }
 }
 
 /// The sign and its colour. Each can be told from the others without the colour: a full drop needs a person, a question
 /// mark over a drop asks, a slash is an error, a pulse is work, a drop that is half full waits for what still runs, an
-/// empty one for nothing, and a coffin has ended. A first task that waits is what is about to be sent, and if only a person can
+/// empty one for nothing, a moon sleeps, and a coffin has ended. A first task that waits is what is about to be sent, and if only a person can
 /// send it, it is a question. Messages that are paused are the sign that their list has.
 fn State.mark(s: State) -> (str, u32) {
     match s {
@@ -97,6 +101,7 @@ fn State.mark(s: State) -> (str, u32) {
         .Tasked => (SIGN_SEND, DIM)
         .Unsent | .Unsure => (SIGN_QUESTION, AMBER)
         .Paused => (SIGN_CHAT, DIM)
+        .Asleep => (SIGN_ASLEEP, DIM)
     }
 }
 
@@ -119,6 +124,7 @@ fn raised(text: str) -> str { if text.is_empty() { "" } else { let n = std.text.
 
 /// One or two words for a thread, as long as they take little room.
 fn word_of(t: proto.ThreadInfo) -> str {
+    if t.asleep { return "Asleep" }
     if state_of(t) == .Paused { return paused_in(t) }
     if t.status != .Exited || (task_state(t) is .Some(_)) { return raised(state_of(t).words()) }
     match t.exit_code {

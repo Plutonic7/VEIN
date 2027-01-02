@@ -1,0 +1,45 @@
+namespace chat
+
+priv fn read(claude: bool, text: str) -> Option<proto.AgentLimits> {
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    (if claude { try claude_limits(c) } else { try codex_limits(c) }).ok() ?? .None
+}
+
+test "the limits of Codex from its files and from its app server" {
+    let want = proto.AgentLimits { agent: "codex", hours: .Some(proto.Limit { used: 52, resets: 1798785880 }), week: .Some(proto.Limit { used: 8, resets: 1799372680 }) }
+    assert read(false, "{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":51.6,\"window_minutes\":300,\"resets_at\":1798785880},\"secondary\":{\"used_percent\":8.0,\"window_minutes\":10080,\"resets_at\":1799372680},\"plan_type\":\"plus\"}") == .Some(want.clone())
+    assert read(false, "{\"limitId\":null,\"primary\":{\"usedPercent\":8,\"windowDurationMins\":10080,\"resetsAt\":1799372680},\"secondary\":{\"usedPercent\":52,\"windowDurationMins\":300,\"resetsAt\":1798785880}}") == .Some(want.clone())
+    // That of one model is another one.
+    assert read(false, "{\"limit_id\":\"codex_x\",\"primary\":{\"used_percent\":5,\"window_minutes\":300,\"resets_at\":1}}") is .None
+    assert read(false, "{\"primary\":null,\"secondary\":null}") is .None && read(false, "{}") is .None && read(false, "[") is .None
+}
+
+test "the limits of Claude Code from what it tells its status line" {
+    let text = "{\"session_id\":\"s\",\"rate_limits\":{\"five_hour\":{\"used_percentage\":23.5,\"resets_at\":1738425600},\"seven_day\":{\"used_percentage\":0,\"resets_at\":1738857600}}}"
+    assert read(true, text) == .Some(proto.AgentLimits { agent: "claude", hours: .Some(proto.Limit { used: 24, resets: 1738425600 }), week: .Some(proto.Limit { used: 0, resets: 1738857600 }) })
+    assert read(true, "{\"session_id\":\"s\"}") is .None && read(true, "{\"rate_limits\":{\"five_hour\":{\"used_percentage\":5}}}") is .None
+}
+
+test "a chat with Codex goes on with a conversation, and tells the limits" {
+    let t = Talk.new(.Codex, "C:\\code")
+    t.goes_on("th-7")
+    t.say("And now?")
+    let _ = t.sending()
+    t.take("{\"id\":1,\"result\":{\"userAgent\":\"x\"}}")
+    assert t.sending()[1] == "{\"id\":2,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"th-7\",\"cwd\":\"C:\\\\code\",\"excludeTurns\":true}}"
+    assert t.conversation().is_empty()
+    t.take("{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-7\"}}}")
+    assert t.conversation() == "th-7" && t.sending()[0].contains("And now?")
+    t.take("{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":{\"primary\":{\"usedPercent\":81,\"windowDurationMins\":300,\"resetsAt\":9}}}}")
+    assert t.limits is .Some(l) && l.hours == .Some(proto.Limit { used: 81, resets: 9 })
+}
+
+test "a new chat with Codex has a conversation once something was said" {
+    let t = Talk.new(.Codex, "C:\\code")
+    t.take("{\"id\":1,\"result\":{}}")
+    t.take("{\"id\":2,\"result\":{\"thread\":{\"id\":\"th-1\"}}}")
+    assert t.conversation().is_empty()
+    t.say("Hi")
+    assert t.conversation() == "th-1"
+}

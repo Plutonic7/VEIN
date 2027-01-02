@@ -30,14 +30,27 @@ fn pass_on(thread: str, home: str) needs { Needs } {
         }
     }
     // Without a server nobody wants to know.
-    if (try tell_server(home, p)) is .Err(_) { return }
+    if (try tell_server(home, "agents.report", p)) is .Err(_) { return }
+}
+
+/// `vein status-line`: passes on how much of the limits is used, which Claude Code only tells its status line. It prints nothing.
+fn pass_on_limits(thread: str, home: str) needs { Needs } {
+    if thread.is_empty() || std.sys.Stdio.is_tty(0) { return }
+    let .Ok(bytes) = try std.sys.Stdio.read_all_bytes(MAX_EVENT) else { return }
+    let .Some(limits) = limits_of(std.text.from_utf8_lossy(bytes.view_of())) else { return }
+    if (try tell_server(home, "limits.report", proto.LimitsReport { thread: thread.clone(), limits })) is .Err(_) { return }
+}
+
+fn limits_of(event: str) -> Option<proto.AgentLimits> {
+    let raw = std.bytes.of_str(unmarked(event))
+    (try chat.claude_limits(std.json.Cursor.new(raw.view_of()))).ok() ?? .None
 }
 
 /// Does not wait for ever, as `Client.tell` would.
-priv fn tell_server(home: str, p: proto.Report) needs { Needs } fails { proto.ClientError } {
+priv fn tell_server<P: std.Json>(home: str, method: str, p: P) needs { Needs } fails { proto.ClientError } {
     let s = proto.Session.start(proto.Client.connect(home)?)?
     defer proto.Session.close(move s)
-    let _ = s.post("agents.report", p)?
+    let _ = s.post(method, p)?
     let until = std.perf.now_ns() + ANSWER_NS
     while s.poll()?.is_empty() && std.perf.now_ns() < until { std.sys.Clock.sleep(std.time.millis(5)) }
 }
@@ -53,7 +66,7 @@ fn report_of(thread: str, event: str) -> Option<proto.Report> {
 
 priv fn read_event(thread: str, c: std.json.Cursor) -> Option<proto.Report> fails { std.json.Bad } {
     let agent = c.str_or("agent_id", "") ?? ""
-    let p = proto.Report { thread: thread.clone(), what: .Started, running: [], turn: c.str_or("prompt_id", "") ?? "" }
+    let p = proto.Report { thread: thread.clone(), what: .Started, running: [], turn: c.str_or("prompt_id", "") ?? "", session: if agent.is_empty() { c.str_or("session_id", "") ?? "" } else { "" } }
     match c.str_or("hook_event_name", "")? {
         "SubagentStart" | "SubagentStop" => {
             if agent.is_empty() { return .None }
@@ -64,6 +77,11 @@ priv fn read_event(thread: str, c: std.json.Cursor) -> Option<proto.Report> fail
             p.text = start_of_text(c.str_or("last_assistant_message", "") ?? "", MAX_SHOWN)
             let main = c.str_or("transcript_path", "")?
             if p.path.is_empty() && main.ends_with(".jsonl") { p.path = "${main[0..main.len() - 6]}\\subagents\\agent-${p.agent}.jsonl" }
+        }
+        "SessionStart" => {
+            if !agent.is_empty() || p.session.is_empty() { return .None }
+            p.what = .Opened
+            p.done = match c.str_or("source", "")? { "resume" | "compact" | "fork" => true, _ => false }
         }
         "UserPromptSubmit" => {
             if !agent.is_empty() { return .None }

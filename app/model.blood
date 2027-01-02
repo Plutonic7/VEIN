@@ -87,6 +87,9 @@ enum Msg {
     /// Stops them without waiting any longer.
     StopNow,
     Remove { id: str },
+    /// Goes on with an agent that is asleep, or with all of them.
+    Wake { id: str },
+    WakeAll,
     /// Takes away that an agent asks something, or that it or its program has failed, until that happens again.
     PutAway { id: str },
     CloseDialog,
@@ -172,6 +175,8 @@ enum Effect {
     Input { id: str, bytes: std.bytes.Bytes },
     Resize { id: str, rows: u16, cols: u16 },
     Kill { id: str },
+    /// Go on with an agent that is asleep, and give `App.woken` the answer.
+    Wake { id: str, rows: u16, cols: u16 },
     Remove { id: str },
     Dismiss { id: str },
     Rename { id: str, name: str },
@@ -394,6 +399,8 @@ struct App {
     /// What was not sent and has no place, or none yet: while there is no server, all of it. `server_name` is what the server calls itself.
     kept_drafts: Vec<KeptDraft> = [],
     server_name: str = "",
+    /// Which run of it, because it can keep its name over a restart.
+    server_run: str = "",
     /// Whether they are to go back to their places, and whether the box is to show those that stay.
     drafts_due: bool = false,
     drafts_offer: bool = false,
@@ -407,6 +414,8 @@ struct App {
     draft_ids: u64 = 0,
     /// The time of day, in seconds since 1970.
     wall_s: u64 = 0,
+    /// How much of their limits the agents have used, see limits.blood.
+    limits: LimitsSeen = LimitsSeen {},
     /// The window is to close, and it can.
     leaving: Option<Leaving> = .None,
     /// The rows of the tree while it is arranged by turn.
@@ -503,6 +512,8 @@ struct App {
     saved: Option<Saved> = .None,
     /// Which server this is, to tell its threads from those of another.
     server_id: str = "",
+    /// Agents that are being woken, one after the other.
+    waking: Waking = Waking {},
     settings: Settings = Settings {},
     /// What GitHub says. See pulls.blood.
     pulls: Pulls = Pulls {},
@@ -620,6 +631,8 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
             if a.thread(id) is .Some(at) && a.threads[at].waits > 0 { a.dialog = .Unsent { id: id.clone() } } else { a.remove(id, false) }
         }
         .RemoveUnsent => if a.dialog is .Unsent { id } { let who = id.clone(); a.dialog = .None; a.remove(who, true) }
+        .Wake { id } => a.wake([id.clone()], now_ns)
+        .WakeAll => a.wake(a.sleepers(), now_ns)
         .PutAway { id } => if a.can_put_away(id) { a.effects.push(.Dismiss { id: id.clone() }) }
         .Discard { keep } => {
             if a.dialog is .Discard { id, .. } { a.take_off(id); a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }, "--unsent"]) }
@@ -931,7 +944,9 @@ fn App.lost(mut a: App, why: str) {
     a.subs.clear()
     a.messages.clear()
     a.forget_known()
+    a.limits = LimitsSeen {}
     a.asking = AskList {}
+    a.waking = Waking {}
     a.next = .None
     a.tree_problem = ""
     a.after.tidy = .None
@@ -991,7 +1006,7 @@ priv fn App.know(mut a: App, info: proto.ThreadInfo, now_ns: u64) {
     a.heard_of(info.id, now_ns)
     a.peek_news(info.id)
     a.task_news(info.id)
-    if a.pane_of(info.id) is .Some(at) { a.start(at) }
+    if a.pane_of(info.id) is .Some(at) { if info.asleep && a.panes[at].started { a.end_screen(at, now_ns) }; a.start(at) }
     a.heard_of_stopping(info.id)
     // Its tab can be called by it.
     if a.name_of(info.id) != was { a.tidy() }
@@ -1074,6 +1089,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "agents.ask" => a.know_ask(n.decode_params<proto.Asking>()?)
         "agents.plan" => a.know_plan(n.decode_params<proto.Plan>()?)
         "agents.team" => a.know_team(n.decode_params<proto.Team>()?, now_ns)
+        "limits.changed" => a.know_limits(n.decode_params<Vec<proto.AgentLimits>>()?)
         "agents.message" => a.hear(n.decode_params<proto.Message>()?, now_ns)
         "chat.news" => {
             let news = n.decode_params<proto.ChatNews>()?
@@ -1169,6 +1185,7 @@ priv fn App.do_tick(mut a: App, now_ns: u64) {
     a.end_seeks(now_ns)
     a.end_due(now_ns)
     a.step_team(now_ns)
+    a.step_waking(now_ns)
     if a.tip is .Some(t) && !t.shown && !t.quiet && now_ns >= t.since_ns + TIP_NS { a.tip = .Some(Tip { shown: true, ..t.clone() }); a.stale = true }
     for i in 0..a.panes.len() {
         let id = a.panes[i].id.clone()
@@ -1284,7 +1301,7 @@ fn App.caret_rect(a: App, at: u64) -> ui.Rect {
 }
 
 /// Whether pane `at` shows a terminal, or will once more is known about its thread.
-fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) }
+fn App.takes_keys(a: App, at: u64) -> bool { (a.panes[at].talk is .None) && (a.panes[at].empty is .None) && !a.is_asleep(a.panes[at].id) }
 
 fn App.has_selection(a: App) -> bool { a.focus < a.panes.len() && (a.panes[a.focus].term.selection is .Some(_)) }
 
@@ -1584,7 +1601,8 @@ fn App.leave(mut a: App, at: u64) {
 fn App.start(mut a: App, at: u64) {
     let id = a.panes[at].id.clone()
     let is_sub = a.sub(id) is .Some(_)
-    if a.panes[at].started || (a.thread(id) is .None && !is_sub) { return }
+    // One that is asleep has nothing to show, and is asked for when it has been woken.
+    if a.panes[at].started || (a.thread(id) is .None && !is_sub) || a.is_asleep(id) { return }
     a.panes[at].started = true
     if is_sub || a.threads[a.thread(id) ?? 0].chat {
         let talk = TalkView.new(a.panes[at].w)

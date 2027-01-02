@@ -1,0 +1,138 @@
+/// Which arguments of an agent are given to it again when its conversation goes on after a restart.
+namespace hub
+
+/// `Odd` names an argument that Vein does not know, or that can hold a secret. Without it the agent could do more than before, so it
+/// is not started by a press then. `No` is for what is no conversation.
+@derive(Eq, Show) enum Carried { Yes(Vec<str>), Odd(str), No }
+
+/// What an option takes: nothing, one value, or all words up to the next option.
+@derive(Copy, Eq) priv enum Takes { Nothing, One, Many }
+
+priv const CLAUDE_FLAGS: [str; 15] = [
+    "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--verbose", "--ide", "--chrome", "--no-chrome", "--strict-mcp-config", "--restricted"
+    "--safe-mode", "--bare", "--brief", "--disable-slash-commands", "--ax-screen-reader", "--exclude-dynamic-system-prompt-sections", "--allow-account-switch"
+]
+priv const CLAUDE_ONE: [str; 12] = [
+    "--model", "--permission-mode", "--effort", "--fallback-model", "--agent", "--settings", "--append-system-prompt", "--system-prompt", "--plugin-dir", "--setting-sources", "--autocompact", "--debug-file"
+]
+priv const CLAUDE_MANY: [str; 8] = ["--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--mcp-config", "--betas"]
+priv const CODEX_FLAGS: [str; 9] = [
+    "--oss", "--search", "--no-alt-screen", "--no-daemon", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--strict-config", "--yolo"
+]
+priv const CODEX_ONE: [str; 17] = [
+    "-m", "--model", "-c", "--config", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "--add-dir", "--enable", "--disable", "--local-provider", "--thread-source"
+]
+/// The commands of Claude Code and Codex that are no conversation in a terminal.
+priv const CLAUDE_COMMANDS: [str; 14] = ["mcp", "plugin", "plugins", "config", "doctor", "update", "upgrade", "install", "agents", "auth", "setup-token", "attach", "logs", "respawn"]
+priv const CODEX_COMMANDS: [str; 24] = [
+    "agents", "exec", "e", "review", "login", "logout", "mcp", "plugin", "app-server", "remote-control", "app", "completion", "update", "doctor", "sandbox", "debug", "queue", "archive"
+    "delete", "unarchive", "exec-server", "features", "help", "apply"
+]
+/// What in a setting of Codex can be a secret.
+priv const SECRETS: [str; 7] = ["mcp_servers", "env", "key", "token", "secret", "password", "header"]
+
+/// What of `args` the program `agent` gets again. Messages are left out, so that none goes out twice, and so is which conversation it
+/// was before.
+fn carried(agent: str, args: [str]) -> Carried {
+    if agent != "claude" && agent != "codex" { return .No }
+    let claude = agent == "claude"
+    let out: Vec<str> = []
+    let worded = false
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        i += 1
+        if a == "--" { break }
+        if !a.starts_with("-") || a == "-" {
+            if !worded && (if claude { CLAUDE_COMMANDS.any({ c => c == a }) } else { CODEX_COMMANDS.any({ c => c == a }) }) { return .No }
+            worded = true
+            continue
+        }
+        let cut = a.find("=") ?? a.len()
+        let (name, joined) = (a[0..cut].clone(), cut < a.len())
+        if if claude { name == "-p" || name == "--print" || name == "-v" || name == "--version" || name == "-h" || name == "--help" } else { name == "-h" || name == "--help" || name == "-V" || name == "--version" } { return .No }
+        if drops(claude, name) is .Some(n) {
+            if !joined { i = past_values(args, i, n) }
+            continue
+        }
+        let .Some(takes) = takes_of(claude, name) else { return .Odd(if is_option(name) { name.clone() } else { "an argument" }) }
+        let end = if joined { i } else { past_values(args, i, takes) }
+        if takes != .Nothing && !joined && end == i { return .Odd(name) }
+        if takes == .Nothing && joined { return .Odd(name) }
+        for v in args[i - 1..end] { if is_private(claude, name, v) { return .Odd(name) } }
+        for v in args[i - 1..end] { out.push(v.clone()) }
+        i = end
+    }
+    .Yes(out)
+}
+
+/// Whether it is the name of an option, and not a text that begins like one and should not get onto the disk.
+priv fn is_option(name: str) -> bool {
+    if name.len() > 40 { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false } }
+    true
+}
+
+/// The conversation that `args` name for `agent`, and whether there is one already. It is empty if they name none by its id.
+fn named_in(agent: str, args: [str]) -> (str, bool) {
+    for i in 0..args.len {
+        let a = args[i]
+        if a == "--" { break }
+        let cut = a.find("=") ?? a.len()
+        let name = a[0..cut].clone()
+        let old = (agent == "claude" && (name == "--resume" || name == "-r")) || (agent == "codex" && a == "resume")
+        if !old && !(agent == "claude" && name == "--session-id") { continue }
+        let id = if cut < a.len() { a[cut + 1..a.len()].clone() } else if i + 1 < args.len { args[i + 1].clone() } else { "" }
+        // Anything else is a name or a search.
+        if id.len() == 36 && id.byte(8) == '-' && id.byte(13) == '-' && is_agent_id(id) { return (id, old) }
+    }
+    ("", false)
+}
+
+/// The folder in which Codex works: the one that it was given, or that of its thread.
+fn folder_in(args: Vec<str>, cwd: str) -> str {
+    for i in 0..args.len() {
+        if (args[i] == "-C" || args[i] == "--cd") && i + 1 < args.len() { return proto.absolute(args[i + 1], cwd) }
+        if args[i].starts_with("--cd=") { return proto.absolute(args[i][5..args[i].len()].clone(), cwd).clone() }
+    }
+    cwd.clone()
+}
+
+/// What is left out with its values: the conversation, and what belongs to the first message.
+priv fn drops(claude: bool, name: str) -> Option<Takes> {
+    if claude {
+        return match name { "-c" | "--continue" | "--fork-session" => .Some(.Nothing), "-r" | "--resume" | "--session-id" | "--from-pr" | "-n" | "--name" => .Some(.One), _ => .None }
+    }
+    match name { "--last" | "--all" | "--include-non-interactive" => .Some(.Nothing), "-i" | "--image" => .Some(.Many), _ => .None }
+}
+
+priv fn takes_of(claude: bool, name: str) -> Option<Takes> {
+    if if claude { CLAUDE_FLAGS.any({ f => f == name }) } else { CODEX_FLAGS.any({ f => f == name }) } { return .Some(.Nothing) }
+    if if claude { CLAUDE_ONE.any({ f => f == name }) } else { CODEX_ONE.any({ f => f == name }) } { return .Some(.One) }
+    if claude && CLAUDE_MANY.any({ f => f == name }) { .Some(.Many) } else { .None }
+}
+
+/// The place behind the values at `i`.
+priv fn past_values(args: [str], i: u64, takes: Takes) -> u64 {
+    let most = match takes { .Nothing => return i, .One => 1, .Many => args.len }
+    let end = i
+    while end < args.len && end - i < most && !args[end].starts_with("-") { end += 1 }
+    end
+}
+
+/// Whether `v`, an option or a value of it, can hold a secret.
+priv fn is_private(claude: bool, name: str, v: str) -> bool {
+    if claude { return v.trim().starts_with("{") || v.contains("={") }
+    let small = std.text.lower(v)
+    (name == "-c" || name == "--config") && SECRETS.any({ s => small.contains(s) })
+}
+
+/// The arguments with which `agent` goes on with the conversation `session`. Without one they show their own list.
+fn resumed(agent: str, chat: bool, args: Vec<str>, session: str) -> Vec<str> {
+    let out = args.clone()
+    if agent == "claude" { out.push("--resume"); if !session.is_empty() { out.push(session.clone()) }; return out }
+    if chat { return out }
+    out.insert(0, "resume") ?? ()
+    if !session.is_empty() { out.push(session.clone()) }
+    out
+}

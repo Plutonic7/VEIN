@@ -48,7 +48,7 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
         return .Now(h.chat_answer(c.key, at, r, now_ns)?)
     }
     match r.method {
-        "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid(), tasks: true, server: h.name.clone(), lists: true }))
+        "hello" => .Now(result_line(r.id, proto.HelloResult { version: h.version.clone(), pid: std.sys.Process.pid(), tasks: true, server: h.name.clone(), lists: true, limits: true }))
         // See `proto.run_method` for the other names.
         "thread.run" | "thread.run_with_vars" | "thread.run_with_task" => {
             let p = r.decode_params<proto.RunParams>()?
@@ -143,8 +143,15 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
             h.rename(r.decode_params<proto.RenameParams>()?)?
             .Now(done)
         }
+        "thread.wake" => .Now(result_line(r.id, h.wake(r.decode_params<proto.WakeParams>()?, now_ns)?))
+        "limits.show" => .Now(result_line(r.id, h.limits.all))
+        "limits.report" => {
+            h.report_limits(r.decode_params<proto.LimitsReport>()?)
+            .Now(done)
+        }
         "thread.remove" => {
             let id = r.decode_params<proto.IdParams>()?.id.clone()
+            if h.let_sleep(id) { return .Now(done) }
             let at = h.index(id)?
             if h.threads[at].info.status != .Exited { fail still_running(id) }
             h.check_remove(id)?
@@ -253,27 +260,36 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
         let fault = proto.task_fault(p.task)
         if !fault.is_empty() { fail jsonrpc.RpcError.invalid_params(fault) }
     }
+    let origin = origin_of("t${h.next_id}", p, h.wall_s)
+    let info = h.begin("t${h.next_id}", p, origin, now_ns, role, access)?
+    h.next_id += 1
+    h.begin_task(info.id, p.task, now_ns)
+    h.info_of(info.id) ?? info
+}
+
+/// Starts the program of thread `id`. `origin` is what is kept of it.
+fn Hub.begin(mut h: Hub, id: str, p: proto.RunParams, origin: Option<Kept>, now_ns: u64, role: Role = .None, access: proto.Access = .Ask) -> proto.ThreadInfo
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } fails { jsonrpc.RpcError } {
     if p.chat {
         if chat.agent_of(proto.agent_name(p.program)) is .None { fail not_a_chat() }
-        let c = try { Chat.spawn("t${h.next_id}", p, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
-        let id = c.info.id.clone()
-        h.next_id += 1
+        let c = try { Chat.spawn(id, p, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
+        c.origin = origin.clone()
+        let info = c.info.clone()
         h.chats.push_linear(move c)
-        h.begin_task(id, p.task, now_ns)
-        return h.chats[h.chats.len() - 1].info.clone()
+        return info
     }
     check_size(p.rows, p.cols)?
-    let t = try { Thread.spawn("t${h.next_id}", p, now_ns, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
-    let id = t.info.id.clone()
-    h.next_id += 1
+    let t = try { Thread.spawn(id, p, now_ns, h.home, role, access)? } catch { e => fail jsonrpc.RpcError.new(proto.ERR_SPAWN, why_not(p, e)) }
+    t.origin = origin.clone()
+    let info = t.info.clone()
     h.threads.push_linear(move t)
-    h.begin_task(id, p.task, now_ns)
-    h.threads[h.threads.len() - 1].info.clone()
+    info
 }
 
 /// Gives a thread another name, also one that has ended. It is still found by its id alone.
 priv fn Hub.rename(mut h: Hub, p: proto.RenameParams) fails { jsonrpc.RpcError } {
     if h.find_chat(p.id) is .Some(at) { h.chats[at].info.name = name_for(p.name, h.chats[at].info.agent); return }
+    if h.asleep.find_index({ k => k.id == p.id }) is .Some(at) { h.asleep[at].name = name_for(p.name, h.asleep[at].agent); return }
     let at = h.index(p.id)?
     h.threads[at].info.name = name_for(p.name, h.threads[at].info.agent)
 }
@@ -301,7 +317,7 @@ fn still_running(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_B
 fn exited(id: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(proto.ERR_EXITED, "thread $id has exited") }
 
 priv fn Hub.index(h: Hub, id: str) -> u64 fails { jsonrpc.RpcError } {
-    let .Some(at) = h.find(id) else { fail no_thread(id) }
+    let .Some(at) = h.find(id) else { fail if h.sleeper(id) is .Some(_) { is_asleep(id) } else { no_thread(id) } }
     at
 }
 

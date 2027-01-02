@@ -127,14 +127,22 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     w.app.server = c.version.clone()
     w.app.tasks = c.tasks
     w.app.server_name = c.server.clone()
-    w.app.meet_server(match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }, std.perf.now_ns())
+    let knows_limits = c.limits
+    let process = match proto.Endpoint.load(home) { .Some(e) => "${e.pid}-${e.port}", .None => "" }
+    w.app.server_run = process.clone()
+    // The name stays over a restart if agents are asleep, and with it the ids mean the same ones. An older server has none.
+    w.app.meet_server(if c.server.is_empty() { process.clone() } else { c.server.clone() }, std.perf.now_ns())
     w.app.saved = Saved.load(home)
+    // A window from before kept the process.
+    if w.app.saved is .Some(old) && !process.is_empty() && old.server == process { w.app.saved = .Some(Saved { server: w.app.server_id.clone(), ..old.clone() }) }
     let s = proto.Session.start(move c)?
     defer proto.Session.close(move s)
     let jobs = Jobs.new()
     defer Jobs.finish(move jobs, CLOSING_NS)
     let list = s.post("thread.watch", proto.NoParams {})?
     let agents = s.post("agents.watch", proto.NoParams {})?
+    // No answer has this number.
+    let limits: i64 = if knows_limits { s.post("limits.show", proto.NoParams {})? } else { -1 }
     let started: i64 = 0
     // Those for a PowerShell in a folder, and the agents for which that is.
     let shells: Vec<(i64, str)> = []
@@ -152,6 +160,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
     let kills: Vec<(i64, str)> = []
     // Those that it was told to rename.
     let names: Vec<(i64, str)> = []
+    // Those that it was told to wake.
+    let wakes: Vec<(i64, str)> = []
     w.alerts = Alerts.new()
     while !w.quit {
         let events = s.poll()?
@@ -163,6 +173,7 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                     if id == agents {
                         match try proto.result_of<proto.Agents>(result) { .Ok(all) => w.app.set_agents(all, std.perf.now_ns()), .Err(e) => w.app.no_agents(e) }
                     }
+                    if id == limits { match try proto.result_of<Vec<proto.AgentLimits>>(result) { .Ok(all) => w.app.know_limits(all), .Err(_) => {} } }
                     if sizes.find_index({ r => r.0 == id }) is .Some(at) { w.app.size_taken(sizes[at].1); let _ = sizes.try_remove(at) }
                     if told.find_index({ r => r.0 == id }) is .Some(at) {
                         let r: std.Result<(), str> = match result.error() { .Some(e) => .Err(if told[at].2 is .Told { .. } { untaken_why(e.code, e.message) } else { e.message.clone() }), .None => .Ok(()) }
@@ -192,6 +203,10 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                     if names.find_index({ r => r.0 == id }) is .Some(at) {
                         if result.error() is .Some(e) { w.app.not_renamed(names[at].1, e.message, std.perf.now_ns()) }
                         let _ = names.try_remove(at)
+                    }
+                    if wakes.find_index({ r => r.0 == id }) is .Some(at) {
+                        w.app.woken(wakes[at].1, match result.error() { .Some(e) => e.message.clone(), .None => "" }, std.perf.now_ns())
+                        let _ = wakes.try_remove(at)
                     }
                     if shells.find_index({ r => r.0 == id }) is .Some(at) {
                         w.app.shell_ran(match try proto.result_of<proto.ThreadInfo>(result) { .Ok(info) => .Ok(info.clone()), .Err(e) => .Err(reason(e)) }, shells[at].1, std.perf.now_ns())
@@ -250,6 +265,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
                 told.push((s.post("chat.answer", proto.AnswerParams { id: id.clone(), ask: ask.clone(), answer: answer.clone() })?, id.clone(), Sent.Answer { ask: ask.clone() }))
             } else if e is .Kill { id } {
                 kills.push((s.post("thread.kill", proto.KillParams { id: id.clone(), from: .Some("") })?, id.clone()))
+            } else if e is .Wake { id, rows, cols } {
+                wakes.push((s.post("thread.wake", proto.WakeParams { id: id.clone(), rows, cols })?, id.clone()))
             } else if e is .Rename { id, name } {
                 names.push((s.post("thread.rename", proto.RenameParams { id: id.clone(), name: name.clone() })?, id.clone()))
             } else if e is .Interrupt { id } {
@@ -504,7 +521,7 @@ priv fn send(mut s: proto.Session, e: Effect) fails { proto.ClientError } {
         .Input { id, bytes } => { let _ = s.post("thread.input", proto.BytesParams { id: id.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard) })? }
         .Remove { id } => { let _ = s.post("thread.remove", proto.IdParams { id: id.clone() })? }
         .Dismiss { id } => { let _ = s.post("thread.dismiss", proto.IdParams { id: id.clone() })? }
-        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Queue { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
+        .Run(_) | .StartTree { .. } | .Shell { .. } | .Look { .. } | .Seek { .. } | .Start { .. } | .Branch { .. } | .Kill { .. } | .Wake { .. } | .Rename { .. } | .Say { .. } | .Tell { .. } | .Task { .. } | .Glance { .. } | .Answer { .. } | .Interrupt { .. } | .Queue { .. } | .Switch { .. } | .Resize { .. } | .Copy { .. } | .Paste { .. } | .OpenUrl { .. } | .PickFolder | .StartServer | .Where { .. } | .Include { .. } | .Envs { .. } | .WriteInclude { .. } | .Cli { .. } | .Sync { .. } => {}
     }
 }
 
@@ -599,6 +616,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys
     w.app.set_away(is_out_of_sight(w.sh.host_handle()))
     if w.app.dialog is .New(f) { w.app.own_drive = is_on_own_disk(drive_of(f.place()), { l => drive_device(l) }, { r => is_own_drive(r) }) }
     w.app.wall_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    w.app.step_limits({ at => local_at(at) })
     w.app.tick(std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }

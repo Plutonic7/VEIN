@@ -1,0 +1,48 @@
+/// How much of their limits the accounts of Claude Code and Codex have used. It is kept in memory only, and told to nobody but the
+/// windows.
+namespace hub
+
+/// How often Codex's files are looked at while one runs.
+priv const CODEX_LOOK_NS: u64 = 30_000_000_000
+/// Numbers that stay the same are told again after this many seconds, because windows show how old they are.
+priv const STILL_S: u64 = 60
+
+struct Limits { all: Vec<proto.AgentLimits>, told: Vec<(str, proto.AgentLimits)>, next_ns: u64 = 0, file: str = "", file_at: u64 = 0 }
+
+/// An agent's program has told of its limits. Only Claude Code does, over its status line. An agent that has rested for hours tells
+/// again what it knew then, which is no news, and neither is a window of time that is over.
+fn Hub.report_limits(mut h: Hub, r: proto.LimitsReport) {
+    if !(h.info_of(r.thread) is .Some(t) && t.agent == "claude") || r.limits.agent != "claude" { return }
+    let l = proto.AgentLimits { at: 0, hours: h.still_on(r.limits.hours), week: h.still_on(r.limits.week), ..r.limits.clone() }
+    let known = h.limits.told.find_index({ t => t.0 == r.thread })
+    if known is .Some(at) { if h.limits.told[at].1 == l { return }; h.limits.told[at] = (r.thread.clone(), l.clone()) } else {
+        let here = [t.id.clone() for t in h.infos()]
+        h.limits.told.retain { t => here.contains(t.0) }
+        h.limits.told.push((r.thread.clone(), l.clone()))
+    }
+    if (l.hours is .None) && (l.week is .None) { return }
+    h.take_limits(proto.AgentLimits { at: h.wall_s, ..l })
+}
+
+priv fn Hub.still_on(h: Hub, l: Option<proto.Limit>) -> Option<proto.Limit> { if l is .Some(w) && w.resets > h.wall_s { .Some(w) } else { .None } }
+
+/// Looks for what Codex has told. One with variables of its own can have another account.
+fn Hub.step_limits(mut h: Hub, now_ns: u64) needs { std.sys.Fs } {
+    for i in 0..h.chats.len() { if std.mem.replace(mut h.chats[i].talk.limits, .None) is .Some(l) { if !(h.chats[i].origin is .Some(k) && k.vars) { h.take_limits(proto.AgentLimits { at: h.wall_s, ..l.clone() }) } } }
+    if now_ns < h.limits.next_ns || !h.threads.any({ t => t.info.agent == "codex" && t.info.status != .Exited }) { return }
+    h.limits.next_ns = now_ns + CODEX_LOOK_NS
+    if codex_told(h.codex_home, h.limits.file, h.limits.file_at) is .Some((l, file)) { h.limits.file = file.clone(); h.limits.file_at = l.at; h.take_limits(l) }
+}
+
+/// Takes the newer numbers, and tells the windows.
+fn Hub.take_limits(mut h: Hub, l: proto.AgentLimits) {
+    let at = h.limits.all.find_index({ o => o.agent == l.agent }) ?? h.limits.all.len()
+    if at == h.limits.all.len() { h.limits.all.push(l.clone()) } else {
+        let old = h.limits.all[at].clone()
+        if l.at < old.at { return }
+        let now = proto.AgentLimits { agent: l.agent.clone(), hours: if l.hours is .Some(_) { l.hours } else { old.hours }, week: if l.week is .Some(_) { l.week } else { old.week }, at: l.at }
+        if now.hours == old.hours && now.week == old.week && now.at < old.at + STILL_S { return }
+        h.limits.all[at] = move now
+    }
+    h.tell_watchers("", "limits.changed", h.limits.all.clone())
+}
