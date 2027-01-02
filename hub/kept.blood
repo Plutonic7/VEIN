@@ -5,6 +5,8 @@ priv const KEPT_FILE: str = "agents.json"
 /// Windows ends the agents before the server when it shuts down. So one that has ended by itself counts as running for this long.
 priv const LINGER_MS: u64 = 60_000
 priv const KEEP_NS: u64 = 500_000_000
+/// A program that ends by itself sooner than this has not come up.
+priv const WAKES_MS: u64 = 30_000
 /// How long until the file is tried again that could not be written.
 priv const AGAIN_NS: u64 = 5_000_000_000
 
@@ -15,6 +17,12 @@ priv const AGAIN_NS: u64 = 5_000_000_000
 pub struct Kept {
     id: str, name: str, agent: str, program: str, args: Vec<str>, cant: str = "", cwd: str, chat: bool = false,
     tree: Option<proto.Tree> = .None, parent: Option<str> = .None, started: u64, session: str = "", vars: bool = false
+    /// The conversation that is open, in which nothing may have been said yet.
+    open: str = "",
+    /// Claude Code tells nothing about it, because it has settings of its own.
+    unheard: bool = false,
+    /// What its program said last if it ended right after it was woken. It can be anything, so it is not written down.
+    last: str = "",
 }
 
 /// The file. `name` is that of the server, and `next` the number of its next thread.
@@ -36,30 +44,38 @@ fn origin_of(id: str, p: proto.RunParams, wall_s: u64) -> Option<Kept> {
     }
     k.vars = !p.vars.is_empty()
     if k.vars { k.cant = "It was started with variables of its own, which Vein does not write down." }
+    let (named, old) = named_in(agent, p.args.view_of())
+    k.open = named.clone()
+    if old { k.session = named }
+    k.unheard = agent == "claude" && !p.chat && (!takes_hooks(p.program, p.args.view_of()) || p.args.any({ a => a == "--bare" || a == "--safe-mode" }))
     .Some(move k)
 }
 
 fn Kept.info(k: Kept) -> proto.ThreadInfo {
     proto.ThreadInfo {
         id: k.id.clone(), name: name_for(k.name, k.agent), agent: k.agent.clone(), cwd: k.cwd.clone(), status: .Exited, parent: k.parent.clone(), tree: k.tree.clone(), chat: k.chat
-        asleep: true, asleep_why: k.cant.clone(), asleep_line: if k.cant.is_empty() { "" } else { k.line() }
+        asleep: true, asleep_why: k.cant.clone(), asleep_line: if k.cant.is_empty() { "" } else { k.line() }, asleep_last: k.last.clone()
     }
 }
 
 /// How a person goes on with it by hand.
 priv fn Kept.line(k: Kept) -> str { "${k.agent} ${std.text.join(resumed(k.agent, false, [], k.session), " ")}" }
 
-/// Whether there is a conversation to go on with. Codex in a terminal does not tell, so the next server looks for it.
-priv fn Kept.can_go_on(k: Kept) -> bool { !k.session.is_empty() || (k.agent == "codex" && !k.chat) }
+/// Whether there is a conversation to go on with. Codex in a terminal does not tell, so the next server looks for it. Who tells nothing
+/// shows its own list.
+fn Kept.can_go_on(k: Kept) -> bool { !k.session.is_empty() || k.unheard || (k.agent == "codex" && !k.chat) }
 
 fn Hub.sleeper(h: Hub, id: str) -> Option<proto.ThreadInfo> { match h.asleep.find_index({ k => k.id == id }) { .Some(at) => .Some(h.asleep[at].info()), .None => .None } }
 
-/// The agent in `thread` has said what it calls its conversation.
-fn Hub.has_session(mut h: Hub, thread: str, session: str) {
+/// The agent in `thread` has said what it calls its conversation, and whether something was `said` in it. Until then the one before is
+/// what it goes on with.
+fn Hub.has_session(mut h: Hub, thread: str, session: str, said: bool) {
     if !is_agent_id(session) || session.starts_with("-") { return }
-    if h.find(thread) is .Some(at) { if h.threads[at].origin is .Some(k) && k.session != session { h.threads[at].origin = .Some(Kept { session: session.clone(), ..k.clone() }) } }
-    if h.find_chat(thread) is .Some(at) { if h.chats[at].origin is .Some(k) && k.session != session { h.chats[at].origin = .Some(Kept { session: session.clone(), ..k.clone() }) } }
+    if h.find(thread) is .Some(at) { if h.threads[at].origin is .Some(k) { h.threads[at].origin = .Some(k.opened(session, said)) } }
+    if h.find_chat(thread) is .Some(at) { if h.chats[at].origin is .Some(k) { h.chats[at].origin = .Some(k.opened(session, said)) } }
 }
+
+priv fn Kept.opened(k: Kept, session: str, said: bool) -> Kept { Kept { open: session.clone(), session: if said { session.clone() } else { k.session.clone() }, ..k.clone() } }
 
 /// Those that would be asleep if the server ended now.
 fn Hub.keeping(mut h: Hub, now_ns: u64) -> Vec<Kept> {
@@ -77,7 +93,8 @@ fn Hub.keeping(mut h: Hub, now_ns: u64) -> Vec<Kept> {
         let .Some(k) = h.chats[i].origin else { continue }
         let told = h.chats[i].talk.conversation()
         let now = Kept { name: h.chats[i].info.name.clone(), session: if told.is_empty() { k.session.clone() } else { told }, ..k.clone() }
-        if now.can_go_on() { all.push(move now) }
+        // One that has just changed its agent has said nothing to the new one yet.
+        if now.can_go_on() { all.push(move now) } else if h.chats[i].before is .Some(b) { all.push(Kept { name: now.name.clone(), ..b.clone() }) }
     }
     all.sort_by({ x, y => number_of(x.id).cmp(number_of(y.id)) })
     all
@@ -92,7 +109,7 @@ fn Hub.keep(mut h: Hub, now_ns: u64) needs { std.sys.Fs } {
 
 fn Hub.keep_now(mut h: Hub, now_ns: u64) needs { std.sys.Fs } {
     if h.home.is_empty() { return }
-    let file = KeptFile { name: h.name.clone(), next: h.next_id, agents: h.keeping(now_ns) }
+    let file = KeptFile { name: h.name.clone(), next: h.next_id, agents: [Kept { last: "", ..k.clone() } for k in h.keeping(now_ns)] }
     // Without anyone to wake, the next server begins anew.
     if file.agents.is_empty() { if h.kept.written.is_empty() { return }; file.name = ""; file.next = 1 }
     let text = std.json.encode(file)
@@ -111,11 +128,12 @@ fn Hub.recall(mut h: Hub) needs { std.sys.Fs } {
         next = std.num.max<u64>(next, number_of(k.id) + 1)
         let now = k.clone()
         if k.agent == "codex" && !k.chat {
-            let all = codex_began(h.codex_home, k.cwd, k.started)
+            let folder = folder_in(k.args, k.cwd)
+            let all = codex_began(h.codex_home, folder, k.started)
             if !k.session.is_empty() && !all.contains(k.session) { all.push(k.session.clone()) }
-            // Nothing was ever said to it.
-            if all.is_empty() { continue }
-            now.session = if all.len() == 1 { all[0].clone() } else { "" }
+            // Nobody can tell whose it is if there was another one in the same folder.
+            let others = file.agents.any({ o => o.id != k.id && o.agent == "codex" && !o.chat && plain_folder(folder_in(o.args, o.cwd)) == plain_folder(folder) })
+            now.session = if all.len() == 1 && (!others || all[0] == k.session) { all[0].clone() } else { "" }
         }
         h.asleep.push(move now)
     }
@@ -149,13 +167,47 @@ needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSy
     let info = h.begin(k.id, run, .Some(Kept { started: h.wall_s, ..k.clone() }), now_ns)?
     if k.chat && h.find_chat(k.id) is .Some(c) { h.chats[c].talk.goes_on(k.session) }
     let _ = h.let_sleep(k.id)
+    h.woken.push(Woken { k, at_ns: now_ns })
     info
+}
+
+/// An agent that was woken, as it was before.
+struct Woken { k: Kept, at_ns: u64 }
+
+/// Puts those back to sleep whose program has ended by itself right after they were woken, perhaps because nobody is signed in. Else
+/// nobody could wake them again.
+fn Hub.step_woken(mut h: Hub, now_ns: u64) needs { pty.PtySys, std.os.Libc, std.sys.Process, HubSys } {
+    for w in std.mem.replace(mut h.woken, []) {
+        if ms_between(w.at_ns, now_ns) >= WAKES_MS { continue }
+        if h.find(w.k.id) is .Some(at) {
+            if h.threads[at].info.status != .Exited { h.woken.push(w.clone()); continue }
+            if h.threads[at].killed { continue }
+            let last = last_line(h.threads[at].text(40))
+            if h.threads.try_remove(at) is .Some(t) { Thread.close(move t) }
+            h.viewers.retain { v => v.thread != w.k.id }
+            h.asleep.push(Kept { last, ..w.k.clone() })
+        } else if h.find_chat(w.k.id) is .Some(at) {
+            if h.chats[at].info.status != .Exited { h.woken.push(w.clone()); continue }
+            if h.chats[at].killed { continue }
+            let last = last_line(h.chats[at].info.why)
+            if h.chats.try_remove(at) is .Some(c) { Chat.close(move c) }
+            h.followers.retain { f => f.thread != w.k.id }
+            h.asleep.push(Kept { last, ..w.k.clone() })
+        }
+    }
+}
+
+/// The last line of `text` that says something.
+priv fn last_line(text: str) -> str {
+    let out = "nothing was said"
+    for l in text.lines() { if !l.trim().is_empty() { out = proto.in_a_line(l, 160) } }
+    out
 }
 
 /// The thread whose program has the conversation `session` open.
 priv fn Hub.who_has(h: Hub, session: str) -> Option<str> {
     if session.is_empty() { return .None }
-    for t in h.threads { if t.info.status != .Exited && t.origin is .Some(k) && k.session == session { return .Some(t.info.id.clone()) } }
-    for c in h.chats { if c.info.status != .Exited && ((c.origin is .Some(k) && k.session == session) || c.talk.conversation() == session) { return .Some(c.info.id.clone()) } }
+    for t in h.threads { if t.info.status != .Exited && t.origin is .Some(k) && (k.session == session || k.open == session) { return .Some(t.info.id.clone()) } }
+    for c in h.chats { if c.info.status != .Exited && ((c.origin is .Some(k) && (k.session == session || k.open == session)) || c.talk.conversation() == session) { return .Some(c.info.id.clone()) } }
     .None
 }

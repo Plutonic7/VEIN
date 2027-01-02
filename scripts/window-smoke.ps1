@@ -186,7 +186,7 @@ try {
     $server = Get-Content (Join-Path $root 'server.json') -Raw | ConvertFrom-Json
     $kept = Join-Path $root 'window.json'
     $old = Get-Content $kept -Raw
-    if ($old -notmatch [regex]::Escape("$($server.pid)-$($server.port)")) { throw "the window did not keep which server it showed: $old" }
+    if (($old | ConvertFrom-Json).server -notmatch '^[0-9a-f]{64}$') { throw "the window did not keep which server it showed: $old" }
     $one = { param($name) @{ One = @{ id = $name } } }
     $layout = @{ Split = @{ down = $false; parts = @(@{ share = 0.5; what = (& $one $id) }, @{ share = 0.5; what = (& $one $second) }) } }
     $text = @{ server = "$($server.pid)-$($server.port)"; focus = $id; layout = $layout } | ConvertTo-Json -Depth 9 -Compress

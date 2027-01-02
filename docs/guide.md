@@ -380,9 +380,11 @@ that were running are in the list again afterwards, asleep, with their names, nu
 on with the conversation of one, and "Wake all" below the list with all of them, one after the other. In the command line it is
 `vein wake t3`. Nothing is said to the agent, so one that was in the middle of something waits for you to tell it to go on.
 
-- An agent that you never said anything to, one that you stopped, and any other program do not come back.
-- A Codex in a terminal does not tell which conversation it has. If more than one was begun in its folder since it started, Codex
-  shows its own list, and you choose.
+- A Claude Code that you never said anything to, one that you stopped, and any other program do not come back.
+- A Codex in a terminal does not tell which conversation it has. If that is not certain, Codex shows its own list, and you choose.
+  So does a Claude Code that was started with `--settings`.
+- If its program ends at once, for example because you are not signed in any more, the agent is asleep again and its pane says what
+  the program said. "Wake all" stops there.
 - Vein writes down with which options an agent was started, but not its messages or its own variables. One that was started with
   variables of its own, or an option that Vein does not know, cannot be woken by a press. Its pane says so and gives you the
   command for a terminal.
@@ -396,7 +398,8 @@ amber and says when the limit resets. Rest the pointer on it to see both reset t
 the lines are left out.
 
 Claude Code tells this only to its status line, so Vein starts it with one that shows nothing. If you have a status line of your
-own, Vein leaves it alone, and there are no numbers for Claude Code. Those of Codex come from the files of its conversations.
+own, Vein leaves it alone, and there are no numbers for Claude Code. One that you make later shows in agents that you start after
+that. Those of Codex come from the files of its conversations.
 
 ## The right edge
 

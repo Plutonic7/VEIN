@@ -32,7 +32,7 @@ Status: written on 2027-01-02. Plan number 23, group H. A simple first version, 
 
 **Options.** Only those that Vein knows are kept, and the prompt is left out. If there is one that it does not know, or the agent got variables of its own, it is asleep all the same, but cannot be woken: the pane says why, and the line to type can be copied.
 
-**Which conversation.** Claude Code tells its id with each hook. A Codex chat tells it too. For Codex in a terminal the next server looks at the first line of Codex's session files: if exactly one was begun in that folder since the agent started, it is that one. Otherwise waking opens Codex's own list for that folder, and the person picks. An agent that was never told anything is not kept.
+**Which conversation.** Claude Code tells its id with each hook. A Codex chat tells it too. For Codex in a terminal the next server looks at the first line of Codex's session files: if exactly one was begun in that folder since the agent started, it is that one. Otherwise waking opens Codex's own list for that folder, and the person picks. A Claude Code that was never told anything is not kept. If there were two Codex in one folder, nobody can tell whose it is, and both show the list. One whose program ends within half a minute of being woken is asleep again, with the last line that it printed.
 
 **On the wire.** An agent that sleeps is a thread with `status: exited` and `asleep: true`; `asleep_why` says why it cannot be woken. An older window shows it as ended. `thread.wake` starts it with its old number, and `thread.remove` lets it go. It refuses if the folder is gone, or if an agent that runs has the same conversation.
 

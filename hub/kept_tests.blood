@@ -28,7 +28,7 @@ priv fn ids_of(all: Vec<Kept>) -> str { std.text.join([k.id.clone() for k in all
 
 priv fn counted_line(used: u64) -> str { "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":$used.0,\"window_minutes\":300,\"resets_at\":9}}}}\n" }
 
-priv fn limits_report(used: u64, thread: str) -> str { "{\"thread\":\"$thread\",\"limits\":{\"agent\":\"claude\",\"hours\":{\"used\":$used,\"resets\":9}}}" }
+priv fn limits_report(used: u64, thread: str) -> str { "{\"thread\":\"$thread\",\"limits\":{\"agent\":\"claude\",\"hours\":{\"used\":$used,\"resets\":1790009000}}}" }
 
 priv fn is_over_soon(mut h: Hub, id: str) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, HubSys } {
     let until = std.perf.now_ns() + 10_000 * MS
@@ -197,8 +197,9 @@ test "Codex in a terminal goes on with its conversation, or shows its own list" 
         let _ = run_in(mut h, codex, ["-m", "x", "Go"])
         h.keep_now(1)
         Hub.close(move h)
+        // Perhaps its conversation is older than it, so it is not left out.
         let none = after_it(tmp.path())
-        assert none.infos().is_empty()
+        assert none.infos().len() == 1 && none.asleep[0].session.is_empty()
         Hub.close(move none)
         std.sys.write_text("$day\\rollout-1.jsonl", begins("c-1", "C:\\", "2024-01-15T10:00:00Z"))?
         let one = after_it(tmp.path())
@@ -244,8 +245,111 @@ test "the windows hear of limits when they change" {
         for (used, thread) in [(42u64, "t1"), (50u64, "t9")] { let _ = call(mut h, "limits.report", limits_report(used, thread)) }
         assert !h.notices().any({ n => n.line.contains("limits.changed") })
         // The week stays when only the hours are told.
-        h.take_limits(proto.AgentLimits { agent: "claude", week: .Some(proto.Limit { used: 5, resets: 99 }), at: h.wall_s })
+        h.take_limits(proto.AgentLimits { agent: "claude", week: .Some(proto.Limit { used: 5, resets: 1_790_099_000 }), at: h.wall_s })
         let _ = call(mut h, "limits.report", limits_report(43, "t1"))
         assert call(mut h, "limits.show", "{}").contains("\"used\":43") && call(mut h, "limits.show", "{}").contains("\"used\":5")
+    }
+}
+
+test "two of Codex in one folder do not get the same conversation" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-codex")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let codex = sleeper_in(tmp.path(), "codex")?
+        let day = "${tmp.path()}\\codex\\sessions\\2027\\01\\15"
+        std.sys.Fs.make_dir_all(day)?
+        let h = hub_at(tmp.path())
+        h.wall_s = 1_700_000_000
+        let old = "0c1e7a52-0000-7000-8000-00000000000a"
+        for (a, b) in [("-m", "x"), ("resume", old.clone()), ("-C", "D:\\web")] { let _ = run_in(mut h, codex, [a.clone(), b.clone()]) }
+        h.keep_now(1)
+        Hub.close(move h)
+        std.sys.write_text("$day\\rollout-1.jsonl", begins("c-1", "D:\\web", "2024-01-15T10:00:00Z"))?
+        let one = after_it(tmp.path())
+        assert [k.session.clone() for k in one.asleep] == ["", old, "c-1"]
+        Hub.close(move one)
+        std.sys.write_text("$day\\rollout-2.jsonl", begins("c-2", "C:\\", "2024-01-15T10:00:00Z"))?
+        let two = after_it(tmp.path())
+        defer Hub.close(move two)
+        assert [k.session.clone() for k in two.asleep] == ["", "", "c-1"]
+    }
+}
+
+test "a conversation that someone has opened again by hand is not opened a second time" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        let id = "0c1e7a52-0000-7000-8000-00000000000a"
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let .Some(k) = origin_of("t5", proto.RunParams { program: claude.clone(), args: [], cwd: "C:\\" }, 7) else { assert false; return }
+        h.asleep = [Kept { session: id.clone(), ..k.clone() }, Kept { id: "t6", session: "b-2", ..k.clone() }]
+        h.next_id = 7
+        let _ = run_in(mut h, claude, ["--resume", id])
+        assert call(mut h, "thread.wake", "{\"id\":\"t5\"}").contains("t7 has this conversation already")
+        // With /resume it says so itself, before anything is said to it.
+        let _ = run_in(mut h, claude, [])
+        let _ = call(mut h, "agents.report", "{\"thread\":\"t8\",\"what\":\"Opened\",\"done\":true,\"running\":[],\"session\":\"b-2\"}")
+        assert call(mut h, "thread.wake", "{\"id\":\"t6\"}").contains("t8 has this conversation already")
+    }
+}
+
+test "what has only been opened is not gone on with, and the conversation before it is" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let opened = "{\"thread\":\"t1\",\"what\":\"Opened\",\"running\":[],\"session\":"
+        let _ = run_in(mut h, claude, [])
+        let _ = call(mut h, "agents.report", "$opened\"a-1\"}")
+        assert h.keeping(1).is_empty()
+        says_session(mut h, "t1", "a-1")
+        let _ = call(mut h, "agents.report", "$opened\"a-2\"}")
+        assert h.keeping(1)[0].session == "a-1"
+        says_session(mut h, "t1", "a-2")
+        assert h.keeping(1)[0].session == "a-2"
+        // With settings of its own it tells nothing, and shows its list.
+        let _ = run_in(mut h, claude, ["--settings", "my.json"])
+        assert h.keeping(1).len() == 2 && resumed("claude", false, h.keeping(1)[1].args, "") == ["--settings", "my.json", "--resume"]
+    }
+}
+
+test "one whose program ends right after it was woken sleeps on, and says why" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-kept")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}\\claude.cmd", "@echo Please sign in first\r\n@exit /b 1\r\n")?
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let .Some(k) = origin_of("t5", proto.RunParams { program: "${tmp.path()}\\claude.cmd", args: [], cwd: "C:\\" }, 7) else { assert false; return }
+        h.asleep = [Kept { session: "a-1", ..k.clone() }]
+        h.next_id = 6
+        for i in 0..2 {
+            assert !call(mut h, "thread.wake", "{\"id\":\"t5\"}").contains("error")
+            assert is_over_soon(mut h, "t5")
+            assert h.threads.is_empty() && h.infos().len() == 1 && h.infos()[0].asleep && h.infos()[0].asleep_last == "Please sign in first"
+        }
+        h.keep_now(1)
+        assert !std.sys.Fs.read_text("${tmp.path()}\\agents.json")?.contains("sign in")
+    }
+}
+
+test "old numbers of an agent that has rested do not take the place of newer ones" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-limits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let h = hub_at(tmp.path())
+        defer Hub.close(move h)
+        let claude = sleeper_in(tmp.path(), "claude")?
+        for i in 0..2 { let _ = run_in(mut h, claude, []) }
+        for (used, thread) in [(10u64, "t1"), (60u64, "t2"), (10u64, "t1")] { let _ = call(mut h, "limits.report", limits_report(used, thread)) }
+        assert call(mut h, "limits.show", "{}").contains("\"used\":60")
+        // Its time is over.
+        h.wall_s = 1_790_010_000
+        let _ = call(mut h, "limits.report", limits_report(99, "t1"))
+        assert call(mut h, "limits.show", "{}").contains("\"used\":60")
     }
 }
