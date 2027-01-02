@@ -119,7 +119,7 @@ The [guide](docs/guide.md#the-window) has the rest.
 - Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does.
 - The server listens on `127.0.0.1` only and contacts no other host. The agents talk to their own providers, as always.
 
-The guide has the limits of each feature, and [how Vein works](docs/guide.md#how-it-works).
+The guide has the limits of each feature, and [how Vein works](docs/guide.md#how-it-works). To change Vein, begin with [the code on one page](docs/code.md).
 
 ## Build
 

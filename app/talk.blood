@@ -41,6 +41,12 @@ struct TalkView {
     /// The one that is being changed in the field, and the one of which the server has not said yet that it stays for that, or 0.
     edit: Option<Edit> = .None,
     asked_for: u64 = 0,
+    /// When the person first wanted to leave a change that is not saved.
+    leave_ns: Option<u64> = .None,
+    /// The message and the version of which all of the text was asked for last.
+    asked_whole: Option<(u64, u64)> = .None,
+    /// Whether what was sent last was to let the paused messages go on too.
+    meant_all: bool = false,
     /// A change from when this was open before, until the server has said whether that message still waits.
     unsaved: Option<Unsaved> = .None,
     ask: Option<proto.Ask> = .None,
@@ -91,7 +97,8 @@ fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
     t.heard = true
     t.queued = n.queued.clone()
     t.paused = n.paused
-    if !n.same { t.set_waiting(n.waiting) }
+    // An older server does not tell it of each.
+    if !n.same { let old = n.paused && !n.waiting.any({ w => w.paused }); t.set_waiting([proto.Waiting { paused: w.paused || old, ..w.clone() } for w in n.waiting]) }
     if id_of(t.ask) != id_of(n.ask) {
         t.asked_ns = now_ns
         t.picked = []
@@ -252,8 +259,16 @@ fn App.talk_msg(mut a: App, id: str, m: TalkMsg, now_ns: u64) {
     let working = match a.thread(id) { .Some(at) => a.threads[at].status == .Working || a.threads[at].status == .Blocked, .None => false }
     if m == .Interrupt { if working { a.effects.push(.Interrupt { id: id.clone() }) }; return }
     if m == .Switch && !a.can_switch(id) { return }
+    // The same press must not stop the agent, or answer what it asks here.
+    if m == .LeaveEdit { a.refuse_held() }
+    let over = match a.thread(id) { .Some(at) => a.threads[at].status == .Exited, .None => true }
+    let double = a.double_ns
     let out: Vec<Effect> = []
-    a.talk_with(id) { mut t => if t.take(id, m, now_ns) is .Some(e) { out.push(move e) } }
+    a.talk_with(id) { mut t =>
+        if m == .LeaveEdit { if t.stays_first(now_ns, double) { return } } else { t.leave_ns = .None }
+        if m == .Send && over && t.edit is .Some(_) { t.problem = "This conversation has ended, so the message cannot be changed any more."; return }
+        if t.take(id, m, now_ns) is .Some(e) { out.push(move e) }
+    }
     // The menu says how many subagents stop.
     let force = a.at_work_in(id) > 0
     for e in move out {
@@ -308,7 +323,7 @@ priv fn TalkView.take(mut t: TalkView, id: str, m: TalkMsg, now_ns: u64) -> Opti
         .List => t.listed = !t.listed
         .Wait { item, act } => return t.wait_act(id, item, act)
         .LeaveEdit => return t.leave_edit(id)
-        .GoOn => if t.paused {
+        .GoOn => if t.paused && t.ask is .None {
             t.problem = ""
             return .Some(.Queue { id: id.clone(), job: QueueJob { item: t.newest(), version: 0, what: .GoOn } })
         }
@@ -349,6 +364,7 @@ priv fn TalkView.send(mut t: TalkView, id: str) -> Option<Effect> {
     t.problem = ""
     t.menu = .None
     t.to_end()
+    t.meant_all = t.paused
     .Some(.Say { id: id.clone(), text, seen: if t.paused { t.newest() } else { 0 } })
 }
 
@@ -395,6 +411,14 @@ fn App.said(mut a: App, id: str, what: Sent, r: std.Result<(), str>) {
         t.problem = if what == .Switch && t.entries.any({ e => e.kind == .Note && e.text == why }) { "" } else { why.clone() }
         if what is .Message { text } { t.give_back(text) }
     }
+}
+
+/// The server has taken a message to `id`, and `r` is what becomes of it. If it is paused although it was to let all go on, or
+/// although nobody here knew of a pause, the person hears why.
+fn App.message_waits(mut a: App, id: str, r: proto.SendResult) {
+    if r.becomes != .Paused { return }
+    a.talk_with(id) { mut t => t.problem = if t.meant_all { "Another message has come meanwhile, so nothing goes on yet." } else { "The messages here have been paused meanwhile, so yours waits with them." } }
+    a.stale = true
 }
 
 /// Where a message is typed: in the focused pane, if it is a conversation of a thread, nothing covers it, and

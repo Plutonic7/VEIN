@@ -70,7 +70,12 @@ test "a change can be left, and an empty one is not saved" {
     a.talk_with("t2") { mut t => t.lines = [] }
     does(mut a, .Send, 0)
     assert done(mut a).is_empty() && talk_of(a).edit is .Some(_) && talk_of(a).problem.contains("empty")
-    does(mut a, .LeaveEdit, 0)
+    // What was changed goes only if the person says so once more, and not with the second press of a double press.
+    for ns in [0u64, a.double_ns / 2] { does(mut a, .LeaveEdit, ns); assert done(mut a).is_empty() && talk_of(a).edit is .Some(_) && talk_of(a).leave_ns is .Some(_) }
+    does(mut a, .Line("more"), a.double_ns)
+    does(mut a, .LeaveEdit, a.double_ns)
+    assert done(mut a).is_empty() && talk_of(a).edit is .Some(_)
+    does(mut a, .LeaveEdit, 2 * a.double_ns)
     assert done(mut a) == ["queue t2 3.1 LetGo"] && talk_of(a).edit is .None && talk_of(a).line == "half" && talk_of(a).problem.is_empty()
     // Only one is changed at a time, and it is not removed under the person's hands.
     changing(mut a)
@@ -188,10 +193,103 @@ test "of a long message the rest is asked for" {
     // The rest of another version is not that of this one.
     list(mut a, [proto.Waiting { version: 2, cut: true, ..waits(3, "a start") }])
     assert talk_of(a).whole_of(talk_of(a).waiting[0]) == "a start"
+    // It is open, so its rest is asked for at once, and only once.
+    assert done(mut a) == ["queue t2 3.2 Read"]
+    list(mut a, [proto.Waiting { version: 2, cut: true, ..waits(3, "a start") }])
+    assert done(mut a).is_empty()
     do_act(mut a, 3, .Copy)
     assert done(mut a) == ["queue t2 3.2 Read to copy"]
     a.queue_told("t2", QueueJob { version: 2, copy: true, ..read }, .Ok("a start and an end"))
     assert done(mut a) == ["copy a start and an end"]
+}
+
+test "another window that changes a message keeps it waiting, and the line says so" {
+    let a = with_two()
+    list(mut a, [proto.Waiting { held: true, ..waits(3, "look at a\nand b") }, waits(4, "then c")])
+    assert talk_of(a).waiting_line() == "2 messages wait until another window is done with the first one. The next one: look at a"
+    list(mut a, [proto.Waiting { held: true, ..waits(3, "b") }])
+    assert talk_of(a).waiting_line() == "Waits until another window is done with it: b"
+    // What stands before it still goes by itself.
+    list(mut a, [waits(3, "b"), proto.Waiting { held: true, ..waits(4, "c") }])
+    assert talk_of(a).waiting_line().contains("until the agent is done")
+}
+
+test "only some of the messages are paused" {
+    let a = with_two()
+    a.threads[1].status = .Idle
+    list_paused(mut a, [proto.Waiting { from: "t1", ..waits(5, "for all") }, proto.Waiting { paused: true, ..waits(3, "one") }, proto.Waiting { paused: true, ..waits(4, "two") }])
+    let t = talk_of(a)
+    assert t.paused_line() == "3 messages wait, 2 of them paused. What you send goes after all of them."
+    // None goes past the border between them.
+    for (at, act, can) in [(0u64, WaitAct.Up, false), (0, .Down, false), (1, .Up, false), (1, .Next, false), (1, .Down, true), (2, .Up, true), (2, .Next, true), (2, .Down, false)] { assert t.can_move(at, act) == can }
+    // An older server only says that there is a pause.
+    assert talk_of(with_paused()).waiting.all({ w => w.paused }) && talk_of(with_paused()).paused_line() == "Paused. 2 messages wait. What you send goes after them."
+}
+
+test "a list that has not changed is kept" {
+    let a = with_two()
+    a.receive(note("chat.news", std.json.encode(proto.ChatNews { id: "t2", first: 1, entries: [], queued: ["look at a", "then c"], whole: true, same: true })), 0)
+    assert talk_of(a).waiting.len() == 2
+}
+
+test "a message that was to let all go on, and did not, says why" {
+    let a = with_paused()
+    does(mut a, .Line("and d"), 0)
+    does(mut a, .Send, 0)
+    a.message_waits("t2", proto.SendResult { becomes: .Paused, ahead: 3 })
+    assert talk_of(a).problem == "Another message has come meanwhile, so nothing goes on yet."
+    let b = with_two()
+    does(mut b, .Line("and d"), 0)
+    does(mut b, .Send, 0)
+    b.message_waits("t2", proto.SendResult { becomes: .Waits, ahead: 2 })
+    assert talk_of(b).problem.is_empty()
+    b.message_waits("t2", proto.SendResult { becomes: .Paused, ahead: 2 })
+    assert talk_of(b).problem.contains("have been paused meanwhile")
+}
+
+test "after the end a change is not saved, and its words stay" {
+    let a = with_two()
+    changing(mut a)
+    a.threads[1].status = .Exited
+    does(mut a, .Line("and d"), 0)
+    does(mut a, .Send, 0)
+    assert done(mut a).is_empty() && talk_of(a).edit is .Some(_) && talk_of(a).line == "and d" && talk_of(a).problem.contains("has ended")
+}
+
+test "a question comes before going on" {
+    let a = with_paused()
+    asks(mut a, .Some(proto.Ask { id: "q1", title: "May I?", text: "", choices: [] }), 0)
+    a.panes[0].talk = match a.panes[0].talk { .Some(t) => .Some(TalkView { paused: true, ..t.clone() }), .None => .None }
+    does(mut a, .GoOn, 0)
+    assert done(mut a).is_empty() && a.actions().any({ x => x.key == "go on" && x.why == "It asks something, and that comes first" })
+}
+
+/// Whether all that stands below the conversation `id` is in it.
+priv fn foot_fits(w: ui.Scene<Msg>, id: str) -> bool {
+    let (all, foot, field) = (rect_of(w, talk_id(id)), rect_of(w, talk_id(id).child("foot")), rect_of(w, talk_id(id).child("foot").child("message")))
+    field.h == 40.0 && foot.y >= all.y - 0.5 && field.y + field.h <= all.y + all.h + 0.5
+}
+
+test "the field stays in its pane, however much stands above it" {
+    let long = std.text.join(["line $i ${"word ".repeat(if i == 11 { 80 } else { 3 })}" for i in 0..12], "\n")
+    for (wide, high) in [(1240.0f32, 420.0f32), (640.0, 420.0), (1240.0, 520.0), (1240.0, 700.0)] {
+        for halved in [false, true] {
+            for change in [false, true] {
+                let a = with_two()
+                a.resized(wide, high, 0)
+                if halved { a.shortcut(.SplitDown, 0); assert a.panes.len() == 2 || high < 500.0; let _ = done(mut a) }
+                if change { do_act(mut a, 3, .Change); let _ = done(mut a); a.queue_told("t2", hold_job(3), .Ok(long.clone())) } else { list_paused(mut a, [waits(3, long), waits(4, "c")]); does(mut a, .Paste(long.clone()), 0); do_act(mut a, 3, .Show) }
+                let w = ui.Scene.open<Msg>(4096, wide, high)
+                let sh = ui.Window.headless(.Dark)
+                redraw_all(mut a, mut w, mut sh)
+                assert foot_fits(w, "t2")
+                if change { continue }
+                a.talk_with("t2") { mut t => t.problem = "another message has come meanwhile, so nothing goes on yet" }
+                redraw_all(mut a, mut w, mut sh)
+                assert foot_fits(w, "t2")
+            }
+        }
+    }
 }
 
 test "an older server has no list, and the window says so" {
@@ -249,9 +347,13 @@ test "Escape leaves the change and does not stop the agent" {
     let sh = ui.Window.headless(.Dark)
     redraw_all(mut a, mut w, mut sh)
     assert rect_of(w, talk_id("t2").child("foot").child("editing")).h > 10.0
+    assert a.goes_on(ui.engine.HostEvent { kind: ui.engine.EV_KEY, a: ui.engine.HOST_KEY_ESCAPE, mods: 0, b: 0, t_ns: 0 }, talk_id("t2"))
     w.input_with(mut a, .Key { key: .Escape }, draw, on)
     assert done(mut a) == ["queue t2 3.1 LetGo"]
     redraw_all(mut a, mut w, mut sh)
+    // The key that is still held down stops nothing.
+    let held = ui.engine.HostEvent { kind: ui.engine.EV_KEY, a: ui.engine.HOST_KEY_ESCAPE, mods: ui.engine.MOD_REPEAT, b: 0, t_ns: 0 }
+    assert !a.goes_on(held, talk_id("t2"))
     w.input_with(mut a, .Key { key: .Escape }, draw, on)
     assert done(mut a) == ["interrupt t2"]
 }
@@ -368,4 +470,17 @@ test "the card of an agent says that a text waits behind paused ones" {
     assert a.peek_says(p).0 == "Sent"
     a.threads[1].paused = 1
     assert a.peek_says(p).0 == "It waits with others that are paused. Open the conversation to let them go on."
+}
+
+test "the card leaves a first task alone that stands in the list of its chat" {
+    let a = with_paused()
+    a.threads[1].waits = 1
+    a.threads[1].task_waits = .Some(proto.TaskWaits { stage: .Held, text: "fix it", why: "The messages for it are paused." })
+    assert a.shows_task("t2")
+    for act in [FirstAct.Send, .Edit, .Drop] { a.task_act("t2", act, 0) }
+    assert done(mut a).is_empty() && a.task_view("t2").drop_ns is .None
+    // Before it stands there, the card works as ever.
+    a.threads[1].waits = 0
+    a.task_act("t2", .Edit, 0)
+    assert a.effects.len() == 1
 }

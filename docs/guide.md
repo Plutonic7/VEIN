@@ -24,6 +24,7 @@ going, and wherever one sign stands for several agents, it is the first of these
 - A red drop with a slash has failed: an error stopped the turn. A red coffin with a slash has ended with an error.
 - A pulse is working.
 - A grey drop that is half full is busy in the background: the agent waits for what it has started.
+- A grey speech bubble rests too, but messages wait for it that are paused. "Go on" in its conversation sends them.
 - An empty drop is idle.
 - A coffin has ended.
 

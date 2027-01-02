@@ -3,18 +3,27 @@ namespace app
 
 /// How much of the height of a conversation the list takes at most.
 priv const LIST_SHARE: f32 = 0.4
-/// What of a message shows while it is closed.
+/// What of a message shows while it is closed, and how much of it has a label.
 priv const LINE_CHARS: u64 = 200
+priv const NAME_CHARS: u64 = 40
+
+/// In a conversation that is lower than this, only the line above the list has room.
+priv const ROOM_TO_LIST: f32 = 240.0
+
+/// Whether the list is open and there is room for it.
+fn TalkView.shows_list(t: TalkView, h: f32) -> bool { t.is_listed() && h >= ROOM_TO_LIST }
+
+/// How high the list of a conversation is at most that is `h` points high. What is below it has to stay in view.
+fn list_h(h: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(h * LIST_SHARE, h - 180.0), 40.0) }
 
 /// What waits in the conversation `t`, which is `h` points high: one line, or the list if that is open.
 fn draw_waiting(a: App, id: str, t: TalkView, h: f32, mut v: ui.View<Msg>) {
     v.col("waiting", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         let over = a.thread(id) is .Some(n) && a.threads[n].status == .Exited
         draw_waiting_head(a, id, t, over, mut v)
-        if !t.is_listed() { return }
-        // What is below it has to stay in view.
-        v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: std.num.max<f32>(std.num.min<f32>(h * LIST_SHARE, h - 180.0), 60.0), gap: 2.0 }) { mut v =>
-            for i in 0..t.waiting.len() { draw_waiting_row(a, id, t, i, over, mut v) }
+        if !t.shows_list(h) { return }
+        v.scroll("all", ui.Box { w: .Fill, h: .Hug, max_h: list_h(h), gap: 2.0 }) { mut v =>
+            for i in 0..t.waiting.len() { draw_waiting_row(a, id, t, i, over, list_h(h), mut v) }
         }
     }
 }
@@ -23,8 +32,8 @@ priv fn draw_waiting_head(a: App, id: str, t: TalkView, over: bool, mut v: ui.Vi
     let n = t.waiting.len()
     let wait = if n == 1 { "1 message waits" } else { "$n messages wait" }
     let (line, rgb) = if over && n > 0 { (if n == 1 { "1 message was not sent." } else { "$n messages were not sent." }, AMBER) }
-        else if t.paused { ("Paused. $wait. What you send goes after ${if n == 1 { "it" } else { "them" }}.", AMBER) }
-        else if t.is_listed() { ("$wait until the agent is done.", a.grey()) }
+        else if t.paused { (t.paused_line(), AMBER) }
+        else if t.is_listed() { ("$wait until ${t.until()}.", a.grey()) }
         else { (t.waiting_line(), a.grey()) }
     v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         draw_letter(mut v, "sign", SIGN_CHAT, 16.0, rgb)
@@ -36,14 +45,14 @@ priv fn draw_waiting_head(a: App, id: str, t: TalkView, over: bool, mut v: ui.Vi
 }
 
 /// One message: its start, which opens it, and if it is open all of it and what can be done with it.
-priv fn draw_waiting_row(a: App, id: str, t: TalkView, at: u64, over: bool, mut v: ui.View<Msg>) {
+priv fn draw_waiting_row(a: App, id: str, t: TalkView, at: u64, over: bool, most: f32, mut v: ui.View<Msg>) {
     let w = t.waiting[at]
     let open = t.shown == w.id
     let edited = t.edit is .Some(e) && e.item == w.id
     v.col("m${w.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style { bg: .Some(color(if open { BUBBLE } else { MAIN_BG })), radius: 4.0 }) }) { mut v =>
         let start = first_line(w.text)
         let whose = if w.from.is_empty() { "" } else { "From ${a.name_of(w.from)}: " }
-        let state = if edited { "You are changing it" } else if w.held { "It is being changed" } else { "" }
+        let state = if edited { "You are changing it" } else if w.held { "It is being changed" } else if w.paused && !over && t.waiting.any({ x => !x.paused }) { "Paused" } else { "" }
         v.stack("open", ui.Box { w: .Fill, h: .Fixed { pt: SMALL_H } }) { mut v =>
             v.button_box("press", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(color(HEAD_BG)), radius: 4.0, focus_for: v.scope_id().child("press") }), about(id, .Wait { item: w.id, act: .Show }))
             v.describe_label("${at + 1}. $whose$start${if state.is_empty() { "" } else { ". $state" }}")
@@ -55,29 +64,30 @@ priv fn draw_waiting_row(a: App, id: str, t: TalkView, at: u64, over: bool, mut 
                 if !state.is_empty() { v.text("state", state, words(mut v, 12.0, AMBER)) }
             }
         }
-        if open { draw_waiting_open(a, id, t, at, edited, over, mut v) }
+        if open { draw_waiting_open(a, id, t, at, edited, over, most, mut v) }
     }
 }
 
-/// What can be done with it stands above its text, so that it is in view however long that is.
-priv fn draw_waiting_open(a: App, id: str, t: TalkView, at: u64, edited: bool, over: bool, mut v: ui.View<Msg>) {
+/// Its text, and below it what can be done with it. A long text scrolls by itself, so that both are in view.
+priv fn draw_waiting_open(a: App, id: str, t: TalkView, at: u64, edited: bool, over: bool, most: f32, mut v: ui.View<Msg>) {
     let w = t.waiting[at]
-    let acts: Vec<(str, str, WaitAct, bool)> = [("up", "Up", .Up, at > 0), ("down", "Down", .Down, at + 1 < t.waiting.len()), ("next", "Send next", .Next, at > 0), ("copy", "Copy", .Copy, true), ("remove", "Remove", .Remove, !edited)]
+    let parts = pieces(clean(t.whole_of(w)))
+    let around = v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 0.0, right: 8.0, bottom: 4.0 } })
+    v.scroll("whole", ui.Box { w: .Fill, h: .Hug, style: around, max_h: std.num.max<f32>(most - (if t.w < NARROW { 4.0 } else { 3.0 }) * (SMALL_H + 6.0), 36.0) }) { mut v => for i in 0..parts.len() { v.text_box("p$i", parts[i], .Fill, .Hug, words(mut v, 13.0, TEXT)) } }
+    let acts: Vec<(str, str, WaitAct, bool)> = [("up", "Up", .Up, t.can_move(at, .Up)), ("down", "Down", .Down, t.can_move(at, .Down)), ("next", "Send next", .Next, t.can_move(at, .Next)), ("copy", "Copy", .Copy, true), ("remove", "Remove", .Remove, !edited)]
     // Nothing goes out after the end.
     if over { acts.retain { x => x.0 == "copy" || x.0 == "remove" } }
     else if w.from.is_empty() { acts.insert(0, ("change", "Change", .Change, t.edit is .None)) ?? () }
     // In a narrow pane they stand in two rows.
     let in_row: u64 = if t.w < NARROW { 3 } else { acts.len() }
-    v.col("do", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+    let name = in_a_line(w.text, NAME_CHARS)
+    v.col("do", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
         for r in 0..(acts.len() + in_row - 1) / in_row {
             v.row("row$r", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                for i in r * in_row..std.num.min((r + 1) * in_row, acts.len()) { let x = acts[i]; button(mut v, x.0, x.1, .Quiet, x.3, about(id, .Wait { item: w.id, act: x.2 })) }
+                for i in r * in_row..std.num.min((r + 1) * in_row, acts.len()) { let x = acts[i]; button(mut v, x.0, x.1, .Quiet, x.3, about(id, .Wait { item: w.id, act: x.2 })); v.describe_label("${x.1}: $name") }
             }
         }
     }
-    let parts = pieces(clean(t.whole_of(w)))
-    let around = v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 0.0, right: 8.0, bottom: 8.0 } })
-    v.col("whole", ui.Box { w: .Fill, h: .Hug, style: around }) { mut v => for i in 0..parts.len() { v.text_box("p$i", parts[i], .Fill, .Hug, words(mut v, 13.0, TEXT)) } }
 }
 
 /// The start of a message, for a row.
@@ -88,10 +98,13 @@ priv fn first_line(text: str) -> str {
 }
 
 /// That the field has a message in it that waits, and how to leave that.
-fn draw_editing(a: App, id: str, mut v: ui.View<Msg>) {
+fn draw_editing(a: App, id: str, t: TalkView, h: f32, mut v: ui.View<Msg>) {
+    let asked = t.leave_ns is .Some(_)
+    let says = if asked { "You have not saved what you changed." } else if t.w < NARROW || h < 300.0 { "You are changing a message that waits." } else { "You are changing a message that waits. It and those behind it stay until you save or leave." }
     v.row("editing", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
         draw_letter(mut v, "sign", SIGN_FILE_EDIT, 16.0, AMBER)
-        v.text_box("text", "You are changing a message that waits. It and those behind it stay until you save or leave.", .Fill, .Hug, words(mut v, 12.0, AMBER))
-        button(mut v, "leave", "Leave as it was", .Quiet, true, about(id, .LeaveEdit))
+        v.text_box("text", says, .Fill, .Hug, words(mut v, 12.0, AMBER))
+        button(mut v, "leave", if asked { "Drop the change" } else { "Leave as it was" }, .Quiet, true, about(id, .LeaveEdit))
+        v.describe_live_polite()
     }
 }
