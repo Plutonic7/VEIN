@@ -1,0 +1,348 @@
+/// Who gets the next letter, with boxes open, while the window is not in front, and over a lost connection.
+namespace app
+
+/// Each kind of box that can be open while somebody writes in the review.
+const BOXES: [str; 14] = ["a message of Vein", "a pull request", "a question whether to stop", "a new agent", "the settings", "the search", "sync", "the notes", "a card", "a menu", "a start with a task", "a preset", "a first task on a card", "a note of an agent that has gone"]
+
+fn opens_box(mut a: App, what: str) { asks_for_box(mut a, what); assert ("$what", a.dialog == .None) == ("$what", false) }
+
+/// The same where whoever it is about can have gone already.
+fn asks_for_box(mut a: App, what: str) {
+    let now = a.now_ns
+    match what {
+        "a message of Vein" => a.dialog = .Notice { why: "It did not work." }
+        "a pull request" => a.dialog = .Pr(PrForm { id: "t1", name: "name-t1", title: "a title", body: "a text", draft: false, what: "", left: "" })
+        "a question whether to stop" => a.update(.AskStop { id: "t3" }, now)
+        "a new agent" => a.update(.NewThread, now)
+        "the settings" => a.update(.Settings(.Toggle), now)
+        "the search" => a.shortcut(.Find, now)
+        "sync" => a.update(.Sync(.Toggle), now)
+        "the notes" => { if a.kept("t1").notes.is_empty() { notes_on(mut a, 1, "a note") }; noted(mut a, .Ask { only: 0 }) }
+        "a card" => peeks_at(mut a, "t2", .List, now)
+        "a menu" => a.update(.Menu { id: "t1" }, now)
+        "a start with a task" => { a.update(.NewThread, now); a.update(.FirstTask(.Paste("one\ntwo")), now) }
+        "a preset" => { a.update(.NewThread, now); a.update(.Presets(.FromForm), now) }
+        "a first task on a card" => {
+            peeks_at(mut a, "t2", .List, now)
+            if a.thread("t2") is .Some(at) { a.threads[at].task_waits = .Some(proto.TaskWaits { stage: .Held, text: "one" }) }
+            a.update(.Peek(.To { id: "t2", act: .First(.Edit) }), now)
+            a.task_told("t2", .Read, .Ok("one"))
+        }
+        _ => { a.left_notes.push(LeftNotes { n: 900, notes: AgentNotes { server: "s0", id: "t9", name: "old", notes: [NoteOnDisk { key: 9, path: "a", old: false, from: 1, to: 1, quoted: ["+a"], lines: 1, around: Beside {}, text: "b", unsure: false }] } }); a.show_left() }
+    }
+}
+
+/// The boxes are closed one after the other. Returns what the person has read in them.
+fn closes_boxes(mut a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..6 {
+        if a.dialog == .None { a.tick(a.now_ns) }
+        if a.dialog == .None { return out }
+        if a.dialog is .Notice { why } { out.push(why.clone()) }
+        if a.dialog is .Send(b) && !b.gone.is_empty() { out.push(b.gone.clone()) }
+        a.update(.CloseDialog, a.now_ns)
+        // The next letter comes before anything else happens.
+        let now = a.hand()
+        if now is .Pane { .. } && !out.any({ t => is_about_letters(t) }) { out.push("WRONG: the letters go to $now") }
+    }
+    out.push("WRONG: there is no end of boxes")
+    out
+}
+
+/// Whether a box says that what somebody wrote in is not there any more.
+fn is_about_letters(t: str) -> bool { ["closed.", "is kept.", "are kept.", "from now on.", "any more.", "was not renamed.", "in another window."].any({ w => t.contains(w) }) }
+
+test "whatever happens under a box, the review has the letters again when that closes" {
+    for box in BOXES { for active in [true, false] { for what in HAPPENS {
+        let a = writes_review()
+        opens_box(mut a, box)
+        if !active { a.activate(false, 3 * S) }
+        happens(mut a, what)
+        rests(mut a, 4 * S)
+        let read = closes_boxes(mut a)
+        let wrong = if read.any({ t => t.starts_with("WRONG") || t.contains("review") }) { "$read" } else if !(a.hand() is .View { tool: .Changes, id: "t1", .. }) { "${a.hand()}" } else { "" }
+        assert ("$box, $what, $active", wrong) == ("$box, $what, $active", "")
+        assert ("$box, $what, $active", commit_message_of(a)) == ("$box, $what, $active", "fix: the")
+    } } }
+}
+
+test "whatever happens under a box, a note that was being written goes on when that closes" {
+    for box in BOXES { for active in [true, false] { for what in HAPPENS {
+        if box == "the notes" { continue }
+        let a = writes_review()
+        press_row(mut a, 1)
+        writes(mut a, "about one")
+        opens_box(mut a, box)
+        if !active { a.activate(false, 3 * S) }
+        happens(mut a, what)
+        rests(mut a, 4 * S)
+        let read = closes_boxes(mut a)
+        let wrong = if read.any({ t => t.starts_with("WRONG") || t.contains("review") }) { "$read" } else if a.edge_key() != .Some(note_field()) { "${a.hand()}" } else { "" }
+        assert ("$box, $what, $active", wrong) == ("$box, $what, $active", "")
+        writes(mut a, "!")
+        noted(mut a, .Keep)
+        let text = notes_of(a)[0].text.clone()
+        assert ("$box, $what, $active", text) == ("$box, $what, $active", "about one!")
+    } } }
+}
+
+test "a review that goes under a box, or while the window is not in front, says so before anybody else gets a letter" {
+    let boxes: Vec<str> = [b.clone() for b in BOXES]
+    boxes.push("")
+    for box in boxes { for active in [true, false] { for how in ["removed", "lost", "lost for good"] {
+        let a = writes_review()
+        a.server_id = "s1"
+        if !box.is_empty() { opens_box(mut a, box) }
+        if !active { a.activate(false, 3 * S) }
+        let story = "$box, $active, $how"
+        if how == "removed" { taken_away(mut a, "t1") } else {
+            a.lost("gone")
+            assert ("$story", a.hand() is .Box) == ("$story", true)
+            a.meet_server(if how == "lost" { "s1" } else { "s2" }, 4 * S)
+            a.set_threads([info("t1", .Working), info("t2", .Working)], 4 * S)
+        }
+        rests(mut a, 4 * S)
+        assert ("$story", a.hand() is .Box) == ("$story", true)
+        let read = closes_boxes(mut a)
+        assert ("$story", "$read".contains("WRONG"), read.any({ t => (t.contains("review") && t.contains("closed")) || t.contains("name-t1 is not there any more") })) == ("$story", false, true)
+    } } }
+}
+
+test "a pull request that is being written is there again after a lost connection" {
+    let a = writes_review()
+    a.server_id = "s1"
+    let c = two_files()
+    c.commits = 1
+    c.branch = "b"
+    a.finished(.Look { id: "t1" }, answer(c), 3 * S)
+    a.update(.Review(.AskPr), 3 * S)
+    a.update(.Pr(.Title("my title")), 3 * S)
+    a.update(.Pr(.Body("my text")), 3 * S)
+    a.update(.Pr(.Draft), 3 * S)
+    a.lost("gone")
+    assert a.dialog is .Notice { why } && why.contains("pull request") && why.contains("kept")
+    a.meet_server("s1", 4 * S)
+    a.set_threads([info("t1", .Working), info("t2", .Working)], 4 * S)
+    let _ = closes_boxes(mut a)
+    a.update(.Review(.Open { id: "t1" }), 5 * S)
+    a.finished(.Look { id: "t1" }, answer(c), 5 * S)
+    a.update(.Review(.AskPr), 5 * S)
+    assert a.dialog is .Pr(p) && p.title == "my title" && p.body == "my text" && p.draft
+    // Once it was cancelled it begins anew.
+    a.update(.CloseDialog, 6 * S)
+    a.update(.Review(.AskPr), 6 * S)
+    assert a.dialog is .Pr(q) && q.body.is_empty() && !q.draft
+}
+
+/// `t1` and `t2` are beside each other, and the person types to `t2`.
+priv fn typing_to_t2() -> App {
+    let a = side_by_side()
+    a.server_id = "s1"
+    a.set_focus(1, 3 * S)
+    a.letters.typed = true
+    assert a.hand() == Hand.Pane { id: "t2" }
+    a
+}
+
+test "what is typed in a pane goes to nobody else either" {
+    for how in ["under a box", "back without it", "another server", "the last one and then a new one", "something opens", "something opens that was waited for", "back as it was"] {
+        let a = typing_to_t2()
+        let (t1, t2) = (info("t1", .Working), info("t2", .Working))
+        match how {
+            "under a box" => { opens_box(mut a, "the settings"); taken_away(mut a, "t2") }
+            "back without it" => { a.lost("gone"); a.meet_server("s1", 4 * S); a.set_threads([t1], 4 * S) }
+            "another server" => { a.lost("gone"); a.meet_server("s2", 4 * S); a.set_threads([t1, t2], 4 * S) }
+            "back as it was" => { a.lost("gone"); a.meet_server("s1", 4 * S); a.set_threads([t1, t2], 4 * S) }
+            "the last one and then a new one" => { taken_away(mut a, "t1"); taken_away(mut a, "t3"); taken_away(mut a, "t2"); assert a.hand() == .Nobody; a.show_new("t4", 4 * S); a.heed_escape(key(65, 0)); a.receive(note("thread.changed", std.json.encode(info("t4", .Working))), 4 * S) }
+            _ => {
+                a.show_new("t9", 4 * S)
+                if how == "something opens" { a.heed_escape(key(65, 0)) }
+                a.receive(note("thread.changed", std.json.encode(info("t9", .Working))), 4 * S)
+            }
+        }
+        rests(mut a, 4 * S)
+        let free = how == "something opens that was waited for" || how == "back as it was"
+        if how != "another server" || !a.panes.is_empty() { assert "$how: ${a.hand() is .Box}" == "$how: ${!free}" }
+        let read = closes_boxes(mut a)
+        assert (if "$read".contains("WRONG") { "$how: $read" } else { "" }) == ""
+        if how == "back as it was" { assert a.hand() == Hand.Pane { id: "t2" } && read.is_empty() }
+    }
+}
+
+test "only what the person does changes who gets the next letter, in any order of things" {
+    // How often something else would have got it, with what was open then.
+    let (moved, boxed, away, lost) = (0u64, 0u64, 0u64, 0u64)
+    for first in 0..250 {
+        let seed: u64 = first * 6007 + 17
+        let a = side_by_side([2000.0f32, 950.0, 880.0][first % 3])
+        a.server_id = "s1"
+        a.take_notes(.Nothing)
+        a.letters.typed = true
+        // Who the person thinks gets it, and whether a box has said that this is not so any more.
+        let (mine, told, story, count) = (a.hand(), false, "$first:", 10u64)
+        // Whether they wait for somebody that opens once its folder is known, and have done nothing else since. If they have
+        // pressed that agent itself, they also leave the view for it.
+        let (waits, leaves) = (false, false)
+        for step in 0..50 {
+            let now = (step + 4) * S
+            let n = dice(mut seed, 4)
+            let some = if a.threads.is_empty() { "t1" } else { a.threads[dice(mut seed, a.threads.len())].id.clone() }
+            let (kind, before) = (dice(mut seed, 20), a.hand_behind())
+            let own = true
+            if kind < 9 { a.heed_escape(key(65, 0)); if a.dialog == .None { waits = kind == 2; leaves = waits } }
+            if kind < 9 && a.dialog != .None {
+                a.update(.CloseDialog, now)
+                own = false
+                story.push(" closes,")
+            } else if kind < 9 {
+                match kind {
+                    0 | 1 => { let box = BOXES[dice(mut seed, BOXES.len)]; if a.review is .Some(r) && r.id == "t1" { asks_for_box(mut a, box); story.push(" opens $box,") } }
+                    2 => a.update(.Open { id: some.clone() }, now)
+                    3 | 4 => { a.update(.Review(.Open { id: some.clone() }), now); git_answers(mut a, some, now); a.press_in_view(); if n == 0 && (a.review is .Some(_)) { press_row(mut a, 1) }; story.push(" goes to the review of $some,") }
+                    5 => a.update(.Edge(.Press { tool: TOOLS[n] }), now)
+                    6 => a.update(.Edge(if n == 0 { .Large } else if n == 1 { .Pin } else { .Back }), now)
+                    7 => if n == 0 { a.update(.ClosePane { at: a.focus }, now) } else { a.shortcut(.Go(if n == 1 { .Left } else { .Right }), now) }
+                    _ => { a.activate(!a.active, now); own = false; story.push(" active ${a.active},") }
+                }
+                story.push(" the person at $kind $n $some,")
+            } else {
+                own = false
+                match kind {
+                    9 | 10 => { taken_away(mut a, some); story.push(" $some is removed,") }
+                    11 => {
+                        count += 1
+                        let w = a.watch_hand()
+                        a.show_new("t$count", now)
+                        a.keep_hand(w)
+                        // Who has asked for it and has written nothing since goes where it is, but not out of a view.
+                        // A key for a box is not for anybody else.
+                        waits = n >= 2 || a.dialog != .None
+                        leaves = false
+                        if n < 2 { a.heed_escape(key(65, 0)) }
+                        a.receive(note("thread.changed", std.json.encode(info("t$count", .Working))), now); story.push(" t$count opens${if n < 2 { " late" } else { "" }},")
+                    }
+                    12 => { count += 1; a.receive(note("thread.changed", std.json.encode(info("t$count", .Blocked))), now); story.push(" t$count comes,") }
+                    13 | 14 => if n < 2 {
+                        let there = [t.clone() for t in a.threads if t.id != some || n == 0]
+                        a.lost("gone")
+                        lost += 1
+                        story.push(" lost, back without ${if n == 0 { "nobody" } else { some }} on ${if kind == 13 { "the same" } else { "another server" }},")
+                        if a.hand() is .Box { told = told || (a.dialog is .Notice { why } && is_about_letters(why)) }
+                        a.meet_server(if kind == 13 { a.server_id.clone() } else { "s$step" }, now)
+                        a.set_threads(move there, now)
+                    }
+                    15 => { git_answers(mut a, some, now); story.push(" git answers about $some,") }
+                    16 => { a.know_sub(sub("$some/a", some)); a.set_agents(proto.Agents { subs: [], messages: [] }, now) }
+                    17 => { a.shell_ran(.Ok(info("t${count + 1}", .Working)), some, now); count += 1; waits = true; leaves = false; story.push(" the shell t$count opens,") }
+                    18 => { a.resized([2000.0f32, 950.0, 880.0, 1280.0][n], 900.0, now); own = true; story.push(" window $n,") }
+                    _ => { a.receive(note("thread.changed", std.json.encode(info(some, .Exited))), now); story.push(" $some ends,") }
+                }
+            }
+            rests(mut a, now + 100_000_000)
+            if a.dialog is .Notice { why } && is_about_letters(why) { told = true }
+            if a.dialog is .Send(b) && b.gone.starts_with("name-") { told = true }
+            let h = a.hand()
+            // What the window asks before it gives a letter to a terminal, to a chat or to the view says the same.
+            let (pane, view) = ((a.typing_in() is .Some(_)) || (a.message_field() is .Some(_)), a.edge_key() is .Some(_))
+            assert (if (pane && !(h is .Pane { .. })) || (view && !(h is .View { .. })) { "$h, but pane $pane and view $view" } else { "" }) == ""
+            if !own && a.hand_behind() != before { moved += 1; if a.dialog != .None { boxed += 1 }; if !a.active { away += 1 } }
+            let goes = (h is .Pane { .. }) || (h is .View { .. })
+            // While somebody else has the letters anyway, a pane may change, because the person looks where they are when they come back.
+            let free = own || (waits && (leaves || !(mine is .View { .. }))) || told || mine.stays(h) || mine == .Nobody || (!a.active && mine is .Pane { .. })
+            assert (if goes && !free { "$h for $mine: ${story[story.len() - std.num.min(story.len(), 125)..story.len()]}" } else { "" }) == ""
+            // They can have gone elsewhere under a box that they have opened.
+            if own && kind < 2 && h is .Box && a.hand_behind() != before { mine = a.hand_behind(); told = false }
+            if goes { mine = h; told = false } else if own && h == .Nobody { mine = h }
+        }
+    }
+    assert (if moved > 300 && boxed > 100 && away > 50 && lost > 200 { "" } else { "$moved $boxed $away $lost" }) == ""
+}
+
+test "the person gets a box about the letters only if somebody else has changed who gets them" {
+    // While the window is not in front, and a box is open.
+    let a = typing_to_t2()
+    opens_box(mut a, "the settings")
+    a.activate(false, 4 * S)
+    taken_away(mut a, "t2")
+    a.activate(true, 5 * S)
+    assert closes_boxes(mut a) == ["name-t2 was removed, so its pane has closed."]
+    // They choose somebody under the box that is open.
+    let b = typing_to_t2()
+    b.shortcut(.FindAgent, 4 * S)
+    b.update(.Find(.Type("name-t3")), 4 * S)
+    taken_away(mut b, "t2")
+    b.update(.Find(.Take), 5 * S)
+    assert b.hand() == Hand.Pane { id: "t3" }
+    // Nobody had the letters because they have closed the last pane, so a new one takes them from nobody.
+    let c = typing_to_t2()
+    for id in ["t1", "t3", "t2"] { taken_away(mut c, id) }
+    c.receive(note("thread.changed", std.json.encode(info("t4", .Working))), 4 * S)
+    c.update(.Open { id: "t4" }, 4 * S)
+    assert c.hand() == Hand.Pane { id: "t4" }
+    c.update(.ClosePane { at: 0 }, 5 * S)
+    assert c.hand() == .Nobody
+    let w = c.watch_hand()
+    c.show_new("t5", 5 * S)
+    c.keep_hand(w)
+    c.heed_escape(key(65, 0))
+    c.receive(note("thread.changed", std.json.encode(info("t5", .Working))), 5 * S)
+    assert c.hand() == Hand.Pane { id: "t5" }
+    // A message about the same agent from before is not about its pane.
+    let d = typing_to_t2()
+    d.dialog = .Notice { why: "name-t2 could not be renamed." }
+    taken_away(mut d, "t2")
+    assert closes_boxes(mut d) == ["name-t2 could not be renamed.", "name-t2 was removed, so its pane has closed."]
+    // A message that nobody has read yet is still there when the connection is lost.
+    let e = typing_to_t2()
+    e.dialog = .Notice { why: "It did not work." }
+    e.lost("gone")
+    assert closes_boxes(mut e) == ["It did not work."]
+    // A box that closes by itself, whatever it was.
+    let f = typing_to_t2()
+    f.dialog = .Settings(SettingsBox {})
+    let g = f.watch_hand()
+    f.dialog = .None
+    f.keep_hand(g)
+    assert closes_boxes(mut f) == ["What the box was about is gone, so it has closed."]
+}
+
+test "a box that closes because the person gets what they have pressed says nothing more" {
+    for late in [false, true] {
+        let a = typing_to_t2()
+        a.dialog = .New(Form { busy: true, start: 1 })
+        a.finished(.Start { n: 1 }, done_with(0, if late { "t4" } else { "t3" }, ""), 4 * S)
+        assert "$late ${a.dialog == .None}" == "$late true"
+        a.receive(note("thread.changed", std.json.encode(info("t4", .Working))), 4 * S)
+        assert "$late ${a.hand()}" == "$late ${Hand.Pane { id: if late { "t4" } else { "t3" } }}"
+    }
+    for by_server in [false, true] {
+        let a = agreeing(crew())
+        a.update(.Open { id: "t1" }, 4 * S)
+        assert a.hand_behind() == Hand.Pane { id: "t1" }
+        team_do(mut a, .Decide { n: 1, agreed: true }, 4 * S)
+        assert agree_box(a).busy
+        if by_server { hear_team(mut a, team_now(crew(), 0, []), 4 * S) } else { a.finished(.Decide { id: "t1", n: agree_box(a).n }, done_with(0, "", ""), 4 * S) }
+        assert "$by_server ${a.hand()}" == "$by_server ${Hand.Pane { id: "t1" }}"
+    }
+}
+
+test "a start that leaves the form open for the next one takes the keyboard from no review" {
+    for late in [false, true] { for more in [false, true] { for writing in [false, true] {
+        let a = if writing { writes_review() } else { typing_to_t2() }
+        a.tasks = true
+        a.update(.NewIn { folder: "C:\\code" }, 4 * S)
+        a.update(if more { Msg.CreateMore } else { .Create }, 4 * S)
+        let id = if late { "t7" } else { "t3" }
+        // The server tells of it after the answer, or the folder is known only later.
+        if late { a.roots = [] }
+        a.ran(.Ok(proto.ThreadInfo { cwd: if late { "C:\\web" } else { "C:\\code" }, ..info(id, .Working) }), 4 * S)
+        let story = "$late $more $writing"
+        assert "$story ${a.dialog is .New(_)}" == "$story $more"
+        if more { a.update(.FirstTask(.Paste("next")), 5 * S); a.heed_escape(key(65, 0)) }
+        if late { a.finished(.Where { cwd: "C:\\web" }, done_with(1, "", "no"), 5 * S) }
+        rests(mut a, 5 * S)
+        a.update(.CloseDialog, 6 * S)
+        let want = if more && writing { Hand.View { tool: .Changes, id: "t1" } } else { Hand.Pane { id: id.clone() } }
+        assert "$story ${a.hand()}" == "$story $want"
+    } } }
+}

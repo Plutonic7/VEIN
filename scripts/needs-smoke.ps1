@@ -181,8 +181,8 @@ try {
     [VeinNeeds.Win]::Shortcut($window.MainWindowHandle, 0x47, $Ctrl + $Shift)
     Start-Sleep -Milliseconds 700
     if ((Get-Content $file -Raw | ConvertFrom-Json).by_turn) { throw 'the agents were by turn before that' }
-    # "By turn" is 105 points to the right of where the sidebar begins, which is 400 points wide.
-    Press ((Get-Size)[0] - 400 + 135) 54
+    # "By turn" is 135 points to the right of where the view begins, which is 420 points wide and beside a strip of 40.
+    Press ((Get-Size)[0] - 460 + 135) 54
     Wait-Until { (Get-Content $file -Raw | ConvertFrom-Json).by_turn } 'the agents by turn' | Out-Null
 
     # Down to the last row: that is the agent in the terminal, because it is the only one that is idle.
@@ -218,7 +218,10 @@ try {
     # Nobody was opened for that, and the terminal has its size.
     $tabs = @((Get-Content $file -Raw | ConvertFrom-Json).spaces | ForEach-Object { $_.tabs } | Where-Object { $_ })
     if (($tabs | ConvertTo-Json -Depth 20 -Compress) -match "`"$three`"") { throw 'the agent was opened' }
-    if ((Get-Agent $three).cols -ne $wide) { throw "the terminal of the agent had $wide columns and has $((Get-Agent $three).cols)" }
+    # A long line says how wide it is: as long as no pane shows the agent, that is what `vein run` gives it.
+    & $Vein send $three ('x' * 300) | Out-Null
+    $widest = Wait-Until { @(& $Vein read $three) | Where-Object { $_ -match '^read: x' } | ForEach-Object { $_.Length } } 'the long line in the terminal'
+    if ($widest -ne 120) { throw "the terminal of the agent had 120 columns and has $widest" }
 
     [void][VeinNeeds.Win]::PostMessage($window.MainWindowHandle, 0x10, [IntPtr]0, [IntPtr]0)
     if (-not $window.WaitForExit(5000)) { throw 'the window did not close within 5 seconds' }

@@ -1,0 +1,165 @@
+/// A text of several lines that is being changed. The library's field for that does not work on Windows, so the line with the caret is
+/// a field of one line, and the others stand around it.
+namespace app
+
+/// What the field of one line has done. The library's own type cannot be compared or shown.
+struct Typed { change: ui.FieldChange }
+impl std.Eq for Typed { fn eq(a: Typed, b: Typed) -> bool { a.change.text == b.change.text && a.change.selection.anchor == b.change.selection.anchor && a.change.selection.caret == b.change.selection.caret } }
+impl std.Show for Typed { fn show(x: Typed, mut s: str) { s.push(x.change.text) } }
+
+@derive(Eq, Show)
+enum PadMsg {
+    Typed(Typed),
+    /// A new line at the caret.
+    Enter,
+    /// What Backspace and Delete do. At the start of a line, or at its end, they take away the break there.
+    Back,
+    Forward,
+    Step { up: bool },
+    Paste(str),
+}
+
+/// `since` is how often the field had been changed when it became that of another line.
+struct Pad { before: Vec<str>, line: ui.TextField, after: Vec<str>, since: u64 = 0 }
+impl std.Eq for Pad { fn eq(a: Pad, b: Pad) -> bool { a.before == b.before && a.line.value == b.line.value && a.line.selection.caret == b.line.selection.caret && a.after == b.after } }
+impl std.Show for Pad { fn show(x: Pad, mut s: str) { s.push(x.text()) } }
+
+/// `text` without what nobody sees, or what makes the rest look like something else: control characters, marks that turn the direction of
+/// writing, other breaks of lines, and the letters without a shape that can hide words in a text.
+fn unhidden(text: str) -> str {
+    if !std.bytes.of_str(text).any({ b => b == 0xe2 || b == 0xef || b == 0xf3 }) { return clean(text) }
+    let out = std.text.Builder.new()
+    for c in clean(text).chars() {
+        let n: u32 = c
+        if n == 0x2028 || n == 0x2029 { out.push_str(" ") } else if n != 0xfeff && !(n >= 0xe0000 && n <= 0xe007f) { out.push_str(std.text.from_scalar(c)) }
+    }
+    out.to_str()
+}
+
+/// Shows `text`, with the caret at its end.
+fn pad_of(text: str) -> Pad {
+    let all: Vec<str> = [l.clone() for l in unhidden(text).split("\n")]
+    let p = Pad { before: [], line: ui.TextField {}, after: [] }
+    p.show(all, all.len() - 1)
+    p.line.select(p.line.value.len(), p.line.value.len())
+    p
+}
+
+fn Pad.lines(p: Pad) -> Vec<str> {
+    let all = p.before.clone()
+    all.push(p.line.value.clone())
+    for l in p.after { all.push(l.clone()) }
+    all
+}
+
+fn Pad.text(p: Pad) -> str { std.text.join(p.lines(), "\n") }
+
+/// Which line has the caret.
+fn Pad.at(p: Pad) -> u64 { p.before.len() }
+
+/// Has these lines, of which number `at` is the field.
+priv fn Pad.show(mut p: Pad, all: Vec<str>, at: u64) {
+    p.before = all.slice(0, at)
+    p.after = all.slice(at + 1, all.len())
+    // It stays the same field, because the library tells an old change from a new one by how often that was set.
+    p.line.set(all[at])
+    p.since = p.line.rev
+}
+
+fn Pad.does(mut p: Pad, m: PadMsg) {
+    let (here, caret) = (p.at(), p.line.selection.caret)
+    match m {
+        .Typed(t) => { let _ = p.line.apply_change(t.change); p.show_hidden() }
+        .Enter => p.put("\n")
+        .Back => if p.joins_back() { let col = char_count(p.before[here - 1]); p.join(here - 1); p.go(here - 1, col) } else { p.takes(.Backspace) }
+        .Forward => if p.joins_forward() { let col = char_count(p.line.value); p.join(here); p.go(here, col) } else { p.takes(.ForwardDelete) }
+        .Step { up } => if if up { here > 0 } else { !p.after.is_empty() } { p.go(if up { here - 1 } else { here + 1 }, char_count(p.line.value[0..caret])) }
+        .Paste(text) => p.put(text)
+    }
+}
+
+/// Takes out of the line what nobody sees in it, for a field that has taken it in by itself.
+priv fn Pad.show_hidden(mut p: Pad) {
+    let (line, caret) = (p.line.value.clone(), p.line.selection.caret)
+    if unhidden(line) == line { return }
+    p.line.select(0, line.len())
+    p.put(line[0..caret].clone())
+    let (at, col) = (p.at(), char_count(p.line.value[0..p.line.selection.caret]))
+    p.put(line[caret..line.len()].clone())
+    p.go(at, col)
+}
+
+/// Does what the key does within a line.
+priv fn Pad.takes(mut p: Pad, op: ui.FieldOperation) { let _ = p.line.apply_change(ui.FieldChange { operation: op, selection: p.line.selection }) }
+
+/// Puts `text` in the place of what is selected.
+priv fn Pad.put(mut p: Pad, text: str) {
+    let (line, from, to) = (p.line.value.clone(), p.line.selection.start(), p.line.selection.end())
+    let new: Vec<str> = [l.clone() for l in unhidden(text).split("\n")]
+    let col = char_count(new[new.len() - 1]) + (if new.len() == 1 { char_count(line[0..from]) } else { 0 })
+    new[0] = "${line[0..from]}${new[0]}"
+    let last = new.len() - 1
+    new[last] = "${new[last]}${line[to..line.len()]}"
+    let at = p.at() + last
+    let all = p.before.clone()
+    for l in new { all.push(l.clone()) }
+    for l in p.after { all.push(l.clone()) }
+    p.show(all, at)
+    p.go(at, col)
+}
+
+/// Joins line `at` and the one below it.
+priv fn Pad.join(mut p: Pad, at: u64) {
+    let all = p.lines()
+    let next = all.try_remove(at + 1) ?? ""
+    all[at] = "${all[at]}$next"
+    p.show(all, at)
+}
+
+/// Puts the caret into line `at`, before its character number `col`.
+fn Pad.go(mut p: Pad, at: u64, col: u64) {
+    let all = p.lines()
+    if at >= all.len() { return }
+    if at != p.at() { p.show(all, at) }
+    let (n, byte) = (0u64, 0u64)
+    for c in all[at].chars() {
+        if n == col { break }
+        n += 1
+        byte += std.text.from_scalar(c).len()
+    }
+    p.line.select(byte, byte)
+}
+
+priv fn char_count(text: str) -> u64 { let n: u64 = 0; for _ in text.chars() { n += 1 }; n }
+
+/// How many letters of `text` are before a point that is `x` letters of usual width away from its start.
+fn col_at(text: str, x: f32) -> u64 {
+    let (n, at) = (0u64, 0.0f32)
+    for c in text.chars() {
+        let w = std.text.char_width(c).to_f32()
+        if x < at + w / 2.0 { break }
+        at += w
+        n += 1
+    }
+    n
+}
+
+/// Whether the caret is at the start of a line with one above it, or at the end of one with another below.
+fn Pad.joins_back(p: Pad) -> bool { p.line.selection.start() == 0 && p.line.selection.end() == 0 && !p.before.is_empty() }
+fn Pad.joins_forward(p: Pad) -> bool { p.line.selection.start() == p.line.value.len() && !p.after.is_empty() }
+
+/// The rows that it takes, no wider than `cols` letters of usual width. The line with the caret has one, if it is `on`.
+fn Pad.rows(p: Pad, cols: u64, on: bool) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let all = p.lines()
+    for i in 0..all.len() {
+        if on && i == p.at() { out.push(Line { kind: .Field, text: "", sub: i }); continue }
+        let from: u64 = 0
+        for l in wrapped([Line { kind: .Pad, text: all[i].clone() }], cols) {
+            let n = char_count(l.text)
+            out.push(Line { kind: .Pad, text: l.text.clone(), n: from, sub: i })
+            from += n
+        }
+    }
+    out
+}

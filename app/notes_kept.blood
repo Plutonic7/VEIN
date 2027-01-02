@@ -1,0 +1,289 @@
+/// What becomes of notes that were not sent when the window closes, or when their agent goes. They hold lines of code, so they lie in
+/// Vein's folder, in a file of their own. All windows share it. Each note has a key there that no other one has, so a window takes the
+/// notes of the others over, and learns which of its own were sent or deleted elsewhere.
+namespace app
+
+const NOTES_FILE: str = "notes.json"
+
+/// The notes of an agent that were not sent, as they are in the file. `server` is the one that it belongs to.
+@derive(Eq, Show, std.Json) struct NoteOnDisk { key: u64, path: str, old: bool, from: u64, to: u64, quoted: Vec<str>, lines: u64, around: Beside, text: str, unsure: bool }
+@derive(Eq, Show, std.Json) struct AgentNotes { server: str, id: str, name: str, notes: Vec<NoteOnDisk> }
+@derive(Eq, Show, std.Json) struct NotesFile { version: u64 = KEPT_VERSION, agents: Vec<AgentNotes> }
+
+/// What a window knows of the file when it writes: the notes that were in it `last`, and the keys of all that it has ever had. One of
+/// those that it does not have any more was sent or deleted, and stays so.
+@derive(Eq, Show) struct NotesKnown { last: Vec<AgentNotes> = [], keys: Vec<u64> = [] }
+
+/// Notes whose agent has gone, until the person has done with them.
+@derive(Eq, Show) struct LeftNotes { n: u64, notes: AgentNotes, shown: bool = false }
+
+priv fn key_in(all: Vec<AgentNotes>, key: u64) -> Option<NoteOnDisk> {
+    for g in all { for n in g.notes { if n.key == key { return .Some(n.clone()) } } }
+    .None
+}
+
+/// The key of a note that has `text` now, and is another one than the note `key` by that.
+priv fn other_key(key: u64, text: str) -> u64 { print_of(["$key", text.clone()]) }
+
+/// Puts a note of `g` with the others of its agent.
+priv fn add_to(mut all: Vec<AgentNotes>, g: AgentNotes, n: NoteOnDisk) {
+    if all.find_index({ o => o.server == g.server && o.id == g.id && o.name == g.name }) is .Some(i) { all[i].notes.push(n.clone()) }
+    else { all.push(AgentNotes { server: g.server.clone(), id: g.id.clone(), name: g.name.clone(), notes: [n.clone()] }) }
+}
+
+/// A note as both windows have left it, after it was `was`. Who has changed something of it has the say about that.
+priv fn NoteOnDisk.with(mine: NoteOnDisk, was: NoteOnDisk, theirs: NoteOnDisk) -> NoteOnDisk {
+    let out = if mine.around == was.around && mine.from == was.from && mine.to == was.to && mine.path == was.path { theirs.clone() } else { mine.clone() }
+    out.text = if mine.text == was.text { theirs.text.clone() } else { mine.text.clone() }
+    out.unsure = if mine.unsure == was.unsure { theirs.unsure } else { mine.unsure }
+    out
+}
+
+/// The notes of this window and those in the file, `theirs`, together. What one of both has sent or deleted does not come back, and no
+/// text that was written in either is lost.
+fn joined_notes(mine: Vec<AgentNotes>, theirs: Vec<AgentNotes>, known: NotesKnown) -> Vec<AgentNotes> {
+    let out: Vec<AgentNotes> = []
+    let have = Set.new<u64>()
+    let more: Vec<(AgentNotes, NoteOnDisk)> = []
+    for g in mine { for n in g.notes {
+        let _ = have.insert(n.key)
+        match (key_in(known.last, n.key), key_in(theirs, n.key)) {
+            (.Some(was), .Some(now)) => {
+                add_to(mut out, g, n.with(was, now))
+                // Both have written in it, so there are two now.
+                if n.text != was.text && now.text != was.text && n.text != now.text { more.push((g.clone(), NoteOnDisk { key: other_key(n.key, now.text), ..now.clone() })) }
+            }
+            // It was sent or deleted elsewhere. What was written in it here since is another note.
+            (.Some(was), .None) => if n.text != was.text { add_to(mut out, g, NoteOnDisk { key: other_key(n.key, n.text), ..n.clone() }) }
+            (.None, _) => add_to(mut out, g, n)
+        }
+    } }
+    let gone = Set.new<u64>()
+    for k in known.keys { let _ = gone.insert(k) }
+    for (g, n) in more { if !have.contains(n.key) && !gone.contains(n.key) { add_to(mut out, g, n) } }
+    for g in theirs { for n in g.notes {
+        if have.contains(n.key) { continue }
+        if !gone.contains(n.key) { add_to(mut out, g, n); continue }
+        // It was sent or deleted here. What was written in it elsewhere since is another note.
+        let key = other_key(n.key, n.text)
+        if key_in(known.last, n.key) is .Some(was) && was.text != n.text && !have.contains(key) && !gone.contains(key) { add_to(mut out, g, NoteOnDisk { key, ..n.clone() }) }
+    } }
+    out
+}
+
+/// Joins the notes of this window with those in the file, and returns what is in it then. Nobody else writes it meanwhile.
+fn keep_notes(home: str, mine: Vec<AgentNotes>, known: NotesKnown) -> (Wrote, Vec<AgentNotes>) needs { std.sys.Fs, std.sys.Clock } {
+    let lock = try { std.sys.Fs.lock_path_within(std.path.join(home, NOTES_FILE), std.time.millis(WAIT_FOR_LOCK_MS))? } catch { std.sys.IoError { kind, .. } => return (.Failed(reason_of(kind)), []) }
+    let all: Vec<AgentNotes> = []
+    let how = match read_kept<NotesFile>(home, NOTES_FILE) {
+        .Foreign => Wrote.Foreign
+        .Failed(why) => Wrote.Failed(why.clone())
+        .There(f) => { all = joined_notes(mine, f.agents, known); replace_kept(home, NOTES_FILE, NotesFile { agents: all.clone() }) }
+        // Somebody has deleted the file, but no note.
+        .Nothing => { all = joined_notes(mine, known.last, known); replace_kept(home, NOTES_FILE, NotesFile { agents: all.clone() }) }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    (how, all)
+}
+
+/// A key for a note that is new, or another one than it was. No two windows have the same.
+fn App.new_key(mut a: App) -> u64 {
+    a.note_ids += 1
+    let key = print_of([a.note_seed.clone(), "${a.note_ids}"])
+    a.note_keys.push(key)
+    key
+}
+
+fn Note.on_disk(n: Note) -> NoteOnDisk { NoteOnDisk { key: n.key, path: n.path.clone(), old: n.old, from: n.from, to: n.to, quoted: n.quoted.clone(), lines: n.lines, around: n.around.clone(), text: n.text.clone(), unsure: n.state != .Written } }
+
+priv fn NoteOnDisk.back(n: NoteOnDisk, id: u64) -> Note { Note { id, key: n.key, path: n.path.clone(), old: n.old, from: n.from, to: n.to, quoted: n.quoted.clone(), lines: n.lines, around: n.around.clone(), text: n.text.clone(), state: if n.unsure { .Unsure } else { .Written }, at: n.from, now: n.from } }
+
+/// Whether it is to be in the file.
+priv fn Note.is_kept(n: Note) -> bool { n.state != .Sent && !n.is_blank() }
+
+/// Those of these notes that are to be in it.
+fn on_disk_all(all: Vec<Note>) -> Vec<NoteOnDisk> { [n.on_disk() for n in all if n.is_kept()] }
+
+/// What of the notes of `id` is written into the file.
+priv fn App.on_disk_of(a: App, id: str, k: Kept) -> AgentNotes {
+    AgentNotes { server: a.server_id.clone(), id: id.clone(), name: k.name.clone(), notes: on_disk_all(k.notes) }
+}
+
+/// All that was not sent, whoever it belongs to.
+fn App.unsent_notes(a: App) -> Vec<AgentNotes> {
+    let out: Vec<AgentNotes> = []
+    a.reviews.for_each { id, k => if !k.notes.is_empty() { let n = a.on_disk_of(id, k); if !n.notes.is_empty() { out.push(n) } } }
+    for g in a.notes_read { out.push(g.clone()) }
+    for l in a.left_notes { out.push(l.notes.clone()) }
+    out
+}
+
+/// Agent `id` has gone. Its notes that were not sent go to nobody else, and are shown once more.
+fn App.leave_notes(mut a: App, id: str) {
+    if a.writing is .Some(w) && w.id == id { a.writing = .None }
+    if a.dialog is .Send(b) && b.gone.is_empty() && b.id == id { a.dialog = .None }
+    let k = a.kept(id)
+    if k.notes.is_empty() { return }
+    let left = a.on_disk_of(id, k)
+    a.notes_shelf.changed = true
+    if !left.notes.is_empty() { a.put_aside(left) }
+}
+
+priv fn App.put_aside(mut a: App, notes: AgentNotes) { a.note_ids += 1; a.left_notes.push(LeftNotes { n: a.note_ids, notes: notes.clone() }) }
+
+/// Shows the next notes whose agent has gone, if nothing else is open.
+fn App.show_left(mut a: App) {
+    if a.dialog != .None || a.types_name() || !a.later.is_empty() { return }
+    let .Some(i) = a.left_notes.find_index({ l => !l.shown }) else { return }
+    a.left_notes[i].shown = true
+    let l = a.left_notes[i].clone()
+    let n = l.notes.notes.len()
+    let unsure = l.notes.notes.any({ o => o.unsure })
+    let what = if unsure { if n == 1 { "This note may not have arrived." } else { "Some of these notes may not have arrived." } } else if n == 1 { "This note was not sent." } else { "These notes were not sent." }
+    let text = message_of([o.back(0) for o in l.notes.notes].view_of())
+    a.set_box(SendBox { id: "", name: l.notes.name.clone(), ids: [], made: text, pad: pad_of(text), gone: "${l.notes.name} is not there any more. $what", of: l.n })
+}
+
+/// The file of notes was read, for the first time or again.
+fn App.take_notes(mut a: App, f: OnDisk<NotesFile>, now_ns: u64 = 0) {
+    let w = a.watch_hand()
+    a.do_take_notes(f, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_take_notes(mut a: App, f: OnDisk<NotesFile>, now_ns: u64) {
+    let first = !a.notes_shelf.read
+    a.notes_shelf.was_read(f, now_ns)
+    let known = a.known_notes()
+    match f { .There(s) => a.meet_notes(s.agents, known), .Nothing => if first { a.settle_notes() } else if !a.notes_last.is_empty() { a.notes_shelf.changed = true }, .Foreign | .Failed(_) => {} }
+    a.stale = true
+}
+
+/// The notes were written, and `now` is what the file has. What was asked for is `a.notes_asked`.
+fn App.notes_kept(mut a: App, how: Wrote, now: Vec<AgentNotes>, now_ns: u64) {
+    let w = a.watch_hand()
+    a.do_notes_kept(how, now, now_ns)
+    a.keep_hand(w)
+}
+
+priv fn App.do_notes_kept(mut a: App, how: Wrote, now: Vec<AgentNotes>, now_ns: u64) {
+    a.notes_shelf.wrote(how, now_ns)
+    a.stale = true
+    if how == .Done { let known = NotesKnown { last: a.notes_asked.clone(), ..a.known_notes() }; a.meet_notes(now, known) }
+}
+
+fn App.known_notes(a: App) -> NotesKnown { NotesKnown { last: a.notes_last.clone(), keys: a.note_keys.clone() } }
+
+/// Takes over what other windows have done to the notes. `theirs` is what the file has now.
+priv fn App.meet_notes(mut a: App, theirs: Vec<AgentNotes>, known: NotesKnown) {
+    let mine = a.unsent_notes()
+    let now = joined_notes(mine, theirs, known)
+    a.notes_last = theirs.clone()
+    for g in now { for n in g.notes { if !a.note_keys.contains(n.key) { a.note_keys.push(n.key) } } }
+    let same = are_same(now, mine)
+    if !same {
+        for id in a.reviewed_ids() { a.meet_notes_of(id, now) }
+        for i in 0..a.left_notes.len() { a.left_notes[i].notes.notes = still_in(a.left_notes[i].notes.notes, now) }
+        if a.dialog is .Send(b) && b.of != 0 && a.left_notes.any({ l => l.n == b.of && l.notes.notes.is_empty() }) { a.lose_box() }
+        a.left_notes.retain { l => !l.notes.notes.is_empty() }
+        for i in 0..a.notes_read.len() { a.notes_read[i].notes = still_in(a.notes_read[i].notes, now) }
+        a.notes_read.retain { g => !g.notes.is_empty() }
+        let have = a.unsent_notes()
+        for g in now { for n in g.notes { if key_in(have, n.key) is .None { add_to(mut a.notes_read, g, n) } } }
+    }
+    if !are_same(now, theirs) { a.notes_shelf.changed = true }
+    if !same || !a.notes_read.is_empty() { a.settle_notes() }
+    if !same { a.meet_box() }
+}
+
+/// Whether these are the same notes of the same agents, in any order.
+priv fn are_same(x: Vec<AgentNotes>, y: Vec<AgentNotes>) -> bool {
+    let n: u64 = 0
+    for g in y { n += g.notes.len() }
+    for g in x { for o in g.notes {
+        if n == 0 || !y.any({ h => h.server == g.server && h.id == g.id && h.notes.any({ p => p.key == o.key && p == o }) }) { return false }
+        n -= 1
+    } }
+    n == 0
+}
+
+priv fn still_in(all: Vec<NoteOnDisk>, now: Vec<AgentNotes>) -> Vec<NoteOnDisk> {
+    let out: Vec<NoteOnDisk> = []
+    for n in all { if key_in(now, n.key) is .Some(o) { out.push(o) } }
+    out
+}
+
+/// The same for the notes of agent `id`.
+priv fn App.meet_notes_of(mut a: App, id: str, now: Vec<AgentNotes>) {
+    let k = a.kept(id)
+    let (out, lost) = (Vec.new<Note>(), 0u64)
+    for n in k.notes {
+        if !n.is_kept() { out.push(n.clone()); continue }
+        let o = n.clone()
+        let open = a.writing is .Some(w) && w.id == id && w.note == n.id
+        if key_in(now, n.key) is .Some(t) {
+            if t.text != n.text && open { a.writing = .Some(Writing { id: id.clone(), note: n.id, pad: pad_of(t.text) }) }
+            o = Note { id: n.id, state: if t.unsure == (n.state != .Written) { n.state } else if t.unsure { .Unsure } else { .Written }, at: n.at, end: n.end, now: n.now, lost: n.lost, ..t.back(n.id) }
+        } else if key_in(now, other_key(n.key, n.text)) is .Some(t) { o.key = t.key } else {
+            lost += 1
+            if open { a.writing = .None; a.edge.led = false; a.later.insert(0, .Notice { why: "The note that was open here was sent or deleted in another window." }) ?? () }
+            continue
+        }
+        out.push(o)
+    }
+    if out == k.notes { return }
+    a.keep(id, Kept { notes: out, note: if lost > 0 { "${counted(lost, "note")} ${if lost == 1 { "was" } else { "were" }} sent or deleted in another window." } else { k.note.clone() }, name: if out.is_empty() { "" } else { k.name.clone() }, ..k.clone() })
+}
+
+/// Gives the notes from the file to their agents, once the window knows which ones there are. Another server has others with the same ids.
+fn App.settle_notes(mut a: App) {
+    if a.link == .Live { for g in std.mem.replace(mut a.notes_read, []) {
+        if a.server_id.is_empty() || g.server != a.server_id || a.thread(g.id) is .None { a.put_aside(g); continue }
+        let k = a.kept(g.id)
+        for n in g.notes { a.note_ids += 1; k.notes.push(n.back(a.note_ids)) }
+        a.keep(g.id, Kept { name: if k.name.is_empty() { one_line(a.name_of(g.id)) } else { k.name.clone() }, ..k })
+    } }
+    a.place_notes()
+    a.lay_notes()
+    a.fit_lines()
+}
+
+/// What to write into that file now, if anything.
+fn App.notes_to_keep(mut a: App, now_ns: u64) -> Option<NotesFile> {
+    if !a.notes_shelf.begins(now_ns) { return .None }
+    a.notes_asked = a.unsent_notes()
+    .Some(NotesFile { agents: a.notes_asked.clone() })
+}
+
+/// How long the last write may take when the window is to close.
+priv const LAST_WRITE_NS: u64 = 1_000_000_000
+
+/// The person closes the window. First come the notes and then the drafts, and the window goes once neither can be lost by that, or if
+/// the person was asked about it.
+fn App.close_window(mut a: App, now_ns: u64) { if a.dialog is .Drafts(b) && !b.closes.is_empty() { a.quits = true } else { a.close_notes(now_ns) } }
+
+/// Goes on with the drafts at once if no note can be lost, or if the person was asked about them already. Else the notes are written
+/// first, see `step_notes_close`.
+priv fn App.close_notes(mut a: App, now_ns: u64) {
+    let asked = a.dialog is .Send(b) && b.closes
+    if asked || !a.keeps_files || a.unsent_notes().is_empty() || a.notes_shelf.is_safe() { a.close_drafts(now_ns); return }
+    if a.closing_ns is .Some(_) { return }
+    a.closing_ns = .Some(now_ns)
+    a.notes_shelf.problem = ""
+    a.notes_shelf.from_ns = 0
+    a.notes_shelf.look_ns = 0
+}
+
+/// Goes on with the drafts once the notes are in their file, or asks the person if that does not work.
+fn App.step_notes_close(mut a: App, now_ns: u64) {
+    let .Some(since) = a.closing_ns else { return }
+    let s = a.notes_shelf.clone()
+    if s.is_safe() { a.closing_ns = .None; a.close_drafts(now_ns); return }
+    let why = s.lost(NOTES_FILE, "notes")
+    if why.is_empty() && now_ns < since + LAST_WRITE_NS { return }
+    a.closing_ns = .None
+    let text = std.text.join(["For ${one_line(g.name)}:\n\n${message_of([n.back(0) for n in g.notes].view_of())}" for g in a.unsent_notes()], "\n\n")
+    // What was open is there again if the window stays.
+    if a.dialog != .None { a.later.insert(0, a.dialog.clone()) ?? () }
+    a.set_box(SendBox { id: "", name: "", ids: [], made: text, pad: pad_of(text), gone: "These notes could not be saved. ${if why.is_empty() { "The disk does not answer." } else { why }}", closes: true })
+}

@@ -24,9 +24,14 @@ fn called(key: str) -> Called {
         "back" => Called { label: "Show all panes", sign: SIGN_UNZOOM, keys: shortcut_keys(.Alone) }
         "close" => Called { label: "Close pane", sign: SIGN_CLOSE_PANE, keys: shortcut_keys(.ClosePane) }
         "review" => Called { label: "Review", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
+        "into review" => Called { label: "Write in the review", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
         "close review" => Called { label: "Close the review", sign: SIGN_REVIEW, keys: shortcut_keys(.Review) }
         "tree" => Called { label: "Show all agents as a tree", sign: SIGN_TREE, keys: shortcut_keys(.Tree) }
         "close tree" => Called { label: "Close the tree", sign: SIGN_TREE, keys: shortcut_keys(.Tree) }
+        "questions" => Called { label: "Show the questions of all agents", sign: SIGN_QUESTION }
+        "close questions" => Called { label: "Close the questions", sign: SIGN_QUESTION }
+        "plan" => Called { label: "Show the plan", sign: SIGN_PLAN }
+        "close plan" => Called { label: "Close the plan", sign: SIGN_PLAN }
         "new tab" => Called { label: "New tab", sign: SIGN_NEW_THREAD, keys: shortcut_keys(.NewTab) }
         "new thread" => Called { label: "New thread", sign: SIGN_NEW_THREAD, keys: shortcut_keys(.NewThread) }
         "add space" => Called { label: "Add a folder as a space", sign: SIGN_FOLDER }
@@ -54,7 +59,7 @@ fn tip_for(key: str) -> str {
 priv fn either(first: str, other: str) -> str { if first.is_empty() { other.clone() } else { first.clone() } }
 
 /// What is in front of the panes, if anything is.
-priv fn App.cover_why(a: App) -> str { either(unless(a.review is .Some(_), "The review covers it"), unless(a.is_large(), "The tree covers it")) }
+priv fn App.cover_why(a: App) -> str { if a.is_large() && a.edge.tool is .Some(t) { match t { .Agents => "The tree covers it", .Questions => "The questions cover it", .Plan => "The plan covers it", .Changes => "The review covers it" } } else { "" } }
 
 /// All that can be done with the pane that has the focus, its tab and its space, and what the window can do as a whole. What
 /// has keys is always there.
@@ -73,16 +78,19 @@ fn App.actions(a: App) -> Vec<Action> {
     }
     // They stand here one by one.
     out.retain { x => x.key != "folder" }
-    if a.review is .Some(_) { out[0] = usual("close review", "", Msg.Review(.Close)) }
+    // The key leads there first.
+    if a.shows(.Changes) { out[0] = if a.edge_has_keys() || a.is_large() { usual("close review", "", Msg.Edge(.Press { tool: .Changes })) } else { usual("into review", "", Msg.Press(.Review)) } }
     for way in [Way.Left, .Right, .Up, .Down] { out.push(a.way_action(way, cover)) }
     let terminal = a.focus < a.panes.len() && a.takes_keys(a.focus)
     let chat = a.focus < a.panes.len() && (a.panes[a.focus].talk is .Some(_)) && (a.thread(a.panes[a.focus].id) is .Some(_))
     let hidden = either(unless(a.panes.is_empty(), NOTHING_OPEN), cover)
-    let unselected = either(hidden, unless(!a.has_selection(), "No text is selected"))
+    // What the keyboard is in has its own keys for these.
+    let writes = a.edge_has_keys() && a.shows(.Changes)
+    let unselected = either(hidden, either(unless(writes, "Press Ctrl+C in the message"), unless(!a.has_selection(), "No text is selected")))
     out.push(copy_action("Copy the selected text", unselected, Msg.Press(.Copy)))
     out.push(exactly_action("Copy the selected text exactly", unselected, Msg.CopyExactly { id: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" } }))
     if chat { let w = a.waiting_action(a.panes[a.focus].id); out.push(Action { why: either(cover, w.why), ..w }); let g = a.go_on_action(a.panes[a.focus].id); out.push(Action { why: either(cover, g.why), ..g }) }
-    out.push(paste_action(either(hidden, either(unless(chat, "Press Ctrl+V in the message"), unless(!terminal, "Nothing to paste into"))), Msg.Press(.Paste)))
+    out.push(paste_action(either(hidden, either(unless(chat || writes, "Press Ctrl+V in the message"), unless(!terminal || a.edge_has_keys(), "Nothing to paste into"))), Msg.Press(.Paste)))
     a.add_folder_actions(mut out)
     a.add_tab_actions(mut out)
     a.add_space_actions(mut out)
@@ -99,8 +107,9 @@ fn App.pane_actions(a: App, at: u64) -> Vec<Action> {
     let closed = unless(!open, NOTHING_OPEN)
     let single = either(closed, unless(a.panes.len() < 2, "Only one pane here"))
     let one = a.alone is .Some(_)
-    let nobody = either(closed, either(unless(a.is_empty(at), "No agent is in this pane"), unless(thread is .None, "Not for a subagent")))
-    let out: Vec<Action> = [usual("review", nobody, Msg.Review(.Open { id: id.clone() }))]
+    let nobody = either(closed, unless(a.is_empty(at), "No agent is in this pane"))
+    // A subagent works in the folder of its thread.
+    let out: Vec<Action> = [usual("review", nobody, Msg.Review(.Open { id: id.split("/")[0].clone() }))]
     if a.to_copy(id) is .Some(n) { out.push(Action { key: "copy", label: "Copy the last answer", sign: SIGN_COPY, m: about(id, .Copy { n }) }) }
     if a.first_task(id) is .Some(_) { out.push(a.task_action(id)) } else if a.can_put_away(id) { out.push(a.away_action(id)) }
     if (thread is .Some(_)) && a.can_rename() { out.push(a.name_action(id)) }
@@ -190,7 +199,7 @@ priv fn App.splits_with(a: App, at: u64, down: bool, more: u64) -> bool {
     l.split(a.panes[at].id, "", down, if down { ui.Rect { h: all.h + by, ..all } } else { ui.Rect { w: all.w + by, ..all } }) is .Some(_)
 }
 
-/// Going to the pane on one side, or to the tree at the right of the last one, or back from there. `cover` says what is in
+/// Going to the pane on one side, or to the view at the right of the last one, or back from there. `cover` says what is in
 /// front of the panes.
 priv fn App.way_action(a: App, way: Way, cover: str) -> Action {
     let (key, side, sign, m) = match way {
@@ -201,12 +210,13 @@ priv fn App.way_action(a: App, way: Way, cover: str) -> Action {
     }
     let out = Action { key, label: "Go to the pane $side", sign, keys: shortcut_keys(.Go(way)), why: cover.clone(), m }
     if !cover.is_empty() { return out }
-    // In the tree each of these keys leads back, and without a pane each of them leads there.
+    // In the view at the right edge each of these keys leads back, and without a pane each of them leads there.
     let word = match way { .Left => "left", .Right => "right", .Up => "up", .Down => "down" }
-    if a.tree_has_keys() { return Action { key: "leave $word", label: if way == .Left { "Go back from the tree" } else { "Go back from the tree · $word" }, sign: SIGN_TREE, ..out } }
-    if a.panes.is_empty() && (a.tree is .Some(_)) { return Action { key: "tree $word", label: if way == .Right { "Go to the tree" } else { "Go to the tree · $word" }, sign: SIGN_TREE, ..out } }
+    let (name, view, mark) = match a.edge.tool { .Some(.Agents) | .None => ("tree", "the tree", SIGN_TREE), .Some(.Questions) => ("questions", "the questions", SIGN_QUESTION), .Some(.Plan) => ("plan", "the plan", SIGN_PLAN), .Some(.Changes) => ("review", "the review", SIGN_REVIEW) }
+    if a.edge_has_keys() { return Action { key: "leave $name $word", label: if way == .Left { "Go back from $view" } else { "Go back from $view · $word" }, sign: mark, ..out } }
+    if a.panes.is_empty() && (a.edge.tool is .Some(_)) { return Action { key: "$name $word", label: if way == .Right { "Go to $view" } else { "Go to $view · $word" }, sign: mark, ..out } }
     if a.focus < a.panes.len() && a.layout is .Some(l) && toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { return Action { m: Msg.Focus { at }, ..out } }
-    if way == .Right && (a.tree is .Some(_)) { return Action { key: "tree $word", label: "Go to the tree", sign: SIGN_TREE, ..out } }
+    if way == .Right && (a.edge.tool is .Some(_)) { return Action { key: "$name $word", label: "Go to $view", sign: mark, ..out } }
     Action { why: either(unless(a.panes.is_empty(), NOTHING_OPEN), "No pane on that side"), ..out }
 }
 
@@ -300,8 +310,7 @@ priv fn App.add_window_actions(a: App, mut out: Vec<Action>) {
     let here = a.focus < a.panes.len() && !a.keys_elsewhere() && a.thread(a.panes[a.focus].id) is .Some(t) && a.needs_person(a.threads[t])
     let nobody = either(unless(waits == 0, "Nobody needs you"), unless(waits == 1 && here, "Nobody else needs you"))
     out.push(Action { key: "next", label: "Next thread that needs you", sign: SIGN_NEEDS_YOU, keys: shortcut_keys(.NextBlocked), why: either(away, nobody), m: Msg.NextBlocked })
-    let seen = (a.tree is .Some(_)) && a.review is .None
-    out.push(usual(if seen { "close tree" } else { "tree" }, away, Msg.Tree(.Toggle)))
+    for (t, key) in [(Tool.Agents, "tree"), (.Questions, "questions"), (.Plan, "plan")] { out.push(usual(if a.shows(t) { "close $key" } else { key }, away, Msg.Edge(.Press { tool: t }))) }
     out.push(usual("sync", away, Msg.Sync(.Toggle)))
     out.push(usual("settings", "", Msg.Settings(.Toggle)))
     out.push(usual("presets", "", Msg.Presets(.Open)))

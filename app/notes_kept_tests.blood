@@ -1,0 +1,446 @@
+/// Two windows that share one file of notes.
+namespace app
+
+/// What a window does with the file of notes in its turn, as `Win.keep_files` and `Win.hear` do it, until there is nothing left to do.
+priv fn disk_turn(mut a: App, home: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..4 {
+        a.now_ns += 2 * S
+        if a.notes_shelf.looks(a.now_ns) { a.take_notes(read_kept<NotesFile>(home, NOTES_FILE), a.now_ns) }
+        if a.notes_to_keep(a.now_ns) is .Some(f) { let (how, now) = keep_notes(home, f.agents, a.known_notes()); a.notes_kept(how, now, a.now_ns) }
+    }
+}
+
+/// The person goes to this window.
+priv fn comes_to(mut a: App, home: str) needs { std.sys.Fs, std.sys.Clock } { a.activate(true, a.now_ns); a.notes_shelf.ask(a.now_ns); disk_turn(mut a, home) }
+
+priv fn window_on(home: str, seed: str) -> App needs { std.sys.Fs, std.sys.Clock } {
+    let a = side_by_side()
+    a.server_id = "s1"
+    a.note_seed = seed.clone()
+    a.keeps_files = true
+    a.notes_shelf.ask(3 * S)
+    press_sign(mut a, .Changes, 3 * S)
+    git_shows(mut a, "t1", patched(PATCH))
+    disk_turn(mut a, home)
+    let _ = done(mut a)
+    a
+}
+
+priv fn in_file(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let .There(f) = read_kept<NotesFile>(home, NOTES_FILE) else { return ["no file"] }
+    let out: Vec<str> = []
+    for g in f.agents { for n in g.notes { out.push("${n.text}${if n.unsure { "?" } else { "" }}") } }
+    out.sort()
+    out
+}
+priv fn unsent_texts(a: App) -> Vec<str> { let out = [n.text.clone() for n in notes_of(a) if n.state != .Sent]; out.sort(); out }
+priv fn note_id(a: App, text: str) -> u64 { match notes_of(a).find({ n => n.text == text }) { .Some(n) => n.id, .None => 0 } }
+/// Sends the note `text` alone, and the server takes it.
+priv fn sends(mut a: App, text: str) {
+    noted(mut a, .Ask { only: note_id(a, text) })
+    a.notes_shelf.news_ns = .None
+    let all = send_box(a).pad.text()
+    noted(mut a, .Send)
+    took(mut a, all, .Ok(()))
+}
+
+test "two windows lose no note of each other, and none that was sent or deleted comes back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let (a, b) = (window_on(home, "a"), window_on(home, "b"))
+        notes_on(mut a, 4, "from a")
+        notes_on(mut b, 2, "from b")
+        disk_turn(mut a, home)
+        disk_turn(mut b, home)
+        assert in_file(home) == ["from a", "from b"] && unsent_texts(b) == ["from a", "from b"] && unsent_texts(a) == ["from a"]
+        comes_to(mut a, home)
+        assert unsent_texts(a) == ["from a", "from b"] && told_notes(a).contains("a.txt:old 2-2 from b Written")
+        // One is sent here and one deleted there, and both windows write again after that.
+        sends(mut a, "from b")
+        disk_turn(mut a, home)
+        assert in_file(home) == ["from a"]
+        notes_on(mut b, 8, "more")
+        disk_turn(mut b, home)
+        assert unsent_texts(b) == ["from a", "more"] && in_file(home) == ["from a", "more"] && b.kept("t1").note == "1 note was sent or deleted in another window."
+        noted(mut b, .Remove { id: note_id(b, "from a") })
+        disk_turn(mut b, home)
+        notes_on(mut a, 5, "last")
+        disk_turn(mut a, home)
+        assert unsent_texts(a) == ["last", "more"] && in_file(home) == ["last", "more"]
+        // A window that is opened now has them as they are.
+        assert unsent_texts(window_on(home, "c")) == ["last", "more"]
+        // When there is nothing new, nothing is written.
+        for _ in 0..3 { comes_to(mut a, home); comes_to(mut b, home) }
+        assert !a.notes_shelf.changed && !b.notes_shelf.changed
+    }
+}
+
+test "what two windows write in one note is there in both, whoever is first" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str, Vec<str>)> = [("one!", "one", ["one!"]), ("one", "one?", ["one?"]), ("one!", "one?", ["one!", "one?"]), ("one!", "", ["one!"]), ("one", "", []), ("one!", "sent", ["one!"])]
+        for (here, there, want) in all {
+            let dir = std.test.TempDir.with_prefix("vein-notes")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path().clone()
+            let a = window_on(home, "a")
+            notes_on(mut a, 4, "one")
+            disk_turn(mut a, home)
+            let b = window_on(home, "b")
+            // Nothing is read in between.
+            if here != "one" { noted(mut a, .Open { id: note_id(a, "one") }); writes(mut a, here[3..here.len()].clone()); noted(mut a, .Keep) }
+            if there == "sent" { sends(mut b, "one") } else if there.is_empty() { noted(mut b, .Remove { id: note_id(b, "one") }) }
+            else if there != "one" { noted(mut b, .Open { id: note_id(b, "one") }); writes(mut b, there[3..there.len()].clone()); noted(mut b, .Keep) }
+            disk_turn(mut b, home)
+            disk_turn(mut a, home)
+            for _ in 0..2 { comes_to(mut b, home); comes_to(mut a, home) }
+            assert ("$here $there", in_file(home), unsent_texts(a), unsent_texts(b)) == ("$here $there", want.clone(), want.clone(), want.clone())
+        }
+    }
+}
+
+test "what is written in one window in a note that another one deletes or sends is kept, also when it was written first" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str, Vec<str>)> = [("deleted", "one?", ["one?"]), ("sent", "one?", ["one?"]), ("deleted", "one", []), ("sent", "one", []), ("deleted", "sent", [])]
+        for (here, there, want) in all {
+            let dir = std.test.TempDir.with_prefix("vein-notes")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path().clone()
+            let a = window_on(home, "a")
+            notes_on(mut a, 4, "one")
+            disk_turn(mut a, home)
+            let b = window_on(home, "b")
+            if there == "one?" { noted(mut b, .Open { id: note_id(b, "one") }); writes(mut b, "?"); noted(mut b, .Keep) } else if there == "sent" { sends(mut b, "one") }
+            disk_turn(mut b, home)
+            // That is in the file now, and this window has not read it.
+            if here == "sent" { sends(mut a, "one") } else { noted(mut a, .Remove { id: note_id(a, "one") }) }
+            disk_turn(mut a, home)
+            for _ in 0..2 { comes_to(mut b, home); comes_to(mut a, home) }
+            assert ("$here $there", in_file(home), unsent_texts(a), unsent_texts(b)) == ("$here $there", want.clone(), want.clone(), want.clone())
+            // Deleted once more it stays so.
+            if !want.is_empty() { noted(mut a, .Remove { id: note_id(a, "one?") }); disk_turn(mut a, home); comes_to(mut b, home); comes_to(mut a, home) }
+            assert ("$here $there", in_file(home), unsent_texts(b)) == ("$here $there", [], [])
+        }
+    }
+}
+
+test "a field that is open goes on when another window writes, and says so if its note has gone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_on(home, "a")
+        notes_on(mut a, 4, "one")
+        disk_turn(mut a, home)
+        let b = window_on(home, "b")
+        noted(mut a, .Open { id: note_id(a, "one") })
+        // The words of the other window stand in it.
+        noted(mut b, .Open { id: note_id(b, "one") })
+        writes(mut b, " and two")
+        disk_turn(mut b, home)
+        comes_to(mut a, home)
+        writes(mut a, " and three")
+        assert unsent_texts(a) == ["one and two and three"] && a.writing is .Some(_)
+        // What is typed after it was sent there is another note.
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        noted(mut b, .Keep)
+        sends(mut b, "one and two and three")
+        disk_turn(mut b, home)
+        writes(mut a, "!")
+        comes_to(mut a, home)
+        assert unsent_texts(a) == ["one and two and three!"] && a.writing is .Some(w) && w.note == note_id(a, "one and two and three!")
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        noted(mut b, .Remove { id: note_id(b, "one and two and three!") })
+        disk_turn(mut b, home)
+        comes_to(mut a, home)
+        a.tick(a.now_ns)
+        assert unsent_texts(a).is_empty() && a.writing is .None && a.dialog is .Notice { why } && why.contains("another window")
+        // A note that is without a word for a moment is no note of the file, and is one again.
+        a.update(.CloseDialog, a.now_ns)
+        notes_on(mut a, 4, "x")
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        noted(mut a, .Open { id: note_id(a, "x") })
+        noted(mut a, .Pad(.Back))
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        writes(mut a, "y")
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        assert in_file(home) == ["y"] && unsent_texts(b) == ["y"] && unsent_texts(a) == ["y"]
+    }
+}
+
+test "a message shows what another window has done to its notes before it can go" {
+    provide { std.sys.Host } {
+        for how in ["one is sent", "all are deleted", "one is changed", "nothing"] { for worded in [false, true] {
+            let dir = std.test.TempDir.with_prefix("vein-notes")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path().clone()
+            let a = window_on(home, "a")
+            notes_on(mut a, 4, "one")
+            notes_on(mut a, 8, "two")
+            disk_turn(mut a, home)
+            let b = window_on(home, "b")
+            noted(mut a, .Ask { only: 0 })
+            disk_turn(mut a, home)
+            if worded { noted(mut a, .Change); writes(mut a, ", please") }
+            match how {
+                "one is sent" => sends(mut b, "one")
+                "all are deleted" => for n in notes_of(b) { noted(mut b, .Remove { id: n.id }) }
+                "one is changed" => { noted(mut b, .Open { id: note_id(b, "one") }); writes(mut b, " more"); noted(mut b, .Keep) }
+                _ => {}
+            }
+            disk_turn(mut b, home)
+            a.notes_shelf.ask(a.now_ns)
+            // Until that is known nothing goes.
+            noted(mut a, .Send)
+            assert sent_texts(mut a).is_empty() && a.dialog is .Send(_)
+            comes_to(mut a, home)
+            if how == "all are deleted" { assert a.dialog is .Notice { .. }; continue }
+            let x = send_box(a)
+            assert ("$how", x.anew.is_empty(), x.pad.text().ends_with(", please")) == ("$how", how == "nothing", how == "nothing" && worded)
+            if how != "nothing" { assert x.pad.text() == message_of([n.clone() for n in notes_of(a) if x.ids.contains(n.id)].view_of()) }
+            noted(mut a, .Send)
+            assert sent_texts(mut a) == ["tell t1 ${x.pad.text()}"] && x.pad.text().contains("\none") == (how != "one is sent")
+        } }
+        // A disk that does not answer holds nothing up for long.
+        let a = noting()
+        a.keeps_files = true
+        notes_on(mut a, 4, "one")
+        noted(mut a, .Ask { only: 0 })
+        noted(mut a, .Send)
+        assert sent_texts(mut a).is_empty()
+        a.tick(a.now_ns + 2 * S)
+        noted(mut a, .Send)
+        assert sent_texts(mut a).len() == 1
+    }
+}
+
+test "notes of an agent that has gone are asked about in one window only" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_on(home, "a")
+        notes_on(mut a, 4, "one")
+        disk_turn(mut a, home)
+        let b = window_on(home, "b")
+        taken_away(mut a, "t1")
+        taken_away(mut b, "t1")
+        for w in [0u64, 1] { let _ = w; a.update(.CloseDialog, a.now_ns); a.tick(a.now_ns) }
+        b.tick(b.now_ns)
+        for _ in 0..3 { if b.dialog is .Notice { .. } { b.update(.CloseDialog, b.now_ns); b.tick(b.now_ns) } }
+        disk_turn(mut a, home)
+        disk_turn(mut b, home)
+        assert in_file(home) == ["one"] && a.left_notes.len() == 1 && b.left_notes.len() == 1 && !send_box(b).gone.is_empty()
+        a.left_notes[0].shown = false
+        a.dialog = .None
+        a.tick(a.now_ns)
+        noted(mut a, .Forget)
+        disk_turn(mut a, home)
+        comes_to(mut b, home)
+        assert in_file(home).is_empty() && b.left_notes.is_empty() && b.dialog is .Notice { .. }
+    }
+}
+
+test "between a write and its answer the person goes on, and nothing of that is lost or comes back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_on(home, "a")
+        for (at, text) in [(2u64, "one"), (4, "two"), (8, "three")] { notes_on(mut a, at, text) }
+        a.now_ns += 2 * S
+        let f = a.notes_to_keep(a.now_ns) ?? NotesFile { agents: [] }
+        let known = a.known_notes()
+        noted(mut a, .Remove { id: note_id(a, "one") })
+        noted(mut a, .Open { id: note_id(a, "two") })
+        writes(mut a, "!")
+        notes_on(mut a, 5, "four")
+        let (how, now) = keep_notes(home, f.agents, known)
+        a.notes_kept(how, now, a.now_ns)
+        assert unsent_texts(a) == ["four", "three", "two!"]
+        disk_turn(mut a, home)
+        assert in_file(home) == ["four", "three", "two!"]
+        // What is written in a note both before and after that is in one note.
+        noted(mut a, .Open { id: note_id(a, "four") })
+        writes(mut a, "!")
+        a.now_ns += 2 * S
+        let g = a.notes_to_keep(a.now_ns) ?? NotesFile { agents: [] }
+        let then = a.known_notes()
+        writes(mut a, "?")
+        let (done, all) = keep_notes(home, g.agents, then)
+        a.notes_kept(done, all, a.now_ns)
+        noted(mut a, .Pad(.Back))
+        noted(mut a, .Pad(.Back))
+        assert unsent_texts(a) == ["four", "three", "two!"]
+        disk_turn(mut a, home)
+        assert in_file(home) == ["four", "three", "two!"]
+        // The file is deleted by somebody, and no note with it.
+        std.sys.Fs.remove(std.path.join(home, NOTES_FILE))?
+        comes_to(mut a, home)
+        assert in_file(home) == ["four", "three", "two!"] && unsent_texts(a).len() == 3
+    }
+}
+
+test "a file that cannot be read or written now is tried again, and the person reads why until then" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (home, file) = (dir.path().clone(), std.path.join(dir.path(), NOTES_FILE))
+        let a = window_on(home, "a")
+        notes_on(mut a, 4, "one")
+        disk_turn(mut a, home)
+        // A folder in the place of the file can be neither read nor written.
+        let text = std.sys.Fs.read_text(file)?
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.make_dir_all(file)?
+        let c = window_on(home, "c")
+        assert !c.notes_shelf.read && !c.notes_shelf.foreign
+        notes_on(mut c, 2, "two")
+        notes_on(mut a, 8, "three")
+        for w in 0..2 {
+            let x = if w == 0 { a.clone() } else { c.clone() }
+            disk_turn(mut x, home)
+            let shown = edge_scene(mut x, mut ui.Window.headless(.Dark))
+            assert rect_of(shown, notes_part("row").child("lost")).w > 0.0 && x.review_tips().any({ t => t.1.contains("there is a folder in its place") })
+        }
+        disk_turn(mut a, home)
+        disk_turn(mut c, home)
+        std.sys.Fs.remove_tree(file)?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+        for _ in 0..8 { disk_turn(mut a, home); disk_turn(mut c, home) }
+        comes_to(mut a, home)
+        comes_to(mut c, home)
+        assert (in_file(home), unsent_texts(a), unsent_texts(c)) == (["one", "three", "two"], in_file(home), in_file(home))
+        assert a.notes_shelf.problem.is_empty() && c.notes_shelf.problem.is_empty() && a.review_tips().all({ t => !t.1.contains(NOTES_FILE) })
+        // While another window writes it waits, but not for ever.
+        let lock = std.sys.Fs.lock_path_within(file, std.time.millis(50))?
+        let (how, _) = keep_notes(home, [], NotesKnown {})
+        std.sys.Fs.Lock.release(move lock)
+        assert how == .Failed("another window is writing it.")
+    }
+}
+
+test "the window does not close on notes that are in no file without asking once" {
+    let a = noting()
+    a.keeps_files = true
+    a.close_window(4 * S)
+    assert a.quits
+    // They are written first.
+    let b = noting()
+    b.keeps_files = true
+    notes_on(mut b, 4, "one")
+    b.close_window(4 * S)
+    b.tick(4 * S)
+    assert !b.quits && b.dialog == .None
+    let f = b.notes_to_keep(4 * S) ?? NotesFile { agents: [] }
+    b.notes_kept(.Done, f.agents, 4 * S)
+    b.tick(4 * S)
+    assert b.quits
+    for how in ["refused", "foreign", "no answer"] { for stays in [false, true] {
+        let c = noting()
+        c.keeps_files = true
+        notes_on(mut c, 4, "one")
+        c.update(.NewThread, 4 * S)
+        let form = c.dialog.clone()
+        if how == "foreign" { c.notes_shelf.foreign = true }
+        c.close_window(5 * S)
+        let _ = c.notes_to_keep(5 * S)
+        if how == "refused" { c.notes_kept(.Failed("the disk is full."), [], 5 * S) }
+        c.tick(5 * S)
+        if how == "no answer" { assert c.dialog == form && !c.quits; c.tick(7 * S) }
+        let x = send_box(c)
+        assert ("$how", c.quits, x.closes, x.pad.text().contains("\none")) == ("$how", false, true, true)
+        assert x.gone.contains(match how { "refused" => "the disk is full", "foreign" => "newer version", _ => "does not answer" })
+        let _ = done(mut c)
+        noted(mut c, .Copy)
+        assert done(mut c) == ["copy ${x.pad.text()}"]
+        if stays {
+            // The person goes on, with what was open before.
+            c.update(.CloseDialog, 8 * S)
+            c.tick(8 * S)
+            assert !c.quits && c.dialog == form
+        } else if how == "refused" { c.close_window(8 * S); assert c.quits } else { noted(mut c, .Leave); assert c.quits }
+    } }
+}
+
+test "the window closes once the notes and the drafts are safe, and giving up the notes does not give up the drafts" {
+    for given_up in [false, true] {
+        let a = noting()
+        a.keeps_files = true
+        notes_on(mut a, 4, "one")
+        a.unsent.insert("t1", "half")
+        a.drafts_shelf.read = true
+        a.close_window(4 * S)
+        // First the notes.
+        assert !a.quits && a.leaving is .None
+        let f = a.notes_to_keep(4 * S) ?? NotesFile { agents: [] }
+        a.notes_kept(if given_up { .Failed("the disk is full.") } else { .Done }, f.agents, 4 * S)
+        a.tick(4 * S)
+        if given_up { assert !a.quits && send_box(a).closes; noted(mut a, .Leave) }
+        assert !a.quits && (a.leaving is .Some(_))
+        // Then the drafts.
+        for _ in 0..3 {
+            a.tick(a.now_ns + S / 10)
+            if a.drafts_to_keep(a.now_ns) is .Some(w) {
+                assert !a.quits && w.mine.any({ d => d.text == "half" })
+                a.drafts_written(w, DraftsDone { how: .Done, now: w.mine.clone(), taken: [], over: [] }, a.now_ns)
+            }
+        }
+        assert a.quits
+    }
+}
+
+/// Every note has words of its own here, so each of them can be counted.
+test "two windows write, send and delete in any order, and every note ends as the person wanted" {
+    provide { std.sys.Host } { for start in 1..13 {
+        let seed = start * 7919
+        let dir = std.test.TempDir.with_prefix("vein-notes")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let both = [window_on(home, "a"), window_on(home, "b")]
+        let (want, sent, story) = (Vec.new<str>(), Vec.new<str>(), "$start:")
+        for step in 0..60 {
+            let w = dice(mut seed, 2)
+            let a = both[w].clone()
+            // The person is in one window at a time, and comes to it before they do anything there.
+            comes_to(mut a, home)
+            let here = [n.clone() for n in notes_of(a) if n.state == .Written]
+            let n = if here.is_empty() { 99 } else { dice(mut seed, here.len()) }
+            match dice(mut seed, 7) {
+                0 | 1 => {
+                    notes_on(mut a, [1u64, 2, 3, 4, 5, 7, 8][dice(mut seed, 7)], "n$step.")
+                    // On the same line it goes on with the note that is there.
+                    let all = unsent_texts(a).find({ t => t.ends_with("n$step.") }) ?? ""
+                    want.retain { t => "${t}n$step." != all }
+                    // There is none at the head of a part.
+                    if !all.is_empty() { want.push(all.clone()) }
+                    story.push(" $w writes $all")
+                }
+                2 => if n < 99 { want.retain { t => t != here[n].text }; noted(mut a, .Remove { id: here[n].id }); story.push(" $w deletes ${here[n].text}") }
+                3 => if n < 99 { noted(mut a, .Open { id: here[n].id }); writes(mut a, "$step."); noted(mut a, .Keep); want.retain { t => t != here[n].text }; want.push("${here[n].text}$step."); story.push(" $w adds to ${here[n].text}") }
+                4 | 5 => if n < 99 {
+                    assert (story.clone(), sent.contains(here[n].text)) == (story.clone(), false)
+                    sends(mut a, here[n].text)
+                    sent.push(here[n].text.clone())
+                    want.retain { t => t != here[n].text }
+                    story.push(" $w sends ${here[n].text}")
+                }
+                _ => git_shows(mut a, "t1", patched(if dice(mut seed, 2) == 0 { PATCH } else { PATCH.replace("+2\n", "+2\n+more\n") }))
+            }
+            let _ = done(mut a)
+            let now = unsent_texts(a)
+            want.sort()
+            assert "$story $now" == "$story $want"
+            disk_turn(mut a, home)
+            both[w] = a
+        }
+        for w in 0..2 { let a = both[w].clone(); comes_to(mut a, home); assert "$story ${unsent_texts(a)}" == "$story $want" }
+        assert "$story ${in_file(home)}" == "$story $want"
+    } }
+}

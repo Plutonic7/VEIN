@@ -1,0 +1,160 @@
+/// Which files of a review the person has seen. A tick belongs to what was shown, so it goes when that changes. Only fingerprints are
+/// kept, and no name and no text.
+namespace app
+
+const SEEN_FILE: str = "seen.json"
+/// For how many worktrees ticks are kept, and for how many files of each.
+priv const MOST_PLACES: u64 = 200
+priv const MOST_TICKS: u64 = 2000
+
+/// A file that was seen: the fingerprints of its name, and of its change as it was then.
+@derive(Copy, Eq, Show, std.Json) struct Tick { file: u64, shown: u64 }
+
+/// The ticks of one worktree, by the fingerprint of where it is. The newest are the last.
+@derive(Eq, Show, std.Json) struct Ticked { place: u64, files: Vec<Tick> }
+
+@derive(Eq, Show, std.Json) struct SeenFile { version: u64 = KEPT_VERSION, places: Vec<Ticked> }
+
+@derive(Copy, Eq, Show) enum Viewed { No, Yes, Changed }
+
+priv fn print_of(parts: [str]) -> u64 {
+    let h = std.hash.Blake3.new()
+    for p in parts {
+        // Where one ends and the next begins counts.
+        h.update(std.bytes.of_str("${p.len()} ").view_of())
+        h.update(std.bytes.of_str(p).view_of())
+    }
+    let all = h.finish()
+    let out: u64 = 0
+    for i in 0..8 { out = out * 256 + all[i].to_u64() }
+    out
+}
+
+/// What tells this change of a file from every other one. It stays when only the file below it changes, as when the worktree takes in
+/// what is new in its main branch. Of a patch that is not all there, git's names for the whole file count.
+fn fingerprint(f: work.FileChange) -> u64 {
+    let part = f.cut || f.binary
+    print_of([f.path.clone(), f.was.clone(), "${f.added} ${f.removed} ${f.cut} ${f.binary}", f.left_out.clone(), if part { f.ids.clone() } else { without_names(f.patch) }])
+}
+
+/// The patch without the lines in its headers that have git's names for the file.
+priv fn without_names(patch: str) -> str {
+    let out = std.text.Builder.new()
+    let inside = false
+    for line in patch.split("\n") {
+        // Lines of the file have a sign or a space in front.
+        if line.starts_with("diff --git ") { inside = false } else if line.starts_with("@@") { inside = true }
+        if !inside && line.starts_with("index ") { continue }
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out.to_str()
+}
+
+/// Where the changes of thread `id` are: in its worktree since that began, or else in its folder. 0 if the thread is not known.
+fn App.place_of_changes(a: App, id: str) -> u64 {
+    let .Some(at) = a.thread(id) else { return 0 }
+    match a.threads[at].tree { .Some(t) => print_of([folder_key(t.path), t.base.clone()]), .None => print_of([folder_key(a.threads[at].cwd)]) }
+}
+
+/// Compares the files on screen with the ticks. Only when one of both has changed, because there can be many.
+fn App.look_at_ticks(mut a: App) {
+    let .Some(r) = a.review else { return }
+    let .Some(c) = r.changes else { return }
+    let place = a.place_of_changes(r.id)
+    let known = Map.new<u64, u64>()
+    for p in a.ticks { if p.place == place { for t in p.files { known.insert(t.file, t.shown) } } }
+    let seen: Vec<Viewed> = []
+    for i in 0..c.files.len() { seen.push(match if known.len() == 0 { Option<u64>.None } else { known.lookup(print_of([c.files[i].path.clone()])) } { .Some(shown) => if shown == r.prints[i] { .Yes } else { .Changed }, .None => .No }) }
+    a.on_review { mut r => r.seen = seen.clone() }
+}
+
+/// Marks the file `path` as seen, or takes that back. One that has changed since is marked as it is now. What was pressed is the change
+/// with the fingerprint `shown`: if git has said something else since, nobody has seen that.
+fn App.tick_file(mut a: App, path: str, shown: u64) {
+    let .Some(r) = a.review else { return }
+    let .Some(c) = r.changes else { return }
+    let .Some(at) = c.files.find_index({ f => f.path == path }) else { return }
+    if at >= r.seen.len() || r.prints[at] != shown { return }
+    let (place, tick, on) = (a.place_of_changes(r.id), Tick { file: print_of([c.files[at].path.clone()]), shown: r.prints[at] }, r.seen[at] != .Yes)
+    a.put_tick(place, tick, on)
+    a.seen_shelf.changed = true
+    a.look_at_ticks()
+}
+
+/// The newest stand last, and the oldest go when there are too many.
+priv fn App.put_tick(mut a: App, place: u64, tick: Tick, on: bool) {
+    let own = match a.ticks.find_index({ p => p.place == place }) { .Some(i) => a.ticks.try_remove(i) ?? Ticked { place, files: [] }, .None => Ticked { place, files: [] } }
+    own.files.retain { t => t.file != tick.file }
+    if on { own.files.push(tick) }
+    while own.files.len() > MOST_TICKS { let _ = own.files.try_remove(0) }
+    if !own.files.is_empty() { a.ticks.push(move own) }
+    while a.ticks.len() > MOST_PLACES { let _ = a.ticks.try_remove(0) }
+}
+
+/// The ticks at `place` go, unless another thread works there.
+fn App.forget_ticks(mut a: App, place: u64) {
+    let n = a.ticks.len()
+    if place == 0 || a.threads.any({ t => a.place_of_changes(t.id) == place }) { return }
+    a.ticks.retain { p => p.place != place }
+    if a.ticks.len() != n { a.seen_shelf.changed = true }
+}
+
+/// The next file in the list that was not seen as it is now, after the one on screen and then from the start.
+fn App.next_unseen(a: App) -> Option<u64> {
+    let .Some(r) = a.review else { return .None }
+    let n = std.num.min(r.seen.len(), MOST_FILES)
+    for i in 1..n + 1 { let at = (r.file + i) % n; if r.seen[at] != .Yes { return .Some(at) } }
+    .None
+}
+
+/// How many were seen. The list and "Next not seen" end with the first `MOST_FILES`.
+fn App.seen_says(a: App, r: Review) -> str {
+    let rest = r.seen.len() > MOST_FILES && a.next_unseen() is .None
+    "${r.seen.count({ s => s == .Yes })} of ${r.seen.len()} seen${if rest { " · more than $MOST_FILES files" } else { "" }}"
+}
+
+/// What to write into the file of ticks now, if anything.
+fn App.seen_to_keep(mut a: App, now_ns: u64) -> Option<SeenFile> { if a.seen_shelf.begins(now_ns) { .Some(SeenFile { places: a.ticks.clone() }) } else { .None } }
+
+/// That file was read. What was ticked before that is newer.
+fn App.take_seen(mut a: App, f: OnDisk<SeenFile>, now_ns: u64 = 0) {
+    a.seen_shelf.was_read(f, now_ns)
+    match f {
+        .Nothing | .Foreign | .Failed(_) => {}
+        .There(s) => {
+            let own = std.mem.replace(mut a.ticks, s.places.clone())
+            for p in own { for t in p.files { a.put_tick(p.place, t, true) } }
+        }
+    }
+    a.look_at_ticks()
+    a.stale = true
+}
+
+/// The row above the files: how many were seen, and the way to the next one.
+fn draw_seen(a: App, r: Review, mut v: ui.View<Msg>) {
+    v.row("seen", ui.Box { h: .Fixed { pt: SEEN_H }, gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(color(SIDE_BG)), clip_children: true }) }) { mut v =>
+        v.text("count", a.seen_says(r), words(mut v, 12.0, a.grey()))
+        if !a.seen_shelf.lost(SEEN_FILE, "ticks").is_empty() { v.text("lost", "not kept", words(mut v, 12.0, AMBER)) }
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        button(mut v, "next", "Next not seen", .Quiet, a.next_unseen() is .Some(_), Msg.Review(.NextUnseen))
+    }
+}
+
+/// The box at a file, which has all of the row's height to be hit.
+fn draw_tick(r: Review, at: u64, path: str, move tick: Msg, mut v: ui.View<Msg>) {
+    let on = at < r.seen.len() && r.seen[at] == .Yes
+    let changed = at < r.seen.len() && r.seen[at] == .Changed
+    v.stack("seen", ui.Box { w: .Fixed { pt: TICK_W }, h: .Fixed { pt: FILE_H } }) { mut v =>
+        let id = v.scope_id().child("action")
+        v.button_box("action", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), focus_for: ui.NO_KEY }), move tick)
+        v.describe_label("Seen: $path")
+        v.describe_switch(on)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let edge = if on { MAIN_BUTTON } else if changed { AMBER } else { DIM }
+            let look = v.style(ui.Style { radius: 3.0, border_w: 1.5, border: .Some(color(edge)), bg: .Some(if on { color(MAIN_BUTTON) } else { ui.Color.clear() }), focus_for: id })
+            v.stack("box", ui.Box { style: look, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v => if on { draw_letter(mut v, "mark", SIGN_CHECK, 12.0, 0xffffff) } }
+        }
+    }
+}
