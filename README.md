@@ -21,7 +21,9 @@ one that you are not looking at does. "Next", below the agents, shows who has wa
 and Space on an agent shows what it says and lets you write to it without opening it.
 
 - **Spaces** keep projects apart. Each has its own agents and tabs, and says how many agents need you.
-- **Tabs and panes** put agents next to each other. They are there again when you open the window.
+- **Tabs and panes** put agents next to each other, and can be dragged to another place. They are there again when you open the
+  window. An agent can have a window of its own, for example on a second screen.
+- **The whole team at once:** a board by whose move it is, or a lead beside its helpers.
 - **Terminals** run any program, not only agents.
 
 ### Turns agents into chats
@@ -161,6 +163,9 @@ powershell -ExecutionPolicy Bypass -File scripts\find-smoke.ps1      # needs bot
 powershell -ExecutionPolicy Bypass -File scripts\needs-smoke.ps1     # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\messages-smoke.ps1  # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\arrange-smoke.ps1   # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\drag-smoke.ps1      # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\board-smoke.ps1     # needs both programs
+powershell -ExecutionPolicy Bypass -File scripts\second-smoke.ps1    # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\review-smoke.ps1    # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\after-smoke.ps1     # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\start-smoke.ps1     # needs both programs and git

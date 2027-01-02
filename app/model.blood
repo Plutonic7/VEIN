@@ -123,6 +123,8 @@ enum Msg {
     Note(NoteMsg),
     Tree(TreeMsg),
     Edge(EdgeMsg),
+    Overview(OverviewMsg),
+    Lead(LeadMsg),
     Next(NextMsg),
     Peek(PeekMsg),
     Pr(PrMsg),
@@ -345,6 +347,10 @@ struct App {
     tree: TreeView = TreeView {},
     /// How wide the person has made it.
     edge: Edge = Edge {},
+    /// The board above the panes.
+    overview: Overview = Overview {},
+    /// The view of a lead and its helpers, if its `id` is not empty. Nothing of it is stored with the tabs.
+    lead: LeadView = LeadView {},
     /// Whether the pointer is on it, on which box and since when, and what had the keyboard when that was last looked at.
     on_view: bool = false,
     rests_on: str = "",
@@ -689,6 +695,8 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
         .Note(sub) => a.note_msg(sub, now_ns)
         .Tree(sub) => a.tree_msg(sub, now_ns)
         .Edge(sub) => a.edge_msg(sub, now_ns)
+        .Overview(sub) => a.overview_msg(sub, now_ns)
+        .Lead(sub) => a.lead_msg(sub, now_ns)
         .Next(sub) => a.next_msg(sub, now_ns)
         .Peek(sub) => a.peek_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
@@ -963,6 +971,8 @@ fn App.lost(mut a: App, why: str) {
     a.edge = Edge { width: a.edge.width }
     a.tree = TreeView { by_turn: a.tree.by_turn, here: a.tree.here }
     a.turned = Turned {}
+    a.overview = Overview { on: a.overview.on }
+    a.lead = LeadView {}
     a.subs.clear()
     a.messages.clear()
     a.forget_known()
@@ -1103,7 +1113,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
                 let open = a.panes.len()
                 a.forget_agents(id, now_ns)
                 if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
-                if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
+                if a.in_lead_view() { a.lost_in_lead(id, now_ns) } else if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             }
             a.drafts.retain { d => d.id != id }
             a.peek_lost(id, name, "It was removed.")
@@ -1174,6 +1184,7 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
     a.w = w
     a.h = h
     a.row_follows = true
+    a.fit_lead(now_ns)
     a.fit(now_ns)
     a.fit_lines()
 }
@@ -1194,6 +1205,7 @@ priv fn App.do_tick(mut a: App, now_ns: u64) {
     a.fade(now_ns)
     a.step_next(now_ns)
     a.step_turns(now_ns)
+    a.step_lead(now_ns)
     a.step_after(now_ns)
     a.step_heads(now_ns)
     a.follow_focus(now_ns)
@@ -1381,6 +1393,7 @@ priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     match s {
         .Review => a.press_changes(now_ns)
         .Tree => a.press_tool(.Agents, now_ns)
+        .Board => a.update(.Overview(.Toggle), now_ns)
         .NewThread => a.update(.NewThread, now_ns)
         .NextTab => a.step_tab(a.shown_tab() ?? 0, false, now_ns)
         .PrevTab => a.step_tab(a.shown_tab() ?? 0, true, now_ns)
@@ -1396,9 +1409,13 @@ priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .Alone => a.show_alone(a.focus, now_ns)
         .Go(way) => {
             if a.edge_has_keys() { a.give_edge_keys(false); return }
+            if a.board_has_keys() { a.give_board_keys(false); return }
+            if a.lead_has_keys() { a.give_lead_keys(false); return }
+            if way == .Right && a.has_column() { a.give_lead_keys(true); return }
+            if a.focus >= a.panes.len() && way == .Up && a.has_board() { a.give_board_keys(true); return }
             if a.focus >= a.panes.len() { a.give_edge_keys(true); return }
             let .Some(l) = a.layout else { return }
-            if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) } else if way == .Right { a.give_edge_keys(true) }
+            if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) } else if way == .Right { a.give_edge_keys(true) } else if way == .Up { a.give_board_keys(true) }
         }
         .Copy => if a.has_selection() { a.copy_from(a.focus, now_ns) }
         .PassOn => if a.focus < a.panes.len() { a.pass_msg(.Ask { id: a.panes[a.focus].id.clone() }, now_ns) }
@@ -1456,7 +1473,14 @@ fn App.thread(a: App, id: str) -> Option<u64> { a.threads.find_index { t => t.id
 fn App.main_area(a: App) -> ui.Rect { a.area_beside(a.taken_by_edge()) }
 
 /// The same if the view at the right edge takes `taken` points of it.
-fn App.area_beside(a: App, taken: f32) -> ui.Rect { ui.Rect { x: a.side_w(), y: TOP_H, w: std.num.max<f32>(a.room() - taken, 0.0), h: std.num.max<f32>(a.h - TOP_H, 0.0) } }
+fn App.area_beside(a: App, taken: f32) -> ui.Rect { a.area_under(taken, a.least_h()) }
+
+/// The same for panes that need at least `least` points of height, below the board.
+fn App.area_under(a: App, taken: f32, least: f32) -> ui.Rect {
+    let w = std.num.max<f32>(a.room() - taken, 0.0)
+    let top = a.taken_by_board(w, least)
+    ui.Rect { x: a.side_w(), y: TOP_H + top, w, h: std.num.max<f32>(a.h - TOP_H - top, 0.0) }
+}
 
 /// Whether pane `at` has a place in the window at the moment.
 fn App.is_shown(a: App, at: u64) -> bool { match a.alone { .Some(id) => a.panes[at].id == id, .None => true } }
@@ -1466,7 +1490,7 @@ fn App.in_view(a: App) -> Vec<str> { [a.panes[i].id.clone() for i in 0..a.panes.
 
 /// Shows only pane `at`, or all of them again. The others keep their terminals as they are.
 priv fn App.show_alone(mut a: App, at: u64, now_ns: u64) {
-    if at >= a.panes.len() { return }
+    if at >= a.panes.len() || a.in_lead_view() { return }
     let id = a.panes[at].id.clone()
     let was = a.alone == .Some(id.clone())
     a.set_focus(at, now_ns)
@@ -1481,6 +1505,11 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
     let out: Vec<ui.Rect> = []
     let .Some(l) = a.layout else { return out }
     let main = a.main_area()
+    if a.in_lead_view() {
+        let (own, side) = lead_parts(main)
+        for p in a.panes { out.push(if p.id == a.lead.id { own } else { side }) }
+        return out
+    }
     if a.alone is .Some(id) {
         for p in a.panes { out.push(if p.id == id { main } else { ui.Rect { w: 0.0, h: 0.0, ..main } }) }
         return out
@@ -1490,8 +1519,8 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
     out
 }
 
-/// How high the header of each pane is. A single pane has none, because the top row has its name and its menu.
-fn App.head_h(a: App) -> f32 { if a.panes.len() > 1 { HEAD_H } else { 0.0 } }
+/// How high the header of each pane is. A single pane has none, because the top row has its name and its menu. Not so that of a lead.
+fn App.head_h(a: App) -> f32 { if a.panes.len() > 1 || (a.in_lead_view() && !a.panes.is_empty()) { HEAD_H } else { 0.0 } }
 
 /// What each pane has for its terminal, below its header if it has one, and below what leads to a proposal.
 fn App.screens(a: App) -> Vec<ui.Rect> {
@@ -1507,11 +1536,11 @@ fn App.screens(a: App) -> Vec<ui.Rect> {
 fn App.next_screen(a: App) -> ui.Rect {
     if a.focus < a.panes.len() && (a.panes[a.focus].empty is .Some(_)) { return a.screens()[a.focus] }
     // The view can leave one pane another width than those that are there now.
-    a.area_beside(a.taken_beside(MIN_PANE_W))
+    a.area_under(a.taken_beside(MIN_PANE_W), MIN_PANE_H)
 }
 
 fn App.borders(a: App) -> Vec<Border> {
-    if a.alone is .Some(_) { return [] }
+    if (a.alone is .Some(_)) || a.in_lead_view() { return [] }
     match a.layout { .Some(l) => l.borders(a.main_area()), .None => [] }
 }
 
@@ -1522,8 +1551,11 @@ fn App.with_split(a: App, at: u64, new: str, down: bool) -> Option<Tiles> {
     a.divided(l, a.panes[at].id, new, down)
 }
 
-/// The part of the window for the panes and the view at the right edge.
-fn App.whole_room(a: App) -> ui.Rect { a.area_beside(0.0) }
+/// The part of the window for the panes and the view at the right edge. The board gives way to panes, but for its line.
+fn App.whole_room(a: App) -> ui.Rect {
+    let top: f32 = if a.overview.on { BOARD_LINE_H } else { 0.0 }
+    ui.Rect { x: SIDE_W, y: TOP_H + top, w: a.room(), h: std.num.max<f32>(a.h - TOP_H - top, 0.0) }
+}
 
 /// The arrangement `l` with a pane `new` beside the pane `id`, or below it, if the window has room for that.
 fn App.divided(a: App, l: Tiles, id: str, new: str, down: bool) -> Option<Tiles> {
@@ -1555,6 +1587,7 @@ fn App.empty_id(mut a: App) -> str {
 }
 
 fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
+    if a.in_lead_view() { return }
     let id = a.empty_id()
     let .Some(l) = a.with_split(at, id, down) else { return }
     let folder = a.folder_of(at)

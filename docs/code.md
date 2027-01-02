@@ -54,6 +54,10 @@ tells whoever sent it, and `app/waiting.blood` is the list above the field.
 | Dropped files and pasted pictures | `app/given.blood`, `app/pictures.blood`, the end of `app/windows.blood` |
 | Agents that come back after a restart | `hub/kept.blood`, `hub/options.blood`, `hub/codex_files.blood`, `app/asleep.blood` |
 | Usage limits | `hub/limits.blood`, `chat/limits.blood`, `app/limits.blood`, which gets the time and the local clock passed in |
+| Moving things with the mouse | `app/drag.blood`, `app/draw_drag.blood` |
+| The board above the panes | `app/board.blood`, `app/draw_board.blood` |
+| A lead beside its helpers | `app/lead_view.blood`, `app/draw_lead_view.blood`. It is no tab: `with_shown` leaves the stored one alone while it is on |
+| A window for one agent | `app/only.blood`, `app/draw_only.blood`, `hub/windows.blood`. Over the protocol: `window.own`, `window.give_back`, `ThreadInfo.window`, and `windows` in the answer to `hello` |
 | Text that was not sent | `app/drafts.blood`, `app/drafts_file.blood` |
 | Teams and plans | `hub/teams.blood`, `hub/plan.blood`, `vein/team.blood` |
 | The help, the guide, what agents are told | `vein/help.blood`, `docs/guide.md`, `skills/vein/SKILL.md` |
