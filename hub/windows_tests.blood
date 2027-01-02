@@ -1,0 +1,69 @@
+namespace hub
+
+const ONLY_T1: str = "{\"id\":\"t1\"}"
+
+priv fn ask_by(mut h: Hub, key: u64, method: str, params: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } {
+    let c = Conn { key, authed: true }
+    match h.handle(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}", std.perf.now_ns()) { .Now(line) | .Close(line) | .Stop(line) => line.clone(), .Later => "later" }
+}
+
+priv fn own_by(mut h: Hub, key: u64, id: str) -> str
+needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, HubSys } { ask_by(mut h, key, "window.own", "{\"id\":\"$id\",\"pid\":${key * 100}}") }
+
+priv fn grid(rows: u64, cols: u64) -> str { "{\"id\":\"t1\",\"rows\":$rows,\"cols\":$cols}" }
+
+test "an agent has one window of its own, and all watchers hear of it and of its end" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        assert ask(mut h, "thread.watch", "{}", 0).contains("\"window\":null")
+        assert own_by(mut h, 8, "t9").contains("-32002") && h.own_windows.is_empty()
+        assert own_by(mut h, 8, "t1").contains("null") && own_by(mut h, 8, "t1").contains("null") && h.own_windows.len() == 1
+        assert notices_until(mut h, "\"window\":800", 2000).any { n => n.conn == 7 && n.line.contains("\"window\":800") }
+        // A second one is refused, and takes nothing away.
+        assert own_by(mut h, 9, "t1").contains("already") && h.infos()[0].window == .Some(800)
+        // However the connection ends, the agent is free, and goes on.
+        h.forget(8)
+        assert notices_until(mut h, "\"window\":null", 2000).any { n => n.line.contains("\"window\":null") }
+        assert h.infos()[0].status != .Exited && own_by(mut h, 9, "t1").contains("null")
+        // Any window can take it back, and that ends nothing either.
+        assert ask_by(mut h, 7, "window.give_back", ONLY_T1).contains("null") && h.infos()[0].window is .None && h.infos()[0].status != .Exited
+        assert ask_by(mut h, 7, "window.give_back", ONLY_T1).contains("null")
+    }
+}
+
+test "only its own window says how large the terminal is" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        start(mut h, CMD, ["/d", "/q", "/k", "echo ready"])
+        assert step_until(mut h, "thread.read", "t1", "ready")
+        let _ = ask_by(mut h, 7, "thread.attach", grid(40, 120))
+        let _ = own_by(mut h, 8, "t1")
+        let _ = ask_by(mut h, 8, "thread.attach", grid(20, 60))
+        assert h.threads[0].term.size() == (vt.GridSize { rows: 20, cols: 60 })
+        // A main window that has not heard of it yet, or is too old to know.
+        assert ask_by(mut h, 7, "thread.resize", grid(41, 121)).contains("null") && ask_by(mut h, 7, "thread.attach", grid(42, 122)).contains("null")
+        assert h.threads[0].term.size() == (vt.GridSize { rows: 20, cols: 60 })
+        let _ = ask_by(mut h, 8, "thread.resize", grid(21, 61))
+        assert h.threads[0].term.size() == (vt.GridSize { rows: 21, cols: 61 })
+        h.forget(8)
+        let _ = ask_by(mut h, 7, "thread.attach", grid(40, 120))
+        assert h.threads[0].term.size() == (vt.GridSize { rows: 40, cols: 120 })
+    }
+}
+
+test "a conversation can have a window of its own too" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, HubSys } {
+        let dir = std.test.TempDir.with_prefix("vein-own")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let h = Hub.new("s", "0.1.0")
+        defer Hub.close(move h)
+        assert ask(mut h, "thread.run", chat_params(stand_in(dir.path())?), 0).contains("\"t1\"")
+        assert own_by(mut h, 8, "t1").contains("null") && h.infos()[0].window == .Some(800)
+        assert ask_by(mut h, 7, "window.give_back", ONLY_T1).contains("null") && h.infos()[0].window is .None && h.infos()[0].status != .Exited
+    }
+}
