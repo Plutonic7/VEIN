@@ -600,6 +600,7 @@ fn Win.turn(mut w: Win, ms: u64) needs { std.sys.Threads, std.sys.Clock, std.sys
     if w.app.dialog is .New(f) { w.app.own_drive = is_on_own_disk(drive_of(f.place()), { l => drive_device(l) }, { r => is_own_drive(r) }) }
     w.app.wall_s = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     w.app.tick(std.perf.now_ns())
+    w.app.aim_drag(w.scene, std.perf.now_ns())
     let typing = w.scene.focused() == folder_field()
     if typing != w.app.typing_folder { w.app.typing_folder = typing; w.app.stale = true }
     // The key that goes from one control to the next leads into the view too.
@@ -737,6 +738,8 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Process,
     let ev = ui.engine.HostEvent { t_ns: now, ..raw }
     w.app.heed(ev)
     w.app.heed_escape(ev)
+    let heard = w.app.drag_hears(w.scene, ev, now)
+    if heard != .Passes { w.follow_drag(ev, heard, now); return }
     if w.app.outline_hears(ev, now) { w.dirty = true; return }
     match ev.kind {
         ui.engine.EV_QUIT => w.app.close_window(now)
@@ -753,6 +756,17 @@ priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Process,
         ui.engine.EV_KEY | ui.engine.EV_KEY_UP | ui.engine.EV_TEXT | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT | ui.engine.EV_MODS => w.route_key(ev, now)
         _ => w.to_controls(ev)
     }
+}
+
+/// Something is being dragged, or was until this event, which nobody else hears of.
+priv fn Win.follow_drag(mut w: Win, ev: ui.engine.HostEvent, heard: DragTook, now_ns: u64) needs { ui.WindowHost, Win32 } {
+    w.dirty = true
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP { w.x = ev.a.to_f32() / 16.0; w.y = ev.b.to_f32() / 16.0 }
+    // What was pressed is not pressed any more, so that letting go is no click.
+    if heard == .Begins { w.scene.input_with(mut w.app, .Cancel, draw, on_msg) }
+    // The others have not heard where the pointer went meanwhile.
+    if ev.kind == ui.engine.EV_UP && w.app.drag is .None { w.route_pointer(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, ..ev }, now_ns) }
+    w.show_cursor()
 }
 
 priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { ui.WindowHost, Win32 } {
@@ -795,6 +809,7 @@ priv fn Win.route_pointer(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) need
     // The controls also need to know that the pointer has left them.
     if target == .Controls || ev.kind == ui.engine.EV_MOVE { w.to_controls(ev) }
     if (ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP) && (ui.engine.button_from_mods(ev.mods) is .Left) { w.app.watch_press(ev.kind, if target == .Controls { w.scene.pressed() } else { ui.NO_KEY }) }
+    if ev.kind == ui.engine.EV_DOWN && target == .Controls && (ui.engine.button_from_mods(ev.mods) is .Left) { w.app.grab_at(w.scene, w.x, w.y) }
     w.under = target
     w.show_cursor()
 }
@@ -804,7 +819,7 @@ priv fn Win.aim(mut w: Win) needs { ui.WindowHost } { provide { ui.engine.HostTe
 
 /// Gives the pointer the shape for what is below it.
 priv fn Win.show_cursor(mut w: Win) needs { ui.WindowHost } {
-    let cursor: ui.PointerCursor = if w.app.aim.link is .Some(_) { .Pointer } else { match w.under {
+    let cursor: ui.PointerCursor = if w.app.is_dragging() || (w.app.aim.link is .Some(_)) { .Pointer } else { match w.under {
         .Pane { at } => if at < w.app.panes.len() && (w.app.panes[at].term.hover is .Some(_)) { .Pointer } else { .Text }
         .Border { at } => { let all = w.app.borders(); if at < all.len() && all[at].down { .ResizeNS } else { .ResizeEW } }
         .Edge => .ResizeEW
