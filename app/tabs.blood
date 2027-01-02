@@ -90,7 +90,8 @@ fn Space.tidied(s: Space, threads: [(str, str)]) -> Space { s.put_right(threads)
 fn App.with_shown(a: App, at: u64) -> Space {
     let s = a.spaces[at].clone()
     let .Some(l) = a.layout else { return s }
-    if a.chosen != .Some(at) || s.shown >= s.tabs.len() { return s }
+    // The view of a lead is in no tab.
+    if a.chosen != .Some(at) || s.shown >= s.tabs.len() || a.in_lead_view() { return s }
     let own = [p.id.clone() for p in a.panes if p.empty is .None]
     let seen: Vec<str> = []
     s.tabs[s.shown] = (Tab { layout: .Some(l.clone()), focus: a.panes[a.focus].id.clone(), alone: (a.alone ?? "").clone(), ..s.tabs[s.shown].clone() }).cleaned(own.view_of(), mut seen)
@@ -131,6 +132,26 @@ priv fn App.remove_tab(mut a: App, at: u64) {
     a.spaces[space].drop_tab(at)
     a.follow_tabs(now.view_of())
     a.moved = true
+}
+
+/// Moves tab `from` of this space to the place `to`. The one that is shown stays that, with its panes as they are.
+fn App.move_tab(mut a: App, from: u64, to: u64) {
+    if !a.makes_tabs() { return }
+    let .Some(space) = a.chosen else { return }
+    let n = a.spaces[space].tabs.len()
+    if from >= n || to >= n || from == to { return }
+    let .Some(tab) = a.spaces[space].tabs.try_remove(from) else { return }
+    a.spaces[space].tabs.insert(to, tab) ?? ()
+    a.spaces[space].shown = place_after(a.spaces[space].shown, from, to)
+    let now: Vec<Option<u64>> = [.Some(place_after(i, from, to)) for i in 0..n]
+    a.follow_tabs(now.view_of())
+    // The next press on a tab is the first one again.
+    a.pressed_tab = .None
+    let _ = a.end_rest()
+    a.row_to = .Some(to)
+    a.row_follows = a.spaces[space].shown == to
+    a.moved = true
+    a.stale = true
 }
 
 /// Makes the tabs as they have to be after a pane went. With its last pane the tab goes too, and another one is shown.
@@ -175,6 +196,7 @@ fn App.show_tab(mut a: App, at: u64, now_ns: u64) {
     let .Some(space) = a.chosen else { return }
     if at >= a.spaces[space].tabs.len() { return }
     a.uncover(now_ns)
+    a.leave_lead_view(now_ns)
     if at != a.spaces[space].shown || a.panes.is_empty() { a.turn_to(at, "", now_ns) }
     a.show_panes(now_ns)
 }
@@ -187,6 +209,8 @@ fn App.step_tab(mut a: App, from: u64, back: bool, now_ns: u64) {
     let .Some(space) = a.chosen else { return }
     let n = a.spaces[space].tabs.len()
     if n == 0 { return }
+    // There is no other tab, and the view of a lead stays.
+    if n == 1 && a.in_lead_view() { a.give_lead_keys(false); return }
     // The next press on a tab is the first one again.
     a.pressed_tab = .None
     a.show_tab((from + if back { n - 1 } else { 1 }) % n, now_ns)
@@ -209,7 +233,8 @@ fn App.open(mut a: App, id: str, beside: bool, now_ns: u64) {
     // A subagent is where its thread is.
     let thread = id.split("/")[0].clone()
     if a.thread(thread) is .None || (id != thread && a.sub(id) is .None) { return }
-    if beside && a.chosen == a.space_of(thread) && a.pane_of(id) is .None && !a.can_join(id) { return }
+    if beside && !a.in_lead_view() && a.chosen == a.space_of(thread) && a.pane_of(id) is .None && !a.can_join(id) { return }
+    if a.opens_in_lead(id, beside, now_ns) { return }
     a.uncover(now_ns)
     if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return }
     let .Some(space) = a.space_of(thread) else { a.to_open = .Some(id.clone()); a.opens_next = true; return }
@@ -233,6 +258,7 @@ fn App.open_in_tab(mut a: App, id: str, now_ns: u64) {
     let .Some(space) = a.space_of(thread) else { return }
     if a.thread(thread) is .None || (id != thread && a.sub(id) is .None) { return }
     a.uncover(now_ns)
+    a.leave_lead_view(now_ns)
     if a.chosen == .Some(space) { a.tidy() } else { a.enter(space) }
     if a.pane_of(id) is .None {
         if a.spaces[space].tab_of(id) is .Some(at) { a.turn_to(at, id, now_ns) } else { a.open_tab(space, id, now_ns) }
@@ -242,7 +268,7 @@ fn App.open_in_tab(mut a: App, id: str, now_ns: u64) {
 }
 
 /// Takes `id` out of its tab. The tabs can have other numbers then, so the next press is the first one again.
-priv fn App.pull_out(mut a: App, space: u64, id: str) {
+fn App.pull_out(mut a: App, space: u64, id: str) {
     a.spaces[space].take_out(id)
     a.pressed_tab = .None
 }
@@ -268,6 +294,7 @@ priv fn App.has_room(a: App, l: Tiles, id: str, new: str) -> bool { (a.divided(l
 /// Closes pane `at`, and its agent runs on in no tab.
 fn App.close_pane(mut a: App, at: u64, now_ns: u64) {
     if at >= a.panes.len() { return }
+    if a.in_lead_view() { a.close_in_lead(at, now_ns); return }
     a.remember_pane(at, "")
     a.leave(at)
     a.drop_pane(at, now_ns)
@@ -278,7 +305,7 @@ fn App.close_pane(mut a: App, at: u64, now_ns: u64) {
 /// are empty, this tab is its own already, and only they go.
 fn App.own_tab(mut a: App, at: u64, now_ns: u64) {
     let .Some(space) = a.chosen else { return }
-    if at >= a.panes.len() || a.panes.len() < 2 { return }
+    if at >= a.panes.len() || a.panes.len() < 2 || a.in_lead_view() { return }
     let id = a.panes[at].id.clone()
     let from = a.spaces[space].shown
     let stays = !a.panes.any({ p => p.empty is .None && p.id != id }) && !a.is_empty(at)
@@ -343,6 +370,7 @@ fn App.close_tab(mut a: App, at: u64, now_ns: u64) {
     if !a.makes_tabs() { return }
     let .Some(space) = a.chosen else { return }
     if at >= a.spaces[space].tabs.len() { return }
+    a.leave_lead_view(now_ns)
     a.remember_tab(at)
     let was_shown = at == a.spaces[space].shown
     if was_shown { a.uncover(now_ns); a.stow() }

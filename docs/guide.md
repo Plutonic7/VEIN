@@ -208,6 +208,34 @@ also in the menu that a press with the right button on the row of tabs opens. An
 then stays there, and its old place beside the others says so, with "Go there". Agents that have no room in a small window
 come back once the window is larger. Empty panes are not remembered, and one that is there stays.
 
+### With the mouse
+
+Drag a tab to another place in the row, a pane by its head to an edge of another pane, or an agent from the list beside a pane
+or onto a space. The place where it will land lights up, and says so if there is no room. Escape leaves everything as it was. With
+the keys: "Move tab left", "Move tab right" and "Move this pane…" are in the field (Ctrl+Shift+P), and "Place beside…" is in the
+menu of an agent. The arrows choose the place, Enter takes it and Escape leaves it.
+
+### The board
+
+Ctrl+Shift+B shows all agents above the panes in four columns: Waiting, Working, Done and Idle. Press a card to open its agent
+below. Ctrl+Alt+Up leads to the board, the arrows from card to card, and Escape back. In a window that is too small, a line says
+how much room is missing.
+
+### A lead with its helpers
+
+An agent that leads others can be shown with them: choose "Show with its helpers" in its menu. The lead stays at the left, and a
+press on a helper opens it at the right. "Helpers" in the head of that pane, or Ctrl+Shift+W, leads back to all of them. Closing
+the view brings back the panes from before. It is no tab, and it is not there again after the window was closed.
+
+### A second window
+
+"Open in its own window", in the menu of an agent or its pane and in the field, shows just that agent in a second window, for
+example on another screen. Its pane in the main window then says so, and "Bring it back" ends that. Closing the second window stops
+nothing: the agent is in the main window again, and so is a message that you had not sent there. The second window remembers no
+tabs, settings or size, and alerts come from the main window only.
+
+### What comes back
+
 The spaces come back when you open the window again, and so do their tabs, panes and closed folders unless the server was
 restarted; the size of the window itself does not.
 
@@ -234,6 +262,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
 | Ctrl+Shift+R | Review what the thread changed: opens the review, leads to it, and closes it from there |
 | Ctrl+Shift+G | All agents as a tree, and back |
+| Ctrl+Shift+B | The board above the panes, and back |
 | Esc | In a view at the right edge: back to the pane, and a second time right after that closes the view |
 | Ctrl+Shift+Y | Sync skills, MCP servers and plugins |
 | Ctrl+Shift+D, Ctrl+Shift+S | Split the pane to the right, downwards |

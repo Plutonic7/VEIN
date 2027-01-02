@@ -38,7 +38,7 @@ fn App.show_menu(mut a: App, what: About, spot: Option<Anchor>) {
     if !a.has_thing(about) { return }
     a.tip = .None
     a.hold_back()
-    let had = a.menu_for(about)
+    let had = a.entries_here(a.menu_for(about))
     a.dialog = .Menu(Menu { about, spot, had })
 }
 
@@ -142,7 +142,7 @@ fn App.menu_for(a: App, what: About) -> Vec<Entry> {
 priv fn App.place_entries(a: App) -> Vec<Entry> {
     if a.panes.is_empty() { return [] }
     let out = entries_of([a.new_pane_action()])
-    if a.panes.len() > 1 { for x in a.shape_actions() { out.push(entry_of(x)) } }
+    if a.panes.len() > 1 { for x in a.shape_actions() { out.push(entry_of(x)) }; out.push(entry_of(a.place_pane_action())) }
     out
 }
 
@@ -158,14 +158,17 @@ priv fn App.agent_menu(a: App, id: str) -> Vec<Entry> {
     let sign = match known { .Some(t) => if a.threads[t].chat { SIGN_CHAT } else { SIGN_TERMINAL }, .None => SIGN_SUBAGENT }
     let pane = a.pane_of(id)
     let here = unless(pane == .Some(a.focus) && !a.keys_elsewhere(), SHOWN_ALREADY)
-    let beside = if pane is .Some(_) { SHOWN_ALREADY } else if a.space_of(id.split("/")[0]) != a.chosen { "It is in another space" } else { unless(!a.can_join(id), "No room beside the others") }
+    let beside = if pane is .Some(_) { SHOWN_ALREADY } else if a.space_of(id.split("/")[0]) != a.chosen { "It is in another space" } else { unless(!a.in_lead_view() && !a.can_join(id), "No room beside the others") }
     let opens: Vec<Entry> = [
         Entry { key: "open", label: "Open", sign, why: here, m: Msg.Open { id: id.clone() } }
         Entry { key: "open tab", label: "Open in a new tab", sign: SIGN_NEW_THREAD, why: unless(a.is_by_itself(id), "It has a tab of its own already"), m: Msg.OpenInTab { id: id.clone() } }
         Entry { key: "beside", label: "Open beside the others", sign: SIGN_OPEN_BESIDE, why: beside, m: Msg.OpenBeside { id: id.clone() } }
         Entry { key: "peek", label: called("peek").label.clone(), sign: called("peek").sign.clone(), why: a.server_why(), m: Msg.Peek(.Open { id: id.clone(), from: .Elsewhere }) }
     ]
+    if a.window_action(id) is .Some(x) { opens.push(entry_of(x)) }
+    if a.leads(id) { opens.push(entry_of(a.lead_action(id))) }
     let .Some(t) = known else { return in_groups([opens, entries_of([id_action(id, "")])]) }
+    opens.insert(3, entry_of(a.place_action(id, "Place beside…"))) ?? ()
     let review = entry_of(usual("review", "", Msg.Review(.Open { id: id.clone() })))
     let own: Vec<Entry> = [if a.has_keys(id) { review } else { review.without_keys() }]
     // What can be done with the folder has no room here, so it is behind one entry.
@@ -173,12 +176,15 @@ priv fn App.agent_menu(a: App, id: str) -> Vec<Entry> {
     if a.is_asleep(id) { own.push(entry_of(a.wake_action(id))) }
     if a.first_task(id) is .Some(_) { own.push(entry_of(a.task_action(id))) } else if a.can_put_away(id) { own.push(entry_of(a.away_action(id))) }
     if a.can_rename() { own.push(entry_of(a.name_action(id))) }
-    in_groups([opens, own, folder, entries_of([id_action(id, ""), move_action(id)]), entries_of([a.end_action(id)])])
+    let rest = entries_of([id_action(id, ""), move_action(id)])
+    // An agent that has all of it is too much for one menu. "Open beside the others" is still there, and so is the mouse.
+    if opens.len() + own.len() + folder.len() + rest.len() + 1 > MAX_ENTRIES { opens.retain { e => e.key != "place" } }
+    in_groups([opens, own, folder, rest, entries_of([a.end_action(id)])])
 }
 
 /// Whether `id` is alone in its tab.
 priv fn App.is_by_itself(a: App, id: str) -> bool {
-    if a.pane_of(id) is .Some(_) { return a.panes.len() == 1 }
+    if (a.pane_of(id) is .Some(_)) && !a.in_lead_view() { return a.panes.len() == 1 }
     a.space_of(id.split("/")[0]) is .Some(space) && a.spaces[space].tab_of(id) is .Some(at) && a.spaces[space].tabs[at].threads().len() == 1
 }
 
@@ -186,7 +192,7 @@ priv fn App.is_by_itself(a: App, id: str) -> bool {
 /// too. What needs a place in the window is for the tab that is shown.
 priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
     let tabs = a.with_shown(a.chosen ?? 0).tabs
-    let shown = a.shown_tab() == .Some(at)
+    let shown = a.shown_tab() == .Some(at) && !a.in_lead_view()
     let ids = tabs[at].threads()
     let names = entries_of([rename_action(at, "")])
     let splits: Vec<Entry> = []
@@ -210,6 +216,10 @@ priv fn App.tab_menu(a: App, at: u64) -> Vec<Entry> {
         ends.push(entry_of(a.end_action(ids[0])))
     }
     let closes = entries_of([close_action(at, ""), a.others_action(at), a.back_action(a.server_why())])
+    // With all that one agent can have there is no room for these. The field has them for the tab that is shown.
+    let steps: Vec<Entry> = []
+    for back in [true, false] { let x = a.tab_step_action(at, back); if x.why.is_empty() { steps.push(entry_of(x)) } }
+    if names.len() + splits.len() + closes.len() + ends.len() + steps.len() <= MAX_ENTRIES { for i in 0..steps.len() { names.insert(1 + i, steps[i].clone()) ?? () } }
     in_groups([names, splits, closes, ends])
 }
 
@@ -353,7 +363,7 @@ priv fn App.has_ended(a: App, id: str) -> bool { a.thread(id) is .Some(t) && a.t
 
 /// The pane whose terminal is at this place.
 fn App.text_at(a: App, x: f32, y: f32) -> Option<u64> {
-    if y < TOP_H || a.is_covered() || holds(a.edge_rect(), x, y) || x >= a.w - STRIP_W { return .None }
+    if y < TOP_H || a.is_covered() || holds(a.edge_rect(), x, y) || x >= a.w - a.strip_w() { return .None }
     let all = a.screens()
     if all.find_index({ r => holds(r, x, y) }) is .Some(at) && a.takes_keys(at) { .Some(at) } else { .None }
 }
@@ -374,13 +384,13 @@ priv fn App.thing_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32, now_ns: u64) 
         }
         return .Some((.Row, below))
     }
-    if x < SIDE_W {
+    if x < a.side_w() {
         let side = ui.key("all").child("window").child("side")
         if is_on(w, x, y, side.child("spaces")) { for s in a.spaces { if is_on(w, x, y, side.child("spaces").child(s.folder)) { return .Some((.Space { folder: s.folder.clone() }, here)) } } }
         if is_on(w, x, y, side.child("rows")) { for r in a.rows() { if is_on(w, x, y, side.child("rows").child(r.id)) { return if r.about() is .Some(what) { .Some((what, here)) } else { .None } } } }
         return .None
     }
-    if x >= a.w - STRIP_W { return .None }
+    if x >= a.w - a.strip_w() { return .None }
     if holds(a.edge_rect(), x, y) {
         if !a.shows(.Agents) { return .None }
         if a.is_by_turn() { return if a.about_box(a.turn_at(w, x, y)) is .Some(what) { .Some((what, here)) } else { .None } }

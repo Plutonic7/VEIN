@@ -1,0 +1,277 @@
+namespace app
+
+/// Agent `id` as the server tells of it, in the window of process `pid` if that is not 0.
+priv fn window_news(a: App, id: str, pid: u32) -> jsonrpc.Notification {
+    let t = a.threads[a.thread(id) ?? 0].clone()
+    note("thread.changed", std.json.encode(proto.ThreadInfo { window: if pid == 0 { .None } else { .Some(pid) }, ..t }))
+}
+
+/// The main window with `t1` and the chat `t2` beside each other, on a server that knows such windows.
+priv fn both_open() -> App {
+    let a = with_chat()
+    a.gives_windows = true
+    a.server_name = "srv"
+    a.keeps_files = true
+    a.drafts_shelf.read = true
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a
+}
+
+/// The window of agent `t2`, which is a chat if `is_chat`, as process 42.
+priv fn small(is_chat: bool) -> App {
+    let a = App.new(ONLY_W, ONLY_H)
+    a.only = .Some(Only { id: "t2", pid: 42, name: "t2" })
+    a.server_name = "srv"
+    a.keeps_files = true
+    a.drafts_shelf.read = true
+    a.set_threads([info("t1", .Blocked), proto.ThreadInfo { chat: is_chat, window: .Some(42), ..info("t2", .Working) }, info("t3", .Working)], 0)
+    a
+}
+
+/// What the window asks for that gets past its gate.
+priv fn passed(mut a: App) -> Vec<str> { a.effects.retain { e => e.is_for_one("t2") }; done(mut a) }
+
+test "the program is a main window, or that of one agent, or nothing" {
+    assert only_asked([]) == .Ok(.None) && only_asked(["--other"]) == .Ok(.None)
+    assert only_asked(only_args("t12").view_of()) == .Ok(.Some("t12"))
+    for bad in ["", "t", "12", "t1x", "t1/a", "--only"] { assert only_asked(["--only", bad.clone()]) is .Err(_) }
+    assert (only_asked(["--only"]) is .Err(_)) && (only_asked(["--only", "t1", "t2"]) is .Err(_))
+    assert env_at(["A=1", "Vein_Home=old"], "C:\\v") == ["A=1", "VEIN_HOME=C:\\v"] && env_at(["VEIN_HOME=old"], "") == ["VEIN_HOME=old"]
+}
+
+test "the entry is in the menus and the commands, but not with an older server or for an agent that is asleep" {
+    let a = both_open()
+    let m = Msg.OwnWindow { id: "t2" }
+    assert a.menu("t2").any({ e => e.m == m && e.on() }) && a.menu_for(.Thread { id: "t2" }).any({ e => e.m == m && e.on() }) && a.actions().any({ x => x.m == m && x.label.contains("t2") })
+    assert a.menu("t2").len() <= 12 && a.menu_for(.Thread { id: "t2" }).len() <= 12
+    a.threads[1].asleep = true
+    assert a.menu("t2").any({ e => e.m == m && !e.on() })
+    a.update(m.clone(), 0)
+    assert done(mut a).is_empty()
+    a.threads[1].asleep = false
+    a.gives_windows = false
+    assert !a.menu("t2").any({ e => e.m == m }) && !a.actions().any({ x => x.m == m })
+    a.update(m.clone(), 0)
+    assert done(mut a).is_empty()
+    a.gives_windows = true
+    a.update(m.clone(), S)
+    a.update(m.clone(), 2 * S)
+    assert done(mut a) == ["window of t2"]
+    a.update(m.clone(), 9 * S)
+    assert done(mut a) == ["window of t2"]
+}
+
+test "the main window leaves an agent that has a window of its own, and takes it again" {
+    let a = both_open()
+    a.receive(window_news(a, "t1", 42), S)
+    assert done(mut a) == ["detach t1"] && a.is_out("t1") && a.panes.len() == 2 && a.dialog == .None
+    // It asks nothing of it while it is out, whatever happens to its pane.
+    a.update(.Focus { at: 0 }, S)
+    assert a.typing_in() is .None && a.key_target() == .Some(out_button("t1"))
+    a.input(0, .Paste("lost"), S)
+    a.resized(1400.0, 800.0, S)
+    for n in 1..20u64 { a.tick(S + n * 100_000_000, ) }
+    a.receive(window_news(a, "t1", 42), 3 * S)
+    assert !done(mut a).any({ e => e.contains("t1") })
+    a.update(.GiveBack { id: "t1" }, 4 * S)
+    assert done(mut a) == ["give back t1"] && a.menu_for(.Thread { id: "t1" }).any({ e => e.key == "from window" })
+    // However that window ended, the server tells the same.
+    a.receive(window_news(a, "t1", 0), 5 * S)
+    let (_, out) = (0u64, done(mut a))
+    assert out.contains("attach t1") && !out.any({ e => e.starts_with("kill") || e.starts_with("run") }) && a.typing_in() == .Some(0)
+    a.update(.GiveBack { id: "t1" }, 6 * S)
+    assert done(mut a).is_empty()
+}
+
+test "a pane that opens while its agent is out says so, and starts when it is back" {
+    let a = both_open()
+    a.receive(window_news(a, "t3", 42), S)
+    a.update(.Open { id: "t3" }, S)
+    assert !done(mut a).contains("attach t3") && a.pane_of("t3") is .Some(_)
+    a.receive(window_news(a, "t3", 0), 2 * S)
+    assert done(mut a).contains("attach t3")
+}
+
+test "a message that was begun in the main window waits there" {
+    let a = both_open()
+    a.update(.Talk { id: "t2", sub: .Line("half a thought") }, S)
+    a.receive(window_news(a, "t2", 42), S)
+    assert done(mut a) == ["detach t2"] && a.panes[1].talk is .None && a.out_words("t2").1.contains("kept")
+    a.receive(window_news(a, "t2", 0), 2 * S)
+    assert done(mut a) == ["follow t2"] && a.panes[1].talk is .Some(t) && t.draft() == "half a thought"
+}
+
+test "the small window shows its agent only, and lets nothing through that ends, starts or changes one" {
+    for is_chat in [true, false] {
+        let a = small(is_chat)
+        assert a.threads.len() == 1 && a.panes.len() == 1 && a.title() == "name-t2 · Vein" && passed(mut a) == [if is_chat { "follow t2" } else { "attach t2" }]
+        let r = a.main_area()
+        assert r.x == 0.0 && r.w == ONLY_W && r.y == TOP_H
+        // Time and news of others open nothing and ask for nothing.
+        a.receive(note("thread.changed", std.json.encode(info("t1", .Blocked))), S)
+        a.receive(note("thread.removed", "{\"id\":\"t3\"}"), S)
+        for n in 1..40u64 { a.tick(n * S) }
+        assert a.threads.len() == 1 && a.panes.len() == 1 && passed(mut a).is_empty() && a.dialog == .None
+        let others: [Msg] = [.AskStop { id: "t2" }, .Stop, .StopNow, .Remove { id: "t2" }, .NewThread, .Create, .StartServer, .OwnWindow { id: "t2" }, .GiveBack { id: "t2" }, .Split { at: 0, down: false }, .NewTab, .Open { id: "t1" }, .RenameAgent { id: "t2" }, .PutAway { id: "t2" }, .Settings(.Toggle), .Sync(.Toggle), .Review(.Open { id: "t2" }), .NextBlocked]
+        for m in others { a.update(m.clone(), 41 * S) }
+        for s in [Shortcut.NewThread, .NewTab, .SplitRight, .Settings, .Sync, .Find, .FindAgent, .Review, .Tree, .BringBack, .NextBlocked, .Arrange, .PassOn, .Alone] { a.shortcut(s, 41 * S) }
+        assert a.panes.len() == 1 && a.dialog == .None && a.edge.tool is .None && done(mut a).is_empty()
+    }
+}
+
+test "the gate of the small window" {
+    let own: [Effect] = [.Attach { id: "t2", rows: 1, cols: 1 }, .Detach { id: "t2" }, .Say { id: "t2", text: "", seen: 0 }, .Interrupt { id: "t2" }, .Resize { id: "t2", rows: 1, cols: 1 }]
+    for e in own { assert e.is_for_one("t2") && !e.is_for_one("t1") }
+    let never: [Effect] = [.Kill { id: "t2" }, .Remove { id: "t2" }, .Rename { id: "t2", name: "" }, .Dismiss { id: "t2" }, .Switch { id: "t2", program: "", force: true }, .StartServer, .OwnWindow { id: "t2" }, .GiveBack { id: "t2" }, .Cli { job: .SyncLook, args: [] }, .Run(proto.RunParams { program: "", args: [], cwd: "" }), .Sync { answers: "" }]
+    for e in never { assert !e.is_for_one("t2") }
+}
+
+test "a small window without a text closes at once, and one with a text once that is in the file" {
+    let a = small(true)
+    a.update(.ClosePane { at: 0 }, S)
+    assert a.quits
+    a = small(true)
+    a.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+    a.shortcut(.ClosePane, S)
+    assert !a.quits
+    a.tick(2 * S)
+    let .Some(w) = a.drafts_to_keep(2 * S) else { assert false; return }
+    assert w.mine.len() == 1 && w.mine[0].text == "not sent" && w.mine[0].thread == "t2" && w.take.is_empty()
+    a.drafts_written(w, DraftsDone { how: .Done, now: w.mine.clone() }, 2 * S)
+    a.tick(3 * S)
+    assert a.quits
+    // If the disk refuses, it stays and says so.
+    let b = small(true)
+    b.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+    b.update(.CloseWindow, S)
+    b.tick(2 * S)
+    let .Some(x) = b.drafts_to_keep(2 * S) else { assert false; return }
+    b.drafts_written(x, DraftsDone { how: .Failed("the disk is full.") }, 2 * S)
+    b.tick(3 * S)
+    assert !b.quits && (b.dialog is .Drafts(d) && !d.closes.is_empty())
+}
+
+test "a small window takes no drafts of others out of the file" {
+    let a = App.new(ONLY_W, ONLY_H)
+    a.only = .Some(Only { id: "t2", pid: 42 })
+    a.server_name = "srv"
+    a.keeps_files = true
+    a.drafts_shelf.ask(0)
+    assert a.drafts_shelf.looks(0)
+    a.drafts_read(.There(DraftsFile { drafts: [text_for("t2", 7), text_for("t1", 8)] }), 0)
+    a.set_threads([proto.ThreadInfo { chat: true, window: .Some(42), ..info("t2", .Working) }], S)
+    for n in 1..5u64 { a.tick(n * S) }
+    assert a.kept_drafts.is_empty() && a.drafts_to_keep(5 * S) is .None && a.drafts_shelf.read
+}
+
+priv fn text_for(thread: str, key: u64) -> KeptDraft { KeptDraft { key, server: "srv", thread: thread.clone(), name: thread.clone(), folder: "", at: 1, text: "for $thread", place: .Message, unsure: false, seen: false, cut: false } }
+
+test "what was written in the small window goes into the field of the main one, also if it comes late" {
+    let a = both_open()
+    a.receive(window_news(a, "t2", 42), S)
+    a.receive(window_news(a, "t2", 0), 2 * S)
+    a.tick(2 * S)
+    assert a.drafts_shelf.looks(2 * S)
+    a.drafts_read(.Nothing, 2 * S)
+    a.tick(4 * S)
+    assert a.drafts_shelf.looks(4 * S)
+    // Only that of the agent that came back, and only of this server.
+    a.drafts_read(.There(DraftsFile { drafts: [text_for("t2", 7), text_for("t1", 8), KeptDraft { server: "other", ..text_for("t2", 9) }] }), 4 * S)
+    let .Some(w) = a.drafts_to_keep(4 * S) else { assert false; return }
+    assert w.take == [7u64]
+    a.drafts_written(w, DraftsDone { how: .Done, now: [text_for("t1", 8)], taken: [7] }, 4 * S)
+    assert a.panes[1].talk is .Some(t) && t.draft() == "for t2" && a.kept_drafts.is_empty()
+    // After a while only the person who comes to the window makes it look.
+    a.tick(20 * S)
+    a.tick(21 * S)
+    assert !a.drafts_shelf.looks(21 * S)
+}
+
+test "a lost connection is no reason to forget the texts of the small window" {
+    let a = both_open()
+    a.receive(window_news(a, "t2", 42), S)
+    a.lost("gone")
+    assert a.handed.len() == 1 && a.handed[0].id == "t2"
+    a.tick(100 * S)
+    assert a.handed.len() == 1 && a.handed[0].until_ns is .None
+}
+
+test "the small window ends when its agent is taken back or removed, and only then" {
+    for how in ["back", "other", "removed"] {
+        let a = small(true)
+        let _ = passed(mut a)
+        a.receive(window_news(a, "t2", 42), S)
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: true, window: .Some(42), ..info("t2", .Exited) })), S)
+        assert !a.quits && a.leaving is .None && a.panes[0].talk is .Some(_)
+        a.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+        if how == "removed" { a.receive(note("thread.removed", "{\"id\":\"t2\"}"), S) } else { a.receive(window_news(a, "t2", if how == "back" { 0 } else { 43 }), S) }
+        assert passed(mut a) == ["detach t2"] && !a.quits && a.leaving is .Some(_)
+        a.tick(2 * S)
+        assert a.drafts_to_keep(2 * S) is .Some(w) && w.mine.len() == 1 && w.mine[0].name == "name-t2"
+    }
+}
+
+test "when the server stops, the small window keeps its text and does not start another server" {
+    let a = small(true)
+    a.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+    let _ = passed(mut a)
+    a.lost("the connection to the server was lost")
+    a.update(.StartServer, S)
+    a.tick(2 * S)
+    assert done(mut a).is_empty() && a.link is .Lost { .. } && a.kept_drafts.len() == 1 && a.drafts_to_keep(2 * S) is .Some(w) && w.mine.len() == 1
+    let (title, detail) = a.only_words(a.only ?? Only { id: "", pid: 0 })
+    assert title == "name-t2 cannot be shown here" && detail.contains("lost") && a.key_target() == .Some(gone_button())
+}
+
+test "both windows draw what they say, in every size" {
+    let sh = ui.Window.headless(.Dark)
+    let a = both_open()
+    a.receive(window_news(a, "t1", 42), S)
+    for (wide, high) in [(1280.0f32, 700.0f32), (SIDE_W + LEAST_TOP_W, 300.0)] {
+        a.resized(wide, high, S)
+        let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+        redraw_all(mut a, mut w, mut sh)
+        let (b, r) = (rect_of(w, out_button("t1")), a.screens()[0])
+        assert b.w > 40.0 && b.x >= r.x && b.x + b.w <= r.x + r.w && b.y >= r.y && b.y + b.h <= r.y + r.h
+    }
+    for is_chat in [true, false] { for (wide, high) in [(ONLY_W, ONLY_H), (ONLY_MIN_W, ONLY_MIN_H)] {
+        let c = small(is_chat)
+        c.resized(wide, high, S)
+        let w = ui.Scene.open<Msg>(4096, c.w, c.h)
+        redraw_all(mut c, mut w, mut sh)
+        let name = rect_of(w, ui.key("all").child("only").child("name"))
+        assert name.w > 20.0 && name.x + name.w <= wide - BUTTONS_W && name.y + name.h <= TOP_H
+        assert rect_of(w, ui.key("all").child("window").child("side")).w == 0.0 && rect_of(w, body_id("t2")) == (ui.Rect { x: 0.0, y: TOP_H, w: wide, h: high - TOP_H })
+        assert c.holds_window(w, 20.0, 10.0)
+        c.lost("the connection to the server was lost")
+        redraw_all(mut c, mut w, mut sh)
+        let b = rect_of(w, gone_button())
+        assert b.w > 40.0 && b.x + b.w <= wide && b.y + b.h <= high
+    } }
+}
+
+test "the menus of the small window have only what it can do" {
+    let a = small(false)
+    a.show_menu(.Pane { id: "t2" }, .None)
+    let all = a.open_menu()
+    assert !all.is_empty() && all.all({ e => e.m.is_for_one() }) && !all.any({ e => e.key == "stop" || e.key == "review" })
+    a.close_menu()
+    a.show_menu(.Text { id: "t2", link: "" }, .None)
+    assert a.open_menu().any({ e => e.key == "paste" }) && a.open_menu().all({ e => e.m.is_for_one() })
+}
+
+test "a small window never writes a file of the main one" {
+    for is_chat in [true, false] {
+        let a = small(is_chat)
+        a.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+        a.shortcut(.Larger, S)
+        a.resized(700.0, 500.0, S)
+        a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { chat: is_chat, window: .Some(42), ..info("t2", .Idle) })), S)
+        for n in 1..30u64 { a.tick(n * S) }
+        a.receive(note("thread.removed", "{\"id\":\"t2\"}"), 31 * S)
+        for n in 31..40u64 { a.tick(n * S) }
+        assert a.to_save() is .None && a.without_pictures.is_empty() && a.seen_to_keep(18446744073709551615) is .None && a.notes_to_keep(18446744073709551615) is .None
+    }
+}

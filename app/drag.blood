@@ -1,0 +1,463 @@
+/// Moving things with the mouse: a tab to another place in the row, a pane by its head to an edge of another pane, and an agent from the
+/// list beside a pane or onto a space. The keys have the same for panes and agents: the arrows choose the place. Until something is let
+/// go nothing moves, and what moves it then is what the menus use too. Nothing here ends, starts or closes anything.
+namespace app
+
+/// How far the pointer has to go with the button held until that is a drag and no click.
+const DRAG_FROM: f32 = 6.0
+/// How much of a pane counts as its edge, on each side. In the middle that is left nothing lands.
+priv const EDGE_PART: f32 = 0.34
+/// How far below the row of tabs a tab can be held.
+priv const ROW_REACH: f32 = 14.0
+/// How near an end of a row that is too long it scrolls, how far each time, and how often.
+priv const SCROLL_NEAR: f32 = 28.0
+priv const SCROLL_BY: f32 = 8.0
+priv const SCROLL_NS: u64 = 16_000_000
+
+const NO_ROOM: str = "No room here"
+priv const STAYS: str = "It is there already"
+priv const CHANGED_HERE: str = "Something has changed here meanwhile, so nothing was moved."
+priv const ALL_FIRST: str = "Show all panes first"
+
+/// What is dragged: a tab of this space, a pane by its head, or the row of an agent.
+@derive(Eq, Show) enum Dragged { Tab { at: u64 }, Pane { id: str }, Row { id: str } }
+
+/// Where it would land: before tab `at` or at the end, at a side of a pane, in a space that shows nothing, or in another space.
+@derive(Eq, Show) enum Target { Nowhere, Gap { at: u64 }, Beside { to: str, side: Way }, Open, Space { folder: str } }
+
+@derive(Eq, Show)
+enum DragMsg {
+    /// Moves tab `at` of this space to the place `to`.
+    Tab { at: u64, to: u64 },
+    /// Moves the pane or the agent `id` to this side of the pane `to`.
+    Put { id: str, to: str, side: Way },
+    /// Lets the keys choose where that is.
+    Place { id: str },
+}
+
+/// What has to stay as it is while something is dragged.
+@derive(Eq, Show) struct Ground { link: Link, space: Option<u64>, spaces: Vec<str>, tabs: Vec<Vec<str>>, agents: Vec<(str, bool)>, layout: Option<Tiles>, alone: Option<str> }
+
+/// Something that was pressed at `x0`, `y0`. It is only dragged once it `moves`. With `keys` the arrows move it. `from` is where it
+/// comes from, and `lit` what lights up in the row or the list.
+@derive(Eq) struct Drag { what: Dragged, x0: f32, y0: f32, x: f32, y: f32, ground: Ground, moves: bool = false, keys: bool = false, spot: Target = Target.Nowhere, from: Option<ui.Rect> = .None, lit: Option<ui.Rect> = .None, scrolled_ns: u64 = 0 }
+
+/// The place at a side of a pane: the arrangement with it, or why not, and what lights up.
+struct Landing { rect: ui.Rect, layout: Option<Tiles> = .None, why: str = "" }
+
+/// What a drag did with an event: nothing, or it has just begun, or nobody else has to hear of it.
+@derive(Copy, Eq, Show) enum DragTook { Passes, Begins, Takes }
+
+fn is_far(x0: f32, y0: f32, x: f32, y: f32) -> bool { (x - x0).abs() >= DRAG_FROM || (y - y0).abs() >= DRAG_FROM }
+
+/// Before which of these tabs, from the left, a tab lands that is let go at `x`. After the last one that is their number.
+fn gap_at(tabs: [ui.Rect], x: f32) -> u64 {
+    let n: u64 = 0
+    for r in tabs { if r.x + r.w / 2.0 < x { n += 1 } }
+    n
+}
+
+/// The place that tab `from` has if it lands before tab `gap`.
+fn place_in_gap(from: u64, gap: u64) -> u64 { if gap > from { gap - 1 } else { gap } }
+
+/// The place that tab `i` has after tab `from` was moved to the place `to`.
+fn place_after(i: u64, from: u64, to: u64) -> u64 {
+    if i == from { return to }
+    if from < i && i <= to { i - 1 } else if to <= i && i < from { i + 1 } else { i }
+}
+
+/// The edge of `r` that a point in it is nearest to, unless it is in the middle.
+fn edge_at(r: ui.Rect, x: f32, y: f32) -> Option<Way> {
+    let (best, least): (Option<Way>, f32) = (.None, EDGE_PART)
+    for (way, far) in [(Way.Left, (x - r.x) / r.w), (.Right, (r.x + r.w - x) / r.w), (.Up, (y - r.y) / r.h), (.Down, (r.y + r.h - y) / r.h)] { if far < least { best = .Some(way); least = far } }
+    best
+}
+
+fn half_of(r: ui.Rect, side: Way) -> ui.Rect {
+    match side {
+        .Left => ui.Rect { w: r.w / 2.0, ..r }
+        .Right => ui.Rect { x: r.x + r.w / 2.0, w: r.w / 2.0, ..r }
+        .Up => ui.Rect { h: r.h / 2.0, ..r }
+        .Down => ui.Rect { y: r.y + r.h / 2.0, h: r.h / 2.0, ..r }
+    }
+}
+
+priv fn opposite(way: Way) -> Way { match way { .Left => .Right, .Right => .Left, .Up => .Down, .Down => .Up } }
+
+/// Where an arrow leads from a side of the pane `to`: to its other side, and from there to the near side of the next pane. `own` is the
+/// one that is moved, which is no place for itself.
+fn step_side(areas: [(str, ui.Rect)], own: str, to: str, side: Way, way: Way) -> (str, Way) {
+    if side != way { return (to.clone(), way) }
+    let next = toward(areas, to, way)
+    if next is .Some(id) && id == own { next = toward(areas, own, way) }
+    match next { .Some(id) => (id.clone(), opposite(way)), .None => (to.clone(), side) }
+}
+
+fn side_words(side: Way) -> str { match side { .Left => "Left of", .Right => "Right of", .Up => "Above", .Down => "Below" } }
+
+/// The pane or agent that is dragged, if it is one.
+fn Dragged.id(w: Dragged) -> str { match w { .Pane { id } | .Row { id } => id.clone(), .Tab { .. } => "" } }
+
+priv fn App.ground(a: App) -> Ground {
+    Ground {
+        link: a.link.clone(), space: a.chosen, spaces: [s.folder.clone() for s in a.spaces]
+        tabs: match a.chosen { .Some(at) => [t.threads() for t in a.with_shown(at).tabs], .None => [] }
+        agents: [(t.id.clone(), t.status == .Exited) for t in a.threads], layout: a.layout.clone(), alone: a.alone.clone()
+    }
+}
+
+/// Whether everything is still as it was at the press, and nothing is in front of it.
+priv fn App.drag_holds(a: App, d: Drag) -> bool { a.dialog == .None && !a.types_name() && a.ground() == d.ground }
+
+/// Whether something is being moved, by the pointer or the keys.
+fn App.is_dragging(a: App) -> bool { a.drag is .Some(d) && d.moves }
+
+/// What a pane is called.
+fn App.pane_name(a: App, id: str) -> str { if a.pane_of(id) is .Some(at) && a.is_empty(at) { "the empty pane" } else { a.name_of(id) } }
+
+/// The arrangement with `id` on this side of the pane `to`. One that is a pane already leaves its place first. An empty pane
+/// gives way to an agent that is not in this tab, and so there is no arrangement for that.
+fn App.landing(a: App, id: str, to: str, side: Way) -> Landing {
+    let nowhere = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let (.Some(l), .Some(at)) = (a.layout.clone(), a.pane_of(to)) else { return Landing { rect: nowhere, why: NO_ROOM.clone() } }
+    let r = a.areas()[at]
+    if a.in_lead_view() { return Landing { rect: r, why: IN_LEAD_VIEW.clone() } }
+    if a.alone is .Some(_) { return Landing { rect: r, why: ALL_FIRST.clone() } }
+    let here = a.pane_of(id) is .Some(_)
+    if id == to { return Landing { rect: r, why: STAYS.clone() } }
+    if !here && a.is_empty(at) { return Landing { rect: r } }
+    let full = Landing { rect: half_of(r, side), why: NO_ROOM.clone() }
+    let base: Option<Tiles> = if here { l.without(id) } else { .Some(l.clone()) }
+    let .Some(others) = base else { return full }
+    let .Some(after) = a.divided(others, to, id, side == .Up || side == .Down) else { return full }
+    // The new one is always the second of the two, and as large as the first.
+    let out = if side == .Left || side == .Up { after.rename(id, "").rename(to, id).rename("", to) } else { after.clone() }
+    let rect = half_of(r, side)
+    for e in out.areas(a.area_under(a.taken_beside(out.least(false)), out.least(true))) { if e.0 == id { rect = e.1 } }
+    Landing { rect, why: if here && out.is_like(l) { STAYS.clone() } else { "" }, layout: .Some(out) }
+}
+
+/// Moves `id` to that side of the pane `to` and gives it the keyboard. Within this tab only the arrangement is another one. An agent that
+/// is elsewhere leaves that tab, as when it is opened beside the others.
+priv fn App.put_beside(mut a: App, id: str, to: str, side: Way, now_ns: u64) {
+    let .Some(space) = a.chosen else { return }
+    let thread = id.split("/")[0].clone()
+    let here = a.pane_of(id) is .Some(_)
+    if !a.makes_tabs() || a.is_covered() || (!here && a.space_of(thread) != .Some(space)) { return }
+    let land = a.landing(id, to, side)
+    if !land.why.is_empty() { return }
+    if here {
+        let .Some(l) = land.layout else { return }
+        let name = a.pane_name(id)
+        a.remember_shape()
+        a.use_layout(l, "", now_ns)
+        if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) }
+        a.say("Moved $name.", now_ns)
+        if a.remark is .Some(r) { a.remark = .Some(Remark { undo: a.entries, ..r.clone() }) }
+        return
+    }
+    if land.layout is .Some(l) {
+        a.tidy()
+        a.pull_out(space, id)
+        a.show_in(l, id, now_ns)
+        a.tidy()
+    } else if a.pane_of(to) is .Some(at) {
+        a.set_focus(at, now_ns)
+        a.open(id, true, now_ns)
+    }
+    a.show_opened(id, now_ns)
+}
+
+fn App.drag_msg(mut a: App, m: DragMsg, now_ns: u64) {
+    match m {
+        .Tab { at, to } => a.move_tab(at, to)
+        .Put { id, to, side } => a.put_beside(id, to, side, now_ns)
+        .Place { id } => a.start_placing(id, now_ns)
+    }
+}
+
+/// The places for `id` beside the panes that are there, those at the pane with the focus first.
+priv fn App.places_for(a: App, id: str) -> Vec<(str, Way)> {
+    let out: Vec<(str, Way)> = []
+    let order: Vec<u64> = [a.focus]
+    for at in 0..a.panes.len() { if at != a.focus { order.push(at) } }
+    for at in order {
+        if at >= a.panes.len() { continue }
+        for side in [Way.Right, .Down, .Left, .Up] { if a.landing(id, a.panes[at].id, side).why.is_empty() { out.push((a.panes[at].id.clone(), side)) } }
+    }
+    out
+}
+
+/// Why `id` cannot be moved with the keys now. Empty if it can.
+priv fn App.place_why(a: App, id: str) -> str {
+    let away = a.server_why()
+    if !away.is_empty() { return away }
+    if a.panes.is_empty() || id.is_empty() { return "Nothing is open" }
+    let here = a.pane_of(id) is .Some(_)
+    if !here && a.space_of(id.split("/")[0]) != a.chosen { return "It is in another space" }
+    if here && a.panes.len() == 1 { return "Only one pane here" }
+    if a.in_lead_view() { return IN_LEAD_VIEW.clone() }
+    if a.alone is .Some(_) { return ALL_FIRST.clone() }
+    if a.places_for(id).is_empty() { "No room beside the others" } else { "" }
+}
+
+/// Choosing a place for the pane or agent `id` with the keys.
+fn App.place_action(a: App, id: str, label: str) -> Action { Action { key: "place", label: label.clone(), sign: SIGN_OPEN_BESIDE, why: a.place_why(id), m: Msg.Drag(.Place { id: id.clone() }) } }
+
+/// The same for the pane with the focus.
+fn App.place_pane_action(a: App) -> Action { a.place_action(if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }, "Move this pane…") }
+
+/// Moving tab `at` of this space by one place.
+fn App.tab_step_action(a: App, at: u64, back: bool) -> Action {
+    let n = match a.chosen { .Some(space) => a.spaces[space].tabs.len(), .None => 0 }
+    let why = a.server_why()
+    if why.is_empty() { why = if n == 0 { "Nothing is open" } else if n == 1 { "Only one tab here" } else if back && at == 0 { "It is the first tab" } else if !back && at + 1 >= n { "It is the last tab" } else { "" } }
+    Action { key: if back { "move tab left" } else { "move tab right" }, label: if back { "Move tab left" } else { "Move tab right" }, sign: SIGN_SWAP, why, m: Msg.Drag(.Tab { at, to: if back { std.num.max(at, 1) - 1 } else { at + 1 } }) }
+}
+
+priv fn App.start_placing(mut a: App, id: str, now_ns: u64) {
+    if !a.place_why(id).is_empty() { return }
+    a.show_panes(now_ns)
+    let all = a.places_for(id)
+    if all.is_empty() { return }
+    let (to, side) = all[0].clone()
+    let what: Dragged = if a.pane_of(id) is .Some(_) { .Pane { id: id.clone() } } else { .Row { id: id.clone() } }
+    a.drag = .Some(Drag { what, x0: 0.0, y0: 0.0, x: 0.0, y: 0.0, ground: a.ground(), moves: true, keys: true, spot: .Beside { to, side } })
+    // The Enter that has chosen this does not take the place as well.
+    a.refuse_held()
+    a.tell_place(now_ns)
+}
+
+/// What the place says that is lit.
+fn App.spot_says(a: App, d: Drag) -> str {
+    match d.spot {
+        .Beside { to, side } => {
+            let land = a.landing(d.what.id(), to, side)
+            if !land.why.is_empty() { land.why.clone() } else if land.layout is .None { "In the empty pane" } else { "${side_words(side)} ${a.pane_name(to)}" }
+        }
+        .Open => "Open here"
+        .Space { folder } => if a.space_of(d.what.id()) == a.space_at(folder) { STAYS.clone() } else { "Move to this space" }
+        .Nowhere | .Gap { .. } => ""
+    }
+}
+
+/// Says which place the keys have led to, for as long as they choose. A screen reader hears it too.
+priv fn App.tell_place(mut a: App, now_ns: u64) {
+    let .Some(d) = a.drag else { return }
+    let where = match d.spot { .Beside { to, side } => "${side_words(side)} ${a.pane_name(to)}", _ => "" }
+    let says = a.spot_says(d)
+    a.say("${if says == where { where.clone() } else { "$where: $says" }}. Arrows: other places. Enter: take it. Escape: leave it.", now_ns)
+    if a.remark is .Some(r) { a.remark = .Some(Remark { until_ns: std.u64.MAX, ..r.clone() }) }
+}
+
+/// Nothing is dragged any more, and nothing has moved.
+fn App.end_drag(mut a: App) {
+    let .Some(d) = std.mem.replace(mut a.drag, .None) else { return }
+    if !d.moves { return }
+    a.pressed = .None
+    a.stale = true
+    if d.keys && a.remark is .Some(r) && r.until_ns == std.u64.MAX { a.remark = .None }
+}
+
+/// Remembers what a press of the left button at (`x`, `y`) could begin to drag. The scene has heard of the press already.
+fn App.grab_at(mut a: App, w: ui.Scene<Msg>, x: f32, y: f32) {
+    a.drag = .None
+    if a.link != .Live || a.dialog != .None || a.types_name() { return }
+    if a.thing_to_drag(w, x, y) is .Some(what) { a.drag = .Some(Drag { what, x0: x, y0: y, x, y, ground: a.ground() }) }
+}
+
+/// A button in a tab, a row or a head is not a part of it that can be dragged.
+priv fn App.thing_to_drag(a: App, w: ui.Scene<Msg>, x: f32, y: f32) -> Option<Dragged> {
+    let on = w.pressed()
+    if !on.is_none() {
+        // A single tab has no other place.
+        if a.chosen is .Some(space) && a.spaces[space].tabs.len() > 1 { for at in 0..a.spaces[space].tabs.len() { if on == tab_button(at) { return .Some(.Tab { at }) } } }
+        if x < SIDE_W { for r in a.rows() { if r.kind == .Agent && on == list_id().child(r.id).child("row").child("open") { return .Some(.Row { id: r.id.clone() }) } } }
+        return .None
+    }
+    if a.panes.len() < 2 || (a.alone is .Some(_)) || !a.is_over_panes(x, y) { return .None }
+    let all = a.areas()
+    for i in 0..all.len() { if holds(ui.Rect { h: HEAD_H, ..all[i] }, x, y) { return .Some(.Pane { id: a.panes[i].id.clone() }) } }
+    .None
+}
+
+/// Whether the panes are what a person sees there.
+priv fn App.is_over_panes(a: App, x: f32, y: f32) -> bool { !a.is_covered() && holds(a.whole_room(), x, y) && !holds(a.edge_rect(), x, y) && !a.on_stop_line(x, y) }
+
+/// Where the last frame has the tabs of this space, and the part of the row in which they are seen.
+priv fn App.tab_rects(a: App, w: ui.Scene<Msg>) -> Option<(Vec<ui.Rect>, ui.Rect)> {
+    let (.Some(space), .Some(strip)) = (a.chosen, w.rect_of(top_part("strip"))) else { return .None }
+    let out: Vec<ui.Rect> = []
+    for at in 0..a.spaces[space].tabs.len() { if w.rect_of(tab_part(at)) is .Some(r) { out.push(r) } else { return .None } }
+    if out.is_empty() { .None } else { .Some((out, strip)) }
+}
+
+/// The line before tab `gap` in a row of which `strip` is seen.
+priv fn gap_line(tabs: [ui.Rect], strip: ui.Rect, gap: u64) -> ui.Rect {
+    let x = if gap == 0 { tabs[0].x } else { tabs[gap - 1].x + tabs[gap - 1].w }
+    ui.Rect { x: std.num.clamp<f32>(x, strip.x + 1.0, std.num.max<f32>(strip.x + strip.w - 1.0, strip.x + 1.0)) - 1.0, y: 4.0, w: 3.0, h: TOP_H - 8.0 }
+}
+
+/// Where `d` would land if it was let go now, and what lights up in the row or the list for that.
+priv fn App.spot_at(a: App, w: ui.Scene<Msg>, d: Drag) -> (Target, Option<ui.Rect>) {
+    let (x, y) = (d.x, d.y)
+    if d.what is .Tab { at } {
+        if y < 0.0 || y >= TOP_H + ROW_REACH || x < SIDE_W || x >= a.w - BUTTONS_W { return (.Nowhere, .None) }
+        let .Some((tabs, strip)) = a.tab_rects(w) else { return (.Nowhere, .None) }
+        // Of a row that is too long only what is seen counts.
+        let gap = gap_at(tabs.view_of(), std.num.clamp<f32>(x, strip.x, strip.x + strip.w))
+        return if place_in_gap(at, gap) == at { (.Nowhere, .None) } else { (.Gap { at: gap }, .Some(gap_line(tabs.view_of(), strip, gap))) }
+    }
+    if x < SIDE_W {
+        let list = ui.key("all").child("window").child("side").child("spaces")
+        if !(d.what is .Row { .. }) || !(w.rect_of(list) is .Some(l) && holds(l, x, y)) { return (.Nowhere, .None) }
+        for s in a.spaces { if w.rect_of(list.child(s.folder)) is .Some(r) && holds(r, x, y) { return (.Space { folder: s.folder.clone() }, .Some(r)) } }
+        return (.Nowhere, .None)
+    }
+    if !a.is_over_panes(x, y) { return (.Nowhere, .None) }
+    if a.panes.is_empty() { return if d.what is .Row { .. } && holds(a.main_area(), x, y) { (.Open, .None) } else { (.Nowhere, .None) } }
+    let all = a.areas()
+    for i in 0..all.len() {
+        if !holds(all[i], x, y) || a.panes[i].id == d.what.id() { continue }
+        // An empty pane gives way as a whole.
+        let side: Option<Way> = if a.is_empty(i) && a.pane_of(d.what.id()) is .None { .Some(.Right) } else { edge_at(all[i], x, y) }
+        if side is .Some(s) { return (.Beside { to: a.panes[i].id.clone(), side: s }, .None) }
+    }
+    (.Nowhere, .None)
+}
+
+/// Where what is dragged stands now, as far as that is in sight.
+priv fn App.drag_from(a: App, w: ui.Scene<Msg>, what: Dragged) -> Option<ui.Rect> {
+    match what {
+        .Tab { at } => if a.tab_rects(w) is .Some((tabs, strip)) && at < tabs.len() {
+            let (x, end) = (std.num.max<f32>(tabs[at].x, strip.x), std.num.min<f32>(tabs[at].x + tabs[at].w, strip.x + strip.w))
+            if end - x > 1.0 { .Some(ui.Rect { x, y: 4.0, w: end - x, h: TOP_H - 8.0 }) } else { .None }
+        } else { .None }
+        .Pane { id } => if a.pane_of(id) is .Some(at) { .Some(a.areas()[at]) } else { .None }
+        .Row { id } => if w.rect_of(list_id()) is .Some(l) && w.rect_of(list_id().child(id)) is .Some(r) && r.y >= l.y - 0.5 && r.y + r.h <= l.y + l.h + 0.5 { .Some(r) } else { .None }
+    }
+}
+
+/// Looks at where the pointer is now, in the last frame. Comes with each move, and with each turn because the row can scroll below the
+/// pointer and because what is there can change, which ends it.
+fn App.aim_drag(mut a: App, w: ui.Scene<Msg>, now_ns: u64) {
+    let .Some(old) = a.drag else { return }
+    if !old.moves { return }
+    if !a.drag_holds(old) {
+        let by_keys = old.keys
+        a.end_drag()
+        // The button is still held, and letting it go is for no program.
+        if !by_keys { a.pressed = .Some(.Controls) }
+        if a.link != .Live { return }
+        // The next arrow or Enter was meant for the place, so a box takes it and no agent.
+        if by_keys && a.dialog == .None { a.dialog = .Notice { why: CHANGED_HERE.clone() } } else { a.say(CHANGED_HERE, now_ns) }
+        return
+    }
+    if old.keys { return }
+    let d = old.clone()
+    if d.what is .Tab { .. } && a.row_is_full && d.y < TOP_H + ROW_REACH && now_ns >= d.scrolled_ns + SCROLL_NS && a.tab_rects(w) is .Some((tabs, strip)) {
+        let last = tabs[tabs.len() - 1]
+        let by = if d.x < strip.x + SCROLL_NEAR && tabs[0].x < strip.x - 0.5 { 0.0 - SCROLL_BY } else if d.x > strip.x + strip.w - SCROLL_NEAR && last.x + last.w > strip.x + strip.w + 0.5 { SCROLL_BY } else { 0.0 }
+        if by != 0.0 { a.scroll_tabs(by); d.scrolled_ns = now_ns }
+    }
+    let (spot, lit) = a.spot_at(w, d)
+    d.spot = spot
+    d.lit = lit
+    d.from = a.drag_from(w, d.what)
+    if d != old { a.drag = .Some(d); a.stale = true }
+}
+
+/// What letting go does, if it does anything.
+priv fn App.drag_does(a: App, d: Drag) -> Option<Msg> {
+    match d.spot {
+        .Nowhere => .None
+        .Gap { at: gap } => if d.what is .Tab { at } && place_in_gap(at, gap) != at { .Some(.Drag(.Tab { at, to: place_in_gap(at, gap) })) } else { .None }
+        .Beside { to, side } => if a.landing(d.what.id(), to, side).why.is_empty() { .Some(.Drag(.Put { id: d.what.id(), to: to.clone(), side })) } else { .None }
+        .Open => .Some(.Open { id: d.what.id() })
+        .Space { folder } => if a.space_at(folder) is .Some(at) && a.space_of(d.what.id()) != .Some(at) { .Some(.Move { id: d.what.id(), to: .Some(at) }) } else { .None }
+    }
+}
+
+/// It is let go, or Enter was pressed.
+priv fn App.drop_dragged(mut a: App, now_ns: u64) {
+    let .Some(old) = a.drag else { return }
+    let d = old.clone()
+    let (does, says) = (a.drag_does(d), a.spot_says(d))
+    a.end_drag()
+    if does is .Some(m) { a.update(m.clone(), now_ns) } else if says == NO_ROOM { a.say("There is no room, so nothing was moved.", now_ns) }
+}
+
+/// Everything that the window hears while something is pressed or dragged comes here first.
+fn App.drag_hears(mut a: App, w: ui.Scene<Msg>, ev: ui.engine.HostEvent, now_ns: u64) -> DragTook {
+    let .Some(old) = a.drag else { return .Passes }
+    let d = old.clone()
+    let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_QUIT { a.end_drag(); return .Passes }
+    if !d.moves {
+        if ev.kind == ui.engine.EV_MOVE && is_far(d.x0, d.y0, x, y) {
+            if !a.drag_holds(d) { a.drag = .None; return .Passes }
+            a.drag = .Some(Drag { x, y, moves: true, ..d })
+            // It was no press on a tab.
+            a.down = .None
+            a.pressed_tab = .None
+            a.tip = .None
+            a.aim_drag(w, now_ns)
+            return .Begins
+        }
+        if ev.kind == ui.engine.EV_UP || ev.kind == ui.engine.EV_DOWN || (ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE) { a.drag = .None }
+        return .Passes
+    }
+    match ev.kind {
+        ui.engine.EV_MOVE => {
+            if d.keys { return .Passes }
+            a.drag = .Some(Drag { x, y, ..d })
+            a.aim_drag(w, now_ns)
+            .Takes
+        }
+        ui.engine.EV_UP => {
+            if d.keys { return .Passes }
+            if !(ui.engine.button_from_mods(ev.mods) is .Left) { return .Takes }
+            a.drag = .Some(Drag { x, y, ..d })
+            a.aim_drag(w, now_ns)
+            a.drop_dragged(now_ns)
+            .Takes
+        }
+        ui.engine.EV_DOWN => {
+            a.end_drag()
+            // Nobody hears of this press, nor of the end of the one that was held. Of the right button the window hears no end.
+            if !d.keys || !(ui.engine.button_from_mods(ev.mods) is .Right) { a.pressed = .Some(.Controls) }
+            .Takes
+        }
+        ui.engine.EV_KEY => {
+            let again = ev.mods & ui.engine.MOD_REPEAT != 0
+            // Nor does anybody hear of it if it is still held down after that.
+            if !again { a.held = .Some(Held { key: ev.a, pane: "", at: ui.NO_KEY }); a.refuse_held() }
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                a.end_drag()
+                if !d.keys { a.pressed = .Some(.Controls) }
+            } else if d.keys {
+                a.aim_drag(w, now_ns)
+                if a.drag is .None { return .Takes }
+                if ev.a == ui.engine.HOST_KEY_ENTER && !again { a.drop_dragged(now_ns) } else if arrow_of_key(ev.a) is .Some(way) { a.step_place(way, now_ns) }
+            }
+            .Takes
+        }
+        ui.engine.EV_TEXT | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT | ui.engine.EV_SCROLL => .Takes
+        _ => .Passes
+    }
+}
+
+priv fn arrow_of_key(key: i32) -> Option<Way> {
+    match key { ui.engine.HOST_KEY_LEFT => .Some(.Left), ui.engine.HOST_KEY_RIGHT => .Some(.Right), ui.engine.HOST_KEY_UP => .Some(.Up), ui.engine.HOST_KEY_DOWN => .Some(.Down), _ => .None }
+}
+
+/// An arrow leads to another place.
+priv fn App.step_place(mut a: App, way: Way, now_ns: u64) {
+    let (.Some(old), .Some(l)) = (a.drag.clone(), a.layout.clone()) else { return }
+    let d = old.clone()
+    let .Beside { to, side } = d.spot else { return }
+    let (next, at) = step_side(l.areas(a.main_area()).view_of(), d.what.id(), to, side, way)
+    a.drag = .Some(Drag { spot: .Beside { to: next, side: at }, ..d })
+    a.stale = true
+    a.tell_place(now_ns)
+}

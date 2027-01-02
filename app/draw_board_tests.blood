@@ -1,0 +1,124 @@
+namespace app
+
+/// One turn of the window: what the keys lead to is drawn, scrolled into sight and gets the keyboard.
+/// `field` is what had to have the keyboard after the last one.
+priv fn board_turn(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, mut field: Option<ui.Id>) {
+    a.tick(a.now_ns)
+    a.reach_cards(w.focused(), w.focus_visible(), w.rect_of(w.focused()))
+    a.watch_keys(w.focused(), w.focus_visible())
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    for _ in 0..6 { if !a.brings_row(mut w) { break }; w.invalidate(); let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw) }
+    if a.next_focus(field, w.focused(), w.focus_visible(), w.rect_of(w.focused())) is .Some(id) && (id.is_none() || (w.rect_of(id) is .Some(_))) {
+        w.input_with(mut a, .Focus { id }, draw, on)
+        w.invalidate()
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    }
+    field = a.key_target()
+}
+
+/// The window with the board, drawn twice.
+priv fn overview_scene(mut a: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    if !a.overview.on { a.update(.Overview(.Toggle), a.now_ns) }
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    let field: Option<ui.Id> = .None
+    for _ in 0..2 { board_turn(mut a, mut w, mut sh, mut field) }
+    w
+}
+
+test "the columns stand beside each other with their cards, and the pane is below them" {
+    for (wide, high) in [(1280.0f32, 700.0f32), (900.0, 700.0), (1800.0, 1100.0)] {
+        let a = all_states()
+        a.resized(wide, high, a.now_ns)
+        a.chosen = .Some(0)
+        a.threads[1].name = "a name that is much too long for any card ".repeat(8)
+        is_now(mut a, 1, .Idle, .Asks, "a question that is much too long for any card ".repeat(8))
+        a.answered = ["t7"]
+        a.update(.Open { id: "t5" }, a.now_ns)
+        let sh = ui.Window.headless(.Dark)
+        let w = overview_scene(mut a, mut sh)
+        let area = a.overview_rect()
+        let x = area.x
+        for t in COLUMNS {
+            let r = rect_of(w, column_list(t))
+            assert r.w > 130.0 && r.x >= x && r.x + r.w <= area.x + area.w && r.h >= BOARD_LEAST_H / 2.0 && r.y + r.h <= area.y + area.h
+            x = r.x + r.w
+        }
+        for (t, id) in [(WhoseTurn.You, "t4"), (.You, "t2"), (.Working, "t6"), (.Working, "t5"), (.Finished, "t7"), (.Idle, "t8")] {
+            let c = rect_of(w, board_card(t, id))
+            assert c.h == CARD_H && c.x >= rect_of(w, column_list(t)).x
+            for part in ["state", "line"] { if w.rect_of(board_card(t, id).child("face").child("words").child(part)) is .Some(r) { assert r.x + r.w <= c.x + c.w && r.y + r.h <= c.y + c.h } }
+        }
+        assert rect_of(w, board_part("head").child("close")).x + 28.0 <= area.x + area.w && a.screens()[0].y >= area.y + area.h
+    }
+}
+
+test "a press on a card opens its terminal below the board, and the pointer there holds the cards" {
+    let a = all_states()
+    a.chosen = .Some(0)
+    let sh = ui.Window.headless(.Dark)
+    let w = overview_scene(mut a, mut sh)
+    let field = a.key_target()
+    press(mut w, mut a, a.card_button("t2") ?? ui.NO_KEY)
+    assert focused(a) == "t2" && a.chosen == .Some(1) && a.has_board() && a.typing_in() is .Some(_)
+    board_turn(mut a, mut w, mut sh, mut field)
+    let r = rect_of(w, board_card(.Working, "t6"))
+    a.point_at_board(w, r.x + 10.0, r.y + 10.0)
+    assert a.overview.over && a.overview.hovered == "t6" && a.tips().any({ t => t.0 == board_card(.Working, "t6") && t.1.starts_with("name-t6") })
+    is_now(mut a, 5, .Blocked, .Plain, "")
+    a.now_ns += SECOND
+    board_turn(mut a, mut w, mut sh, mut field)
+    assert rect_of(w, board_card(.Working, "t6")) == r
+    a.point_at_board(w, r.x + 10.0, a.h - 20.0)
+    assert !a.overview.over && a.overview.hovered.is_empty()
+}
+
+test "a column scrolls by itself, and the keys bring a card into sight" {
+    let a = three()
+    for n in 4..16 { a.threads.push(info("t$n", .Working)) }
+    for i in 0..3 { a.threads[i].status = .Blocked }
+    a.update(.Open { id: "t4" }, S)
+    a.now_ns = S
+    let sh = ui.Window.headless(.Dark)
+    let w = overview_scene(mut a, mut sh)
+    let field = a.key_target()
+    a.shortcut(.Go(.Up), S)
+    board_turn(mut a, mut w, mut sh, mut field)
+    assert a.carded(w.focused()) == "t4"
+    for _ in 0..11 { a.update(.Overview(.Step { from: a.overview.at.clone(), way: .Down }), S); board_turn(mut a, mut w, mut sh, mut field) }
+    let (last, list) = (a.overview.at.clone(), rect_of(w, column_list(.Working)))
+    let r = rect_of(w, board_card(.Working, last))
+    assert last != "t4" && a.carded(w.focused()) == last && r.y >= list.y - 0.5 && r.y + r.h <= list.y + list.h + 0.5
+    assert w.scroll_of(column_list(.Working)) != w.scroll_of(column_list(.You))
+}
+
+test "Enter on a card opens its agent, and Escape gives the keyboard back to the pane" {
+    let a = all_states()
+    a.chosen = .Some(0)
+    a.update(.Open { id: "t5" }, a.now_ns)
+    let sh = ui.Window.headless(.Dark)
+    let w = overview_scene(mut a, mut sh)
+    let field = a.key_target()
+    a.shortcut(.Go(.Up), a.now_ns)
+    board_turn(mut a, mut w, mut sh, mut field)
+    assert a.carded(w.focused()) == "t5"
+    w.input_with(mut a, .Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    board_turn(mut a, mut w, mut sh, mut field)
+    assert !a.board_has_keys() && a.typing_in() is .Some(_) && a.carded(w.focused()).is_empty()
+    a.shortcut(.Go(.Up), a.now_ns)
+    board_turn(mut a, mut w, mut sh, mut field)
+    w.input_with(mut a, .Key { key: .Up, mods: ui.Mods {} }, draw, on)
+    board_turn(mut a, mut w, mut sh, mut field)
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods {} }, draw, on)
+    assert focused(a) == "t6" && !a.board_has_keys()
+}
+
+test "the line in place of the board says what is missing and closes it" {
+    let a = all_states()
+    a.resized(1280.0, 400.0, a.now_ns)
+    let sh = ui.Window.headless(.Dark)
+    let w = overview_scene(mut a, mut sh)
+    assert w.rect_of(board_part("columns")) is .None && rect_of(w, board_part("line").child("why")).w > 100.0
+    press(mut w, mut a, board_part("line").child("close").child("press"))
+    assert !a.overview.on && a.main_area().y == TOP_H
+}

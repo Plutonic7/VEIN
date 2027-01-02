@@ -1,0 +1,500 @@
+/// Moving things with the mouse: where something lands, what begins and ends a drag, and that nothing but the place changes.
+namespace app
+
+const ESC: i32 = ui.engine.HOST_KEY_ESCAPE
+priv const SIDES: [Way; 4] = [Way.Left, .Right, .Up, .Down]
+
+/// What the window does with an event of the pointer, and the frame after it. `button` is 0 for the left one, 1 for the right one and 2 for
+/// the one in the middle.
+priv fn feels(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, kind: u32, x: f32, y: f32, button: u32 = 0) -> DragTook {
+    let ev = ui.engine.HostEvent { kind, mods: button << ui.engine.BUTTON_SHIFT, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), t_ns: 0 }
+    let took = a.drag_hears(w, ev, S)
+    if took == .Begins { w.input_with(mut a, .Cancel, draw, on) }
+    if took == .Passes {
+        let target = a.pointer(kind, x, y, S)
+        if kind == ui.engine.EV_MOVE { w.input_with(mut a, .Move { x, y }, draw, on) }
+        if kind == ui.engine.EV_DOWN { w.input_with(mut a, .Move { x, y }, draw, on); w.input_with(mut a, .Down { x, y }, draw, on); if target == .Controls && button == 0 { a.grab_at(w, x, y) } }
+        if kind == ui.engine.EV_UP { w.input_with(mut a, .Up { x, y }, draw, on) }
+    }
+    row_again(mut a, mut w, mut sh)
+    took
+}
+
+/// Presses at one place and takes what is there to another one, without letting go.
+priv fn holds_over(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, from: (f32, f32), to: (f32, f32)) {
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, from.0, from.1)
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_MOVE, from.0 + 7.0, from.1)
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_MOVE, to.0, to.1)
+}
+
+priv fn lets_fall(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, at: (f32, f32)) { let _ = feels(mut a, mut w, mut sh, ui.engine.EV_UP, at.0, at.1) }
+
+priv fn drags_to(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, from: (f32, f32), to: (f32, f32)) { holds_over(mut a, mut w, mut sh, from, to); lets_fall(mut a, mut w, mut sh, to) }
+
+priv fn mid_of(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// A point of the head of the pane `id`, on its name.
+priv fn head_of(a: App, id: str) -> (f32, f32) { let r = a.areas()[a.pane_of(id) ?? 99]; (r.x + 60.0, r.y + 18.0) }
+
+/// A point near one side of the pane `id`.
+priv fn side_of(a: App, id: str, side: Way) -> (f32, f32) {
+    let r = a.areas()[a.pane_of(id) ?? 99]
+    let (x, y) = mid_of(r)
+    match side { .Left => (r.x + 12.0, y), .Right => (r.x + r.w - 12.0, y), .Up => (x, r.y + 8.0), .Down => (x, r.y + r.h - 12.0) }
+}
+
+priv fn grip_of(w: ui.Scene<Msg>, id: str) -> (f32, f32) { let r = rect_of(w, list_id().child(id)); assert r.w > 0.0; (r.x + 90.0, r.y + 12.0) }
+priv fn space_of_list(w: ui.Scene<Msg>, folder: str) -> (f32, f32) { let r = rect_of(w, ui.key("all").child("window").child("side").child("spaces").child(folder)); assert r.w > 0.0; mid_of(r) }
+
+/// Presses a key. Returns whether nobody else hears of it.
+priv fn strikes(mut a: App, w: ui.Scene<Msg>, key: i32, mods: u32 = 0) -> bool { a.drag_hears(w, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: key, b: 0, t_ns: 0 }, S) == .Takes }
+
+/// Everybody who is in a tab of any space, each as often as they are there.
+priv fn everybody(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.spaces.len() { for t in a.with_shown(i).tabs { for id in t.threads() { out.push(id.clone()) } } }
+    out.sort()
+    out
+}
+
+priv fn order_now(a: App) -> str { match a.layout { .Some(l) => "$l", .None => "" } }
+
+/// Effects that end, begin or remove an agent. Nothing that is dragged may have any.
+priv fn harm(mut a: App) -> Vec<str> { [e.clone() for e in done(mut a) if !e.starts_with("attach ") && !e.starts_with("detach ") && !e.starts_with("resize ") && !e.starts_with("follow ") && !e.starts_with("input ")] }
+
+/// `t1` and `t2` beside each other and `t3` below `t2`, in a window with much room.
+priv fn three_panes(w: f32 = 1700.0, h: f32 = 1000.0) -> App {
+    let a = tabs_of(4, w, h, false)
+    a.update(.Open { id: "t1" }, S)
+    a.update(.OpenBeside { id: "t2" }, S)
+    a.update(.OpenBeside { id: "t3" }, S)
+    a.layout = .Some(.Split { down: false, parts: [Part { share: 0.5, what: .One { id: "t1" } }, Part { share: 0.5, what: .Split { down: true, parts: [Part { share: 0.5, what: .One { id: "t2" } }, Part { share: 0.5, what: .One { id: "t3" } }] } }] })
+    a.fit(S)
+    a.set_focus(0, S)
+    a.tidy()
+    a.remark = .None
+    let _ = done(mut a)
+    a
+}
+
+test "a small movement is no drag, a larger one in any direction is" {
+    for (x, y, far) in [(0.0f32, 0.0f32, false), (5.9, 5.9, false), (-5.9, 0.0, false), (6.0, 0.0, true), (0.0, -6.0, true), (-40.0, 3.0, true)] { assert is_far(100.0, 50.0, 100.0 + x, 50.0 + y) == far }
+}
+
+test "a tab lands between the two whose middles are beside the pointer" {
+    let tabs: Vec<ui.Rect> = [ui.Rect { x: 100.0, y: 0.0, w: 100.0, h: 36.0 }, ui.Rect { x: 202.0, y: 0.0, w: 200.0, h: 36.0 }, ui.Rect { x: 404.0, y: 0.0, w: 100.0, h: 36.0 }]
+    for (x, gap) in [(0.0f32, 0u64), (149.0, 0), (151.0, 1), (301.0, 1), (303.0, 2), (453.0, 2), (455.0, 3), (900.0, 3)] { assert gap_at(tabs.view_of(), x) == gap }
+    // Before itself and right after itself it stays where it is.
+    assert [place_in_gap(1, g) for g in 0..4] == [0, 1, 1, 2]
+}
+
+test "every tab knows its place after one of them has moved" {
+    for n in 2..6 { for from in 0..n { for to in 0..n {
+        let all = [i for i in 0..n]
+        let one = all.try_remove(from) ?? 99
+        all.insert(to, one) ?? ()
+        for i in 0..n { assert all[place_after(i, from, to)] == i }
+    } } }
+}
+
+test "the nearest edge of a pane counts, and its middle none" {
+    let r = ui.Rect { x: 100.0, y: 50.0, w: 400.0, h: 200.0 }
+    for (x, y, want) in [(110.0f32, 150.0f32, Option<Way>.Some(.Left)), (490.0, 150.0, .Some(.Right)), (300.0, 55.0, .Some(.Up)), (300.0, 245.0, .Some(.Down)), (300.0, 150.0, .None), (120.0, 54.0, .Some(.Up)), (104.0, 70.0, .Some(.Left))] { assert edge_at(r, x, y) == want }
+    assert half_of(r, .Right) == ui.Rect { x: 300.0, w: 200.0, ..r } && half_of(r, .Down) == ui.Rect { y: 150.0, h: 100.0, ..r }
+}
+
+test "the arrows lead to every side of every other pane" {
+    let a = three_panes()
+    let .Some(l) = a.layout else { assert false; return }
+    let areas = l.areas(a.main_area())
+    let seen: Vec<(str, Way)> = [("t2", Way.Right)]
+    let n: u64 = 0
+    while n < seen.len() {
+        for way in SIDES { let next = step_side(areas.view_of(), "t1", seen[n].0, seen[n].1, way); if !seen.contains(next) { seen.push(next) } }
+        n += 1
+    }
+    assert seen.len() == 8 && !seen.any({ s => s.0 == "t1" })
+}
+
+test "a tab that is dragged stands where the line was, and the same one is still shown" {
+    let a = tabs_of(4, 1700.0, 800.0)
+    a.update(.ShowTab { at: 1 }, S)
+    let (w, sh) = row_scene(mut a)
+    let _ = done(mut a)
+    let was = a.panes[0].id.clone()
+    let (from, to) = (mid_of(rect_of(w, tab_part(0))), rect_of(w, tab_part(2)))
+    let end = (to.x + to.w - 10.0, 15.0f32)
+    holds_over(mut a, mut w, mut sh, from, end)
+    // Nothing has moved yet. The line is between the third tab and the fourth one.
+    assert a.is_dragging() && row_names(a) == ["name-t1", "name-t2", "name-t3", "name-t4"]
+    let line = rect_of(w, mark_part())
+    assert line.w > 0.0 && (line.x + line.w / 2.0 - (to.x + to.w)).abs() <= 2.0
+    lets_fall(mut a, mut w, mut sh, end)
+    assert !a.is_dragging() && row_names(a) == ["name-t2", "name-t3", "name-t1", "name-t4"]
+    assert shown_at(a) == 0 && a.panes.len() == 1 && a.panes[0].id == was && a.moved && done(mut a).is_empty()
+    assert rect_of(w, mark_part()).w == 0.0
+    // To the left as well, and the one that is shown itself.
+    let (own, first) = (mid_of(rect_of(w, tab_part(0))), mid_of(rect_of(w, tab_part(3))))
+    drags_to(mut a, mut w, mut sh, first, (rect_of(w, tab_part(0)).x + 3.0, 15.0))
+    assert row_names(a) == ["name-t4", "name-t2", "name-t3", "name-t1"] && shown_at(a) == 1
+    drags_to(mut a, mut w, mut sh, mid_of(rect_of(w, tab_part(1))), (1200.0, 15.0))
+    assert row_names(a) == ["name-t4", "name-t3", "name-t1", "name-t2"] && shown_at(a) == 3 && a.panes[0].id == was
+    assert own.0 > 0.0 && harm(mut a).is_empty()
+}
+
+test "a click on a tab, a row or a head stays a click, also if the hand shakes" {
+    let a = tabs_of(3, 1700.0, 800.0)
+    let (w, sh) = row_scene(mut a)
+    let (x, y) = mid_of(rect_of(w, tab_part(0)))
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, x, y)
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_MOVE, x + 4.0, y - 3.0)
+    assert !a.is_dragging()
+    lets_fall(mut a, mut w, mut sh, (x + 4.0, y - 3.0))
+    assert shown_at(a) == 0 && a.drag is .None && row_names(a) == ["name-t1", "name-t2", "name-t3"]
+    let at = grip_of(w, "t3")
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, at.0, at.1)
+    lets_fall(mut a, mut w, mut sh, at)
+    assert shown_at(a) == 2
+    let b = three_panes()
+    let (v, bh) = row_scene(mut b)
+    let (was, name) = (order_now(b), head_of(b, "t2"))
+    let _ = feels(mut b, mut v, mut bh, ui.engine.EV_DOWN, name.0, name.1)
+    lets_fall(mut b, mut v, mut bh, name)
+    assert order_now(b) == was && b.panes[b.focus].id == "t2"
+}
+
+test "a tab that is let go where it was, or elsewhere, is not shown by that and stays where it is" {
+    let a = tabs_of(3, 1700.0, 800.0)
+    let (w, sh) = row_scene(mut a)
+    let r = rect_of(w, tab_part(0))
+    for to in [(r.x + 20.0, 20.0f32), (rect_of(w, tab_part(1)).x + 4.0, 20.0), (900.0, 400.0), (60.0, 15.0), (a.w - 20.0, 10.0)] {
+        drags_to(mut a, mut w, mut sh, mid_of(r), to)
+        assert row_names(a) == ["name-t1", "name-t2", "name-t3"] && shown_at(a) == 2 && a.drag is .None && a.panes[0].id == "t3"
+    }
+    // Its cross does not drag it, and neither does a name that is being typed.
+    hover_on(mut a, mut w, mut sh, tab_part(2))
+    let cross = mid_of(rect_of(w, tab_part(2).child("close")))
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, cross.0, cross.1)
+    assert a.drag is .None
+    lets_fall(mut a, mut w, mut sh, (900.0, 400.0))
+    a.rename_tab(0)
+    row_again(mut a, mut w, mut sh)
+    let _ = feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, r.x + 30.0, 18.0)
+    assert a.drag is .None
+}
+
+test "a row that is too long scrolls while a tab is held at its end, and stops there" {
+    let a = tabs_of(9, 1000.0, 700.0)
+    a.update(.ShowTab { at: 0 }, S)
+    let (w, sh) = row_scene(mut a)
+    assert a.row_is_full && a.row_x == 0.0
+    let strip = rect_of(w, top_part("strip"))
+    holds_over(mut a, mut w, mut sh, mid_of(rect_of(w, tab_part(0))), (end_of(strip) - 4.0, 15.0))
+    let (now, last) = (S, -1.0f32)
+    while a.row_x != last { last = a.row_x; now += 20_000_000; a.aim_drag(w, now); row_again(mut a, mut w, mut sh) }
+    assert tab_in_view(w, 8) && a.row_x > 200.0
+    lets_fall(mut a, mut w, mut sh, (end_of(strip) - 4.0, 15.0))
+    assert row_names(a)[8] == "name-t1" && shown_at(a) == 8
+}
+
+test "a pane lands on each side of each other pane, exactly where it was lit" {
+    for id in ["t1", "t2", "t3"] { for to in ["t1", "t2", "t3"] { for side in SIDES {
+        if id == to { continue }
+        let a = three_panes()
+        let (w, sh) = row_scene(mut a)
+        let (was, land) = (order_now(a), a.landing(id, to, side))
+        let at = side_of(a, to, side)
+        holds_over(mut a, mut w, mut sh, head_of(a, id), at)
+        assert a.drag is .Some(d) && d.spot == Target.Beside { to: to.clone(), side }
+        let lit = rect_of(w, lit_part())
+        assert lit == land.rect && order_now(a) == was && done(mut a).is_empty()
+        lets_fall(mut a, mut w, mut sh, at)
+        assert everybody(a) == ["t1", "t2", "t3"] && a.panes.len() == 3
+        if land.why.is_empty() {
+            let now = a.areas()
+            assert now[a.pane_of(id) ?? 99] == lit && a.panes[a.focus].id == id && order_now(a) != was
+            // It is beside the other one, on that side.
+            let .Some(l) = a.layout else { assert false; return }
+            assert toward(l.areas(a.main_area()).view_of(), to, side) == .Some(id.clone())
+            a.update(.BringBack { entry: a.entries }, S)
+        } else { assert land.why == "It is there already" }
+        assert order_now(a) == was && harm(mut a).is_empty()
+    } } }
+}
+
+test "a pane that has no room says so and stays" {
+    let a = three_panes(SIDE_W + STRIP_W + 2.0 * MIN_PANE_W + GAP + 10.0)
+    let (w, sh) = row_scene(mut a)
+    let was = order_now(a)
+    let at = side_of(a, "t2", .Left)
+    // In a third column nobody would have the least width.
+    holds_over(mut a, mut w, mut sh, head_of(a, "t3"), side_of(a, "t1", .Right))
+    assert a.drag is .Some(d) && a.spot_says(d) == NO_ROOM && rect_of(w, lit_part()).w > 0.0
+    lets_fall(mut a, mut w, mut sh, side_of(a, "t1", .Right))
+    assert order_now(a) == was && a.remark is .Some(r) && r.text == "There is no room, so nothing was moved."
+    assert at.0 > 0.0
+}
+
+test "letting go in the middle of a pane, on itself or outside moves nothing" {
+    let a = three_panes()
+    let (w, sh) = row_scene(mut a)
+    let was = order_now(a)
+    for to in [mid_of(a.areas()[1]), mid_of(a.areas()[0]), (a.areas()[0].x + 20.0, 400.0), (100.0, 500.0), (700.0, 10.0), (-50.0, -50.0), (a.w - 5.0, 300.0)] {
+        drags_to(mut a, mut w, mut sh, head_of(a, "t1"), to)
+        assert order_now(a) == was && a.drag is .None && a.pressed is .None
+    }
+    // A pane is not put into a space by its head.
+    drags_to(mut a, mut w, mut sh, head_of(a, "t1"), space_of_list(w, "C:\\code"))
+    assert order_now(a) == was && harm(mut a).is_empty()
+}
+
+test "an agent from the list comes beside a pane, out of the tab that it was in" {
+    for side in SIDES {
+        let a = three_panes()
+        a.update(.OpenInTab { id: "t4" }, S)
+        a.update(.ShowTab { at: 0 }, S)
+        let (w, sh) = row_scene(mut a)
+        let _ = done(mut a)
+        let land = a.landing("t4", "t1", side)
+        assert land.why.is_empty() && a.spaces[0].tabs.len() == 2
+        drags_to(mut a, mut w, mut sh, grip_of(w, "t4"), side_of(a, "t1", side))
+        assert everybody(a) == ["t1", "t2", "t3", "t4"] && a.spaces[0].tabs.len() == 1 && a.panes[a.focus].id == "t4"
+        assert a.areas()[a.pane_of("t4") ?? 99] == land.rect
+        let all = done(mut a)
+        assert all.count({ e => e == "attach t4" }) == 1 && !all.any({ e => e.starts_with("attach ") && e != "attach t4" }) && !all.any({ e => e.starts_with("kill") || e.starts_with("remove") || e.starts_with("detach") || e.starts_with("run") })
+    }
+}
+
+test "one that is in this tab already only changes its place, and is not asked for again" {
+    let a = three_panes()
+    let (w, sh) = row_scene(mut a)
+    drags_to(mut a, mut w, mut sh, grip_of(w, "t3"), side_of(a, "t1", .Left))
+    assert everybody(a) == ["t1", "t2", "t3"] && a.areas()[a.pane_of("t3") ?? 99].x == SIDE_W
+    assert !done(mut a).any({ e => e.starts_with("attach ") || e.starts_with("detach ") })
+}
+
+test "an agent goes into the empty pane that it is dragged to, and into a space without tabs" {
+    let a = three_panes()
+    a.update(.Split { at: 0, down: true }, S)
+    a.set_focus(1, S)
+    let empty = a.panes[3].id.clone()
+    let (w, sh) = row_scene(mut a)
+    let _ = done(mut a)
+    let place = a.areas()[3]
+    drags_to(mut a, mut w, mut sh, grip_of(w, "t4"), side_of(a, empty, .Up))
+    assert a.pane_of(empty) is .None && a.areas()[a.pane_of("t4") ?? 99] == place && everybody(a) == ["t1", "t2", "t3", "t4"]
+    let b = tabs_of(2, 1400.0, 800.0, false)
+    let (v, bh) = row_scene(mut b)
+    drags_to(mut b, mut v, mut bh, grip_of(v, "t2"), (800.0, 400.0))
+    assert b.panes.len() == 1 && b.panes[0].id == "t2"
+}
+
+test "an agent that is dragged onto a space goes there as with the menu" {
+    let (a, b) = (three_panes(), three_panes())
+    for i in 0..2 { if i == 0 { a.spaces.push(Space { folder: "C:\\web", tabs: [] }) } else { b.spaces.push(Space { folder: "C:\\web", tabs: [] }) } }
+    let (w, sh) = row_scene(mut a)
+    // Its own space is no place to go to.
+    drags_to(mut a, mut w, mut sh, grip_of(w, "t2"), space_of_list(w, "C:\\code"))
+    assert a.chosen == .Some(0) && a.space_of("t2") == .Some(0) && a.panes.len() == 3
+    drags_to(mut a, mut w, mut sh, grip_of(w, "t2"), space_of_list(w, "C:\\web"))
+    b.update(.Move { id: "t2", to: .Some(1) }, S)
+    assert a.space_of("t2") == .Some(1) && a.chosen == b.chosen && a.spaces == b.spaces && a.homes == b.homes
+    assert everybody(a) == ["t1", "t2", "t3"] && harm(mut a).is_empty()
+}
+
+test "Escape, another button and another window end a drag, and letting go after that is no click" {
+    for how in ["escape", "right", "middle", "window"] {
+        let a = tabs_of(3, 1700.0, 800.0)
+        let (w, sh) = row_scene(mut a)
+        let to = (rect_of(w, tab_part(1)).x + 90.0, 15.0f32)
+        holds_over(mut a, mut w, mut sh, mid_of(rect_of(w, tab_part(0))), to)
+        assert a.is_dragging()
+        match how {
+            "escape" => assert strikes(mut a, w, ESC)
+            "window" => { let _ = feels(mut a, mut w, mut sh, ui.engine.EV_BLUR, 0.0, 0.0) }
+            _ => assert feels(mut a, mut w, mut sh, ui.engine.EV_DOWN, to.0, to.1, if how == "right" { 1 } else { 2 }) == .Takes
+        }
+        assert ("$how", a.drag is .None) == ("$how", true)
+        let back = mid_of(rect_of(w, tab_part(0)))
+        let _ = feels(mut a, mut w, mut sh, ui.engine.EV_MOVE, back.0, back.1)
+        lets_fall(mut a, mut w, mut sh, back)
+        assert ("$how", shown_at(a), row_names(a)) == ("$how", 2, ["name-t1", "name-t2", "name-t3"]) && a.pressed is .None && harm(mut a).is_empty()
+    }
+}
+
+test "keys and the wheel are for nobody while something is dragged, also if a key is held down after that" {
+    let a = three_panes()
+    let (w, sh) = row_scene(mut a)
+    holds_over(mut a, mut w, mut sh, head_of(a, "t1"), side_of(a, "t2", .Up))
+    assert strikes(mut a, w, 121) && strikes(mut a, w, ui.engine.HOST_KEY_ENTER) && a.is_dragging()
+    assert a.drag_hears(w, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 121, b: 0, t_ns: 0 }, S) == .Takes
+    assert strikes(mut a, w, ESC)
+    let again = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: ui.engine.MOD_REPEAT, a: ESC, b: 0, t_ns: 0 }
+    assert a.drag_hears(w, again, S) == .Passes && !a.goes_on(again, ui.NO_KEY)
+}
+
+/// What can change while something is dragged.
+const CHANGES: [str; 9] = ["an end", "one goes", "one comes", "a tab closes", "a pane closes", "a split", "a box", "the connection", "another space"]
+
+priv fn changes(mut a: App, what: str) {
+    match what {
+        "an end" => a.receive(note("thread.changed", std.json.encode(info("t4", .Exited))), S)
+        "one goes" => a.receive(note("thread.removed", "{\"id\":\"t4\"}"), S)
+        "one comes" => a.receive(note("thread.changed", std.json.encode(info("t8", .Working))), S)
+        "a tab closes" => a.close_tab(1, S)
+        "a pane closes" => a.close_pane(2, S)
+        "a split" => a.split(0, true, S)
+        "a box" => a.dialog = .Notice { why: "Something." }
+        "the connection" => a.lost("it broke")
+        _ => { a.spaces.push(Space { folder: "C:\\web", tabs: [] }); a.show_space(1, S) }
+    }
+}
+
+test "a drag ends without doing anything if something changes meanwhile, also right before it is let go" {
+    for what in CHANGES { for thing in ["tab", "pane", "row", "keys"] { for late in [false, true] {
+        let a = three_panes()
+        a.update(.OpenInTab { id: "t4" }, S)
+        a.update(.ShowTab { at: 0 }, S)
+        let (w, sh) = row_scene(mut a)
+        let to = if thing == "tab" { (rect_of(w, tab_part(1)).x + 92.0, 15.0f32) } else { side_of(a, "t1", .Left) }
+        match thing {
+            "tab" => holds_over(mut a, mut w, mut sh, mid_of(rect_of(w, tab_part(0))), to)
+            "pane" => holds_over(mut a, mut w, mut sh, head_of(a, "t3"), to)
+            "row" => holds_over(mut a, mut w, mut sh, grip_of(w, "t4"), to)
+            _ => a.update(.Drag(.Place { id: "t3" }), S)
+        }
+        assert ("$what $thing", a.is_dragging()) == ("$what $thing", true)
+        changes(mut a, what)
+        let (order, names, all) = (order_now(a), row_names(a), everybody(a))
+        let _ = done(mut a)
+        if !late { a.aim_drag(w, S); assert a.drag is .None }
+        if thing == "keys" { let _ = strikes(mut a, w, ui.engine.HOST_KEY_ENTER) } else { let _ = a.drag_hears(w, ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0, a: (to.0 * 16.0).to_i32(), b: (to.1 * 16.0).to_i32(), t_ns: 0 }, S) }
+        assert a.drag is .None
+        assert "$what $thing $late ${order_now(a)} ${row_names(a)} ${everybody(a)}" == "$what $thing $late $order $names $all"
+        assert harm(mut a).is_empty()
+    } } }
+}
+
+test "what an agent does meanwhile ends no drag" {
+    let a = three_panes()
+    let (w, sh) = row_scene(mut a)
+    holds_over(mut a, mut w, mut sh, head_of(a, "t1"), side_of(a, "t2", .Up))
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Blocked))), S)
+    a.receive(output("t3", "more"), S)
+    a.tick(2 * S)
+    a.aim_drag(w, 2 * S)
+    assert a.is_dragging()
+}
+
+test "the keys choose a place for a pane or an agent, and Enter takes it" {
+    let a = three_panes()
+    a.update(.OpenInTab { id: "t4" }, S)
+    a.update(.ShowTab { at: 0 }, S)
+    a.set_focus(0, S)
+    let (w, sh) = row_scene(mut a)
+    let was = order_now(a)
+    a.update(.Drag(.Place { id: "t1" }), S)
+    row_again(mut a, mut w, mut sh)
+    assert a.is_dragging() && order_now(a) == was && rect_of(w, lit_part()).w > 0.0 && a.remark is .Some(r) && r.text.contains("Arrows: other places. Enter: take it. Escape: leave it.")
+    // Escape leaves everything, and the line goes.
+    assert strikes(mut a, w, ESC) && a.drag is .None && a.remark is .None && order_now(a) == was
+    a.update(.Drag(.Place { id: "t1" }), S)
+    // The Enter that has chosen the entry is still down.
+    assert strikes(mut a, w, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT) && a.is_dragging()
+    a.drag = match a.drag { .Some(d) => .Some(Drag { spot: .Beside { to: "t2", side: .Right }, ..d.clone() }), .None => .None }
+    for (key, to, side) in [(ui.engine.HOST_KEY_DOWN, "t2", Way.Down), (ui.engine.HOST_KEY_DOWN, "t3", .Up), (ui.engine.HOST_KEY_DOWN, "t3", .Down)] { assert strikes(mut a, w, key) && a.drag is .Some(d) && d.spot == Target.Beside { to: to.clone(), side } }
+    let land = a.landing("t1", "t3", .Down)
+    assert strikes(mut a, w, ui.engine.HOST_KEY_ENTER) && a.drag is .None && a.areas()[a.pane_of("t1") ?? 99] == land.rect && a.panes[a.focus].id == "t1"
+    // One of another tab.
+    a.update(.Drag(.Place { id: "t4" }), S)
+    assert strikes(mut a, w, ui.engine.HOST_KEY_ENTER) && a.panes.len() == 4 && everybody(a) == ["t1", "t2", "t3", "t4"] && a.spaces[0].tabs.len() == 1 && harm(mut a).is_empty()
+}
+
+test "the menus and the field have what the mouse does, or say why not" {
+    let a = tabs_of(3, 1700.0, 900.0)
+    assert action(a, "move tab right").why == "It is the last tab" && action(a, "move tab left").why.is_empty() && action(a, "place").why == "Only one pane here"
+    a.update(action(a, "move tab left").m.clone(), S)
+    assert row_names(a) == ["name-t1", "name-t3", "name-t2"] && shown_at(a) == 1
+    a.update(action(a, "move tab right").m.clone(), S)
+    assert row_names(a) == ["name-t1", "name-t2", "name-t3"]
+    assert menu_on(a, about_tab(a, 0)).contains("move tab right") && !menu_on(a, about_tab(a, 0)).contains("move tab left")
+    assert menu_on(a, .Thread { id: "t1" }).contains("place") && menu_on(a, .Thread { id: "t3" }).contains("(place: Only one pane here)")
+    let b = three_panes()
+    assert action(b, "place").why.is_empty() && menu_on(b, .Row).contains("place") && action(b, "move tab left").why == "Only one tab here"
+    b.update(.Alone { at: 0 }, S)
+    assert action(b, "place").why == "Show all panes first"
+    let (w, sh) = row_scene(mut b)
+    let at = (b.areas()[0].x + 20.0, 400.0f32)
+    holds_over(mut b, mut w, mut sh, grip_of(w, "t4"), at)
+    assert b.drag is .Some(d) && b.spot_says(d) == "Show all panes first"
+    lets_fall(mut b, mut w, mut sh, at)
+    assert b.panes.len() == 3 && b.alone == .Some("t1")
+    b.link = .Starting
+    assert action(b, "place").why == "The server is starting"
+}
+
+test "a name that is being typed goes with its tab" {
+    let a = tabs_of(3, 1700.0, 900.0)
+    a.rename_tab(0)
+    a.move_tab(0, 2)
+    assert a.renaming is .Some((at, _)) && at == 2
+}
+
+test "what is dragged is drawn inside the window, also in a narrow one, and takes no press" {
+    for (wide, high) in [(1700.0f32, 1000.0f32), (980.0, 560.0), (1360.0, 800.0)] {
+        let a = three_panes(wide, high)
+        let (w, sh) = row_scene(mut a)
+        let held = ui.key("all").child("dragging").child("held").child("chip")
+        for to in [(a.w - 2.0, a.h - 2.0), (a.w - 60.0, 300.0), (300.0, a.h - 3.0), (SIDE_W + 10.0, 60.0)] {
+            holds_over(mut a, mut w, mut sh, head_of(a, "t2"), to)
+            let r = rect_of(w, held)
+            assert r.w > 0.0 && r.x >= 0.0 && r.y >= 0.0 && end_of(r) <= a.w && r.y + r.h <= a.h
+            let lit = rect_of(w, lit_part())
+            assert lit.w == 0.0 || (lit.x >= SIDE_W && end_of(lit) <= a.w && lit.y + lit.h <= a.h)
+            assert strikes(mut a, w, ESC)
+            let _ = feels(mut a, mut w, mut sh, ui.engine.EV_UP, to.0, to.1)
+        }
+        assert rect_of(w, held).w == 0.0 && everybody(a) == ["t1", "t2", "t3"]
+    }
+}
+
+test "what moves a tab in its menu moves that one, also after the others have changed places" {
+    let a = tabs_of(4, 1700.0, 900.0)
+    a.show_menu(about_tab(a, 2), .Some(Anchor { x: 400.0, y: 300.0 }))
+    a.move_tab(0, 3)
+    assert row_names(a) == ["name-t2", "name-t3", "name-t4", "name-t1"]
+    a.update(.Chosen { key: "move tab left" }, S)
+    assert row_names(a) == ["name-t3", "name-t2", "name-t4", "name-t1"] && harm(mut a).is_empty()
+}
+
+test "the Enter that was for a place goes to no agent if something has changed" {
+    let sh = ui.Window.headless(.Dark)
+    let a = pair()
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    redraw_all(mut a, mut w, mut sh)
+    let id = a.panes[a.focus].id.clone()
+    a.update(.Drag(.Place { id }), S)
+    assert a.is_dragging()
+    let other = (a.threads.find_index({ t => a.pane_of(t.id) is .None })) ?? 0
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: .Exited, ..a.threads[other].clone() })), S)
+    a.tick(S)
+    a.aim_drag(w, S)
+    let took = strikes(mut a, w, ui.engine.HOST_KEY_ENTER)
+    assert took || a.dialog != .None
+}
+
+test "the button that is still held after a drag has ended is for no program" {
+    let sh = ui.Window.headless(.Dark)
+    let a = pair()
+    let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+    redraw_all(mut a, mut w, mut sh)
+    let (from, to) = (head_of(a, a.panes[0].id), mid_of(a.areas()[1]))
+    holds_over(mut a, mut w, mut sh, from, to)
+    assert a.is_dragging()
+    let other = (a.threads.find_index({ t => a.pane_of(t.id) is .None })) ?? 0
+    a.threads[other].status = .Exited
+    a.aim_drag(w, S)
+    assert !a.is_dragging()
+    let u = a.pointer(ui.engine.EV_UP, to.0, to.1, S)
+    assert u == .Controls
+}
