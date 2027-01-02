@@ -227,6 +227,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
+| Ctrl+Shift+M | Send the selected text of a terminal, or the last answer of a chat, to another agent |
 | Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, or the panes as they were before they were arranged, and with more presses what was before that |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
@@ -742,6 +743,14 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
   Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
+
+### Sending text to another agent
+
+Mark text in a terminal and press Ctrl+Shift+M, or choose "Send to…" in the menu of the right button. In a chat the same key takes the
+last answer. The field that finds agents then asks which one is to get it, those of the same space first. The text stands in the
+field of that agent's chat, or on its card if it runs in a terminal: as a quote, below a line that says whose it is, its folder and its
+branch. You can change it there, and nothing is sent before you press Enter. Agents that have ended, and those to which Vein cannot
+write, are not in the list.
 
 ### What you have written and not sent
 

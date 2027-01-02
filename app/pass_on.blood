@@ -1,0 +1,77 @@
+/// Text of one agent goes to another: what is marked in a terminal, or the last answer of a chat. The field that finds agents asks for
+/// whom it is. Then it stands in that one's field as a quote, and only the person sends it.
+namespace app
+
+/// A text that looks for its agent. It is from agent `from`, and a quote already.
+@derive(Eq, Show) struct Passing { from: str, text: str }
+
+@derive(Eq, Show) enum PassMsg {
+    /// Asks who gets what is marked in agent `id`, or its last answer.
+    Ask { id: str },
+    To { id: str, text: str },
+}
+
+/// From this size on the person is told how large it is.
+priv const WORTH_TELLING: u64 = 2000
+
+/// What agent `id` has to pass on, as it stands there, or nothing.
+priv fn App.to_pass(a: App, id: str) -> str {
+    let .Some(at) = a.pane_of(id) else { return "" }
+    if a.panes[at].talk is .Some(t) { return match t.last_answer() { .Some(n) => t.text_of(n), .None => "" } }
+    if a.panes[at].term.selection is .None { return "" }
+    tidied_from(a.panes[at].term, a.panes[at].term.term.selected_text())
+}
+
+/// Whose text it is and where that one works.
+priv fn App.source_of(a: App, id: str) -> str {
+    let .Some(at) = a.thread(id) else { return "From ${a.name_of(id)} ($id)" }
+    let t = a.threads[at]
+    "From ${t.name} ($id), ${t.cwd}${match t.tree { .Some(tree) => ", branch ${tree.branch}", .None => "" }}"
+}
+
+/// Why agent `id` cannot be written to from here, or nothing.
+priv fn App.takes_no_quote(a: App, id: str) -> str {
+    if a.thread(id) is .Some(at) && a.threads[at].chat { return if a.threads[at].status == .Exited { "It has ended." } else { "" } }
+    a.takes_no_text(id)
+}
+
+/// Whether agent `id` can get what comes from `from`.
+fn App.can_get(a: App, id: str, from: str) -> bool { id != from && a.takes_no_quote(id).is_empty() }
+
+/// Passing on what agent `id` has. `here` is that its menu is open, which says whose it is.
+fn App.pass_action(a: App, id: str, here: bool) -> Action {
+    let chat = a.pane_of(id) is .Some(at) && (a.panes[at].talk is .Some(_))
+    let why = if a.to_pass(id).trim().is_empty() { if chat { "It has not answered yet" } else { "No text is selected" } } else if !a.threads.any({ t => a.can_get(t.id, id) }) { "No other agent can get it" } else { "" }
+    Action { key: if chat { "pass answer" } else { "pass on" }, label: if here { "Send to…" } else if chat { "Send the last answer to…" } else { "Send the selected text to…" }, sign: SIGN_SEND, keys: shortcut_keys(.PassOn), why, m: Msg.PassOn(.Ask { id: id.clone() }) }
+}
+
+fn App.pass_msg(mut a: App, m: PassMsg, now_ns: u64) {
+    match m {
+        .Ask { id } => {
+            let act = a.pass_action(id, false)
+            if a.dialog != .None { return }
+            if !act.why.is_empty() { a.say("${act.why}.", now_ns); return }
+            let text = quoted(a.source_of(id), a.to_pass(id))
+            if std.json.encode(text).len() > MAX_MESSAGE { a.say("That is too long for one message.", now_ns); return }
+            a.ask_whom(Passing { from: id.clone(), text })
+        }
+        .To { id, text } => a.pass_on(id, text, now_ns)
+    }
+}
+
+/// Puts `text` into the field of agent `id`: that of its conversation, or that of its card. What is being written there stays below it.
+priv fn App.pass_on(mut a: App, id: str, text: str, now_ns: u64) {
+    let why = a.takes_no_quote(id)
+    if !why.is_empty() { a.say("It was not put anywhere. $why", now_ns); return }
+    let name = one_line(a.name_of(id))
+    if a.thread(id) is .Some(at) && a.threads[at].chat {
+        a.give_text(id, text)
+        a.update(.Open { id: id.clone() }, now_ns)
+    } else {
+        a.put_on_card(id, text)
+        a.open_peek(id, .Elsewhere)
+    }
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    a.say("It stands in the field of $name${if n >= WORTH_TELLING { ", $n characters" } else { "" }}. Nothing is sent before you press Enter there.", now_ns)
+}
