@@ -52,6 +52,8 @@ tells whoever sent it, and `app/waiting.blood` is the list above the field.
 | Pull requests and checks on GitHub | `app/pulls.blood`, `work/hub_page.blood` |
 | Text from one agent to another | `app/pass_on.blood`, `app/quote.blood` |
 | Dropped files and pasted pictures | `app/given.blood`, `app/pictures.blood`, the end of `app/windows.blood` |
+| Agents that come back after a restart | `hub/kept.blood`, `hub/options.blood`, `hub/codex_files.blood`, `app/asleep.blood` |
+| Usage limits | `hub/limits.blood`, `chat/limits.blood`, `app/limits.blood`, which gets the time and the local clock passed in |
 | Text that was not sent | `app/drafts.blood`, `app/drafts_file.blood` |
 | Teams and plans | `hub/teams.blood`, `hub/plan.blood`, `vein/team.blood` |
 | The help, the guide, what agents are told | `vein/help.blood`, `docs/guide.md`, `skills/vein/SKILL.md` |

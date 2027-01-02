@@ -1,0 +1,101 @@
+namespace app
+
+/// 2027-01-02, 13:00 UTC, a Saturday.
+priv const NOON: u64 = 1_798_894_800
+
+/// A clock one hour ahead of UTC.
+priv fn hour_ahead(at_s: u64) -> Option<std.time.DateTime> { .Some(std.time.at_offset(std.time.Timestamp { ns: at_s.to_i64() * 1_000_000_000 }, 3600)) }
+
+priv fn limits_note(hours: u64, week: u64, agent: str = "claude") -> str { "{\"agent\":\"$agent\",\"hours\":{\"used\":$hours,\"resets\":${NOON + 1200}},\"week\":{\"used\":$week,\"resets\":${NOON + 3 * 86_400}},\"at\":${NOON - 180}}" }
+
+/// A window `h` points high that was told of these limits.
+priv fn told_limits(h: f32, notes: Vec<str>) -> App {
+    let a = three()
+    a.resized(1280.0, h, 0)
+    a.wall_s = NOON
+    a.receive(note("limits.changed", "[${std.text.join(notes, ",")}]"), 0)
+    a.step_limits({ at => hour_ahead(at) })
+    a
+}
+
+priv fn limits_scene(mut a: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(16384, a.w, a.h)
+    a.tick(1000 * SECOND)
+    redraw_all(mut a, mut w, mut sh)
+    w
+}
+
+priv fn limits_say(a: App) -> Vec<str> { ["${std.text.join([p.text.clone() for p in l.parts], " · ")}|${l.resets}" for l in a.limit_lines()] }
+
+test "the line of an agent, its tip, and what it says from 80 percent" {
+    let a = told_limits(900.0, [limits_note(42, 79), limits_note(80, 100, "codex")])
+    assert limits_say(a) == ["Claude 42% · week 79%|", "Codex 80% · week 100%|resets at 14:20, week on Tue at 14:00"]
+    assert a.limit_lines()[0].tip == "Claude · 5 hours 42%, resets at 14:20 · week 79%, resets on Tue at 14:00 · told 3 min ago"
+    assert limits_say(told_limits(900.0, [limits_note(79, 80)])) == ["Claude 79% · week 80%|week resets on Tue at 14:00"]
+}
+
+test "a limit that has begun anew is not shown, and a frame is drawn for that" {
+    let a = told_limits(900.0, [limits_note(91, 18)])
+    a.stale = false
+    a.wall_s = NOON + 1199
+    a.step_limits({ at => hour_ahead(at) })
+    assert !a.stale && limits_say(a) == ["Claude 91% · week 18%|resets at 14:20"]
+    a.wall_s = NOON + 1200
+    a.step_limits({ at => hour_ahead(at) })
+    assert a.stale && limits_say(a) == ["Claude week 18%|"]
+    a.wall_s = NOON + 3 * 86_400
+    assert limits_say(a).is_empty() && a.limit_tips().is_empty()
+}
+
+test "without a connection or without numbers there is no line" {
+    let a = told_limits(900.0, ["{\"agent\":\"claude\",\"at\":5}"])
+    assert limits_say(a).is_empty()
+    a = told_limits(900.0, [limits_note(42, 18)])
+    let sh = ui.Window.headless(.Dark)
+    assert rect_of(limits_scene(mut a, mut sh), limits_id()).h > 0.0
+    a.lost("gone")
+    assert limits_say(a).is_empty() && (limits_scene(mut a, mut sh).rect_of(limits_id()) is .None)
+}
+
+test "a time that no clock can show is left out" {
+    provide { std.sys.Host } { assert (local_at(std.u64.MAX) is .None) && (local_at(NOON) is .Some(_)) }
+    let a = told_limits(900.0, [limits_note(95, 18)])
+    a.receive(note("limits.changed", "[${limits_note(95, 18)}]"), 0)
+    a.step_limits({ _ => .None })
+    assert limits_say(a) == ["Claude 95% · week 18%|"]
+}
+
+test "the lines fit between the list and who waits, and a low window has none" {
+    for waits in [false, true] {
+        for h in [300.0f32, 479.0, 480.0, 719.0, 720.0, 1000.0] {
+            let a = told_limits(h, [limits_note(100, 100), limits_note(100, 100, "codex")])
+            if waits { needs_you(mut a, "t2", approve("q2", "rm t2"), 1000 * SECOND) }
+            let sh = ui.Window.headless(.Dark)
+            let w = limits_scene(mut a, mut sh)
+            let shown = w.rect_of(limits_id())
+            assert "$h $waits ${shown is .Some(_)}" == "$h $waits ${h >= if waits { 720.0 } else { 480.0 }}"
+            let .Some(r) = shown else { continue }
+            let (rows, next) = (rect_of(w, side_id().child("rows")), rect_of(w, side_id().child("next")))
+            assert rows.h >= 60.0 && rows.y + rows.h <= r.y && r.y + r.h <= if waits { next.y } else { h } && r.h <= 88.0
+            for agent in ["claude", "codex"] {
+                let line = limits_id().child(agent)
+                let last = rect_of(w, line.child("line").child("bar1"))
+                let resets = rect_of(w, line.child("resets").child("text"))
+                assert last.w == 24.0 && last.x + last.w <= SIDE_W - 12.0 && resets.w > 50.0 && resets.x + resets.w <= SIDE_W - 11.0
+            }
+        }
+    }
+}
+
+test "the tip of a line at the lower edge is above it" {
+    let a = told_limits(900.0, [limits_note(42, 18)])
+    let sh = ui.Window.headless(.Dark)
+    let w = limits_scene(mut a, mut sh)
+    let r = rect_of(w, limits_id().child("claude"))
+    a.point_at_signs(w, r.x + 20.0, r.y + 5.0, false, 1000 * SECOND)
+    assert a.tip is .Some(t) && t.text.starts_with("Claude · 5 hours 42%") && t.y + 30.0 <= r.y
+    a.tick(1001 * SECOND)
+    redraw_all(mut a, mut w, mut sh)
+    let chip = rect_of(w, ui.key("all").child("tip").child("chip"))
+    assert chip.h > 15.0 && chip.x >= 0.0 && chip.y + chip.h <= r.y && chip.w > 300.0
+}

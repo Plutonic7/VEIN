@@ -27,6 +27,7 @@ going, and wherever one sign stands for several agents, it is the first of these
 - A grey drop that is half full is busy in the background: the agent waits for what it has started.
 - A grey speech bubble rests too, but messages wait for it that are paused. "Go on" in its conversation sends them.
 - An empty drop is idle.
+- A moon is [asleep](#after-a-restart): the agent ran until the server ended.
 - A coffin has ended.
 
 A red star means that something has happened in it since you last looked. At the right is the logo of its agent. The
@@ -371,6 +372,31 @@ or it can get the task twice. Vein sends nothing a second time by itself.
 
 The task is only in the memory of the server and ends with it. A server from before this version knows no tasks: the form has
 no field for one then, and `vein run --task` says that the server has to be started again.
+
+### After a restart
+
+When the server ends, be it with Windows or by `vein server stop --force`, its agents end with it. Those of Claude Code and Codex
+that were running are in the list again afterwards, asleep, with their names, numbers, tabs and folders. Nothing starts by itself. "Wake" in the pane goes
+on with the conversation of one, and "Wake all" below the list with all of them, one after the other. In the command line it is
+`vein wake t3`. Nothing is said to the agent, so one that was in the middle of something waits for you to tell it to go on.
+
+- An agent that you never said anything to, one that you stopped, and any other program do not come back.
+- A Codex in a terminal does not tell which conversation it has. If more than one was begun in its folder since it started, Codex
+  shows its own list, and you choose.
+- Vein writes down with which options an agent was started, but not its messages or its own variables. One that was started with
+  variables of its own, or an option that Vein does not know, cannot be woken by a press. Its pane says so and gives you the
+  command for a terminal.
+- A chat shows what is said from then on. The agent still knows what was said before.
+- "Remove" takes one off the list. Its conversation stays with Claude Code or Codex.
+
+### Usage limits
+
+Below the list Vein shows how much of the five hours and of the week Claude Code and Codex have used. From 80 percent the line is
+amber and says when the limit resets. Rest the pointer on it to see both reset times and how old the numbers are. In a low window
+the lines are left out.
+
+Claude Code tells this only to its status line, so Vein starts it with one that shows nothing. If you have a status line of your
+own, Vein leaves it alone, and there are no numbers for Claude Code. Those of Codex come from the files of its conversations.
 
 ## The right edge
 
@@ -1009,6 +1035,7 @@ vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
+vein wake <id>
 vein rm <id> [--force | --keep] [--unsent]
 vein plan set [FILE]
 vein plan [show] [--json]
@@ -1176,7 +1203,7 @@ type anything.
 - An agent installed as a `.cmd` file cannot be given arguments that contain `" % & | < > ^ !` or a
   line break. Start it without them and use `vein send`.
 - Agents live as long as the server. `vein server stop --force`, signing out or restarting Windows
-  ends them.
+  ends them. Claude Code and Codex can be [woken](#after-a-restart) afterwards.
 - A chat is `claude -p` with JSON over its pipes, `codex app-server`, or for the other agents the
   [Agent Client Protocol](https://agentclientprotocol.com), version 1. These can change with an update. What Vein does not understand it leaves out, and a request that it cannot show it refuses.
 - In terminals, Claude Code and Codex are recognised by their window title and the last lines of their screen. An
