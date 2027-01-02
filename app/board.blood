@@ -1,0 +1,192 @@
+/// The board above the panes: all agents in four columns, which are the groups of the list by turn. Where it is, when it gives way,
+/// and when it has the keyboard.
+namespace app
+
+/// How high it is at least and at most, and how wide it has to be for four columns.
+const BOARD_LEAST_H: f32 = 132.0
+priv const BOARD_MOST_H: f32 = 280.0
+const BOARD_LEAST_W: f32 = 600.0
+/// What part of the room below the top row it takes between those two.
+priv const BOARD_SHARE: f32 = 0.32
+/// What the panes keep below it, if their arrangement does not need more. A terminal that is lower than this is hard to follow.
+const BELOW_BOARD_H: f32 = 240.0
+/// The line that stands there instead while there is no room for it.
+const BOARD_LINE_H: f32 = 30.0
+
+/// The columns from the left. The list has the same groups, in the order of how soon somebody should look.
+const COLUMNS: [WhoseTurn; 4] = [.You, .Working, .Finished, .Idle]
+
+/// What a column is called, the sign for it and its colour.
+fn WhoseTurn.column(t: WhoseTurn) -> (str, str, u32) { match t { .You => ("Waiting", SIGN_NEEDS_YOU, AMBER), .Working => ("Working", SIGN_WORKING, TEXT), .Finished => ("Done", SIGN_CHECK, GREEN), .Idle => ("Idle", SIGN_IDLE, DIM) } }
+
+@derive(Eq, Show)
+struct Overview {
+    /// Whether the person wants to have it.
+    on: bool = false,
+    /// Whether the pointer is over its columns, and the agent whose card it is on.
+    over: bool = false,
+    hovered: str = "",
+    /// Whether what is typed goes there, and to the card of which agent.
+    keys: bool = false,
+    at: str = "",
+    /// The card that has to come into sight.
+    bring: str = "",
+}
+
+@derive(Eq, Show)
+enum OverviewMsg {
+    /// Shows it, or closes it.
+    Toggle,
+    /// From the card of an agent to the one beside it.
+    Step { from: str, way: Way },
+    /// Gives the keyboard back to the pane.
+    Back,
+    /// The card of an agent that runs outside of Vein, which has no terminal here.
+    Outside { id: str },
+}
+
+/// What there is of it: nothing, all of it with this height, or only the line that says how many points it needs more, of its height
+/// or of its width.
+@derive(Copy, Eq, Show) enum BoardRoom { Off, Fits { h: f32 }, Short { down: bool, by: u64 } }
+
+/// The same above panes that have `w` points of width and need at least `least` points of height.
+fn App.board_room(a: App, w: f32, least: f32) -> BoardRoom {
+    if !a.overview.on || a.link != .Live { return .Off }
+    let spare = (a.h - TOP_H - GAP - std.num.max<f32>(least, BELOW_BOARD_H)).floor()
+    if w < BOARD_LEAST_W { return .Short { down: false, by: (BOARD_LEAST_W - w).ceil().to_u64() } }
+    if spare < BOARD_LEAST_H { return .Short { down: true, by: (BOARD_LEAST_H - spare).ceil().to_u64() } }
+    .Fits { h: std.num.min<f32>(spare, std.num.clamp<f32>(((a.h - TOP_H) * BOARD_SHARE).floor(), BOARD_LEAST_H, BOARD_MOST_H)) }
+}
+
+/// What it takes from the height of such panes.
+fn App.taken_by_board(a: App, w: f32, least: f32) -> f32 { match a.board_room(w, least) { .Off => 0.0, .Fits { h } => h + GAP, .Short { .. } => BOARD_LINE_H } }
+
+/// The least height that the panes need.
+fn App.least_h(a: App) -> f32 { if a.alone is .None && a.layout is .Some(l) { l.least(true) } else { MIN_PANE_H } }
+
+/// What there is of it now.
+fn App.board_now(a: App) -> BoardRoom { if a.is_large() { .Off } else { a.board_room(a.main_area().w, a.least_h()) } }
+
+/// Whether its columns are on screen.
+fn App.has_board(a: App) -> bool { a.board_now() is .Fits { .. } }
+
+/// Where it is, or the line in its place. Without either it has no height.
+fn App.overview_rect(a: App) -> ui.Rect {
+    let h: f32 = match a.board_now() { .Off => 0.0, .Fits { h } => h, .Short { .. } => BOARD_LINE_H - GAP }
+    ui.Rect { x: SIDE_W, y: TOP_H, w: a.main_area().w, h }
+}
+
+/// What the line says.
+fn BoardRoom.says(r: BoardRoom) -> str { if r is .Short { down, by } { "The board needs ${counted(by, "more point")} of ${if down { "height" } else { "width" }}." } else { "" } }
+
+fn App.overview_msg(mut a: App, m: OverviewMsg, now_ns: u64) {
+    match m {
+        // Without a server there is nobody to show.
+        .Toggle => if a.link == .Live { a.show_board(!a.overview.on, now_ns) }
+        .Step { from, way } => a.step_card(from, way)
+        .Back => a.give_board_keys(false)
+        .Outside { id } => a.say("${one_line(a.name_of(id))} runs outside of Vein, so there is no terminal to open.", now_ns)
+    }
+}
+
+/// Shows it or closes it. The panes get less height then, or have it again, and nothing else about them changes.
+fn App.show_board(mut a: App, on: bool, now_ns: u64) {
+    if a.overview.on == on { return }
+    // Behind a large view nobody would see it.
+    if on { a.uncover(now_ns) }
+    a.overview = Overview { on }
+    a.moved = true
+    a.stale = true
+    a.fit(now_ns)
+    a.fit_lines()
+}
+
+/// The columns with their agents, as they are held, so that one that is gone keeps its place for a while. Each column is there, also
+/// without anybody.
+fn App.board_columns(a: App) -> Vec<(WhoseTurn, Vec<str>)> {
+    let all = a.held_turns()
+    let none: Vec<str> = []
+    [(t, match all.find_index({ g => g.0 == t }) { .Some(at) => all[at].1.clone(), .None => none.clone() }) for t in COLUMNS]
+}
+
+/// The same with only those that have a card.
+priv fn App.cards(a: App) -> Vec<(WhoseTurn, Vec<str>)> { [(c.0, [id.clone() for id in c.1 if a.is_agent(id)]) for c in a.board_columns()] }
+
+/// The button that fills the card of `id`, if it has one. In another column it is another one.
+fn App.card_button(a: App, id: str) -> Option<ui.Id> {
+    for c in a.cards() { if c.1.contains(id) { return .Some(board_card(c.0, id).child("open")) } }
+    .None
+}
+
+/// Whether what is typed goes to the board.
+fn App.board_has_keys(a: App) -> bool { a.overview.keys && !a.edge_has_keys() && a.has_board() }
+
+/// Gives the keyboard to the card of the agent with the focus, or back to the panes. What happens by itself leaves it where it is.
+fn App.give_board_keys(mut a: App, on: bool) {
+    if on == a.overview.keys || (!on && a.edge.stays) || (on && !a.has_board()) { return }
+    if on { a.give_edge_keys(false); a.overview.at = a.focused_agent(); a.overview.bring = a.board_start() }
+    // The card still has the focus for a moment, and must not lead back.
+    else if a.board_key() is .Some(id) { a.key_at = id }
+    a.overview.keys = on
+    a.stale = true
+}
+
+/// The card that a key leads to: that of the last one, else the first. Empty if there is none.
+priv fn App.board_start(a: App) -> str {
+    if a.card_button(a.overview.at) is .Some(_) { return a.overview.at.clone() }
+    for c in a.cards() { if !c.1.is_empty() { return c.1[0].clone() } }
+    ""
+}
+
+/// The control of the board that gets the keyboard.
+fn App.board_key(a: App) -> Option<ui.Id> {
+    if a.dialog != .None || !a.board_has_keys() { return .None }
+    .Some(a.card_button(a.board_start()) ?? board_part("head").child("close").child("press"))
+}
+
+/// Goes from the card of `from` up or down in its column, or to the next column that has one, as near to the same height as it can.
+priv fn App.step_card(mut a: App, from: str, way: Way) {
+    let all = a.cards()
+    let .Some(col) = all.find_index({ c => c.1.contains(from) }) else { return }
+    let row = all[col].1.find_index({ id => id == from }) ?? 0
+    let to = match way {
+        .Up => all[col].1[std.num.max(row, 1) - 1].clone()
+        .Down => all[col].1[std.num.min(row + 1, all[col].1.len() - 1)].clone()
+        .Left | .Right => {
+            let beside = [i for i in 0..all.len() if !all[i].1.is_empty() && (if way == .Left { i < col } else { i > col })]
+            if beside.is_empty() { from.clone() } else { let c = beside[if way == .Left { beside.len() - 1 } else { 0 }]; all[c].1[std.num.min(row, all[c].1.len() - 1)].clone() }
+        }
+    }
+    a.overview.at = to.clone()
+    a.overview.bring = to
+    a.overview.keys = true
+    a.stale = true
+}
+
+/// The agent whose card has the control `focused`, or nothing.
+fn App.carded(a: App, focused: ui.Id) -> str {
+    if focused.is_none() || !a.has_board() { return "" }
+    for c in a.cards() { for id in c.1 { if board_card(c.0, id).child("open") == focused { return id.clone() } } }
+    ""
+}
+
+/// Whether a control at `r` is on the board.
+fn App.is_on_overview(a: App, r: ui.Rect) -> bool {
+    let (b, x) = (a.overview_rect(), r.x + r.w / 2.0)
+    b.h > 0.0 && x >= b.x && x < b.x + b.w && r.y >= b.y && r.y < b.y + b.h
+}
+
+/// A key has led to the control `focused` at `r`, or a step to another card. The keyboard is on the board then. Comes before
+/// `App.watch_keys`, which remembers what had it.
+fn App.reach_board(mut a: App, focused: ui.Id, by_key: bool, r: Option<ui.Rect>) {
+    if a.edge_has_keys() && a.overview.keys { a.overview.keys = false }
+    if focused == a.key_at || a.dialog != .None || !by_key || !a.has_board() { return }
+    if !(r is .Some(at) && a.is_on_overview(at)) { return }
+    let id = a.carded(focused)
+    if !id.is_empty() { a.overview.at = id.clone(); a.overview.bring = id }
+    if !a.edge_has_keys() { a.overview.keys = true }
+    a.stale = true
+}
+
+/// Whether Escape is for a view and not for the agent in a pane.
+fn App.takes_escape(a: App) -> bool { a.edge_takes_escape() || a.board_has_keys() }

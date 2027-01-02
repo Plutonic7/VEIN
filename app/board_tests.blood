@@ -1,0 +1,226 @@
+namespace app
+
+/// Nine agents in every state, in a window of the usual size, with the board on and `t5` open.
+priv fn with_board() -> App {
+    let a = all_states()
+    a.chosen = .Some(0)
+    a.update(.Open { id: "t5" }, a.now_ns)
+    a.update(.Overview(.Toggle), a.now_ns)
+    a.tick(a.now_ns)
+    a
+}
+
+priv fn columns_said(a: App) -> str { turns_said(a.board_columns()) }
+
+test "the board has the groups of the list, and a column for each also without anybody" {
+    let a = with_board()
+    a.answered = ["t7"]
+    a.update(.Tree(.Here { on: true }), a.now_ns)
+    a.update(.Tree(.Here { on: false }), a.now_ns)
+    a.tick(a.now_ns)
+    assert columns_said(a) == "You t4 t2 t3 t1, Working t6 t5, Finished t7, Idle t8"
+    opened_by_turn(mut a, a.now_ns)
+    for (turn, ids) in a.shown_turns() { assert a.board_columns().any({ c => c.0 == turn && c.1 == ids }) }
+    a.threads.retain { t => t.status == .Working }
+    a.update(.Tree(.ByTurn { on: false }), a.now_ns)
+    a.tick(a.now_ns)
+    a.tick(a.now_ns + 6 * SECOND)
+    assert columns_said(a) == "You , Working t5, Finished , Idle "
+}
+
+test "the switch for this space is the same for the list and the board, also while the list is closed" {
+    let a = with_board()
+    assert !a.shows(.Agents)
+    a.update(.Tree(.Here { on: true }), a.now_ns)
+    assert a.tree.here && columns_said(a) == "You t3 t1, Working t5, Finished , Idle t7" && a.turn_ended() == ["t9"]
+    a.update(.Overview(.Toggle), a.now_ns)
+    assert a.only_here() is .None
+}
+
+test "only who rests after something new is done" {
+    let a = with_board()
+    for i in 0..a.threads.len() { is_now(mut a, i, .Idle, .Plain, "") }
+    a.threads[0].task_waits = .Some(proto.TaskWaits { text: "Fix it", stage: .Waits })
+    a.threads[1].paused = 2
+    a.threads[2].asleep = true
+    a.threads[2].status = .Exited
+    a.unseen = ["t1", "t2", "t3", "t4"]
+    let all = a.turns()
+    assert all.find_index({ g => g.0 == .Finished }) is .Some(at) && all[at].1 == ["t4"]
+}
+
+test "a card under the pointer stays for five seconds, and so does one with the keyboard" {
+    for by_key in [false, true] {
+        let a = with_board()
+        let (t, first) = (a.now_ns, columns_said(a))
+        if by_key { a.shortcut(.Go(.Up), t); assert a.board_has_keys() } else { a.overview.over = true }
+        is_now(mut a, 4, .Idle, .Asks, "Which one?")
+        a.tick(t + SECOND)
+        assert columns_said(a) == first
+        a.tick(t + 5 * SECOND)
+        assert columns_said(a) == first
+        a.tick(t + 7 * SECOND)
+        assert columns_said(a) != first && columns_said(a) == turns_said([(c, match a.turns().find_index({ g => g.0 == c }) { .Some(at) => a.turns()[at].1.clone(), .None => [] }) for c in COLUMNS])
+    }
+    // Nobody is there: at once.
+    let b = with_board()
+    is_now(mut b, 4, .Idle, .Asks, "Which one?")
+    b.tick(b.now_ns + SECOND)
+    assert b.board_columns()[0].1.contains("t5")
+}
+
+test "the panes are below the board, and the view at the right edge keeps its height" {
+    let a = with_board()
+    a.resized(1800.0, 900.0, a.now_ns)
+    let (r, m) = (a.overview_rect(), a.main_area())
+    assert a.has_board() && r.h >= BOARD_LEAST_H && m.y == r.y + r.h + GAP && m.y + m.h == 900.0 && m.h >= BELOW_BOARD_H
+    a.update(.Edge(.Press { tool: .Questions }), a.now_ns)
+    assert a.has_board() && a.edge_rect().y == TOP_H && a.edge_rect().h == 900.0 - TOP_H && a.overview_rect().w == a.main_area().w
+    a.update(.Overview(.Toggle), a.now_ns)
+    assert !a.has_board() && a.main_area().y == TOP_H
+}
+
+test "the board gives way before the panes get too low or it gets too narrow, and says how much it needs" {
+    let a = with_board()
+    for (w, h, down) in [(1280.0f32, 400.0f32, true), (820.0, 900.0, false)] {
+        a.resized(w, h, a.now_ns)
+        let .Short { down: needs, by } = a.board_now() else { assert false; return }
+        assert needs == down && by > 0 && !a.has_board() && a.main_area().y == TOP_H + BOARD_LINE_H
+        assert a.board_now().says() == "The board needs $by more points of ${if down { "height" } else { "width" }}."
+        // With exactly that much more it is there, and with a point less it is not.
+        let more = by.to_f32()
+        a.resized(if down { w } else { w + more - 1.0 }, if down { h + more - 1.0 } else { h }, a.now_ns)
+        assert !a.has_board()
+        a.resized(if down { w } else { w + more }, if down { h + more } else { h }, a.now_ns)
+        assert a.has_board() && a.main_area().h >= BELOW_BOARD_H && a.overview_rect().h >= BOARD_LEAST_H
+    }
+}
+
+test "in every window the panes keep their least height, and the board is whole or not there" {
+    for wide in [700.0f32, 860.0, 1000.0, 1280.0, 1920.0] { for high in [300.0f32, 400.0, 520.0, 700.0, 1100.0] { for panes in 1..4 { for tool in [false, true] {
+        let a = all_states()
+        a.chosen = .Some(0)
+        a.resized(wide, high, a.now_ns)
+        a.update(.Open { id: "t5" }, a.now_ns)
+        for n in 1..panes { a.update(.Split { at: 0, down: n == 1 }, a.now_ns) }
+        if tool { a.update(.Edge(.Press { tool: .Questions }), a.now_ns) }
+        let least = a.least_h()
+        let low = a.h - TOP_H < least + BOARD_LINE_H
+        a.update(.Overview(.Toggle), a.now_ns)
+        let (b, m) = (a.overview_rect(), a.main_area())
+        assert m.y + m.h == high && b.y + b.h <= m.y && b.h >= 0.0 && a.edge_rect().h == high - TOP_H
+        if a.has_board() { assert b.h >= BOARD_LEAST_H && b.w >= BOARD_LEAST_W && m.h >= least && m.h >= BELOW_BOARD_H } else { assert m.h == high - TOP_H - BOARD_LINE_H && (low || m.h >= least) }
+    } } } }
+}
+
+test "a split that the window has room for is not refused because of the board, which makes room then" {
+    let a = with_board()
+    a.resized(1280.0, 480.0, a.now_ns)
+    assert a.has_board()
+    a.update(.Split { at: 0, down: true }, a.now_ns)
+    assert a.panes.len() == 2 && !a.has_board()
+    for r in a.areas() { assert r.h >= MIN_PANE_H }
+    a.update(.ClosePane { at: 1 }, a.now_ns)
+    assert a.has_board()
+}
+
+test "the board is shown and closed without a word to any agent, and the panes are as they were" {
+    let a = pair()
+    a.fit(S)
+    let (before, sizes) = (laid(a), [(p.w, p.h) for p in a.panes])
+    let _ = asked_for(mut a)
+    a.shortcut(.Board, S)
+    assert a.has_board() && laid(a) == before && focused(a) == "t2" && a.typing_in() is .Some(_)
+    a.shortcut(.Board, S)
+    assert !a.overview.on && laid(a) == before && [(p.w, p.h) for p in a.panes] == sizes
+    a.tick(2 * S)
+    for e in asked_for(mut a) { assert e.starts_with("resize") }
+}
+
+test "the keys lead to the board from the top pane and back, and what is typed there is for no agent" {
+    let a = with_board()
+    a.shortcut(.Go(.Up), a.now_ns)
+    assert a.board_has_keys() && a.typing_in() is .None && a.hand() == .Board && a.key_target() == a.card_button("t5")
+    for (way, to) in [(Way.Up, "t6"), (.Up, "t6"), (.Down, "t5"), (.Down, "t5"), (.Left, "t2"), (.Right, "t5"), (.Right, "t8"), (.Right, "t8")] {
+        a.update(.Overview(.Step { from: a.overview.at.clone(), way }), a.now_ns)
+        assert a.overview.at == to && a.key_target() == a.card_button(to)
+    }
+    a.update(.Overview(.Back), a.now_ns)
+    assert a.typing_in() == .Some(0) && !a.board_has_keys()
+    a.shortcut(.Go(.Up), a.now_ns)
+    a.shortcut(.Go(.Down), a.now_ns)
+    assert a.typing_in() == .Some(0)
+    // Who opens an agent writes to it.
+    a.shortcut(.Go(.Up), a.now_ns)
+    a.update(.Open { id: "t7" }, a.now_ns)
+    assert focused(a) == "t7" && !a.board_has_keys() && a.has_board()
+}
+
+test "from a pane below another one the key goes to that first" {
+    let a = with_board()
+    a.resized(1280.0, 1000.0, a.now_ns)
+    a.update(.Split { at: 0, down: true }, a.now_ns)
+    a.shortcut(.Go(.Up), a.now_ns)
+    assert focused(a) == "t5" && !a.board_has_keys()
+    a.shortcut(.Go(.Up), a.now_ns)
+    assert a.board_has_keys()
+    // The view at the right edge and the board never have it both.
+    a.update(.Edge(.Press { tool: .Questions }), a.now_ns)
+    a.resized(1900.0, 1000.0, a.now_ns)
+    a.give_edge_keys(true)
+    assert a.edge_has_keys() && !a.board_has_keys()
+    a.give_edge_keys(false)
+    assert !a.edge_has_keys() && !a.board_has_keys()
+}
+
+test "if the board goes by itself while it has the keyboard, a box has the letters first" {
+    let a = with_board()
+    a.active = true
+    a.shortcut(.Go(.Up), a.now_ns)
+    let w = a.watch_hand()
+    a.overview.on = false
+    a.keep_hand(w)
+    assert a.typing_in() is .None && a.dialog is .Notice { why } && why.contains("The board above the panes has closed.")
+}
+
+test "Escape on the board does not interrupt the chat below it" {
+    let a = chatting()
+    a.update(.Overview(.Toggle), S)
+    a.shortcut(.Go(.Up), S)
+    assert a.board_has_keys() && a.takes_escape() && !a.edge_takes_escape()
+    a.update(.Overview(.Back), S)
+    assert !a.takes_escape()
+}
+
+test "an agent outside of Vein says why nothing opens" {
+    let a = with_board()
+    a.know_guest(visitor("one", .Working), a.now_ns)
+    a.update(.Overview(.Outside { id: "x:one" }), a.now_ns)
+    assert a.remark is .Some(r) && r.text == "name-one runs outside of Vein, so there is no terminal to open." && focused(a) == "t5"
+}
+
+test "the board is there again the next time, and after the connection was lost" {
+    let a = with_board()
+    a.update(.Overview(.Toggle), a.now_ns)
+    a.update(.Overview(.Toggle), a.now_ns)
+    let .Some(s) = a.to_save() else { assert false; return }
+    assert s.board && Saved.parse(s.text()) is .Some(again) && again.board && Saved.parse("{}") is .Some(old) && !old.board
+    let b = all_states()
+    b.saved = .Some(s.clone())
+    b.recall(b.now_ns)
+    assert b.has_board()
+    a.shortcut(.Go(.Up), a.now_ns)
+    a.lost("gone")
+    assert a.overview.on && !a.has_board() && !a.board_has_keys()
+}
+
+priv fn has_command(a: App, key: str) -> bool { a.actions().any({ x => x.key == key && x.why.is_empty() && x.keys == "Ctrl+Shift+B" }) }
+
+test "the command and its words say whether the board is there" {
+    let a = with_board()
+    assert has_command(a, "close board") && a.actions().any({ x => x.key == "board up" && x.label == "Go to the board" })
+    a.shortcut(.Go(.Up), a.now_ns)
+    assert a.actions().any({ x => x.key == "leave board down" && x.label == "Go back from the board" })
+    a.update(.Overview(.Toggle), a.now_ns)
+    assert has_command(a, "board") && !a.actions().any({ x => x.key == "board up" })
+}
