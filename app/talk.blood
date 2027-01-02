@@ -29,6 +29,26 @@ struct TalkView {
     line: str = "",
     /// The start of each message that waits until the agent is done.
     queued: Vec<str>,
+    /// The same messages with all that can be done with them. An older server does not tell them.
+    waiting: Vec<proto.Waiting> = [],
+    /// Whether none of them goes out before somebody lets them go on.
+    paused: bool = false,
+    /// Whether their list is open, and the one in it that is, or 0.
+    listed: bool = false,
+    shown: u64 = 0,
+    /// All of a long one: the message, its version and the text.
+    whole: Option<(u64, u64, str)> = .None,
+    /// The one that is being changed in the field, and the one of which the server has not said yet that it stays for that, or 0.
+    edit: Option<Edit> = .None,
+    asked_for: u64 = 0,
+    /// When the person first wanted to leave a change that is not saved.
+    leave_ns: Option<u64> = .None,
+    /// The message and the version of which all of the text was asked for last.
+    asked_whole: Option<(u64, u64)> = .None,
+    /// Whether what was sent last was to let the paused messages go on too.
+    meant_all: bool = false,
+    /// A change from when this was open before, until the server has said whether that message still waits.
+    unsaved: Option<Unsaved> = .None,
     ask: Option<proto.Ask> = .None,
     /// When that question appeared.
     asked_ns: u64 = 0,
@@ -39,6 +59,8 @@ struct TalkView {
     own: str = "",
     /// The same from when this was open before, until the server has said what is asked now.
     kept: Option<Reply> = .None,
+    /// Whether the server has said how it is, since this was opened.
+    heard: bool = false,
     /// An answer is on its way.
     answering: bool = false,
     /// Why the server did not take the last message or answer.
@@ -72,7 +94,11 @@ fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
     if n.entries.any({ e => e.kind == .Note && e.text == t.problem }) { t.problem = "" }
     if !changed.is_empty() || (!t.rows.is_empty() && t.rows[0].n < n.first) { t.lay_rows(changed.view_of()) }
     if !n.whole { return }
+    t.heard = true
     t.queued = n.queued.clone()
+    t.paused = n.paused
+    // An older server does not tell it of each.
+    if !n.same { let old = n.paused && !n.waiting.any({ w => w.paused }); t.set_waiting([proto.Waiting { paused: w.paused || old, ..w.clone() } for w in n.waiting]) }
     if id_of(t.ask) != id_of(n.ask) {
         t.asked_ns = now_ns
         t.picked = []
@@ -84,7 +110,7 @@ fn TalkView.news(mut t: TalkView, n: proto.ChatNews, now_ns: u64) {
     t.ask = n.ask.clone()
 }
 
-priv fn id_of(ask: Option<proto.Ask>) -> str { match ask { .Some(a) => a.id.clone(), .None => "" } }
+fn id_of(ask: Option<proto.Ask>) -> str { match ask { .Some(a) => a.id.clone(), .None => "" } }
 
 /// Shows or hides what tool `n` was given and said.
 fn TalkView.toggle(mut t: TalkView, n: u64) {
@@ -212,27 +238,48 @@ enum TalkMsg {
     Menu,
     Choose { agent: str },
     Switch,
+    /// Open or close the list of the messages that wait, do something with one there, and leave it as it was.
+    List,
+    Wait { item: u64, act: WaitAct },
+    LeaveEdit,
+    /// Let the messages that are paused go out again.
+    GoOn,
 }
 
 /// What went to the server, of which it says whether it was taken. `Told` is a text from the card of an agent.
 @derive(Eq, Show) enum Sent { Message { text: str }, Answer { ask: str }, Interrupt, Switch, Told { text: str } }
 
 /// An answer to question `ask` that has not been sent.
-@derive(Eq, Show) struct Reply { ask: str, picked: Vec<str>, own: str }
+@derive(Eq, Show) struct Reply { ask: str, picked: Vec<str>, own: str, secret: bool = false }
 
-/// What was not finished when its conversation was closed: a message, and an answer.
-struct Draft { id: str, lines: Vec<str>, line: str, reply: Option<Reply> = .None }
+/// What was not finished when its conversation was closed: a message, an answer, and a change to a message that waits.
+struct Draft { id: str, lines: Vec<str>, line: str, reply: Option<Reply> = .None, unsaved: Option<Unsaved> = .None }
 
 fn App.talk_msg(mut a: App, id: str, m: TalkMsg, now_ns: u64) {
     let working = match a.thread(id) { .Some(at) => a.threads[at].status == .Working || a.threads[at].status == .Blocked, .None => false }
     if m == .Interrupt { if working { a.effects.push(.Interrupt { id: id.clone() }) }; return }
     if m == .Switch && !a.can_switch(id) { return }
+    // The same press must not stop the agent, or answer what it asks here.
+    if m == .LeaveEdit { a.refuse_held() }
+    let over = match a.thread(id) { .Some(at) => a.threads[at].status == .Exited, .None => true }
+    let double = a.double_ns
     let out: Vec<Effect> = []
-    a.talk_with(id) { mut t => if t.take(id, m, now_ns) is .Some(e) { out.push(move e) } }
+    a.talk_with(id) { mut t =>
+        if m == .LeaveEdit { if t.stays_first(now_ns, double) { return } } else { t.leave_ns = .None }
+        if m == .Send && over && t.edit is .Some(_) { t.problem = "This conversation has ended, so the message cannot be changed any more."; return }
+        if t.take(id, m, now_ns) is .Some(e) { out.push(move e) }
+    }
     // The menu says how many subagents stop.
     let force = a.at_work_in(id) > 0
-    for e in move out { a.effects.push(if e is .Switch { program, .. } { .Switch { id: id.clone(), program: program.clone(), force } } else { move e }) }
+    for e in move out {
+        if e is .Say { text, .. } { a.on_way.push(OnWay { id: id.clone(), text: text.clone() }) }
+        if e is .Queue { job, .. } && job.what is .Change { text } { a.on_way.push(OnWay { id: id.clone(), text: text.clone(), item: job.item, version: job.version }) }
+        a.effects.push(if e is .Switch { program, .. } { .Switch { id: id.clone(), program: program.clone(), force } } else { move e })
+    }
 }
+
+/// The server has said what becomes of `text`, which was a message to agent `id` or the change to message `item`.
+fn App.arrived(mut a: App, id: str, text: str, item: u64 = 0) { if a.on_way.find_index({ w => w.id == id && w.text == text && w.item == item }) is .Some(at) { let _ = a.on_way.try_remove(at) } }
 
 priv fn TalkView.take(mut t: TalkView, id: str, m: TalkMsg, now_ns: u64) -> Option<Effect> {
     match m {
@@ -273,6 +320,13 @@ priv fn TalkView.take(mut t: TalkView, id: str, m: TalkMsg, now_ns: u64) -> Opti
             t.problem = ""
             return .Some(.Switch { id: id.clone(), program, force: false })
         }
+        .List => t.listed = !t.listed
+        .Wait { item, act } => return t.wait_act(id, item, act)
+        .LeaveEdit => return t.leave_edit(id)
+        .GoOn => if t.paused && t.ask is .None {
+            t.problem = ""
+            return .Some(.Queue { id: id.clone(), job: QueueJob { item: t.newest(), version: 0, what: .GoOn } })
+        }
     }
     .None
 }
@@ -297,10 +351,11 @@ fn TalkView.draft(t: TalkView) -> str {
 /// The answer that the person has begun.
 fn TalkView.unsent(t: TalkView) -> Option<Reply> {
     let .Some(ask) = t.ask else { return t.kept.clone() }
-    if t.picked.is_empty() && t.own.is_empty() { .None } else { .Some(Reply { ask: ask.id.clone(), picked: t.picked.clone(), own: t.own.clone() }) }
+    if t.picked.is_empty() && t.own.is_empty() { .None } else { .Some(Reply { ask: ask.id.clone(), picked: t.picked.clone(), own: t.own.clone(), secret: ask.secret }) }
 }
 
 priv fn TalkView.send(mut t: TalkView, id: str) -> Option<Effect> {
+    if t.edit is .Some(_) { return if t.ask is .Some(_) { .None } else { t.save(id) } }
     let text = t.draft()
     if text.trim().is_empty() || (t.ask is .Some(_)) { return .None }
     if std.json.encode(text).len() > MAX_MESSAGE { t.problem = "The message is too long to be sent."; return .None }
@@ -309,7 +364,8 @@ priv fn TalkView.send(mut t: TalkView, id: str) -> Option<Effect> {
     t.problem = ""
     t.menu = .None
     t.to_end()
-    .Some(.Say { id: id.clone(), text })
+    t.meant_all = t.paused
+    .Some(.Say { id: id.clone(), text, seen: if t.paused { t.newest() } else { 0 } })
 }
 
 /// Answers the question `ask`, unless that is not what the person can have meant.
@@ -321,11 +377,21 @@ priv fn TalkView.reply(mut t: TalkView, id: str, ask: str, answer: [str], now_ns
 }
 
 /// Puts a message back before what has been typed since.
-priv fn put_back(text: str, mut lines: Vec<str>, mut line: str) {
+fn put_back(text: str, mut lines: Vec<str>, mut line: str) {
     let all: Vec<str> = [l.clone() for l in text.split("\n")]
     if lines.is_empty() && line.is_empty() { line = all.pop() ?? "" }
     for l in lines { all.push(l.clone()) }
     lines = all
+}
+
+/// Puts a text that the server has not taken into what is kept for the conversation `id`, which is not open.
+fn App.keep_for_later(mut a: App, id: str, text: str) { a.draft_of(id) { mut d => put_back(text, mut d.lines, mut d.line) } }
+
+/// Changes what is kept for the conversation `id`, which is not open.
+fn App.draft_of(mut a: App, id: str, change: |mut Draft| -> ()) {
+    let d = match a.drafts.find_index({ d => d.id == id }) { .Some(at) => a.drafts.try_remove(at) ?? Draft { id: id.clone(), lines: [], line: "" }, .None => Draft { id: id.clone(), lines: [], line: "" } }
+    change(mut d)
+    a.drafts.push(move d)
 }
 
 /// The server has taken what was sent to thread `id`, or says why not.
@@ -338,18 +404,27 @@ fn App.said(mut a: App, id: str, what: Sent, r: std.Result<(), str>) {
 priv fn App.do_said(mut a: App, id: str, what: Sent, r: std.Result<(), str>) {
     if what is .Answer { ask } && a.answer_told(id, ask, r) { return }
     if what is .Told { text } { a.peek_told(id, text, r); return }
+    if what is .Message { text } { a.arrived(id, text) }
     let .Err(why) = r else { return }
+    if what is .Message { text } && a.came_back_late(id, text) { return }
     if a.pane_of(id) is .None && what is .Message { text } {
-        if !a.drafts.any({ d => d.id == id }) { a.drafts.push(Draft { id: id.clone(), lines: [], line: "" }) }
-        for i in 0..a.drafts.len() { if a.drafts[i].id == id { put_back(text, mut a.drafts[i].lines, mut a.drafts[i].line) } }
+        a.keep_for_later(id, text)
     }
     a.talk_with(id) { mut t =>
         // What is asked now can be another question, to which this says nothing.
         if what is .Answer { ask } && id_of(t.ask) != ask { return }
         t.answering = false
         t.problem = if what == .Switch && t.entries.any({ e => e.kind == .Note && e.text == why }) { "" } else { why.clone() }
-        if what is .Message { text } { put_back(text, mut t.lines, mut t.line) }
+        if what is .Message { text } { t.give_back(text) }
     }
+}
+
+/// The server has taken a message to `id`, and `r` is what becomes of it. If it is paused although it was to let all go on, or
+/// although nobody here knew of a pause, the person hears why.
+fn App.message_waits(mut a: App, id: str, r: proto.SendResult) {
+    if r.becomes != .Paused { return }
+    a.talk_with(id) { mut t => t.problem = if t.meant_all { "Another message has come meanwhile, so nothing goes on yet." } else { "The messages here have been paused meanwhile, so yours waits with them." } }
+    a.stale = true
 }
 
 /// Where a message is typed: in the focused pane, if it is a conversation of a thread, nothing covers it, and

@@ -92,6 +92,8 @@ enum Msg {
     CloseDialog,
     /// A press beside a box closes it too, and takes the name that is being typed there.
     PressBeside,
+    /// The answer to `Dialog.Unsent`: remove the thread with the messages that it never got.
+    RemoveUnsent,
     /// The answer to `Dialog.Discard`: delete the worktree with the work in it, or keep the folder.
     Discard { keep: bool },
     NewThread,
@@ -138,6 +140,10 @@ enum Msg {
     CopyExactly { id: str },
     PasteInto { id: str },
     Team(TeamMsg),
+    /// Something with the texts that were not sent, see drafts.blood.
+    Drafts(DraftsMsg),
+    /// Passing text of one agent on to another, see pass_on.blood.
+    PassOn(PassMsg),
     /// Something in the conversation of thread `id`.
     Talk { id: str, sub: TalkMsg },
 }
@@ -147,13 +153,16 @@ enum Effect {
     /// Like `Attach`, for a conversation.
     Follow { id: str },
     Detach { id: str },
-    Say { id: str, text: str },
+    /// `seen` is the newest of the messages that the person saw waiting in front of it, if those are paused.
+    Say { id: str, text: str, seen: u64 },
     /// The same from the card of an agent, which can be one in a terminal.
     Tell { id: str, text: str },
     /// Ask for the last lines of an agent, and give `App.glanced` the answer.
     Glance { id: str, lines: u64 },
     Answer { id: str, ask: str, answer: Vec<str> },
     Interrupt { id: str },
+    /// Do something with a message that waits, and give `App.queue_told` the answer.
+    Queue { id: str, job: QueueJob },
     /// `force` is set if the person knows that subagents stop.
     Switch { id: str, program: str, force: bool },
     Input { id: str, bytes: std.bytes.Bytes },
@@ -205,7 +214,7 @@ enum Effect {
 /// `Menu` shows what can be done with an agent, a tab or something else, `MoveMenu` the spaces that an agent can move to, and
 /// `FolderMenu` what can be done with its folder, see context.blood. `Discard` asks what to do with a removed thread's worktree
 /// when `why` it was kept is lost work. `Peek` is the card of an agent, which is in `App.peek`.
-@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Presets(PresetsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek, Send(SendBox) }
+@derive(Eq, Show) enum Dialog { None, Menu(Menu), MoveMenu(Menu), FolderMenu(Menu), New(Form), Stop { id: str }, Discard { id: str, why: str }, Unsent { id: str }, Notice { why: str }, Pr(PrForm), Settings(SettingsBox), Presets(PresetsBox), Sync, Find(Find), Naming, NewTeam(TeamForm), Agree(AgreeBox), Peek, Send(SendBox), Drafts(DraftsBox) }
 
 /// One open thread. `w` and `h` are the size its terminal was last given. `started` means that the
 /// server has been asked for what it shows, for which the window has to know what kind it is.
@@ -338,6 +347,8 @@ struct App {
     notes_last: Vec<AgentNotes>,
     notes_asked: Vec<AgentNotes>,
     note_keys: Vec<u64>,
+    /// Agents that were removed, whose pictures go too.
+    without_pictures: Vec<str> = [],
     note_seed: str = "",
     /// Since when the window waits for the notes to be written before it closes, and whether it is to close now.
     closing_ns: Option<u64> = .None,
@@ -372,6 +383,26 @@ struct App {
     unsent: Map<str, str> = Map.new(),
     untaken: Map<str, str> = Map.new(),
     telling: Vec<Telling> = [],
+    /// The same of conversations.
+    on_way: Vec<OnWay> = [],
+    /// What was not sent and has no place, or none yet: while there is no server, all of it. `server_name` is what the server calls itself.
+    kept_drafts: Vec<KeptDraft> = [],
+    server_name: str = "",
+    /// Whether they are to go back to their places, and whether the box is to show those that stay.
+    drafts_due: bool = false,
+    drafts_offer: bool = false,
+    /// Their file, which of them are in it, which are to leave it, and which to be brought back once they have left it.
+    drafts_shelf: Shelf = Shelf {},
+    filed: Vec<u64> = [],
+    drafts_gone: Vec<u64> = [],
+    drafts_take: Vec<u64> = [],
+    /// What tells the keys of this window from those of others, and how many it has given.
+    draft_seed: str = "",
+    draft_ids: u64 = 0,
+    /// The time of day, in seconds since 1970.
+    wall_s: u64 = 0,
+    /// The window is to close, and it can.
+    leaving: Option<Leaving> = .None,
     /// The rows of the tree while it is arranged by turn.
     turned: Turned = Turned {},
     /// Why the server says nothing about subagents and messages.
@@ -578,13 +609,12 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
         .KeepRunning { id } => a.save_stopped(id)
         .StopNow => a.stop_now(now_ns)
         .Remove { id } => {
-            a.take_off(id)
-            // The server can refuse the thread of a leader, and only `vein` passes on why.
-            if a.has_tree(id) || (a.team_at(id) is .Some(_)) { a.cli(.Remove { id: id.clone() }, ["rm", id.clone()]) } else { a.effects.push(.Remove { id: id.clone() }) }
+            if a.thread(id) is .Some(at) && a.threads[at].waits > 0 { a.dialog = .Unsent { id: id.clone() } } else { a.remove(id, false) }
         }
+        .RemoveUnsent => if a.dialog is .Unsent { id } { let who = id.clone(); a.dialog = .None; a.remove(who, true) }
         .PutAway { id } => if a.can_put_away(id) { a.effects.push(.Dismiss { id: id.clone() }) }
         .Discard { keep } => {
-            if a.dialog is .Discard { id, .. } { a.take_off(id); a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }]) }
+            if a.dialog is .Discard { id, .. } { a.take_off(id); a.cli(.Remove { id: id.clone() }, ["rm", id.clone(), if keep { "--keep" } else { "--force" }, "--unsent"]) }
             a.dialog = .None
         }
         .PressBeside => a.update(.CloseDialog, now_ns)
@@ -640,6 +670,8 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
             a.effects.push(.Paste { id: id.clone() })
         }
         .Team(sub) => a.team_msg(sub, now_ns)
+        .Drafts(sub) => a.drafts_msg(sub, now_ns)
+        .PassOn(sub) => a.pass_msg(sub, now_ns)
         .Talk { id, sub } => a.talk_msg(id, sub, now_ns)
     }
 }
@@ -654,7 +686,7 @@ priv fn App.take_draft(mut a: App, folder: str) -> Option<Lines> {
     let last: Option<u64> = .None
     for i in 0..a.task_drafts.len() {
         let text = a.task_drafts[i].1.text.trim().clone()
-        if a.task_drafts[i].0 == key && !a.tasks_sent.any({ t => t.folder == key && t.text == text }) { last = .Some(i) }
+        if folder_key(a.task_drafts[i].0) == key && !a.tasks_sent.any({ t => t.folder == key && t.text == text }) { last = .Some(i) }
     }
     let .Some(at) = last else { return .None }
     if a.task_drafts.try_remove(at) is .Some((_, l)) { .Some(l.clone()) } else { .None }
@@ -669,15 +701,15 @@ fn App.ask_new(mut a: App, folder: str) {
 }
 
 /// Keeps what was written for the agent of the form, which closes. Another text for the same folder stays, because its start can fail.
-priv fn App.keep_draft(mut a: App) {
+fn App.keep_draft(mut a: App) {
     let f = match a.dialog { .New(f) => f.clone(), .Presets(b) => b.form ?? Form {}, _ => return }
     if f.task.is_blank() { return }
-    a.put_draft(folder_key(f.place()), f.task)
+    a.put_draft(f.place(), f.task)
 }
 
-priv fn App.put_draft(mut a: App, key: str, l: Lines) {
-    a.task_drafts.retain { d => d.0 != key || d.1.text.trim() != l.text.trim() }
-    a.task_drafts.push((key.clone(), l.clone()))
+fn App.put_draft(mut a: App, folder: str, l: Lines) {
+    a.task_drafts.retain { d => folder_key(d.0) != folder_key(folder) || d.1.text.trim() != l.text.trim() }
+    a.task_drafts.push((folder.clone(), l.clone()))
 }
 
 /// Start `n` is over. If it `went` well, the text of its task has done what it was for. `own` is whether the form is still that of
@@ -689,10 +721,10 @@ priv fn App.start_over(mut a: App, n: u64, went: bool, own: bool) {
     if sent.is_empty() { return }
     if !went {
         // The next form is for this one.
-        if a.task_drafts.find_index({ d => d.0 == key && d.1.text.trim() == sent }) is .Some(i) { a.put_draft(key, a.task_drafts[i].1.clone()) }
+        if a.task_drafts.find_index({ d => folder_key(d.0) == key && d.1.text.trim() == sent }) is .Some(i) { a.put_draft(a.task_drafts[i].0.clone(), a.task_drafts[i].1.clone()) }
         return
     }
-    a.task_drafts.retain { d => d.0 != key || d.1.text.trim() != sent }
+    a.task_drafts.retain { d => folder_key(d.0) != key || d.1.text.trim() != sent }
     if a.dialog is .New(f) && (own || !f.busy) && f.task.text.trim() == sent { a.dialog = .New(Form { task: Lines {}, kept: false, ..f.clone() }) }
 }
 
@@ -859,15 +891,15 @@ fn App.picked(mut a: App, folder: Option<str>, now_ns: u64) {
     a.house(now_ns, true)
 }
 
-/// The connection has ended, and with it everything the window knew.
+/// The connection has ended, and with it everything the window knew but what the person has written.
 fn App.lost(mut a: App, why: str) {
     let closes = a.closing()
+    a.keep_drafts()
     let notes = a.cut_off_notes()
     let unsure = a.peek_cut_off()
     if !notes.is_empty() { unsure = "${if unsure.is_empty() { "" } else { "$unsure " }}Your notes to ${named_all(notes.view_of())} may not have arrived." }
     // While it is known whose it is.
     a.end_review()
-    a.keep_draft()
     a.tasks_sent.clear()
     a.panes.clear()
     a.layout = .None
@@ -971,6 +1003,8 @@ priv fn App.do_set_threads(mut a: App, move threads: Vec<proto.ThreadInfo>, now_
     a.recall(now_ns)
     a.house(now_ns)
     a.forget_folders()
+    a.drafts_due = true
+    a.settle_drafts(now_ns)
 }
 
 /// Takes a notification from the server. One that makes no sense, or that a newer server sends, is
@@ -990,12 +1024,15 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "thread.changed" => a.know(n.decode_params<proto.ThreadInfo>()?, now_ns)
         "thread.removed" => {
             let id = n.decode_params<proto.IdParams>()?.id.clone()
+            // While it is known whether the person removes it.
+            a.set_texts_aside(id)
             // Who removes an agent knows that it goes.
             if a.taken_off.contains(id) { a.letters.asked = true; a.stays_on(id) }
             let name = a.name_of(id)
             let place = a.place_of_changes(id)
             a.threads.retain { t => t.id != id }
             a.forget_ticks(place)
+            a.without_pictures.push(id.clone())
             a.homes.retain { h => h.thread != id }
             a.forget_stopping(id)
             if a.to_open is .Some(o) && o == id { a.to_open = .None }
@@ -1024,7 +1061,10 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
         "agents.message" => a.hear(n.decode_params<proto.Message>()?, now_ns)
         "chat.news" => {
             let news = n.decode_params<proto.ChatNews>()?
-            a.talk_with(news.id) { mut t => t.news(news, now_ns) }
+            let over: Vec<Reply> = []
+            a.talk_with(news.id) { mut t => if news.whole && t.kept is .Some(r) && r.ask != id_of(news.ask) { over.push(r.clone()) }; t.news(news, now_ns) }
+            for r in over { a.set_answer_aside(news.id, r) }
+            if news.whole { a.resume_edit(news.id); a.read_again(news.id) }
         }
         "thread.output" => {
             let p = n.decode_params<proto.BytesParams>()?
@@ -1100,7 +1140,7 @@ priv fn App.do_tick(mut a: App, now_ns: u64) {
     a.follow_focus(now_ns)
     a.follow(now_ns)
     if a.notes_shelf.gives_up(now_ns) { a.stale = true }
-    a.step_close(now_ns)
+    a.step_notes_close(now_ns)
     a.show_left()
     a.step_asking(now_ns)
     a.step_peek(now_ns)
@@ -1121,6 +1161,7 @@ priv fn App.do_tick(mut a: App, now_ns: u64) {
     }
     // Not while a name is typed, of which the rest would be lost.
     if a.dialog == .None && !a.types_name() && !a.later.is_empty() { a.dialog = a.later.try_remove(0) ?? .None }
+    a.step_drafts(now_ns)
     for i in 0..a.panes.len() {
         let acts: Vec<ui.terminal.PaneAction> = []
         a.panes[i].term.tick(now_ns, mut acts)
@@ -1261,18 +1302,18 @@ priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
     if a.dialog != .None { return }
     if a.renaming is .Some(_) {
         // The field has them of its own.
-        if s == .Copy || s == .Paste { return }
+        if s == .Copy || s == .Paste || s == .PassOn { return }
         a.take_name()
     }
     if a.naming is .Some(_) {
-        if s == .Copy || s == .Paste { return }
+        if s == .Copy || s == .Paste || s == .PassOn { return }
         a.take_agent_name()
     }
     // What is typed goes there, and so does this.
     if a.edge_has_keys() && (s == .Paste || (s == .Copy && a.shows(.Changes))) { return }
     if a.is_covered() {
         // Copying and pasting are for the message, which has them of its own.
-        if s == .Copy || s == .Paste { return }
+        if s == .Copy || s == .Paste || s == .PassOn { return }
         if s == .ClosePane { a.uncover(now_ns); return }
         if s == .SplitRight || s == .SplitDown || s == .Alone || s == .Arrange || (s is .Go(_)) { return }
     }
@@ -1299,6 +1340,7 @@ priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
             if toward(l.areas(a.main_area()).view_of(), a.panes[a.focus].id, way) is .Some(id) && a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns) } else if way == .Right { a.give_edge_keys(true) }
         }
         .Copy => if a.has_selection() { a.copy_from(a.focus, now_ns) }
+        .PassOn => if a.focus < a.panes.len() { a.pass_msg(.Ask { id: a.panes[a.focus].id.clone() }, now_ns) }
         .Paste => if a.focus < a.panes.len() { a.effects.push(.Paste { id: a.panes[a.focus].id.clone() }) }
         .Larger | .Smaller | .Standard | .Settings | .Sync | .Find | .FindAgent => {}
     }
@@ -1506,17 +1548,19 @@ fn App.replace(mut a: App, at: u64, id: str, now_ns: u64) {
     a.close_lost_menu()
 }
 
+/// Takes thread `id` off the list, with what is in it. `unsent` is that the person knows of the messages that it never got.
+priv fn App.remove(mut a: App, id: str, unsent: bool) {
+    a.take_off(id)
+    // The server can refuse the thread of a leader, and only `vein` passes on why.
+    if a.has_tree(id) || (a.team_at(id) is .Some(_)) { a.cli(.Remove { id: id.clone() }, if unsent { ["rm", id.clone(), "--unsent"] } else { ["rm", id.clone()] }) } else { a.effects.push(.Remove { id: id.clone() }) }
+}
+
 /// Tells the server that pane `at` shows its thread no longer, and keeps what was being written to it.
 fn App.leave(mut a: App, at: u64) {
     if a.panes[at].empty is .Some(_) { return }
-    a.effects.push(.Detach { id: a.panes[at].id.clone() })
     let id = a.panes[at].id.clone()
-    let kept: Vec<Draft> = []
-    if a.panes[at].talk is .Some(t) {
-        let reply = t.unsent()
-        if !t.draft().is_empty() || (reply is .Some(_)) { kept.push(Draft { id: id.clone(), lines: t.lines.clone(), line: t.line.clone(), reply }) }
-    }
-    for k in kept { a.drafts.retain { d => d.id != id }; a.drafts.push(k.clone()) }
+    a.put_by(id)
+    a.effects.push(.Detach { id })
 }
 
 /// Asks the server for what pane `at` shows, once it is known what kind of thread that is.
@@ -1527,7 +1571,7 @@ fn App.start(mut a: App, at: u64) {
     a.panes[at].started = true
     if is_sub || a.threads[a.thread(id) ?? 0].chat {
         let talk = TalkView.new(a.panes[at].w)
-        for d in a.drafts { if d.id == id { talk.lines = d.lines.clone(); talk.line = d.line.clone(); talk.kept = d.reply.clone() } }
+        for d in a.drafts { if d.id == id { talk.lines = d.lines.clone(); talk.line = d.line.clone(); talk.kept = d.reply.clone(); talk.unsaved = d.unsaved.clone() } }
         a.drafts.retain { d => d.id != id }
         a.panes[at].talk = .Some(move talk)
         a.effects.push(.Follow { id })

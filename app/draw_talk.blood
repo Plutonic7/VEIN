@@ -4,18 +4,23 @@ namespace app
 /// The room at the right of a message for its button.
 priv const BESIDE: f32 = 26.0
 priv const DEEPER: f32 = 18.0
-priv const BUBBLE: u32 = 0x2d1b20
+const BUBBLE: u32 = 0x2d1b20
 priv const CODE_BG: u32 = 0x1b1517
 /// The agent's own words in the question that it waits with.
 priv const ASK_TEXT: u32 = 0xcfc6b8
 
 /// The most lines of an unfinished message that are shown above its field.
 priv const MOST_LINES: u64 = 12
+/// How high each of them is, and what the rest below the conversation needs with one row of them.
+priv const LINE_ROOM: f32 = 18.0
+priv const FOOT_ROOM: f32 = 120.0
 /// How much of the height goes to what a question says, and how much to its choices if they are a list.
 priv const TEXT_SHARE: f32 = 0.45
 priv const CHOICE_SHARE: f32 = 0.3
 /// In a pane that is narrower than this, there is not room for everything in one row.
 const NARROW: f32 = 520.0
+/// But from this width on the button says that it lets the paused messages go on too.
+priv const ROOM_TO_SAY: f32 = 360.0
 
 /// Draws the conversation of pane `at`, which is `h` points high.
 fn draw_talk(a: App, at: u64, t: TalkView, h: f32, mut v: ui.View<Msg>) {
@@ -25,7 +30,8 @@ fn draw_talk(a: App, at: u64, t: TalkView, h: f32, mut v: ui.View<Msg>) {
         if at == a.focus && a.dialog == .None {
             v.key(.PageDown, ui.Mods {}, about(id, .Page { down: true }))
             v.key(.PageUp, ui.Mods {}, about(id, .Page { down: false }))
-            if status == .Working && !a.edge_takes_escape() { v.key(.Escape, ui.Mods {}, about(id, .Interrupt)) }
+            if (t.edit is .Some(_)) && t.ask is .None && !a.edge_takes_escape() { v.key(.Escape, ui.Mods {}, about(id, .LeaveEdit)) }
+            else if status == .Working && !a.edge_takes_escape() { v.key(.Escape, ui.Mods {}, about(id, .Interrupt)) }
         }
         let l = t.list.shown()
         v.list("rows", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }, l) { mut v =>
@@ -289,23 +295,39 @@ priv fn draw_agent_menu(a: App, id: str, now: chat.Agent, t: TalkView, h: f32, m
     }
 }
 
+/// The end of what has been written above the field, as much as fits into `rows` of `w` points, and how much is above that.
+priv fn lines_above(mut v: ui.View<Msg>, lines: Vec<str>, w: f32, rows: u64) -> str {
+    let font = ui.Font.sized(13.0, SANS)
+    let (out, left, from) = ("", rows, lines.len())
+    while from > 0 && left > 0 {
+        let l = clean(lines[from - 1])
+        let cut = l.len()
+        // Words that do not fit go to the next row, so a line of several rows takes a little more than it measures.
+        loop {
+            let wide = v.measure_text(l[0..cut], font) / std.num.max<f32>(w, 40.0)
+            let needs = if wide <= 1.0 { 1 } else { (wide * 1.15).ceil().to_u64() }
+            if needs <= left { left -= needs; break }
+            if from < lines.len() { left = 0; cut = 0; break }
+            cut = std.text.floor_char_boundary(l, cut * 3 / 4)
+        }
+        if cut == 0 && !l.is_empty() { break }
+        out = "${l[0..cut]}${if cut < l.len() { "…" } else { "" }}${if out.is_empty() && from == lines.len() { "" } else { "\n$out" }}"
+        from -= 1
+    }
+    if from == 0 { out } else if from == lines.len() { "… $from more above" } else { "… $from more above\n$out" }
+}
+
 /// Where a message to `who` is written.
 priv fn draw_message(a: App, id: str, t: TalkView, status: proto.Status, who: str, h: f32, mut v: ui.View<Msg>) {
     v.col("foot", ui.Box { pad: ui.Insets.all(10.0), w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        if !t.queued.is_empty() {
-            let first = clean(t.queued[0]).split("\n")[0].clone()
-            v.row("queued", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v => draw_letter(mut v, "sign", SIGN_CHAT, 16.0, a.grey()); v.text_box("text", if t.queued.len() == 1 { "Waits until the agent is done: $first" } else { "${t.queued.len()} messages wait until the agent is done. The next one: $first" }, .Fill, .Hug, words(mut v, 12.0, a.grey())) }
-        }
+        if !t.queued.is_empty() && t.edit is .None { draw_waiting(a, id, t, h, mut v) }
         if !t.problem.is_empty() { v.text_box("problem", sentence(t.problem), .Fill, .Hug, words(mut v, 12.0, RED)) }
         if status == .Exited { v.text("ended", "This conversation has ended.", words(mut v, 12.0, a.grey())) }
+        if t.edit is .Some(_) { draw_editing(a, id, t, h, mut v) }
         if !t.lines.is_empty() {
-            let from = t.lines.len() - std.num.min(t.lines.len(), MOST_LINES)
-            let above = if from > 0 { "… $from more above" } else { "" }
-            for i in from..t.lines.len() {
-                let l = clean(t.lines[i])
-                above = "$above${if above.is_empty() { "" } else { "\n" }}${if l.len() > 300 { "${l[0..std.text.floor_char_boundary(l, 300)]}…" } else { l }}"
-            }
-            v.text_box("lines", above, .Fill, .Hug, words(mut v, 13.0, TEXT))
+            let taken = FOOT_ROOM + if t.edit is .Some(_) { 34.0 } else { if t.shows_list(h) { list_h(h) + 30.0 } else if t.queued.is_empty() { 0.0 } else { 30.0 } } + if t.problem.is_empty() { 0.0 } else { 40.0 }
+            let rows = std.num.clamp<f32>((h - taken) / LINE_ROOM, 0.0, MOST_LINES.to_f32()).to_u64()
+            v.text_box("lines", lines_above(mut v, t.lines, t.w - 24.0, rows), .Fill, .Hug, words(mut v, 13.0, TEXT))
         }
         let agent = a.agent_in(id)
         if a.can_switch(id) && (t.menu is .Some(_)) && agent is .Some(now) { draw_agent_menu(a, id, now, t, h, mut v) }
@@ -323,13 +345,13 @@ priv fn draw_message(a: App, id: str, t: TalkView, status: proto.Status, who: st
                 v.on_key(.Enter, ui.Mods {}, about(id, .Send))
                 v.on_key(.Enter, ui.Mods { shift: true }, about(id, .Break))
                 if t.line.is_empty() && !t.lines.is_empty() { v.on_key(.Backspace, ui.Mods {}, about(id, .Back)) }
-                v.describe_label("Message")
+                v.describe_label(if t.edit is .Some(_) { "The message that you are changing" } else { "Message" })
                 if t.draft().is_empty() && status != .Exited {
                     v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v => v.decorative(); v.text("text", if status == .Working { "Message $who when finished" } else { "Write to $who" }, words(mut v, 14.0, a.dim())) }
                 }
             }
             if status == .Working || status == .Blocked { tool(mut v, "interrupt", Sign { label: "Interrupt", sign: SIGN_INTERRUPT, ink: a.grey(), w: BUTTON_H, h: BUTTON_H }, about(id, .Interrupt)) }
-            sign_button(mut v, "send", Sign { label: if status == .Working { "Queue" } else { "Send" }, sign: SIGN_SEND, kind: if ready { .Main } else { .Plain }, short: narrow, on: ready }, about(id, .Send))
+            sign_button(mut v, "send", Sign { label: t.send_label(status), sign: SIGN_SEND, kind: if ready { .Main } else { .Plain }, short: narrow && !(t.paused && t.w >= ROOM_TO_SAY), on: ready }, about(id, .Send))
         }
     }
 }

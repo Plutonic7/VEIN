@@ -1,0 +1,105 @@
+/// What the person drops on a pane, or pastes, that is no text: files, and a picture. The agent gets the path, with a space behind it and
+/// never with Enter.
+namespace app
+
+/// How a program reads a path that is typed into it. `Words` is for agents, which read no commands.
+@derive(Copy, Eq, Show) enum Shell { Words, PowerShell, Cmd, Posix, Unknown }
+
+/// Files that were dropped at a place in the window, in pixels, and how many there were. One whose name cannot be read is empty.
+@derive(Eq, Show) struct Drop { files: Vec<str>, count: u64, x: i32, y: i32 }
+
+const MOST_DROPPED: u64 = 50
+
+fn shell_of(t: proto.ThreadInfo) -> Shell {
+    let name = proto.agent_name(t.agent)
+    if is_coder(t) || proto.reads_words(name) { return .Words }
+    match name {
+        "pwsh" | "powershell" => .PowerShell
+        "cmd" => .Cmd
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "wsl" => .Posix
+        _ => .Unknown
+    }
+}
+
+/// The path in quotes that `to` reads as one word and nothing else, or nothing if there are none for it.
+fn written_path(path: str, to: Shell) -> Option<str> {
+    if path.is_empty() || path.contains("\"") || unhidden(path) != path || path.contains("\n") || path.contains("\t") { return .None }
+    match to {
+        .Words => .Some("\"$path\"")
+        .PowerShell => {
+            let text = path.clone()
+            // PowerShell takes each of these for the end of the text.
+            for q in ["'", "\u{2018}", "\u{2019}", "\u{201a}", "\u{201b}"] { text = text.replace(q, "$q$q") }
+            .Some("'$text'")
+        }
+        // Names of variables count between quotes too, so the sign stands outside of them.
+        .Cmd => .Some("\"${path.replace("%", "\"^%\"")}\"")
+        .Posix => .Some("'${path.replace("'", "'\\''")}'")
+        .Unknown => if std.bytes.of_str(path).any({ b => b == '$' || b == '`' || b == '%' || b == '!' || b == '^' || b == '\'' }) { .None } else { .Some("\"$path\"") }
+    }
+}
+
+/// All of `files` for one line, or what is wrong.
+priv fn in_one_line(files: Vec<str>, to: Shell) -> std.Result<str, str> {
+    let out = ""
+    for f in files {
+        let .Some(one) = written_path(f, to) else { return .Err(if f.is_empty() { "Nothing was written: the name of a file cannot be read." } else { "Nothing was written: the program could take something else for the name ${one_line(unhidden(f))}." }) }
+        out.push("$one ")
+    }
+    .Ok(out)
+}
+
+/// Why agent `id` can get no path from here, or empty.
+priv fn App.takes_no_path(a: App, id: str) -> str {
+    if a.sub(id) is .Some(_) { return "A subagent hears only from the agent that started it." }
+    let .Some(at) = a.thread(id) else { return "It is not there any more." }
+    if a.threads[at].status == .Exited { "It has ended." } else { "" }
+}
+
+/// Writes the paths of `files` for agent `id`, whose pane is open, or `on_card` into the field of its card.
+fn App.give_files(mut a: App, id: str, files: Vec<str>, on_card: bool, now_ns: u64) {
+    let why = a.takes_no_path(id)
+    if !why.is_empty() { a.say(why, now_ns); return }
+    let .Some(at) = a.thread(id) else { return }
+    let text = match in_one_line(files, shell_of(a.threads[at])) { .Ok(t) => t.clone(), .Err(problem) => { a.say(problem, now_ns); return } }
+    if on_card {
+        if a.peek_shown() is .Some(p) && p.id == id { a.update(.Peek(.To { id: id.clone(), act: .Paste(text) }), now_ns) } else { a.put_on_card(id, text) }
+        return
+    }
+    let .Some(pane) = a.pane_of(id) else { return }
+    // In its menu a digit of the name could choose an answer.
+    if a.panes[pane].talk is .None && shell_of(a.threads[at]) == .Words && a.asks_first(id) { a.say("Nothing was written, because ${one_line(a.threads[at].name)} is asking something: ${text.trim()}", now_ns); return }
+    if a.panes[pane].talk is .Some(_) { a.update(.Talk { id: id.clone(), sub: .Paste(text) }, now_ns) } else { a.input(pane, .Paste(text), now_ns) }
+}
+
+/// Files were dropped on the window, at a place in points. `on_card` is that the card of an agent is there.
+fn App.dropped(mut a: App, d: Drop, x: f32, y: f32, on_card: bool, now_ns: u64) {
+    if a.link != .Live { return }
+    if d.count > MOST_DROPPED { a.say("Nothing was written: at most $MOST_DROPPED files can be dropped at once.", now_ns); return }
+    if on_card && a.dialog == .Peek && a.peek_shown() is .Some(p) {
+        if a.has_peek_field(p) { a.give_files(p.id, d.files, true, now_ns) } else { a.say("Nobody can write to this agent here.", now_ns) }
+        return
+    }
+    if a.dialog != .None { a.say("Close the box before you drop files on a pane.", now_ns); return }
+    let all = a.areas()
+    let under: Option<u64> = if a.is_covered() { .None } else { all.find_index({ r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }) }
+    let .Some(at) = under else { a.say("Files can be dropped on the pane of an agent.", now_ns); return }
+    if a.panes[at].empty is .Some(_) { a.say("No agent is in this pane.", now_ns); return }
+    a.set_focus(at, now_ns)
+    a.give_files(a.panes[at].id.clone(), d.files, false, now_ns)
+}
+
+/// Whether a picture that is pasted in the pane of `id` is for Vein. In a plain program the keys are its own.
+fn App.takes_picture(a: App, id: str) -> bool { a.link == .Live && a.takes_no_path(id).is_empty() && a.thread(id) is .Some(at) && shell_of(a.threads[at]) == .Words }
+
+/// Whom a picture is for: an agent on the server that the window had when it was pasted.
+@derive(Eq, Show) struct ForPicture { id: str, server: str, on_card: bool }
+
+fn App.picture_for(a: App, id: str, on_card: bool) -> ForPicture { ForPicture { id: id.clone(), server: a.server_name.clone(), on_card } }
+
+/// The picture is in the file `path`, or there is a `problem`.
+fn App.picture_kept(mut a: App, to: ForPicture, path: str, problem: str, now_ns: u64) {
+    if !problem.is_empty() { a.say(problem, now_ns); return }
+    if to.server != a.server_name || !a.takes_picture(to.id) || (!to.on_card && (a.pane_of(to.id) is .None)) { a.say("The picture was not given to anybody. It is in $path.", now_ns); return }
+    a.give_files(to.id, [path.clone()], to.on_card, now_ns)
+}

@@ -25,6 +25,7 @@ going, and wherever one sign stands for several agents, it is the first of these
 - A red drop with a slash has failed: an error stopped the turn. A red coffin with a slash has ended with an error.
 - A pulse is working.
 - A grey drop that is half full is busy in the background: the agent waits for what it has started.
+- A grey speech bubble rests too, but messages wait for it that are paused. "Go on" in its conversation sends them.
 - An empty drop is idle.
 - A coffin has ended.
 
@@ -58,7 +59,7 @@ them again at most once a second. Looking changes nothing for the agent, and the
 
 Below that you can write to it: Enter sends, Shift+Enter begins a new line. The text arrives as one from `vein send` does.
 While the agent works, it reads it when it is ready. The card stays open and says "Sent". A text that was not sent is there
-when you open the card again, until you close the window or the server is lost. While an agent asks you something with
+when you open the card again, [also after the server was lost](#what-you-have-written-and-not-sent). While an agent asks you something with
 choices, nothing that you write is sent to it, because Enter would answer the question. If the question comes up in that
 moment, the text stays in the field and a line says why, at the bottom of the window if the card is closed by then.
 
@@ -68,8 +69,9 @@ missing in "Next" for the same reason. There is none either for other programs, 
 that has ended. The card says why.
 
 With nothing written, the arrows up and down go to the next agent. Escape or a click beside the card closes it, and the
-keyboard is on the row again. If the agent is removed or the server is lost while the card is open, you can still copy what
+keyboard is on the row again. If the agent is removed while the card is open, you can still copy what
 you wrote. Once that card is closed the text is gone, and a line at the bottom of the window says that it was not sent.
+If the server is lost, the text is kept.
 
 A space is a project: the folder of a git repository, together with all its worktrees, or a folder without git. An agent
 goes to the space of the folder that it works in, and one that another agent started in the same folder to the space of
@@ -225,6 +227,7 @@ restarted; the size of the window itself does not.
 | Ctrl+Shift+N | New thread in this space |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab of this space |
 | Ctrl+Shift+T | New tab |
+| Ctrl+Shift+M | Send the selected text of a terminal, or the last answer of a chat, to another agent |
 | Ctrl+Shift+U | Bring back the tab or pane of this space that was closed last, or the panes as they were before they were arranged, and with more presses what was before that |
 | Ctrl+Alt+Page Down, Ctrl+Alt+Page Up | Next and previous space, if there is more than one |
 | Ctrl+Shift+J | Next thread that needs you, first in this space, then in the others. It opens if it is in no tab |
@@ -246,12 +249,12 @@ restarted; the size of the window itself does not.
 | Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window larger, smaller, or its usual size |
 | Ctrl+, | Settings |
 | Ctrl+Shift+C, or Ctrl+C with text selected | Copy |
-| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first |
+| Ctrl+Shift+V, or Ctrl+V with text on the clipboard | Paste; several lines ask first. An agent gets a picture as a file |
 
 Everything else goes to the program in the focused pane. A terminal keeps left, right and F2 as well, so with one of those
 in front, use Ctrl+Tab to go to another tab and press twice on a tab to name it. In a chat, the Tab key leads from the
-message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, and Page Up and
-Page Down scroll.
+message to the tabs, Enter sends the message, Shift+Enter starts another line, Escape interrupts the agent, or leaves the
+change to a message that waits, and Page Up and Page Down scroll.
 
 Ctrl+Shift+P opens a field that finds things by a few letters: everything that the menus and the keys do, the settings,
 and the agents of all spaces. The words can be in any order, and first letters will do: `cts` finds "Close tab · shop".
@@ -335,7 +338,7 @@ The presets for a team, see below, are others.
 With an agent chosen, the form for a new thread asks "What is it to do?". Enter makes a new line there, the arrows go from
 line to line, and Ctrl+Enter starts the agent from anywhere in the form. "Start and prepare another", or Ctrl+Shift+Enter,
 leaves the form open for the next agent: its name and its task are empty, and everything else is as it was. If you close
-the form without starting, what you wrote is there when you open it again for the same folder, until the window closes. The
+the form without starting, what you wrote is there when you open it again for the same folder, also in the next window. The
 form says "Kept from the form you closed.", and "Clear" takes the text away. If a start fails after you have closed the form,
 the window says so, and the text is there again. A preset has no task.
 Programs that are no agents have no such field, because they could take the text for a command.
@@ -354,7 +357,7 @@ Until then the agent "waits with its task" in the list and above its pane. Its c
 
 - "Send now" sends it, unless the agent asks something. The card then says why it was not sent, and the task stays.
 - "Edit" shows all of it and holds it until you save or cancel, or until your window closes. If the connection ends before you
-  have saved, the window says that the change is lost.
+  have saved, [what you wrote is kept](#what-you-have-written-and-not-sent), but the task may go out as it was meanwhile.
 - "Drop" takes it away, and asks for a second press.
 
 "First task…" in the menu of the agent opens that card. Answering a question of the agent changes nothing. But if you type
@@ -721,11 +724,64 @@ Cursor, Grok Build and OpenCode have only been tested with a stand-in that speak
 - Claude Code does not ask here whether you trust the folder. Its settings and hooks run at once.
   Antigravity does not ask either, and may change files in the folder without asking, depending on its
   settings.
-- A message that you send while the agent works waits until it is done. Interrupting the agent drops
-  the messages that wait, and the conversation says so.
+- A message that you send while the agent works waits until it is done. "Show" above the field opens the list of those that
+  wait. Press one to see all of it and to change, move, copy or remove it, or to send it next.
+  Ctrl+Shift+P finds the list as "Messages that wait".
+- While you change one, it and those behind it stay, until you press "Save" or "Leave as it was" (Escape). What you were
+  writing in the field comes back then. If the window closes or loses its connection, the message stays as it was and goes
+  out when it is its turn, and [what you wrote is kept](#what-you-have-written-and-not-sent). If a change comes too late, the window says so and keeps what you wrote in the field.
+- Messages from other agents wait in the same list and say who sent them. You can move and remove them, but not change
+  them. If you remove one, `vein ask` ends with an error, an agent that leads a team hears it with its news, and any other when it
+  next writes to that chat. At most 100 messages can wait in one chat.
+- Interrupting the agent pauses all that waits, also what agents and scripts send afterwards, and they are told. The list then
+  stands open. "Go on" lets them go out in their order. The button beside the field says "Send and go on": what you write
+  goes after them. "Send next" only puts one first while they are paused.
+- After an error, a switch that failed, or `vein interrupt` from an agent or script, only what you wrote is paused. Messages of agents
+  and scripts go on by themselves, so the list shows them above yours, which say "Paused".
+- When the agent has ended, the messages that it never got stay in the list, where you can copy or remove them. They go
+  with the thread, and Vein asks first and says how many there are.
 - The text is plain: no bold, no links to web pages, and no selecting with the mouse. A file that is named there opens with
   Ctrl and a click. The button beside a message copies all of it. It shows when the pointer is there.
 - A conversation is kept as long as the server runs and its thread is there.
+
+### Sending text to another agent
+
+Mark text in a terminal and press Ctrl+Shift+M, or choose "Send to…" in the menu of the right button. In a chat the same key takes the
+last answer. The field that finds agents then asks which one is to get it, those of the same space first. The text stands in the
+field of that agent's chat, or on its card if it runs in a terminal: as a quote, below a line that says whose it is, its folder and its
+branch. You can change it there, and nothing is sent before you press Enter. Agents that have ended, and those to which Vein cannot
+write, are not in the list.
+
+### Files and pictures
+
+Drop files on a pane, and their paths are written there, in quotes that fit its program and with a space at the end. That is so in a
+terminal, in the field of a chat and on an open card. At most 50 go at once. A name with signs that cannot be seen is refused, and
+so is one that an unknown program could take for a command. An agent in a terminal that is asking something gets no path. Vein copies
+nothing.
+
+With a picture on the clipboard and no text, Ctrl+V in the pane of an agent, in the field of a chat or on a card saves it as a PNG
+file and writes the path. In other programs Ctrl+V stays theirs. The pictures are in `%LOCALAPPDATA%\vein\pictures`, each at most 20
+MB and 200 MB for each agent. They are removed with the agent, or after 30 days. Vein looks at a picture on the clipboard only when you paste.
+
+Nothing of this presses Enter.
+
+### What you have written and not sent
+
+When the connection to the server is lost, Vein keeps what you have written: in the field of each chat, in your own answer to a
+question, on a card, in the change to a message that waits, and as a first task. The window says how many drafts are kept.
+
+- If the same server answers again and the agent is still there, each text is back where it was. Nothing is sent by that.
+- If it is another server, or the agent has gone, the text is under "Kept drafts". That box opens by itself once. After that
+  Ctrl+Shift+P finds it, and it is in the menu. There you can copy a text, put it into the field of an agent that you choose, or delete it.
+- A message of which the window does not know whether the server got it "may have arrived". It goes into no field by itself. Messages that
+  waited in the server are kept the same way until you meet that server again.
+- The drafts are in `%LOCALAPPDATA%\vein\drafts.json`, so the file holds what you wrote. It is written when the connection is
+  lost and when you close the window with a text in a field, and not while you type. It has at most 50 drafts and 1 MB, for 14 days.
+  If it cannot be written, the window asks before it closes.
+- An answer to a question that asks for something secret is never written to it, and neither is what you type into a terminal. Only Codex
+  says that a question is secret.
+- Each window keeps its own drafts. One that was brought back or deleted in one window is gone from the others. A window that opens takes
+  over what is in the file.
 
 ### Going on with another agent
 
@@ -909,7 +965,7 @@ vein commit <id> -m TEXT [--snapshot ID]
 vein push <id>
 vein pr <id> [--title T] [--body B] [--draft]
 vein kill <id>
-vein rm <id> [--force | --keep]
+vein rm <id> [--force | --keep] [--unsent]
 vein plan set [FILE]
 vein plan [show] [--json]
 vein plan start TASK [--by ID]
@@ -956,6 +1012,12 @@ after the message, which can include parts of their screen such as the line wher
 also show what was said to someone else since, such as after a turn that a person has stopped, `vein ask`
 prints no answer, says so and ends with code 1. One case it cannot see: if several messages reach Claude Code during
 one turn, and it answers some of them there and a later one after it, all of them get the later answer.
+
+A chat keeps a list of messages that wait, so `vein ask` puts its text there at once, and you see it above the field. `vein send`
+prints what becomes of a text that the chat does not get at once: it waits for its turn, it is paused because a person has stopped
+the chat, or a person is changing one before it. Neither is to be sent again. `vein ask t1` without a text then waits for the answer
+to that one and never prints an older answer. `vein wait` says what is paused, and a chat does not count as idle while something
+only waits for a person who is changing it. `vein interrupt` drops what the same sender has waiting there.
 
 `vein ask t1` without a text prints what the agent said last. When an error stops the turn, that is the answer, with
 code 0, and `vein ls` says that the agent has failed. Questions that several callers ask one agent are taken one after

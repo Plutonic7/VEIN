@@ -34,6 +34,24 @@ shareable extern service Win32 {
     fn device(@ptr name: [u8], @ptr mut into: [u8], units: u32) -> u32 = "QueryDosDeviceW"
     fn long_name(@ptr path: [u8], @ptr mut into: [u8], units: u32) -> u32 = "GetLongPathNameW"
     fn value(root: u64, @ptr key: [u8], name: Option<Ptr>, kinds: u32, kind: Option<Ptr>, @ptr mut data: [u8], @ptr mut size: [u8]) -> i32 = "RegGetValueW"
+    fn watch(window: Option<Ptr>, f: std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>, id: u64, data: u64) -> i32 = "SetWindowSubclass"
+    @c_symbol("vein_window_proc")
+    fn watcher() -> std.ffi.CFn<fn(u64, u32, u64, i64, u64, u64) -> i64>
+    fn take_kept(window: Option<Ptr>, @ptr name: [u16]) -> Option<Ptr> = "RemovePropW"
+    fn accept(window: Option<Ptr>, on: i32) = "DragAcceptFiles"
+    fn dropped(drop: Option<Ptr>, which: u32, @ptr mut path: [u8], units: u32) -> u32 = "DragQueryFileW"
+    fn dropped_at(drop: Option<Ptr>, @ptr mut point: [u8]) -> i32 = "DragQueryPoint"
+    fn end_drop(drop: Option<Ptr>) = "DragFinish"
+    fn inside(window: Option<Ptr>, @ptr mut rect: [u8]) -> i32 = "GetClientRect"
+    fn has_format(format: u32) -> i32 = "IsClipboardFormatAvailable"
+    fn format(@ptr name: [u8]) -> u32 = "RegisterClipboardFormatW"
+    fn open_clipboard(window: Option<Ptr>) -> i32 = "OpenClipboard"
+    fn on_clipboard(format: u32) -> Option<Ptr> = "GetClipboardData"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn size_of(memory: Option<Ptr>) -> u64 = "GlobalSize"
+    fn lock(memory: Option<Ptr>) -> Option<Ptr> = "GlobalLock"
+    fn unlock(memory: Option<Ptr>) -> i32 = "GlobalUnlock"
+    fn copy(@ptr mut to: [u8], from: Option<Ptr>, size: u64) = "RtlMoveMemory"
 }
 
 priv const SW_SHOWNORMAL: i32 = 1
@@ -323,4 +341,109 @@ fn listed_places(exe: str) -> Vec<str> needs { Win32 } {
         if code == 0 { out.push(text_at(data).replace("\"", "").trim().clone()) }
     }
     out
+}
+
+/// What the function needs that Windows calls.
+extern service Watcher {
+    fn others(window: u64, message: u32, which: u64, value: i64) -> i64 = "DefSubclassProc"
+    fn kept(window: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn keep(window: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW"
+    fn end(drop: u64) = "DragFinish"
+}
+
+priv const DROPPED: u32 = 0x233
+/// The name under which the window has files that were dropped until Vein takes them, "VeinDrop" with a zero. Windows takes no
+/// name at an odd address, where bytes can lie.
+const DROP_NAME: [u16; 9] = [0x56, 0x65, 0x69, 0x6e, 0x44, 0x72, 0x6f, 0x70, 0]
+
+/// Windows calls this for every message to the window, before the library gets it. The library does not know of dropped files, so they are
+/// kept for the next turn. The library calls it where no memory may be taken, so this takes none.
+@export("vein_window_proc")
+pub fn on_window_message(window: u64, message: u32, which: u64, value: i64, _id: u64, _data: u64) -> i64 {
+    provide { Watcher } {
+        if message != DROPPED { return Watcher.others(window, message, which, value) }
+        // More before the next turn than one are too many.
+        if Watcher.kept(window, DROP_NAME) != 0 || Watcher.keep(window, DROP_NAME, which) == 0 { Watcher.end(which) }
+        0
+    }
+}
+
+/// From now on files can be dropped on the window.
+fn accept_files(host: u64) needs { Win32 } {
+    let window = Win32.window(host)
+    if Win32.watch(window, Win32.watcher(), 1, 0) != 0 { Win32.accept(window, 1) }
+}
+
+priv const LONGEST_PATH: u64 = 32768
+
+/// The files that were dropped since the last time, no more of them than can be used.
+fn files_dropped(host: u64) -> Option<Drop> needs { Win32 } {
+    let drop = Win32.take_kept(Win32.window(host), DROP_NAME)
+    if drop is .None { return .None }
+    let raw = std.buf.filled<u8>(LONGEST_PATH * 2, 0)
+    let count = { let into: [u8] = std.buf.slice_mut<u8>(mut raw, 0, LONGEST_PATH * 2); Win32.dropped(drop, std.u32.MAX, mut into, 0) }.to_u64()
+    let files: Vec<str> = []
+    for i in 0..std.num.min(count, MOST_DROPPED) {
+        let units = { let into: [u8] = std.buf.slice_mut<u8>(mut raw, 0, LONGEST_PATH * 2); Win32.dropped(drop, i.to_u32(), mut into, LONGEST_PATH.to_u32()) }
+        files.push(name_in(raw, units.to_u64()) ?? "")
+    }
+    let point = std.buf.filled<u8>(8, 0)
+    { let into: [u8] = std.buf.slice_mut<u8>(mut point, 0, 8); let _ = Win32.dropped_at(drop, mut into) }
+    Win32.end_drop(drop)
+    .Some(Drop { files, count, x: number_at(point, 0), y: number_at(point, 4) })
+}
+
+/// The name in so many `units` of UTF-16, or nothing if they are not that. Windows lets a file have such a name.
+fn name_in(raw: buf<u8>, units: u64) -> Option<str> {
+    let out = ""
+    let high: u32 = 0
+    for i in 0..units {
+        let unit = raw.get(i * 2).to_u32() | (raw.get(i * 2 + 1).to_u32() << 8)
+        let second = unit >= 0xDC00 && unit < 0xE000
+        if second != (high != 0) { return .None }
+        if unit >= 0xD800 && unit < 0xDC00 { high = unit } else {
+            out.push(std.text.from_scalar(if second { 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00) } else { unit }))
+            high = 0
+        }
+    }
+    if high != 0 { .None } else { .Some(out) }
+}
+
+/// How many pixels the inside of the window has across and down.
+fn window_inside(host: u64) -> (i32, i32) needs { Win32 } {
+    let raw = std.buf.filled<u8>(16, 0)
+    { let into: [u8] = std.buf.slice_mut<u8>(mut raw, 0, 16); let _ = Win32.inside(Win32.window(host), mut into) }
+    (number_at(raw, 8), number_at(raw, 12))
+}
+
+/// A bitmap. Windows makes one of every picture that it knows.
+priv const BITMAP: u32 = 8
+/// A bitmap has every point of the picture, so it is much larger than the file will be.
+priv const MOST_BITMAP: u64 = 256 * 1024 * 1024
+
+/// Whether a picture is on the clipboard. This does not read it.
+fn has_picture() -> bool needs { Win32 } { Win32.has_format(Win32.format(wide("PNG").view_of())) != 0 || Win32.has_format(BITMAP) != 0 }
+
+/// The picture on the clipboard, or why there is none.
+fn picture_on_clipboard(host: u64) -> std.Result<Picture, str> needs { Win32 } {
+    if Win32.open_clipboard(Win32.window(host)) == 0 { return .Err("Another program has the clipboard. Try it again.") }
+    let png = Win32.format(wide("PNG").view_of())
+    let file: Option<Vec<u8>> = if Win32.has_format(png) != 0 { bytes_of(Win32.on_clipboard(png), MOST_PICTURE) } else { .None }
+    let out: std.Result<Picture, str> = if file is .Some(b) { .Ok(.Png(b.clone())) } else {
+        match bytes_of(Win32.on_clipboard(BITMAP), MOST_BITMAP) { .Some(b) => .Ok(.Dib(b.clone())), .None => .Err("The picture on the clipboard cannot be read, or is too large.") }
+    }
+    let _ = Win32.close_clipboard()
+    out
+}
+
+/// A copy of what is in `memory`, unless it is larger than `most`.
+priv fn bytes_of(memory: Option<Ptr>, most: u64) -> Option<Vec<u8>> needs { Win32 } {
+    let size = if memory is .None { 0 } else { Win32.size_of(memory) }
+    if size == 0 || size > most { return .None }
+    let from = Win32.lock(memory)
+    if from is .None { return .None }
+    let out = Vec.filled<u8>(size, 0)
+    Win32.copy(mut out.items.slice_mut(0, size), from, size)
+    let _ = Win32.unlock(memory)
+    .Some(move out)
 }

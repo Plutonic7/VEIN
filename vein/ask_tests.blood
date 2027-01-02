@@ -12,7 +12,9 @@ fn stand_in_server(l: std.os.Fd, answers: Vec<str>, stays: bool = false) -> Vec<
             if std.sys.Net.recv(c, mut buf)? == 0 { return got.lines() }
             got.push(std.text.from_utf8_lossy(buf.view_of()))
         }
-        std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":${i + 1},\"result\":${answers[i]}}\n"))?
+        // One that begins with a code is a refusal.
+        let said = if answers[i].starts_with("-") { "\"error\":{\"code\":${answers[i]},\"message\":\"no\"}" } else { "\"result\":${answers[i]}" }
+        std.sys.Net.send(c, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":${i + 1},$said}\n"))?
     }
     while stays { let buf = std.bytes.Bytes.new(); if std.sys.Net.recv(c, mut buf)? == 0 { break }; got.push(std.text.from_utf8_lossy(buf.view_of())) }
     got.lines()
@@ -92,6 +94,85 @@ test "an answer that cannot be told apart is a failure, and nothing is printed f
                 assert code == .Some(FAILED) && std.sys.Stdio.Capture.stdout_text()?.is_empty()
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("vein read t1")
             }
+        }
+    }
+}
+
+/// What a command did with a server that gives these `answers` after hello: its code, what it asked for, and what it said.
+priv struct Did { code: Option<u8>, asked: Vec<str>, out: str, err: str }
+
+priv fn run_cmd(home: str, what: Cmd) -> u8 needs { Needs } fails { proto.ClientError, std.sys.IoError, work.Problem } {
+    let c = proto.Client.connect(home)?
+    defer proto.Client.close(move c)
+    ask(mut c, what)?
+}
+
+priv fn with_list(answers: Vec<str>, what: Cmd) -> Did needs { Needs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("vein-list")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    proto.Endpoint { port: std.sys.Net.local_port(l)?, token: "tok", pid: 7, version: "0.25.0" }.save(dir.path())?
+    let all: Vec<str> = ["{\"version\":\"0.25.0\",\"pid\":7,\"lists\":true}"]
+    for a in answers { all.push(a.clone()) }
+    provide { std.sys.Stdio.Capture } {
+        scope {
+            let server = fork { stand_in_server(l, all)? }
+            let code: Option<u8> = try run_cmd(dir.path(), what)
+            let asked: Vec<str> = match move std.tasks.Task.join(move server) { .Ok(v) => v, .Err(_) => [] }
+            Did { code, asked, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+        }
+    }
+}
+
+priv fn ask_go() -> Cmd { Cmd.Ask { id: "t1", text: "go", from: "", timeout_ms: 5000, force: false } }
+priv fn a_chat(status: proto.Status, waits: u64 = 0, paused: u64 = 0) -> proto.ThreadInfo { proto.ThreadInfo { id: "t1", name: "x", agent: "claude", cwd: "C:\\", status, chat: true, waits, paused } }
+priv fn becomes(b: proto.Becomes, ahead: u64 = 0) -> str { std.json.encode(proto.SendResult { becomes: b, ahead }) }
+priv fn wait_says(status: proto.Status, text: str, late: bool = false, own: Option<proto.Becomes> = .None) -> str { std.json.encode(proto.WaitResult { info: a_chat(status), timed_out: late, text: .Some(text.clone()), own }) }
+
+test "vein ask puts its message into the list of a chat that works, and says how it stands there" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys, ProcessSys } {
+        let list = "[${std.json.encode(a_chat(.Working))}]"
+        let good = with_list([list.clone(), becomes(.Waits, 2), wait_says(.Idle, "fine")], ask_go())?
+        assert good.code == .Some(0) && good.out == "fine\n" && good.err.is_empty() && good.asked.len() == 4
+        assert good.asked[2].contains("thread.send") && good.asked[2].contains("\"answer\":true") && good.asked[3].contains("\"from\":\"\"") && good.asked[3].contains("\"to_send\":false")
+        for (how, word) in [(proto.Becomes.Paused, "paused until a person lets it go on"), (proto.Becomes.Held, "a person changes one"), (proto.Becomes.Waits, "is done with others")] {
+            let late = with_list([list.clone(), becomes(how, 1), wait_says(.Working, "", true, .Some(how))], ask_go())?
+            assert late.code == .Some(TIMED_OUT) && late.err.contains(word) && late.err.contains("Do not send it again; vein ask t1 waits") && late.out.is_empty()
+        }
+        // What the agent asks meanwhile is about something else.
+        let asks = with_list([list.clone(), becomes(.Waits), wait_says(.Blocked, "Question q1", false, .Some(.Waits))], ask_go())?
+        assert asks.code == .Some(ASKS) && asks.out == "Question q1\n" && asks.err.contains("has not got your message yet, so do not send that again")
+        // A question that came up before the message is told, and nothing is sent after it.
+        let first = with_list([list.clone(), "-32006", wait_says(.Blocked, "Question q2")], ask_go())?
+        assert first.code == .Some(ASKS) && first.err.contains("The message was not sent.") && first.asked.len() == 4
+    }
+}
+
+test "vein send and vein wait say what is stuck" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys, ProcessSys } {
+        let to_t1 = Cmd.Send { id: "t1", text: "go", from: "", force: false }
+        for (answer, word) in [("null", ""), (becomes(.Goes), ""), (becomes(.Waits), "the message waits until t1 is done; it is the next one\n"), (becomes(.Waits, 2), "2 messages go before it"), (becomes(.Paused), "a person has stopped it"), (becomes(.Held, 1), "changing one before it")] {
+            let did = with_list([answer.clone()], to_t1)?
+            assert did.code == .Some(0) && did.out.is_empty() == word.is_empty() && did.out.contains(word) && did.err.is_empty()
+        }
+        let told = with_list([std.json.encode(proto.SendResult { becomes: .Goes, notes: ["your message \"a\" was removed before t1 got it"] })], to_t1)?
+        assert told.out.is_empty() && told.err.contains("was removed before t1 got it")
+        let wait = Cmd.Wait { id: "t1", until: [.Idle], timeout_ms: 1000 }
+        for (info, late, word) in [(a_chat(.Idle), false, ""), (a_chat(.Idle, 2, 2), false, "2 messages for t1 are paused until a person lets them go on"), (a_chat(.Idle, 1), true, "a person is changing a message for t1"), (a_chat(.Exited, 1, 1), false, "t1 never got 1 message")] {
+            let did = with_list([std.json.encode(proto.WaitResult { info: info.clone(), timed_out: late })], wait)?
+            assert did.code == .Some(if late { TIMED_OUT } else { 0 }) && did.err.contains(word) && did.err.is_empty() == word.is_empty()
+        }
+    }
+}
+
+test "vein rm names the messages that would go with a chat" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, hub.HubSys, work.WorkSys, ProcessSys } {
+        let list = "[${std.json.encode(a_chat(.Exited, 2, 2))}]"
+        for (force, unsent) in [(false, false), (true, false), (false, true)] {
+            let did = with_list([list.clone(), list.clone(), "-32008", "null"], Cmd.Remove { id: "t1", force, keep: false, unsent })?
+            let goes = force || unsent
+            assert did.code == .Some(if goes { 0 } else { PROTECTED }) && did.err.contains("t1 never got 2 messages") != goes && did.asked.any({ l => l.contains("thread.remove") }) == goes
         }
     }
 }

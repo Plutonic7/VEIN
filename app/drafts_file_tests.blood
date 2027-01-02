@@ -1,0 +1,310 @@
+/// The file of the texts that were not sent: two windows that share it, crashes, files of others, and limits.
+namespace app
+
+/// What the window does with that file in its turn, as `Win.keep_drafts_file` and `Win.hear` do it, until there is nothing left to do.
+fn drafts_turn(mut a: App, home: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..4 {
+        a.tick(a.now_ns + 12 * S / 10)
+        if a.drafts_shelf.looks(a.now_ns) { a.drafts_read(read_kept<DraftsFile>(home, DRAFTS_FILE), a.now_ns) }
+        if a.drafts_to_keep(a.now_ns) is .Some(w) { let r = file_drafts(home, w); a.drafts_written(w, r, a.now_ns) }
+    }
+}
+
+/// A window with `seed` that has read the file in `home`.
+priv fn window_at(home: str, seed: str, link: Link = .Live) -> App needs { std.sys.Fs, std.sys.Clock } {
+    let a = at_s1()
+    a.link = link.clone()
+    a.draft_seed = seed.clone()
+    a.keeps_files = true
+    a.drafts_shelf.ask(a.now_ns)
+    drafts_turn(mut a, home)
+    a
+}
+
+priv fn filed_texts(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let .There(f) = read_kept<DraftsFile>(home, DRAFTS_FILE) else { return ["no file"] }
+    let out = [d.text.clone() for d in f.drafts]
+    out.sort()
+    out
+}
+
+/// The server `name` answers this window, which knows the threads `t1` to `t3` there.
+priv fn meets(mut a: App, name: str, home: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.server_name = name.clone()
+    a.set_threads(at_s1().threads.clone(), a.now_ns)
+    drafts_turn(mut a, home)
+    a.update(.CloseDialog, a.now_ns)
+    a.update(.Open { id: "t2" }, a.now_ns)
+}
+
+/// The window closes, or says why not.
+priv fn wants_to_close(mut a: App, home: str) needs { std.sys.Fs, std.sys.Clock } { a.close_window(a.now_ns); drafts_turn(mut a, home) }
+
+test "a text is in the file while there is no server, and leaves it once it is back in its field" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one")
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        assert filed_texts(home) == ["one"] && a.drafts_shelf.is_safe()
+        meets(mut a, "s1", home)
+        assert field_of_t2(a) == "one" && filed_texts(home).is_empty() && a.kept_drafts.is_empty()
+        // Lost again, and to another server.
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        meets(mut a, "s2", home)
+        assert field_of_t2(a).is_empty() && filed_texts(home) == ["one"] && kept_ones(a) == ["t2 message: one"]
+        a.update(.Drafts(.Open), a.now_ns)
+        for _ in 0..2 { a.update(.Drafts(.Delete { key: a.kept_drafts[0].key }), a.now_ns); a.now_ns += S }
+        drafts_turn(mut a, home)
+        assert filed_texts(home).is_empty()
+    }
+}
+
+test "what was typed since the connection came back stands behind what was there before" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "before")
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        a.set_threads(at_s1().threads.clone(), a.now_ns)
+        a.update(.Open { id: "t2" }, a.now_ns)
+        // The file has not let go of it yet.
+        assert field_of_t2(a).is_empty()
+        types_to_t2(mut a, "since")
+        drafts_turn(mut a, home)
+        assert field_of_t2(a) == "before\nsince"
+    }
+}
+
+test "the connection goes again while a text is being brought back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one")
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        a.set_threads(at_s1().threads.clone(), a.now_ns)
+        let .Some(w) = a.drafts_to_keep(a.now_ns) else { assert false; return }
+        let r = file_drafts(home, w)
+        assert r.taken.len() == 1 && filed_texts(home).is_empty()
+        a.lost("gone")
+        a.drafts_written(w, r, a.now_ns)
+        drafts_turn(mut a, home)
+        assert kept_ones(a) == ["t2 message: one"] && filed_texts(home) == ["one"]
+        meets(mut a, "s1", home)
+        assert field_of_t2(a) == "one" && a.kept_drafts.is_empty()
+    }
+}
+
+test "what stands in a field when the window closes is there in the next one" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one\ntwo")
+        leaves_on_card(mut a, "t1", "card")
+        a.close_window(a.now_ns)
+        assert !a.quits
+        drafts_turn(mut a, home)
+        assert a.quits && filed_texts(home) == ["card", "one\ntwo"]
+        let b = window_at(home, "b")
+        drafts_turn(mut b, home)
+        meets(mut b, "s1", home)
+        assert field_of_t2(b) == "one\ntwo" && b.unsent.lookup("t1") == .Some("card") && filed_texts(home).is_empty()
+        // Without a text it closes at once.
+        let c = window_at(home, "c")
+        c.close_window(c.now_ns)
+        assert c.quits
+    }
+}
+
+test "closing waits a moment for what is on its way" {
+    provide { std.sys.Host } {
+        for answered in [true, false] {
+            let dir = std.test.TempDir.with_prefix("vein-drafts")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path().clone()
+            let a = window_at(home, "a")
+            types_to_t2(mut a, "one")
+            does(mut a, .Send, a.now_ns)
+            a.close_window(a.now_ns)
+            a.tick(a.now_ns + S / 10)
+            assert !a.quits && a.drafts_to_keep(a.now_ns) is .None
+            if answered { a.said("t2", .Message { text: "one" }, .Ok(())) }
+            drafts_turn(mut a, home)
+            assert a.quits && filed_texts(home) == if answered { Vec.new<str>() } else { ["one"] }
+        }
+    }
+}
+
+test "two windows keep their own, and one that was brought back in one is not in the other" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let (a, b) = (window_at(home, "a"), window_at(home, "b"))
+        types_to_t2(mut a, "from a")
+        types_to_t2(mut b, "from b")
+        for w in 0..2 { if w == 0 { a.lost("gone"); drafts_turn(mut a, home) } else { b.lost("gone"); drafts_turn(mut b, home) } }
+        assert filed_texts(home) == ["from a", "from b"] && kept_ones(a) == ["t2 message: from a"] && kept_ones(b) == ["t2 message: from b"]
+        meets(mut a, "s1", home)
+        assert field_of_t2(a) == "from a" && filed_texts(home) == ["from b"]
+        // A third one opens while `b` has no connection, and has the text of `b` then.
+        let c = window_at(home, "c")
+        meets(mut c, "s1", home)
+        assert field_of_t2(c) == "from b" && filed_texts(home).is_empty()
+        meets(mut b, "s1", home)
+        assert field_of_t2(b).is_empty() && b.kept_drafts.is_empty() && b.remark is .Some(r) && r.text == "1 kept draft was brought back or deleted in another window."
+    }
+}
+
+test "the box of a window learns what was done in another one when the person comes to it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one")
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        meets(mut a, "s2", home)
+        let b = window_at(home, "b", .Starting)
+        meets(mut b, "s2", home)
+        assert kept_ones(b) == ["t2 message: one"]
+        b.update(.Drafts(.Open), b.now_ns)
+        b.update(.Drafts(.To { key: b.kept_drafts[0].key, id: "t2" }), b.now_ns)
+        drafts_turn(mut b, home)
+        assert field_of_t2(b) == "one"
+        a.update(.Drafts(.Open), a.now_ns)
+        assert a.dialog is .Drafts(_)
+        a.drafts_shelf.ask(a.now_ns)
+        drafts_turn(mut a, home)
+        assert a.kept_drafts.is_empty() && a.dialog == .None
+    }
+}
+
+test "a broken or newer file is not written over, and the window says so" {
+    provide { std.sys.Host } {
+        for text in ["{\"version\":1,\"drafts\":[{\"ke", "{\"version\":2,\"drafts\":[]}", "{\"version\":1,\"drafts\":[],\"more\":1}", ""] {
+            let dir = std.test.TempDir.with_prefix("vein-drafts")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let home = dir.path().clone()
+            let file = std.path.join(home, DRAFTS_FILE)
+            std.sys.write_text(file, text)?
+            let a = window_at(home, "a")
+            types_to_t2(mut a, "one")
+            a.lost("gone")
+            drafts_turn(mut a, home)
+            assert std.sys.Fs.read_text(file)? == text && a.empty_words().1.contains("1 draft is kept. drafts.json in Vein's folder is broken or from a newer version.")
+            // In this window it comes back all the same.
+            meets(mut a, "s1", home)
+            assert field_of_t2(a) == "one"
+            // And the window does not close without a word.
+            wants_to_close(mut a, home)
+            assert !a.quits && a.dialog is .Drafts(b) && b.closes.contains("broken or from a newer version")
+            a.update(.CloseDialog, a.now_ns)
+            assert field_of_t2(a) == "one" && a.leaving is .None
+            wants_to_close(mut a, home)
+            a.update(.Drafts(.CloseAnyway), a.now_ns)
+            assert a.quits && std.sys.Fs.read_text(file)? == text
+        }
+    }
+}
+
+test "a crash while writing leaves the file as it was before, and what lies beside it harms nobody" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one")
+        wants_to_close(mut a, home)
+        assert filed_texts(home) == ["one"]
+        // What a write is before it is done, and the lock of a window that is gone.
+        std.sys.write_text(std.path.join(home, "$DRAFTS_FILE.tmp"), "{\"version\":1,\"dra")?
+        let b = window_at(home, "b")
+        meets(mut b, "s1", home)
+        assert field_of_t2(b) == "one" && filed_texts(home).is_empty()
+        // A window that crashes has its last text in the file, if its connection went before.
+        b.lost("gone")
+        drafts_turn(mut b, home)
+        let c = window_at(home, "c")
+        meets(mut c, "s1", home)
+        assert field_of_t2(c) == "one"
+    }
+}
+
+test "a file that cannot be written keeps nothing from its place, and the window from closing without a word" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "one")
+        // A folder in its place.
+        std.sys.Fs.make_dir_all(std.path.join(home, DRAFTS_FILE))?
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        assert a.empty_words().1.contains("could not be written")
+        meets(mut a, "s1", home)
+        assert field_of_t2(a) == "one"
+        wants_to_close(mut a, home)
+        assert !a.quits && a.dialog is .Drafts(b) && !b.closes.is_empty() && field_of_t2(a) == "one"
+        a.close_window(a.now_ns)
+        assert a.quits
+    }
+}
+
+priv fn some_draft(n: u64, at: u64, text: str) -> KeptDraft { KeptDraft { key: n, server: "s1", thread: "t2", name: "tests", folder: "C:\\x", at, text: text.clone(), place: .Message, unsure: false, seen: false, cut: false } }
+priv const DAY: u64 = 86_400
+
+test "the file has the newest fifty of the last fourteen days, and one megabyte" {
+    let now = 100 * DAY
+    let work = DraftsWork { mine: [], filed: [], gone: [], take: [], now_s: now }
+    let many = [some_draft(n, now - 60 + n, "text $n") for n in 1..=60]
+    let r = joined_drafts([m.clone() for m in many if m.key <= 30], DraftsWork { mine: [m.clone() for m in many if m.key > 30], ..work.clone() })
+    assert r.now.len() == 50 && r.now.all({ d => d.key > 10 }) && r.over.len() == 10 && r.over.all({ k => k <= 10 })
+    let old = joined_drafts([some_draft(1, now - 14 * DAY, "old"), some_draft(2, now - 14 * DAY + 1, "not yet")], work)
+    assert old.now.len() == 1 && old.now[0].key == 2 && old.over.is_empty()
+    // One that is too large keeps no other one out.
+    let large = joined_drafts([], DraftsWork { mine: [some_draft(1, now - 2, "small"), some_draft(2, now - 1, "x".repeat(700_000)), some_draft(3, now, "y".repeat(1_200_000)), some_draft(4, now - 3, "z".repeat(600_000))], ..work.clone() })
+    assert [d.key for d in large.now] == [2, 1] && large.over == [3, 4]
+}
+
+test "what is too much for the file stays in the window, which says so and does not close without a word" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let a = window_at(home, "a")
+        types_to_t2(mut a, "x".repeat(1_100_000))
+        a.lost("gone")
+        drafts_turn(mut a, home)
+        meets(mut a, "s2", home)
+        assert filed_texts(home).is_empty() && a.boxed_drafts().len() == 1 && a.room_line().contains("1 of them goes with this window")
+        wants_to_close(mut a, home)
+        assert !a.quits && a.dialog is .Drafts(b) && b.closes.contains("more than the 50 drafts")
+    }
+}
+
+test "every kind of text is the same after it was in the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vein-drafts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let places: Vec<DraftPlace> = [.Message, .Answer { ask: "q", picked: ["a", "b"], secret: false }, .Card, .Change { item: 3, version: 2 }, .Task { was: "x\ny", at: 1 }, .Form { at: 2 }, .Waited { item: 9 }]
+        let all = [KeptDraft { place: places[i].clone(), unsure: i % 2 == 0, cut: i == 6, ..some_draft(18446744073709551615 - i, 5000 + i, "ä \"$i\"\n\t🦇") } for i in 0..places.len()]
+        let r = file_drafts(home, DraftsWork { mine: all.clone(), filed: [], gone: [], take: [], now_s: 5000 })
+        assert r.how == .Done && read_kept<DraftsFile>(home, DRAFTS_FILE) is .There(f) && f.drafts.len() == all.len() && all.all({ d => f.drafts.any({ e => e == d }) })
+    }
+}

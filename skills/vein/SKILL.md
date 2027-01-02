@@ -51,6 +51,8 @@ Give your own tool as much time as `--timeout`. Exit codes:
   `vein read t2`, or ask again.
 - 124: it still works. `vein ask t2` without a text waits on. Questions of several agents to one are taken one after the
   other, so yours can also have waited for that and not been sent; the message says so.
+- If `send` or `ask` says that the message waits or is paused, it stands in the list of that chat. Do not send it again. Only your
+  user can let a paused one go on, in the window: tell them if you need the answer.
 - 4: it asks for permission, trust or a decision. Do not answer that. Tell your user which agent asks, and the
   whole question.
 
