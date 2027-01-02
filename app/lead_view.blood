@@ -1,0 +1,264 @@
+/// The view of a lead: its conversation in the middle, and at the right its helpers by whose turn it is, or one of them. It is no tab.
+/// What was shown before stays stored as it was, and comes back when the view closes.
+namespace app
+
+/// What part of the width the helpers have. A terminal there is never narrower than any other.
+priv const HELPERS_SHARE: f32 = 0.4
+const LEAD_LEAST_W: f32 = 2.0 * MIN_PANE_W + GAP
+/// Why some things cannot be done in it.
+const IN_LEAD_VIEW: str = "Not beside the helpers of a lead"
+
+/// The panes of the tab that was shown: how they stood, and the folders of the empty ones, which no tab keeps.
+@derive(Eq, Show) struct PanesBefore { layout: Option<Tiles> = .None, focus: str = "", alone: str = "", empties: Vec<(str, str)> = [] }
+
+struct LeadView {
+    /// The lead. Empty without the view.
+    id: str = "",
+    /// The helper that is open in the place of the column.
+    helper: str = "",
+    before: PanesBefore = PanesBefore {},
+    /// The column as it is held, and the card under the pointer in `on`.
+    held: Turned = Turned {},
+    /// Whether what is typed goes to the column, and to the card of which helper.
+    keys: bool = false,
+    at: str = "",
+}
+
+@derive(Eq, Show)
+enum LeadMsg {
+    Show { id: str },
+    Close,
+    /// Shows the column again instead of a helper.
+    Column,
+    /// From the card of a helper to the next one or the one before it.
+    Step { from: str, back: bool },
+    /// Gives the keyboard back to the lead.
+    Back,
+}
+
+fn App.in_lead_view(a: App) -> bool { !a.lead.id.is_empty() }
+
+/// All that `id` has started, and those that these have started.
+fn App.helpers_of(a: App, id: str) -> Vec<str> {
+    let out: Vec<str> = [id.clone()]
+    let n: u64 = 0
+    while n < out.len() {
+        for t in a.threads { if t.parent == .Some(out[n].clone()) && !out.contains(t.id) { out.push(t.id.clone()) } }
+        n += 1
+    }
+    let _ = out.try_remove(0)
+    out
+}
+
+/// Whether thread `id` leads anybody, or is there to do so.
+fn App.leads(a: App, id: str) -> bool { (a.thread(id) is .Some(_)) && ((a.team_at(id) is .Some(_)) || a.threads.any({ t => t.parent == .Some(id.clone()) && t.id != id }) || a.guests.any({ g => g.guest.parent == id })) }
+
+/// `id` if it leads others, else the nearest one above it that does. Empty if there is none.
+fn App.lead_over(a: App, id: str) -> str {
+    let up = id.split("/")[0].clone()
+    for _ in 0..a.threads.len() {
+        if a.leads(up) { return up }
+        let .Some(at) = a.thread(up) else { return "" }
+        let .Some(parent) = a.threads[at].parent else { return "" }
+        up = parent.clone()
+    }
+    ""
+}
+
+/// Why the view of a lead cannot be shown now. Empty if it can.
+fn App.lead_why(a: App) -> str {
+    let more = (LEAD_LEAST_W - a.room()).ceil()
+    if more > 0.0 { "Needs ${counted(more.to_u64(), "more point")} of width" } else { a.server_why() }
+}
+
+/// Showing `id` with its helpers, or closing that view.
+fn App.lead_action(a: App, id: str) -> Action {
+    if a.lead.id == id { return Action { key: "close lead", label: "Close the view of the lead", sign: SIGN_SUBAGENT, m: Msg.Lead(.Close) } }
+    Action { key: "lead", label: "Show the lead with its helpers · ${one_line(a.name_of(id))}", own: "Show with its helpers", sign: SIGN_SUBAGENT, why: a.lead_why(), m: Msg.Lead(.Show { id: id.clone() }) }
+}
+
+fn App.lead_msg(mut a: App, m: LeadMsg, now_ns: u64) {
+    match m {
+        .Show { id } => a.show_lead(id, now_ns)
+        .Close => { a.leave_lead_view(now_ns); a.show_panes(now_ns) }
+        .Column => a.show_column(now_ns)
+        .Step { from, back } => a.step_helper(from, back)
+        .Back => a.give_lead_keys(false)
+    }
+}
+
+/// Shows thread `id` with its helpers instead of what is shown, which is put away for when the view closes.
+priv fn App.show_lead(mut a: App, id: str, now_ns: u64) {
+    if !a.leads(id) || !a.lead_why().is_empty() || a.lead.id == id { return }
+    a.uncover(now_ns)
+    a.leave_lead_view(now_ns)
+    // It can lead from another space. The one that is shown stays, so that its panes come back.
+    if a.chosen is .None { let .Some(space) = a.space_of(id) else { return }; a.show_space(space, now_ns) }
+    a.take_name()
+    a.drop_outline()
+    let before = PanesBefore { layout: a.layout.clone(), focus: if a.focus < a.panes.len() { a.panes[a.focus].id.clone() } else { "" }, alone: a.alone.clone() ?? "" }
+    for p in a.panes { if p.empty is .Some(folder) { before.empties.push((p.id.clone(), folder.clone())) } }
+    a.stow()
+    a.lead = LeadView { id: id.clone(), before }
+    a.show_all(.One { id: id.clone() }, [id.clone()], Tab { focus: id.clone() }, now_ns)
+    a.show_panes(now_ns)
+    a.stale = true
+}
+
+/// Closes the view, and shows the panes from before. If their tab has changed meanwhile, it is shown as it is now.
+fn App.leave_lead_view(mut a: App, now_ns: u64) {
+    if !a.in_lead_view() { return }
+    let was = a.lead.before.clone()
+    a.clear_panes()
+    a.stale = true
+    let .Some(space) = a.chosen else { return }
+    let s = a.spaces[space].clone()
+    if was.layout is .Some(l) && s.shown < s.tabs.len() {
+        let ids = Tab { layout: .Some(l.clone()) }.threads()
+        if s.tabs[s.shown].threads() == [id.clone() for id in ids if !was.empties.any({ e => e.0 == id })] {
+            a.show_all(l, ids.view_of(), Tab { focus: was.focus.clone(), alone: was.alone.clone() }, now_ns)
+            for (id, folder) in was.empties { if a.pane_of(id) is .Some(at) { a.panes[at].empty = .Some(folder.clone()) } }
+            return
+        }
+    }
+    a.show_stored(now_ns)
+}
+
+/// What opening `id` does in the view: the lead gets the keyboard, and a helper has the place of the column. For anybody else the view
+/// closes. Returns whether that was all.
+fn App.opens_in_lead(mut a: App, id: str, beside: bool, now_ns: u64) -> bool {
+    if !a.in_lead_view() { return false }
+    if beside || (id != a.lead.id && !a.helpers_of(a.lead.id).contains(id)) { a.leave_lead_view(now_ns); return false }
+    a.uncover(now_ns)
+    if a.pane_of(id) is .Some(at) { a.set_focus(at, now_ns); return true }
+    if a.lead.helper.is_empty() {
+        a.lead.helper = id.clone()
+        let parts: Vec<Part> = [Part { share: 1.0 - HELPERS_SHARE, what: .One { id: a.lead.id.clone() } }, Part { share: HELPERS_SHARE, what: .One { id: id.clone() } }]
+        a.show_in(.Split { down: false, parts }, id, now_ns)
+    } else if a.pane_of(a.lead.helper) is .Some(at) {
+        a.lead.helper = id.clone()
+        a.replace(at, id, now_ns)
+    }
+    a.stale = true
+    true
+}
+
+/// The helper that is open runs on, and the column has its place again.
+fn App.show_column(mut a: App, now_ns: u64) {
+    if a.lead.helper.is_empty() { return }
+    let id = std.mem.take(mut a.lead.helper)
+    if a.pane_of(id) is .Some(at) { a.leave(at); a.drop_pane(at, now_ns) }
+    a.lead.at = id
+    a.stale = true
+}
+
+/// What closing pane `at` does in the view.
+fn App.close_in_lead(mut a: App, at: u64, now_ns: u64) { if a.panes[at].id == a.lead.id { a.leave_lead_view(now_ns) } else { a.show_column(now_ns) } }
+
+/// Thread `id` is gone, and its pane too. Without its lead there is no view, and the tabs are without that first.
+fn App.lost_in_lead(mut a: App, id: str, now_ns: u64) {
+    if a.lead.helper == id { a.lead.helper = ""; a.stale = true }
+    a.tidy()
+    if a.lead.id == id { a.leave_lead_view(now_ns) }
+}
+
+/// The window has another size. Without room for both the view closes and says so.
+fn App.fit_lead(mut a: App, now_ns: u64) {
+    if !a.in_lead_view() || a.room() >= LEAD_LEAST_W { return }
+    a.leave_lead_view(now_ns)
+    a.say("The window is too narrow for the lead and its helpers, so that view has closed.", now_ns)
+}
+
+/// Where the lead and its helpers are in `main`. Neither depends on who is open.
+fn lead_parts(main: ui.Rect) -> (ui.Rect, ui.Rect) {
+    let side = std.num.max<f32>(((main.w - GAP) * HELPERS_SHARE).floor(), MIN_PANE_W)
+    let own = std.num.max<f32>(main.w - GAP - side, 0.0)
+    (ui.Rect { w: own, ..main }, ui.Rect { x: main.x + own + GAP, w: side, ..main })
+}
+
+/// Where the column is. While a helper is open it has no width.
+fn App.column_rect(a: App) -> ui.Rect {
+    let main = a.main_area()
+    if a.has_column() { lead_parts(main).1 } else { ui.Rect { w: 0.0, h: 0.0, ..main } }
+}
+
+/// Whether the column is on screen.
+fn App.has_column(a: App) -> bool { a.in_lead_view() && a.lead.helper.is_empty() && !a.is_large() }
+
+/// The lead and all below it, and who of them is in which group. The lead is in none.
+priv fn App.sorted_helpers(a: App) -> Vec<(Option<WhoseTurn>, str, u64)> {
+    let all: Set<str> = Set.new()
+    let _ = all.insert(a.lead.id.clone())
+    for id in a.helpers_of(a.lead.id) { let _ = all.insert(id.clone()) }
+    [(e.0, e.1.clone(), e.2) for e in a.sorted_among(.Some(all)) if e.1 != a.lead.id]
+}
+
+/// The groups as the column holds them, and after them those that have ended.
+fn App.helper_groups(a: App) -> (Vec<(WhoseTurn, Vec<str>)>, Vec<str>) {
+    let all = a.sorted_helpers()
+    let groups = if a.lead.held.shown is .Some(g) { g.clone() } else { in_turns(all) }
+    let ended = [e.1.clone() for e in all if (e.0 is .None) && !groups.any({ g => g.1.contains(e.1) })]
+    (groups, ended)
+}
+
+/// Puts the helpers where they belong, unless the pointer is over them or one of them has the keyboard, as in the list.
+fn App.step_lead(mut a: App, now_ns: u64) {
+    if !a.in_lead_view() { return }
+    let busy = a.has_column() && (a.lead.held.over || a.lead_has_keys())
+    let (want, ended) = (in_turns(a.sorted_helpers()), a.helper_groups().1.clone())
+    if a.lead.held.settle(want, ended, busy, now_ns) { a.stale = true }
+}
+
+/// The helpers that have a card, from the top.
+fn App.helper_ids(a: App) -> Vec<str> {
+    let (groups, ended) = a.helper_groups()
+    let out: Vec<str> = []
+    for g in groups { for id in g.1 { if a.is_agent(id) { out.push(id.clone()) } } }
+    for id in ended { out.push(id.clone()) }
+    out
+}
+
+priv fn App.step_helper(mut a: App, from: str, back: bool) {
+    let all = a.helper_ids()
+    let .Some(at) = all.find_index({ id => id == from }) else { return }
+    let to = all[if back { at - std.num.min(at, 1) } else { std.num.min(at + 1, all.len() - 1) }].clone()
+    a.lead.at = to.clone()
+    a.lead.held.bring = to
+    a.lead.keys = true
+    a.stale = true
+}
+
+/// Whether what is typed goes to the column.
+fn App.lead_has_keys(a: App) -> bool { a.lead.keys && !a.edge_has_keys() && a.has_column() }
+
+/// Gives the keyboard to the column, or back to the lead. What happens by itself leaves it where it is.
+fn App.give_lead_keys(mut a: App, on: bool) {
+    if on == a.lead.keys || (!on && a.edge.stays) || (on && !a.has_column()) { return }
+    if on { a.give_edge_keys(false); a.lead.held.bring = a.helper_start() } else if a.lead_key() is .Some(id) { a.key_at = id }
+    a.lead.keys = on
+    a.stale = true
+}
+
+/// The card that a key leads to: that of the last one, else the first. Empty if there is none.
+priv fn App.helper_start(a: App) -> str {
+    let all = a.helper_ids()
+    if all.contains(a.lead.at) { a.lead.at.clone() } else { all.get_cloned(0) ?? "" }
+}
+
+/// The control of the column that gets the keyboard.
+fn App.lead_key(a: App) -> Option<ui.Id> {
+    if a.dialog != .None || !a.lead_has_keys() { return .None }
+    let id = a.helper_start()
+    .Some(if id.is_empty() { column_part("head").child("close").child("press") } else { helper_card(id).child("open") })
+}
+
+/// A key has led to the control `focused` at `r` of the column, which has the keyboard then.
+fn App.reach_column(mut a: App, focused: ui.Id, r: ui.Rect) {
+    if !holds(a.column_rect(), r.x + r.w / 2.0, r.y) { return }
+    for id in a.helper_ids() { if helper_card(id).child("open") == focused { a.lead.at = id.clone(); a.lead.held.bring = id.clone() } }
+    if !a.edge_has_keys() { a.lead.keys = true }
+    a.stale = true
+}
+
+/// Whether what is typed goes to cards: those of the board, or those of the helpers.
+fn App.cards_have_keys(a: App) -> bool { a.board_has_keys() || a.lead_has_keys() }

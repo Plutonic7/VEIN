@@ -61,9 +61,11 @@ fn App.is_among(a: App, here: Option<Set<str>>, id: str) -> bool {
 
 /// Who belongs into a group, or behind the line for those that have ended, which is `.None`. Each is there with the time since
 /// when it does what it does, which is not always known.
-priv fn App.sorted_by_turn(a: App) -> Vec<(Option<WhoseTurn>, str, u64)> {
+priv fn App.sorted_by_turn(a: App) -> Vec<(Option<WhoseTurn>, str, u64)> { a.sorted_among(a.only_here()) }
+
+/// The same for the threads in `here` and the guests that they started.
+fn App.sorted_among(a: App, here: Option<Set<str>>) -> Vec<(Option<WhoseTurn>, str, u64)> {
     let out: Vec<(Option<WhoseTurn>, str, u64)> = []
-    let here = a.only_here()
     let since: Map<str, u64> = Map.new()
     for k in a.abouts { since.insert(k.about.id.clone(), k.since_ns) }
     let waits: Set<str> = Set.new()
@@ -97,8 +99,10 @@ fn by_turn(x: (Option<WhoseTurn>, str, u64), y: (Option<WhoseTurn>, str, u64)) -
 priv fn turn_rank(t: Option<WhoseTurn>) -> u64 { match t { .Some(whose) => TURNS.find_index({ o => o == whose }) ?? 0, .None => TURNS.len } }
 
 /// The groups with their agents, without those that have nobody.
-fn App.turns(a: App) -> Vec<(WhoseTurn, Vec<str>)> {
-    let all = a.sorted_by_turn()
+fn App.turns(a: App) -> Vec<(WhoseTurn, Vec<str>)> { in_turns(a.sorted_by_turn()) }
+
+/// Those of `all` that are in a group, group by group.
+fn in_turns(all: Vec<(Option<WhoseTurn>, str, u64)>) -> Vec<(WhoseTurn, Vec<str>)> {
     let out: Vec<(WhoseTurn, Vec<str>)> = []
     for t in TURNS {
         let ids = [e.1.clone() for e in all if e.0 == .Some(t)]
@@ -142,25 +146,32 @@ fn App.step_turns(mut a: App, now_ns: u64) {
     if !a.has_groups() { if a.turned.shown is .Some(_) { a.turned = Turned {} }; return }
     let space = match (a.only_here(), a.chosen) { (.Some(_), .Some(at)) => a.spaces[at].folder.clone(), _ => "" }
     if a.turned.space != space { a.turned.shown = .None; a.turned.since_ns = .None; a.turned.space = move space }
-    let want = a.turns()
-    let ended = std.mem.replace(mut a.turned.ended, a.turn_ended())
-    if a.turned.shown == .Some(want.clone()) { a.turned.since_ns = .None; return }
-    if a.turned.shown is .Some(old) {
+    let busy = (a.is_by_turn() && (a.turned.over || (a.edge_has_keys() && !a.boxed(a.key_at).is_empty()))) || (a.has_board() && a.overview.over) || a.board_has_keys()
+    let (want, ended) = (a.turns(), a.turn_ended())
+    if a.turned.settle(want, ended, busy, now_ns) { a.stale = true }
+}
+
+/// Takes the groups as they should be, `want`, and who has `ended`. While the person is `busy` there, what is shown stays for a while.
+/// Returns whether anything that is shown has changed.
+fn Turned.settle(mut t: Turned, want: Vec<(WhoseTurn, Vec<str>)>, ended: Vec<str>, busy: bool, now_ns: u64) -> bool {
+    let before = std.mem.replace(mut t.ended, ended.clone())
+    if t.shown == .Some(want.clone()) { t.since_ns = .None; return false }
+    let moved = false
+    if t.shown is .Some(old) {
         let shown = old.clone()
         for (turn, ids) in want { for id in ids {
-            if (turn == .You || ended.contains(id)) && !shown.any({ g => g.1.contains(id) }) { add_turn(mut shown, turn, id) }
+            if (turn == .You || before.contains(id)) && !shown.any({ g => g.1.contains(id) }) { add_turn(mut shown, turn, id) }
         } }
-        if shown != old { a.turned.shown = .Some(move shown); a.stale = true }
-        if a.turned.shown == .Some(want.clone()) { a.turned.since_ns = .None; return }
+        if shown != old { t.shown = .Some(move shown); moved = true }
+        if t.shown == .Some(want.clone()) { t.since_ns = .None; return moved }
     }
-    let busy = (a.turned.shown is .Some(_)) && ((a.is_by_turn() && (a.turned.over || (a.edge_has_keys() && !a.boxed(a.key_at).is_empty()))) || (a.has_board() && a.overview.over) || a.board_has_keys())
-    if busy {
-        let .Some(since) = a.turned.since_ns else { a.turned.since_ns = .Some(now_ns); return }
-        if now_ns < since + HOLD_NS { return }
+    if busy && (t.shown is .Some(_)) {
+        let .Some(since) = t.since_ns else { t.since_ns = .Some(now_ns); return moved }
+        if now_ns < since + HOLD_NS { return moved }
     }
-    a.turned.shown = .Some(want)
-    a.turned.since_ns = .None
-    a.stale = true
+    t.shown = .Some(want.clone())
+    t.since_ns = .None
+    true
 }
 
 /// Puts `id` at the end of its group, so that as few rows as can be move.

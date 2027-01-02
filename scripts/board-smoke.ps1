@@ -1,5 +1,6 @@
 # Checks in the real window the board above the panes: the columns are there, a press on a card opens its agent below them, the keys
-# lead to a card and back, the board gives way in a low window, and nobody ends or is started anew by any of that.
+# lead to a card and back, the board gives way in a low window. Then the view of a lead: its helpers stand at the right, a press opens
+# one there, the way back is one press, and the panes from before come back. Nobody ends or is started anew by any of that.
 #
 # The agents are made up: chats that ask, work or are done as they are told. Keys and presses are posted to Vein's own window only.
 # Uses a temporary VEIN_HOME, keeps the window below every screen, and stops only the window and the server that it started. Run this
@@ -103,6 +104,14 @@ function Set-Size([double]$W, [double]$H) {
 }
 function Shortcut([int]$Key, [int[]]$With) { [VeinBoard.Win]::Shortcut($window.MainWindowHandle, $Key, $With); Start-Sleep -Milliseconds 500 }
 
+# Chooses the first command that has these words.
+function Send-Command([string]$Words) {
+    Shortcut 0x50 ($Ctrl + $Shift)
+    foreach ($c in $Words.ToCharArray()) { [void][VeinBoard.Win]::PostMessage($window.MainWindowHandle, 0x102, [IntPtr][int]$c, [IntPtr]1); Start-Sleep -Milliseconds 20 }
+    Start-Sleep -Milliseconds 300
+    Send-Key $Enter
+}
+
 function Get-Agents { @(& $Vein ls --json | ConvertFrom-Json) | ForEach-Object { $_ } }
 # Who runs, and as which process, so that one that was started anew would show.
 function Get-Running { (Get-Agents | Where-Object { $_.status -ne 'exited' } | ForEach-Object { "$($_.id):$($_.pid)" } | Sort-Object) -join ' ' }
@@ -192,12 +201,37 @@ try {
     Shortcut 0x30 $Ctrl
     Shortcut 0x42 ($Ctrl + $Shift)
     Wait-Until { -not (Get-Kept).board } 'the board to close' | Out-Null
+
+    # The lead with its helpers, from the list of commands.
+    $was = Get-Shown
+    Send-Command 'lead with its helpers'
+    Save-Picture 'lead'
+    # The first card of the column, which has two fifths of what is between the list and the tools, is below a head of 36 and a title of 26.
+    $all = (Get-Size)[0] - 240 - 40
+    $side = [Math]::Max([Math]::Floor(($all - 6) * 0.4), 320)
+    $column = 240 + $all - $side / 2
+    Press $column 130
+    Save-Picture 'lead-helper'
+    if ((Get-Shown) -ne $was) { throw "the tab from before had '$was', and now '$(Get-Shown)'" }
+    Shortcut 0x57 ($Ctrl + $Shift)
+    Shortcut $Right ($Ctrl + $Alt)
+    Send-Key $Down
+    Save-Picture 'lead-keys'
+    Send-Key 0x1B
+    foreach ($n in 1..2) { Shortcut 0xBB $Ctrl }
+    Save-Picture 'lead-large'
+    Shortcut 0x30 $Ctrl
+    Set-Size 860 820
+    Save-Picture 'lead-narrow'
+    Set-Size 1320 820
+    Save-Picture 'lead-closed'
+    Wait-Shown $was 'the panes from before'
     if ((Get-Running) -ne $running) { throw "there ran $running, and now $(Get-Running)" }
     if (@(Get-Content (Join-Path $root 'requests.txt') -ErrorAction SilentlyContinue) -contains 'interrupt') { throw 'an agent was interrupted' }
 
     [void][VeinBoard.Win]::PostMessage($window.MainWindowHandle, 0x10, [IntPtr]0, [IntPtr]0)
     if (-not $window.WaitForExit(5000)) { throw 'the window did not close within 5 seconds' }
-    Write-Output "ok: the board opened agents by a press and by the keys, gave way in a low window, and nobody ended. Pictures: $Pics"
+    Write-Output "ok: the board opened agents by a press and by the keys, gave way in a low window, a lead had its helpers beside it, the panes from before came back, and nobody ended. Pictures: $Pics"
     $code = 0
 } catch {
     Write-Output "FAILED: $_"

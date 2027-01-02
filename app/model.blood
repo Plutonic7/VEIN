@@ -121,6 +121,7 @@ enum Msg {
     Tree(TreeMsg),
     Edge(EdgeMsg),
     Overview(OverviewMsg),
+    Lead(LeadMsg),
     Next(NextMsg),
     Peek(PeekMsg),
     Pr(PrMsg),
@@ -334,6 +335,8 @@ struct App {
     edge: Edge = Edge {},
     /// The board above the panes.
     overview: Overview = Overview {},
+    /// The view of a lead and its helpers, if its `id` is not empty. Nothing of it is stored with the tabs.
+    lead: LeadView = LeadView {},
     /// Whether the pointer is on it, on which box and since when, and what had the keyboard when that was last looked at.
     on_view: bool = false,
     rests_on: str = "",
@@ -663,6 +666,7 @@ priv fn App.do_update(mut a: App, move m: Msg, now_ns: u64) {
         .Tree(sub) => a.tree_msg(sub, now_ns)
         .Edge(sub) => a.edge_msg(sub, now_ns)
         .Overview(sub) => a.overview_msg(sub, now_ns)
+        .Lead(sub) => a.lead_msg(sub, now_ns)
         .Next(sub) => a.next_msg(sub, now_ns)
         .Peek(sub) => a.peek_msg(sub, now_ns)
         .Pr(sub) => a.pr_msg(sub)
@@ -933,6 +937,7 @@ fn App.lost(mut a: App, why: str) {
     a.tree = TreeView { by_turn: a.tree.by_turn, here: a.tree.here }
     a.turned = Turned {}
     a.overview = Overview { on: a.overview.on }
+    a.lead = LeadView {}
     a.subs.clear()
     a.messages.clear()
     a.forget_known()
@@ -1066,7 +1071,7 @@ priv fn App.take(mut a: App, n: jsonrpc.Notification, now_ns: u64) fails { jsonr
                 let open = a.panes.len()
                 a.forget_agents(id, now_ns)
                 if a.pane_of(id) is .Some(at) { a.drop_pane(at, now_ns) }
-                if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
+                if a.in_lead_view() { a.lost_in_lead(id, now_ns) } else if a.panes.len() < open { a.refill(now_ns) } else { a.tidy() }
             }
             a.drafts.retain { d => d.id != id }
             a.peek_lost(id, name, "It was removed.")
@@ -1136,6 +1141,7 @@ fn App.resized(mut a: App, w: f32, h: f32, now_ns: u64) {
     a.w = w
     a.h = h
     a.row_follows = true
+    a.fit_lead(now_ns)
     a.fit(now_ns)
     a.fit_lines()
 }
@@ -1157,6 +1163,7 @@ priv fn App.do_tick(mut a: App, now_ns: u64) {
     a.fade(now_ns)
     a.step_next(now_ns)
     a.step_turns(now_ns)
+    a.step_lead(now_ns)
     a.step_after(now_ns)
     a.step_heads(now_ns)
     a.follow_focus(now_ns)
@@ -1359,6 +1366,8 @@ priv fn App.do_shortcut(mut a: App, s: Shortcut, now_ns: u64) {
         .Go(way) => {
             if a.edge_has_keys() { a.give_edge_keys(false); return }
             if a.board_has_keys() { a.give_board_keys(false); return }
+            if a.lead_has_keys() { a.give_lead_keys(false); return }
+            if way == .Right && a.has_column() { a.give_lead_keys(true); return }
             if a.focus >= a.panes.len() && way == .Up && a.has_board() { a.give_board_keys(true); return }
             if a.focus >= a.panes.len() { a.give_edge_keys(true); return }
             let .Some(l) = a.layout else { return }
@@ -1437,7 +1446,7 @@ fn App.in_view(a: App) -> Vec<str> { [a.panes[i].id.clone() for i in 0..a.panes.
 
 /// Shows only pane `at`, or all of them again. The others keep their terminals as they are.
 priv fn App.show_alone(mut a: App, at: u64, now_ns: u64) {
-    if at >= a.panes.len() { return }
+    if at >= a.panes.len() || a.in_lead_view() { return }
     let id = a.panes[at].id.clone()
     let was = a.alone == .Some(id.clone())
     a.set_focus(at, now_ns)
@@ -1452,6 +1461,11 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
     let out: Vec<ui.Rect> = []
     let .Some(l) = a.layout else { return out }
     let main = a.main_area()
+    if a.in_lead_view() {
+        let (own, side) = lead_parts(main)
+        for p in a.panes { out.push(if p.id == a.lead.id { own } else { side }) }
+        return out
+    }
     if a.alone is .Some(id) {
         for p in a.panes { out.push(if p.id == id { main } else { ui.Rect { w: 0.0, h: 0.0, ..main } }) }
         return out
@@ -1461,8 +1475,8 @@ fn App.areas(a: App) -> Vec<ui.Rect> {
     out
 }
 
-/// How high the header of each pane is. A single pane has none, because the top row has its name and its menu.
-fn App.head_h(a: App) -> f32 { if a.panes.len() > 1 { HEAD_H } else { 0.0 } }
+/// How high the header of each pane is. A single pane has none, because the top row has its name and its menu. Not so that of a lead.
+fn App.head_h(a: App) -> f32 { if a.panes.len() > 1 || (a.in_lead_view() && !a.panes.is_empty()) { HEAD_H } else { 0.0 } }
 
 /// What each pane has for its terminal, below its header if it has one, and below what leads to a proposal.
 fn App.screens(a: App) -> Vec<ui.Rect> {
@@ -1482,7 +1496,7 @@ fn App.next_screen(a: App) -> ui.Rect {
 }
 
 fn App.borders(a: App) -> Vec<Border> {
-    if a.alone is .Some(_) { return [] }
+    if (a.alone is .Some(_)) || a.in_lead_view() { return [] }
     match a.layout { .Some(l) => l.borders(a.main_area()), .None => [] }
 }
 
@@ -1529,6 +1543,7 @@ fn App.empty_id(mut a: App) -> str {
 }
 
 fn App.split(mut a: App, at: u64, down: bool, now_ns: u64) {
+    if a.in_lead_view() { return }
     let id = a.empty_id()
     let .Some(l) = a.with_split(at, id, down) else { return }
     let folder = a.folder_of(at)
