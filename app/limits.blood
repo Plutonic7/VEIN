@@ -1,0 +1,128 @@
+/// How much of their limits the accounts of the agents have used: a quiet line for each below the rows of the list.
+namespace app
+
+/// From so many percent on a limit is amber, and its line says when it begins anew.
+priv const LIMIT_AMBER: u64 = 80
+/// How high the window has to be for the lines, alone and together with "Next". In a lower one the list needs the room.
+const LIMITS_FROM: f32 = 480.0
+const LIMITS_WITH_NEXT: f32 = 720.0
+priv const LIMIT_PAD: f32 = 12.0
+priv const LIMIT_H: f32 = 20.0
+priv const LIMIT_RESETS_H: f32 = 16.0
+priv const LIMIT_BAR_W: f32 = 24.0
+/// No agent says a later time than this, in the year 2255, and Windows could not say what time of day it is then.
+priv const LAST_SECOND: u64 = 9_000_000_000
+
+/// `clocks` is what the clock of the person shows when each of them begins anew. `said` is what the lines said at `looked_s`.
+struct LimitsSeen { all: Vec<proto.AgentLimits> = [], clocks: Vec<(u64, std.time.DateTime)> = [], looked_s: u64 = 0, said: str = "" }
+
+/// One limit in a line, with how many percent its bar shows.
+struct LimitPart { text: str, used: u64, amber: bool }
+
+/// `resets` is empty as long as nothing is amber.
+struct LimitLine { agent: str, parts: Vec<LimitPart>, resets: str, tip: str }
+
+/// Takes what the server says, which is always all of it.
+fn App.know_limits(mut a: App, all: Vec<proto.AgentLimits>) {
+    a.limits = LimitsSeen { all: all.clone() }
+    a.stale = true
+}
+
+/// Asks for another frame when a limit has begun anew. `local` says what the clock of the person shows at a time.
+fn App.step_limits(mut a: App, local: |u64| -> Option<std.time.DateTime>) {
+    if a.limits.all.is_empty() || a.limits.looked_s == a.wall_s { return }
+    a.limits.looked_s = a.wall_s
+    if a.limits.clocks.is_empty() {
+        for l in a.limits.all.clone() { for w in [l.hours, l.week] { if w is .Some(x) && local(x.resets) is .Some(t) { a.limits.clocks.push((x.resets, t)) } } }
+    }
+    let now = std.text.join(["${l.words()} ${l.resets}" for l in a.limit_lines()], "\n")
+    if now != a.limits.said { a.limits.said = now.clone(); a.stale = true }
+}
+
+/// What the clock of the person shows `at_s` seconds after 1970, in summer time if it is that then.
+fn local_at(at_s: u64) -> Option<std.time.DateTime> needs { std.sys.Clock } {
+    if at_s > LAST_SECOND { return .None }
+    (try std.time.local(std.time.Timestamp { ns: at_s.to_i64() * 1_000_000_000 })).ok()
+}
+
+/// Those that have not begun anew since they were told.
+fn App.limit_lines(a: App) -> Vec<LimitLine> {
+    let out: Vec<LimitLine> = []
+    for l in a.limits.all {
+        let (hours, week) = (a.still(l.hours), a.still(l.week))
+        let name = match l.agent { "claude" => "Claude", "codex" => "Codex", _ => one_line(l.agent) }
+        let parts: Vec<LimitPart> = []
+        let tip: Vec<str> = [name.clone()]
+        let resets: Vec<str> = []
+        if hours is .Some(h) {
+            let when = a.resets_when(h.resets)
+            parts.push(LimitPart { text: "$name ${h.used}%", used: h.used, amber: h.used >= LIMIT_AMBER })
+            tip.push("5 hours ${h.used}%${if when.is_empty() { "" } else { ", resets $when" }}")
+            if h.used >= LIMIT_AMBER && !when.is_empty() { resets.push("resets $when") }
+        }
+        if week is .Some(w) {
+            let when = a.resets_when(w.resets)
+            parts.push(LimitPart { text: "${if parts.is_empty() { "$name " } else { "" }}week ${w.used}%", used: w.used, amber: w.used >= LIMIT_AMBER })
+            tip.push("week ${w.used}%${if when.is_empty() { "" } else { ", resets $when" }}")
+            if w.used >= LIMIT_AMBER && !when.is_empty() { resets.push(if resets.is_empty() { "week resets $when" } else { "week $when" }) }
+        }
+        if parts.is_empty() { continue }
+        tip.push("told ${long_ago((a.wall_s - std.num.min(l.at, a.wall_s)) * 1_000_000_000)}")
+        out.push(LimitLine { agent: l.agent.clone(), parts: move parts, resets: std.text.join(resets, ", "), tip: std.text.join(tip, " · ") })
+    }
+    out
+}
+
+/// What the line says of its limits.
+priv fn LimitLine.words(l: LimitLine) -> str { std.text.join([p.text.clone() for p in l.parts], " ") }
+
+priv fn App.still(a: App, l: Option<proto.Limit>) -> Option<proto.Limit> { if l is .Some(x) && x.resets > a.wall_s { l } else { .None } }
+
+/// "at 14:20", or "on Tue at 14:20" if that is not within a day. Empty if Windows does not say.
+priv fn App.resets_when(a: App, resets: u64) -> str {
+    let .Some(at) = a.limits.clocks.find_index({ c => c.0 == resets }) else { return "" }
+    let then = a.limits.clocks[at].1
+    let clock = "at ${std.time.format_civil(then, "%H:%M")}"
+    if resets - std.num.min(a.wall_s, resets) < 86_400 { clock } else { "on ${std.time.weekday_short(std.time.weekday(then.date))} $clock" }
+}
+
+/// Whether the list can spare the room.
+priv fn App.has_room_for_limits(a: App) -> bool { a.h >= LIMITS_WITH_NEXT || (a.h >= LIMITS_FROM && (a.next_need() is .None)) }
+
+priv fn App.limits_shown(a: App) -> Vec<LimitLine> { if a.limits.all.is_empty() || !a.has_room_for_limits() { [] } else { a.limit_lines() } }
+
+fn limits_id() -> ui.Id { ui.key("all").child("window").child("side").child("limits") }
+
+/// Nothing if there are no numbers.
+fn draw_limits(a: App, mut v: ui.View<Msg>) {
+    let all = a.limits_shown()
+    if all.is_empty() { return }
+    draw_rule(mut v, "above limits")
+    v.col("limits", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets { left: LIMIT_PAD, top: 5.0, right: LIMIT_PAD, bottom: 5.0 } }) { mut v => for l in all { draw_limit(a, l, mut v) } }
+}
+
+priv fn draw_limit(a: App, l: LimitLine, mut v: ui.View<Msg>) {
+    v.col(l.agent, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: LIMIT_H }, gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..l.parts.len() {
+                let p = l.parts[i]
+                let ink = if p.amber { AMBER } else { a.grey() }
+                if i > 0 { v.text("dot", "·", words(mut v, 12.0, a.dim())); v.decorative() }
+                v.text("used$i", p.text, words(mut v, 12.0, ink))
+                // A screen reader gets all of it at once.
+                if i == 0 { v.describe_label(l.tip) } else { v.decorative() }
+                v.row("bar$i", ui.Box { w: .Fixed { pt: LIMIT_BAR_W }, h: .Fixed { pt: 3.0 }, style: v.style(ui.Style { bg: .Some(color(EDGE)), radius: 1.5 }) }) { mut v =>
+                    v.rect("full", ui.Box { w: .Fixed { pt: LIMIT_BAR_W * std.num.min(p.used, 100).to_f32() / 100.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(color(ink)), radius: 1.5 }) })
+                }
+            }
+        }
+        if l.resets.is_empty() { return }
+        v.row("resets", ui.Box { w: .Fill, h: .Fixed { pt: LIMIT_RESETS_H }, align: .Center }) { mut v =>
+            v.text("text", shortened(mut v, l.resets, ui.Font.sized(12.0, SANS), SIDE_W - 2.0 * LIMIT_PAD, false), words(mut v, 12.0, AMBER))
+            v.decorative()
+        }
+    }
+}
+
+/// When each of them begins anew, and how old the numbers are.
+fn App.limit_tips(a: App) -> Vec<(ui.Id, str)> { [(limits_id().child(l.agent), l.tip.clone()) for l in a.limits_shown()] }
