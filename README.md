@@ -159,6 +159,7 @@ powershell -ExecutionPolicy Bypass -File scripts\needs-smoke.ps1     # needs bot
 powershell -ExecutionPolicy Bypass -File scripts\messages-smoke.ps1  # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\arrange-smoke.ps1   # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\review-smoke.ps1    # needs both programs and git
+powershell -ExecutionPolicy Bypass -File scripts\after-smoke.ps1     # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\start-smoke.ps1     # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe

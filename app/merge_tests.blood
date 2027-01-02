@@ -1,0 +1,219 @@
+/// What is still to be merged, in "By turn".
+namespace app
+
+/// `n` agents that rest in worktrees of their own, with the list by turn open.
+priv fn by_turn_of(n: u64) -> App {
+    let a = own_trees(n)
+    a.update(.Edge(.Press { tool: .Agents }), S)
+    a.update(.Tree(.ByTurn { on: true }), S)
+    a
+}
+
+/// Answers all that git is asked from now on, with how the work of agent `i + 1` stands, and says about whom it was asked that.
+priv fn git_judges(mut a: App, all: Vec<work.Standing>, now_ns: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..40 {
+        a.tick(now_ns)
+        let .Some(q) = a.next_git(now_ns) else { break }
+        match q {
+            .Touched { key, .. } => a.git_said(.Touched { key, files: .Ok([]) }, now_ns)
+            .Standing { key, tree } => {
+                let at = (std.text.parse_u64(tree.path[tree.path.len() - 1..]) ?? 1) - 1
+                out.push("${at + 1}")
+                a.git_said(.Standing { key, now: .Ok(all[at].clone()) }, now_ns)
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn merge_rows(a: App) -> str { std.text.join(["${s.id} ${s.says()} (${match s.step() { .Some(n) => n.label(), .None => "" }})" for s in a.to_merge()], "; ") }
+
+priv fn tree_key(n: u64) -> str { "c:\\trees\\code$n" }
+
+priv fn now_is(mut a: App, id: str, now: proto.Status, now_ns: u64) {
+    let .Some(at) = a.thread(id) else { return }
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status: now, ..a.threads[at].clone() })), now_ns)
+    a.tick(now_ns)
+}
+
+/// The next step for the work of agent `id`, if it has one.
+priv fn App.next_step(a: App, id: str) -> Option<NextStep> { for s in a.to_merge() { if s.id == id { return s.step() } }; .None }
+
+priv fn merge_button(key: str) -> ui.Id { merge_row(key).child("step").child("do") }
+
+/// What `vein` was asked to do.
+priv fn vein_asked(mut a: App) -> str { std.text.join([d.clone() for d in done(mut a) if d.contains("[rm,") || d.contains("[pr,") || d.starts_with("tell ")], "; ") }
+
+test "each worktree says how its work stands and has one next step" {
+    let a = by_turn_of(6)
+    let all: Vec<work.Standing> = [.Unsaved { files: 1 }, .Ahead { commits: 2, pushed: true }, .Conflicts { files: ["a.txt", "b.txt"] }, .Merged, .MayBeMerged, .Nothing]
+    assert git_judges(mut a, all, 2 * S) == "1 2 3 4 5 6"
+    assert merge_rows(a) == "t1 1 file not committed (Review); t2 2 commits not in main yet, but pushed (Open pull request…); t3 Would conflict with main in a.txt and b.txt (Ask its agent…); t4 Merged into main (Tidy up…); t5 May be merged into main: nothing would change there (Review)"
+    assert a.next_step("t4") == .Some(.TidyUp) && a.next_step("t6") is .None
+}
+
+test "git is asked when the list opens, when an agent comes to rest and when the person wants it, and never by a clock" {
+    let a = own_trees(2)
+    let all: Vec<work.Standing> = [.Merged, .Merged]
+    // Nobody looks at the list.
+    assert git_judges(mut a, all, S) == ""
+    a.update(.Edge(.Press { tool: .Agents }), 2 * S)
+    a.update(.Tree(.ByTurn { on: true }), 2 * S)
+    assert git_judges(mut a, all, 3 * S) == "1 2" && git_judges(mut a, all, 900 * S) == ""
+    now_is(mut a, "t1", .Working, 901 * S)
+    // An agent that works is never in the group, and nothing is asked about it.
+    assert git_judges(mut a, all, 902 * S) == "" && merge_rows(a) == "t2 Merged into main (Tidy up…)"
+    now_is(mut a, "t1", .Blocked, 903 * S)
+    assert git_judges(mut a, all, 904 * S) == "" && a.next_step("t1") is .None
+    now_is(mut a, "t1", .Idle, 905 * S)
+    assert a.next_step("t1") is .None && git_judges(mut a, all, 906 * S) == "1" && a.next_step("t1") == .Some(.TidyUp)
+    a.update(.Merge(.Look), 907 * S)
+    assert git_judges(mut a, all, 908 * S) == "1 2"
+    // Closed and opened once more.
+    a.update(.Tree(.ByTurn { on: false }), 909 * S)
+    assert git_judges(mut a, all, 910 * S) == "" && a.to_merge().is_empty()
+    a.update(.Tree(.ByTurn { on: true }), 911 * S)
+    assert git_judges(mut a, all, 912 * S) == "1 2"
+}
+
+test "the work of agents that have ended is there too, and git that cannot tell says nothing" {
+    let a = by_turn_of(2)
+    a.threads[0].status = .Exited
+    assert git_judges(mut a, [.Ahead { commits: 1, pushed: false }, .Nothing], 2 * S) == "1 2" && merge_rows(a) == "t1 1 commit not in main yet (Open pull request…)"
+    a.update(.Merge(.Look), 3 * S)
+    a.tick(3 * S)
+    let .Some(q) = a.next_git(3 * S) else { assert false; return }
+    a.git_said(q.failed(), 3 * S)
+    assert a.to_merge().is_empty()
+    // Only those of this space, with that switch.
+    a = by_turn_of(2)
+    a.spaces = [Space { folder: "C:\\other", tabs: [] }]
+    a.chosen = .Some(0)
+    assert git_judges(mut a, [.Merged, .Merged], 2 * S) == "1 2" && a.to_merge().len() == 2
+    a.update(.Tree(.Here { on: true }), 3 * S)
+    assert a.to_merge().is_empty()
+}
+
+test "a button does its step for the worktree of its row, and nothing once that has another one" {
+    let a = by_turn_of(3)
+    let _ = git_judges(mut a, [.Unsaved { files: 1 }, .Ahead { commits: 1, pushed: false }, .Merged], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .TidyUp }), 3 * S)
+    assert a.dialog == .None && a.review is .None
+    a.update(.Merge(.Step { key: tree_key(1), step: .Review }), 3 * S)
+    assert review_of(a).id == "t1" && !review_of(a).wants_pr
+}
+
+test "the box for a pull request opens once git has said what would be in it" {
+    let a = by_turn_of(2)
+    let _ = git_judges(mut a, [.Nothing, .Ahead { commits: 1, pushed: false }], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(2), step: .OpenPr }), 3 * S)
+    assert review_of(a).id == "t2" && a.dialog == .None
+    let c = two_files()
+    c.branch = "vein/b2"
+    c.into = "main"
+    c.commits = 1
+    a.finished(.Look { id: "t2" }, answer(c), 4 * S)
+    assert a.dialog is .Pr(p) && p.id == "t2"
+    // Once closed it stays so, and nothing was pushed.
+    a.update(.CloseDialog, 5 * S)
+    a.update(.Review(.Look), 5 * S)
+    a.finished(.Look { id: "t2" }, answer(two_files()), 6 * S)
+    assert a.dialog == .None && vein_asked(mut a) == ""
+    // Without a branch there is no pull request, and the review says what there is.
+    a = by_turn_of(1)
+    let _ = git_judges(mut a, [.Ahead { commits: 1, pushed: false }], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .OpenPr }), 3 * S)
+    c.branch = ""
+    a.finished(.Look { id: "t1" }, answer(c), 4 * S)
+    assert a.dialog == .None && review_of(a).id == "t1"
+}
+
+test "what an agent is asked about a conflict is shown first, and sent only then" {
+    let a = by_turn_of(1)
+    let _ = git_judges(mut a, [.Conflicts { files: ["a.txt", "b\u{202e}.txt"] }], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .AskAgent }), 3 * S)
+    let .Send(b) = a.dialog else { assert false; return }
+    let text = b.pad.text()
+    assert b.id == "t1" && text.contains("Merging your branch vein/b1 into main would conflict in:\n- a.txt\n- b") && !text.contains("\u{202e}")
+    assert vein_asked(mut a) == ""
+    a.update(.Note(.Change), 3 * S)
+    a.update(.Note(.Over), 3 * S)
+    assert a.dialog is .Send(c) && c.pad.text() == text
+    a.update(.Note(.Send), 4 * S)
+    assert a.dialog == .None && vein_asked(mut a) == "tell t1 $text" && a.kept("t1").reworded.is_empty()
+    // One that has ended hears nothing, but its message can be copied.
+    a = by_turn_of(1)
+    a.threads[0].status = .Exited
+    let _ = git_judges(mut a, [.Conflicts { files: ["a.txt"] }], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .AskAgent }), 3 * S)
+    a.update(.Note(.Send), 3 * S)
+    assert a.dialog is .Send(c) && c.gone == "It has ended." && vein_asked(mut a) == ""
+}
+
+/// Agent `t1` has ended, its work is merged, and the box that asks about it is open.
+priv fn asks_to_tidy() -> App {
+    let a = by_turn_of(2)
+    a.threads[0].status = .Exited
+    let _ = git_judges(mut a, [.Merged, .Nothing], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .TidyUp }), 3 * S)
+    a
+}
+
+test "tidying up asks, looks once more, and never deletes work" {
+    let a = asks_to_tidy()
+    assert a.dialog == .Tidy { key: tree_key(1), id: "t1" } && a.tidy_waits(tree_key(1)) == "" && vein_asked(mut a) == ""
+    a.update(.Merge(.Tidy), 4 * S)
+    assert vein_asked(mut a) == "" && git_judges(mut a, [.Merged, .Nothing], 5 * S) == "1" && vein_asked(mut a) == "Job.Remove { id: t1 }: [rm, t1]"
+    // `vein rm` has found something after all. That is said, and deleting it is not offered.
+    a.finished(.Remove { id: "t1" }, Done { code: PROTECTED, out: "", problem: "C:\\trees\\code1 has 1 file; use --force to delete it all the same" }, 6 * S)
+    a.tick(6 * S)
+    assert a.dialog == .Notice { why: "C:\\trees\\code1 has 1 file" }
+    // There is new work since.
+    a = asks_to_tidy()
+    a.update(.Merge(.Tidy), 4 * S)
+    assert git_judges(mut a, [.Unsaved { files: 1 }, .Nothing], 5 * S) == "1" && vein_asked(mut a) == "" && a.remark is .Some(r) && r.text.contains("has changed meanwhile")
+    // Git cannot tell.
+    a = asks_to_tidy()
+    a.update(.Merge(.Tidy), 4 * S)
+    let .Some(q) = a.next_git(4 * S) else { assert false; return }
+    a.git_said(q.failed(), 5 * S)
+    assert vein_asked(mut a) == "" && a.remark is .Some(r) && r.text.contains("git could not say")
+    // The connection is lost before that, and another server can have other agents with these names.
+    a = asks_to_tidy()
+    a.update(.Merge(.Tidy), 4 * S)
+    a.lost("gone")
+    a.threads = own_trees(2).threads
+    a.link = .Live
+    a.update(.Edge(.Press { tool: .Agents }), 5 * S)
+    assert git_judges(mut a, [.Merged, .Merged], 5 * S) == "1 2" && vein_asked(mut a) == ""
+}
+
+test "a worktree where somebody still runs is not tidied up" {
+    let a = by_turn_of(1)
+    let _ = git_judges(mut a, [.Merged], 2 * S)
+    a.update(.Merge(.Step { key: tree_key(1), step: .TidyUp }), 3 * S)
+    assert a.tidy_waits(tree_key(1)) == "fix login still runs there. Stop it first."
+    a.update(.Merge(.Tidy), 4 * S)
+    assert git_judges(mut a, [.Merged], 5 * S) == "1" && vein_asked(mut a) == ""
+    a.update(.Merge(.Step { key: tree_key(1), step: .TidyUp }), 6 * S)
+    a.update(.Merge(.Stop), 6 * S)
+    assert a.dialog == .Stop { id: "t1" }
+}
+
+test "the group is drawn with its buttons, and is not there without work" {
+    let a = by_turn_of(2)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    let _ = git_judges(mut a, [.Nothing, .Nothing], 2 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert w.rect_of(turn_list().child("title merge")) is .None
+    a.update(.Merge(.Look), 3 * S)
+    let _ = git_judges(mut a, [.Merged, .Ahead { commits: 3, pushed: false }], 3 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert w.a11y.speak(merge_button(tree_key(2))).contains("add tests. 3 commits not in main yet")
+    press(mut w, mut a, merge_button(tree_key(1)))
+    assert a.dialog is .Tidy { id, .. } && id == "t1"
+    redraw_all(mut a, mut w, mut sh)
+    assert w.rect_of(ui.key("all").child("tidy").child("center").child("middle").child("panel")) is .Some(_)
+}

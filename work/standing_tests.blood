@@ -1,14 +1,15 @@
 /// What the work of agents is for each other. Each look is compared with the whole folder before and after it.
 namespace work
 
-/// All files below `dir`, those of git too, each with a fingerprint of what is in it and its time.
+/// All files below `dir`, those of git too, each with a fingerprint of what is in it and its time. Git gives an object that it would
+/// write once more a new time, so for those the time does not count.
 priv fn all_in(dir: str) -> Vec<str> needs { Real } fails { std.sys.IoError } {
     let out: Vec<str> = []
     let left: Vec<str> = [dir.clone()]
     while (try left.pop()) is .Ok(at) {
         for e in std.sys.Fs.list(at)? {
             let path = "$at\\${e.name}"
-            if e.kind == .Dir { out.push("$path\\"); left.push(path) } else { out.push("$path ${std.hash.xxh64(std.sys.Fs.read(path)?.view_of(), 0)} ${std.sys.Fs.stat(path)?.modified}") }
+            if e.kind == .Dir { out.push("$path\\"); left.push(path) } else { out.push("$path ${std.hash.xxh64(std.sys.Fs.read(path)?.view_of(), 0)} ${if path.contains("\\.git\\objects\\") { "" } else { "${std.sys.Fs.stat(path)?.modified}" }}") }
         }
     }
     out.sort()
@@ -145,5 +146,146 @@ test "no program of the repository is run for a look" {
         // It does run where git is asked as usual.
         let _ = git(repo, ["status"])?
         assert there("$dir\\mark")
+    }
+}
+
+/// How the work of `t` stands, in short, after which nothing in `dir` is different.
+priv fn stands(t: proto.Tree, dir: str, merged: str = "") -> str needs { Real } fails { Problem, std.sys.IoError } {
+    let before = all_in(dir)?
+    let said = match standing(t.path, t, std.sys.Env.vars(), merged)? {
+        .Unsaved { files } => "unsaved $files"
+        .Ahead { commits, pushed } => "ahead $commits${if pushed { " pushed" } else { "" }}"
+        .Conflicts { files } => "conflicts ${std.text.join(files, "|")}"
+        .Merged => "merged"
+        .MayBeMerged => "may be merged"
+        .Nothing => "nothing"
+    }
+    "$said${changed_since(dir, before)?}"
+}
+
+/// One more commit in `cwd`, which writes `text` into the file `name`.
+priv fn step(cwd: str, name: str, text: str) needs { Real } fails { Problem, std.sys.IoError } { put("$cwd\\$name", text)?; save(cwd, "$name")? }
+
+test "work stands at the first thing that is left to do" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        step(repo, "b.txt", "one\n")?
+        let t = new_tree(repo, "x", "", dir)?
+        assert stands(t, dir)? == "nothing"
+        // What others do is no work of this one.
+        step(repo, "theirs.txt", "1\n")?
+        assert stands(t, dir)? == "nothing"
+        put("${t.path}\\new.txt", "1\n")?
+        put("${t.path}\\b.txt", "mine\n")?
+        assert stands(t, dir)? == "unsaved 2"
+        save(t.path, "mine")?
+        assert stands(t, dir)? == "ahead 1"
+        step(t.path, "more.txt", "1\n")?
+        assert stands(t, dir)? == "ahead 2"
+        // It cannot be merged as it is, and has a file that is not committed: that comes first.
+        step(repo, "b.txt", "theirs\n")?
+        assert stands(t, dir)? == "conflicts b.txt"
+        put("${t.path}\\late.txt", "1\n")?
+        assert stands(t, dir)? == "unsaved 1"
+    }
+}
+
+test "work is merged only if every commit of it is in the main branch" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree(repo, "x", "", dir)?
+        step(t.path, "one.txt", "1\n")?
+        step(t.path, "two.txt", "2\n")?
+        step(repo, "theirs.txt", "1\n")?
+        let _ = git(repo, ["merge", "-q", "--no-edit", t.branch.clone()])?
+        assert stands(t, dir)? == "merged"
+        step(t.path, "three.txt", "3\n")?
+        assert stands(t, dir)? == "ahead 1"
+        // Without a branch it counts the same.
+        let _ = git(t.path, ["checkout", "-q", "--detach"])?
+        assert stands(t, dir)? == "ahead 1"
+    }
+}
+
+test "after a squash or a rebase nobody can be sure that it is merged" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let t = new_tree(repo, "x", "", dir)?
+        step(t.path, "one.txt", "1\n")?
+        step(t.path, "two.txt", "2\n")?
+        let _ = git(repo, ["merge", "-q", "--squash", t.branch.clone()])?
+        save(repo, "squashed")?
+        step(repo, "theirs.txt", "1\n")?
+        assert stands(t, dir)? == "may be merged"
+        // Whoever knows that it was merged with this last commit can say so, and with another one not.
+        let last = git(t.path, ["rev-parse", "HEAD"])?
+        assert stands(t, dir, last)? == "merged" && stands(t, dir, git(repo, ["rev-parse", "HEAD"])?)? == "may be merged"
+        step(t.path, "three.txt", "3\n")?
+        assert stands(t, dir)? == "ahead 3" && stands(t, dir, last)? == "ahead 3"
+        // Each commit by itself, and the main branch has changed the same file since.
+        let u = new_tree(repo, "y", "", dir)?
+        step(u.path, "own.txt", "1\n")?
+        step(u.path, "own.txt", "2\n")?
+        step(repo, "between.txt", "1\n")?
+        let _ = git(repo, ["cherry-pick", "${u.base}..${u.branch}"])?
+        step(repo, "own.txt", "4\n")?
+        assert stands(u, dir)? == "may be merged"
+    }
+}
+
+test "the main branch is the one that the work goes into, here or at the remote" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let bare = with_origin(repo)?
+        let _ = git(repo, ["branch", "-m", "main", "trunk"])?
+        let _ = git(repo, ["push", "-q", "-u", "origin", "trunk"])?
+        let t = new_tree(repo, "x", "", dir)?
+        assert t.into == "trunk"
+        step(t.path, "one.txt", "1\n")?
+        assert stands(t, dir)? == "ahead 1"
+        let _ = push(t.path)?
+        assert stands(t, dir)? == "ahead 1 pushed"
+        // It was merged at the remote, and the branch here does not have that yet.
+        let _ = git(t.path, ["push", "-q", "origin", "HEAD:trunk"])?
+        assert stands(t, dir)? == "merged"
+        // There is no such branch here at all.
+        let _ = git(repo, ["checkout", "-q", "--detach"])?
+        let _ = git(repo, ["branch", "-q", "-D", "trunk"])?
+        assert stands(t, dir)? == "merged"
+        // Nobody knows where it goes, but the remote has a main branch.
+        let lost = proto.Tree { into: "", ..t.clone() }
+        assert (try standing(t.path, lost, std.sys.Env.vars())) is .Err(_)
+        let _ = git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"])?
+        assert stands(lost, dir)? == "merged" && there(bare)
+    }
+}
+
+test "no program of the repository is run to see whether work would conflict" {
+    provide { std.sys.Host, WorkSys } {
+        let tmp = std.test.TempDir.with_prefix("vein-stand")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let repo = new_repo(dir)?
+        let way = dir.replace("\\", "/")
+        put("$dir\\run.sh", "#!/bin/sh\necho ran > '$way/mark'\n")?
+        put("$repo\\.gitattributes", "*.txt merge=mine diff=mine\n")?
+        step(repo, "b.txt", "one\n")?
+        let t = new_tree(repo, "x", "", dir)?
+        step(t.path, "b.txt", "mine\n")?
+        step(repo, "b.txt", "theirs\n")?
+        for name in ["core.fsmonitor", "diff.external", "diff.mine.textconv", "diff.mine.command", "merge.mine.driver", "gpg.program"] { let _ = git(repo, ["config", name.clone(), "$way/run.sh"])? }
+        assert stands(t, dir)? == "conflicts b.txt" && !there("$dir\\mark")
     }
 }

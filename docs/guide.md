@@ -435,6 +435,21 @@ subagents. The last line, such as "3 ended", shows those that have ended. "This 
 spaces. Vein remembers both switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
 something has changed, and only their signs and words change at once.
 
+"To merge", below the groups, has the worktrees of Vein in which no agent works and whose work is not in the main branch yet, or is
+done there. Each says how it stands and has one button for what comes next:
+
+| What it says | The button |
+|---|---|
+| Files are not committed | "Review" |
+| Commits are not in the main branch yet | "Open pull request…", which shows the changes and then the box for it |
+| It would conflict with the main branch | "Ask its agent…", which shows a message that you can change, send or copy |
+| It is merged | "Tidy up…", which asks, and then removes the agent from the list and deletes its folder, but not its branch |
+| It may be merged, by other commits than its own, as after a squash | "Review" |
+
+"The main branch" is the one that the worktree was started from, here or at the remote as it was when git last fetched. Vein asks git
+when the list opens, when an agent comes to rest, and when you press "Look again". That changes nothing, and Vein never merges or
+fetches by itself. "Tidy up" looks once more first and deletes nothing if there is new work or somebody still runs there.
+
 A red line joins two agents that have sent each other something in the last minute. The lower part of the view has
 a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
 Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and

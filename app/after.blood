@@ -14,8 +14,8 @@ priv const FILES_SAID: u64 = 3
 const SHARED_W: f32 = 16.0 + 7.0
 
 /// What git is asked for this, and its answer. `key` is the `folder_key` of the worktree.
-enum GitAsk { Touched { key: str, tree: proto.Tree } }
-enum GitSaid { Touched { key: str, files: std.Result<Vec<str>, str> } }
+enum GitAsk { Touched { key: str, tree: proto.Tree }, Standing { key: str, tree: proto.Tree } }
+enum GitSaid { Touched { key: str, files: std.Result<Vec<str>, str> }, Standing { key: str, now: std.Result<work.Standing, str> } }
 
 /// A worktree that Vein made, with the agents that run in it.
 struct Worktree {
@@ -45,6 +45,11 @@ struct After {
     shared: Map<str, Vec<str>> = Map.new(),
     /// What is said about that, for each agent.
     said: Map<str, str> = Map.new(),
+    /// How the work in each worktree stands, which one is to be tidied up once git has looked again, and the agents for which that is
+    /// under way. See merge.blood.
+    stands: Vec<TreeWork> = [],
+    tidy: Option<str> = .None,
+    tidied: Vec<str> = [],
 }
 
 /// Two ways to write the name of a file are one for Windows.
@@ -77,6 +82,7 @@ priv fn App.worktrees(a: App) -> Vec<Worktree> {
 fn App.step_after(mut a: App, now_ns: u64) {
     if a.after.looked_ns is .Some(at) && now_ns >= at && now_ns < at + STEP_NS { return }
     a.after.looked_ns = .Some(now_ns)
+    a.step_stands()
     let all = a.worktrees()
     if all.is_empty() && a.after.trees.is_empty() { return }
     let same = all.len() == a.after.trees.len()
@@ -107,7 +113,7 @@ fn App.next_git(mut a: App, now_ns: u64) -> Option<GitAsk> {
     if a.after.asks || a.looks_running() >= MOST_LOOKS { return .None }
     let at = a.after.trees.find_index { w => w.next }
     if at is .None { a.begin_round(now_ns); at = a.after.trees.find_index { w => w.next } }
-    let .Some(i) = at else { return .None }
+    let .Some(i) = at else { return a.next_stand() }
     a.after.trees[i].next = false
     a.after.trees[i].due = false
     a.after.asks = true
@@ -138,6 +144,7 @@ fn App.git_said(mut a: App, said: GitSaid, now_ns: u64) {
             a.after.trees[at].files = match files { .Ok(all) => [(file_key(f), f.clone()) for f in all], .Err(_) => [] }
             a.find_shared()
         }
+        .Standing { key, now } => a.stand_said(key, now, now_ns)
     }
     a.look_next()
 }
@@ -279,8 +286,14 @@ fn App.find_wanted(mut a: App, now_ns: u64) {
 fn GitAsk.answer(q: GitAsk, vars: Vec<(str, str)>) -> GitSaid needs { std.sys.Fs, std.sys.Process } {
     match q {
         .Touched { key, tree } => .Touched { key: key.clone(), files: match try work.touched(tree.path, tree, vars) { .Ok(all) => .Ok(all.clone()), .Err(p) => .Err(p.message.clone()) } }
+        .Standing { key, tree } => .Standing { key: key.clone(), now: match try work.standing(tree.path, tree, vars) { .Ok(now) => .Ok(now.clone()), .Err(p) => .Err(p.message.clone()) } }
     }
 }
 
 /// Git could not be asked at all.
-fn GitAsk.failed(q: GitAsk) -> GitSaid { match q { .Touched { key, .. } => .Touched { key: key.clone(), files: .Err("git could not be started") } } }
+fn GitAsk.failed(q: GitAsk) -> GitSaid {
+    match q {
+        .Touched { key, .. } => .Touched { key: key.clone(), files: .Err("git could not be started") }
+        .Standing { key, .. } => .Standing { key: key.clone(), now: .Err("git could not be started") }
+    }
+}
