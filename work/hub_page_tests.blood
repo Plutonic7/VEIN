@@ -1,0 +1,83 @@
+/// What GitHub says, as `gh` prints it.
+namespace work
+
+priv fn one_pull(more: str) -> str { "[{\"number\":39,\"headRefName\":\"fix\",\"headRefOid\":\"abc\",\"url\":\"https://github.com/o/r/pull/39\",\"state\":\"OPEN\"$more}]" }
+
+priv fn seen_in(more: str) -> str { match pulls_in(one_pull(more)) { .Some(all) => "${all[0].state} ${all[0].checks} ${all[0].decision}".replace("PullState.", "").replace("Checks.", "").replace("Decision.", ""), .None => "nothing" } }
+
+priv fn run_of(status: str, conclusion: str) -> str { "{\"__typename\":\"CheckRun\",\"name\":\"build\",\"status\":\"$status\",\"conclusion\":\"$conclusion\",\"detailsUrl\":\"https://github.com/o/r/actions/runs/1/job/22?pr=39\"}" }
+
+priv fn rollup(all: Vec<str>) -> str { ",\"statusCheckRollup\":[${std.text.join(all, ",")}]" }
+
+test "a pull request says how it and its checks stand" {
+    assert seen_in("") == "Open Nothing Nothing" && seen_in(",\"statusCheckRollup\":null,\"reviewDecision\":null,\"isDraft\":true") == "Draft Nothing Nothing"
+    assert seen_in("${rollup([run_of("COMPLETED", "SUCCESS"), run_of("COMPLETED", "SKIPPED")])},\"reviewDecision\":\"APPROVED\"") == "Open Passed Approved"
+    assert seen_in(rollup([run_of("COMPLETED", "SUCCESS"), run_of("IN_PROGRESS", "")])) == "Open Running Nothing" && seen_in(rollup([run_of("COMPLETED", "SKIPPED")])) == "Open Nothing Nothing"
+    assert seen_in("${rollup([run_of("QUEUED", ""), run_of("COMPLETED", "TIMED_OUT")])},\"reviewDecision\":\"CHANGES_REQUESTED\"") == "Open Failed Changes"
+    let all = pulls_in(one_pull(rollup([run_of("COMPLETED", "FAILURE"), "{\"context\":\"ci/other\",\"state\":\"ERROR\",\"targetUrl\":\"https://ci.example/1\"}", "{\"context\":\"x\",\"state\":\"PENDING\"}"]))) ?? []
+    assert all[0].failed == [FailedCheck { name: "build", job: "22" }, FailedCheck { name: "ci/other", job: "" }] && all[0].checks == .Failed
+}
+
+test "an answer that is no list is none, and what is missing is unknown" {
+    for text in ["", "oops", "{}", "{\"message\":\"Bad credentials\"}", "[{\"number\":1", "null"] { assert pulls_in(text) is .None }
+    assert pulls_in("[]") == .Some([]) && pulls_in("[{\"number\":1},{\"headRefName\":\"x\"},{\"number\":\"7\",\"headRefName\":\"x\"}]") == .Some([])
+    let all = pulls_in("[{\"number\":2,\"headRefName\":\"x\",\"new\":[1,{}]}]") ?? []
+    assert all.len() == 1 && all[0].last.is_empty() && all[0].url.is_empty() && !all[0].fork
+}
+
+priv fn pull_of(number: u64, state: PullState, last: str = "c1", fork: bool = false, head: str = "fix") -> Pull { Pull { number, url: "", head: head.clone(), last: last.clone(), fork, state, checks: .Nothing, decision: .Nothing, failed: [] } }
+
+priv fn found(all: Vec<Pull>, commit: str = "c1", had: u64 = 0) -> u64 { match pull_for(all, Head { path: "C:\\w", branch: "fix", commit: commit.clone() }, had) { .Some(p) => p.number, .None => 0 } }
+
+test "the right pull request belongs to a worktree" {
+    assert found([pull_of(1, .Open, "old"), pull_of(2, .Open, "c1", false, "other")]) == 1
+    // The open one, and else the newest.
+    assert found([pull_of(3, .Closed), pull_of(2, .Open), pull_of(1, .Merged)]) == 2 && found([pull_of(1, .Merged), pull_of(3, .Closed), pull_of(2, .Merged)]) == 3
+    // The branch went on after the merge, or was used again.
+    assert found([pull_of(1, .Merged)], "c2") == 0 && found([pull_of(1, .Merged, "")], "") == 0 && found([pull_of(1, .Merged), pull_of(4, .Draft, "c9")], "c2") == 4
+    // A fork with a branch of the same name, and the person's own one.
+    assert found([pull_of(5, .Open, "theirs", true)]) == 0 && found([pull_of(5, .Open, "c1", true)]) == 5 && found([pull_of(5, .Open, "c1", true)], "c2", 5) == 5
+    assert found([pull_of(5, .Open, "theirs", true), pull_of(4, .Open)]) == 4
+    assert pull_for([pull_of(1, .Open, "c1", false, "x")], Head { path: "", branch: "", commit: "c1" }) is .None
+}
+
+test "git says which branch is where" {
+    let text = "worktree C:/code/shop\0HEAD aaa\0branch refs/heads/main\0\0worktree C:/trees/shop/a b\0HEAD bbb\0branch refs/heads/vein/a\0locked why\0\0worktree C:/x\0HEAD ccc\0detached\0\0"
+    assert heads_in(text) == [Head { path: "C:\\code\\shop", branch: "main", commit: "aaa" }, Head { path: "C:\\trees\\shop\\a b", branch: "vein/a", commit: "bbb" }, Head { path: "C:\\x", branch: "", commit: "ccc" }]
+    assert heads_in("").is_empty() && heads_in("HEAD x\0").is_empty()
+}
+
+test "the end of a log is its last lines, without what stands before each" {
+    assert end_of_log("build\tRun tests\t2027-01-02T07:19:55.1234567Z ##[error]a\tb failed\r\nbuild\tRun tests\t2027-01-02T07:19:56.1234567Z\r\n\r\n") == "##[error]a\tb failed"
+    assert end_of_log("") == "" && end_of_log("no tabs at all") == "no tabs at all" && end_of_log("build\tstep\t") == ""
+    let many = std.text.join(["j\ts\tline $i" for i in 0..1000], "\n")
+    let end = end_of_log(many).split("\n")
+    assert end.len() == 200 && end[0] == "line 800" && end[199] == "line 999"
+    let wide = end_of_log("j\ts\t${"ü".repeat(900)}")
+    assert wide.len() < 510 && wide.ends_with("…")
+    // What is tidied up after the error is of no use.
+    let tidied = end_of_log("j\ts\tone\nj\ts\t##[error]bad\nj\ts\t##[error]exit 1\n${std.text.join(["j\ts\tcleanup $i" for i in 0..300], "\n")}")
+    assert tidied == "one\n##[error]bad\n##[error]exit 1"
+    // The end matters most.
+    let long = end_of_log(std.text.join(["j\ts\t$i ${"x".repeat(600)}" for i in 0..1000], "\n"))
+    assert long.len() <= 60_000 && long.len() > 55_000 && long.split("\n").any({ l => l.starts_with("999 ") })
+}
+
+priv fn node(who: str, body: str, hidden: str) -> str { "{\"author\":$who,\"body\":\"$body\",\"isMinimized\":$hidden}" }
+
+test "comments come with who wrote them and where, without those that are done" {
+    let text = "{\"data\":{\"repository\":{\"pullRequest\":{\"comments\":{\"nodes\":[${node("{\"login\":\"ada\"}", " Hi\\r\\nthere ", "false")},${node("{\"login\":\"spam\"}", "buy", "true")}]},\"reviews\":{\"nodes\":[${node("null", "No", "false")},${node("{\"login\":\"bo\"}", "", "false")}]},\"reviewThreads\":{\"nodes\":[{\"isResolved\":false,\"path\":\"a.ts\",\"line\":4,\"comments\":{\"nodes\":[${node("{\"login\":\"bo\"}", "Why?", "false")}]}},{\"isResolved\":true,\"path\":\"b.ts\",\"line\":1,\"comments\":{\"nodes\":[${node("{\"login\":\"bo\"}", "Done", "false")}]}},{\"isResolved\":false,\"path\":\"c.ts\",\"line\":null,\"comments\":{\"nodes\":[${node("{\"login\":\"bo\"}", "Old", "false")}]}}]}}}}}"
+    assert comments_in(text) == .Some([Theirs { author: "ada", place: "", text: "Hi\nthere" }, Theirs { author: "somebody", place: "", text: "No" }, Theirs { author: "bo", place: "a.ts, line 4", text: "Why?" }, Theirs { author: "bo", place: "c.ts", text: "Old" }])
+    assert comments_in("{\"data\":{\"repository\":null}}") is .None && comments_in("") is .None
+}
+
+test "the host of a remote, and of a link that only looks like one" {
+    for (url, host) in [("https://github.com/o/r.git", "github.com"), ("git@GitHub.com:o/r.git", "github.com"), ("ssh://git@github.com:22/o/r", "github.com"), ("https://me:pw@hub.example.org:8443/o/r", "hub.example.org"), ("C:\\code\\r.git", ""), ("../r", ""), ("", ""), ("https://github.com@evil.example/pull/1", "evil.example"), ("https://evil.example\\@github.com/", "evil.example"), ("https://evil.example?@github.com/", "evil.example")] { assert host_in(url) == host }
+}
+
+test "gh that is not there is said in one sentence" {
+    provide { std.sys.Host } {
+        let why = match try pull_requests("C:\\not here\\at all", std.sys.Env.vars()) { .Ok(_) => "it worked", .Err(p) => p.message.clone() }
+        assert why == "there is no folder C:\\not here\\at all"
+    }
+}

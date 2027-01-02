@@ -118,6 +118,8 @@ The [guide](docs/guide.md#the-window) has the rest.
   two quiet seconds, unless it says itself how it is going.
 - Agents live as long as the server. Closing the window does not end them, but signing out or restarting Windows does.
 - The server listens on `127.0.0.1` only and contacts no other host. The agents talk to their own providers, as always.
+- The window asks GitHub about pull requests only for projects where you have turned that on. It does so through `gh`, with your
+  account, and only reads. Opening a pull request also goes through `gh`, when you press that button.
 
 The guide has the limits of each feature, and [how Vein works](docs/guide.md#how-it-works). To change Vein, begin with [the code on one page](docs/code.md).
 
@@ -159,6 +161,7 @@ powershell -ExecutionPolicy Bypass -File scripts\needs-smoke.ps1     # needs bot
 powershell -ExecutionPolicy Bypass -File scripts\messages-smoke.ps1  # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\arrange-smoke.ps1   # needs both programs
 powershell -ExecutionPolicy Bypass -File scripts\review-smoke.ps1    # needs both programs and git
+powershell -ExecutionPolicy Bypass -File scripts\after-smoke.ps1     # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\start-smoke.ps1     # needs both programs and git
 powershell -ExecutionPolicy Bypass -File scripts\worktree-smoke.ps1  # needs vein.exe and git
 powershell -ExecutionPolicy Bypass -File scripts\chat-smoke.ps1      # needs vein.exe

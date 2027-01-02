@@ -435,6 +435,21 @@ subagents. The last line, such as "3 ended", shows those that have ended. "This 
 spaces. Vein remembers both switches. While the pointer is over the list or a row has the keyboard, the rows keep their places for up to five seconds after
 something has changed, and only their signs and words change at once.
 
+"To merge", below the groups, has the worktrees of Vein in which no agent works and whose work is not in the main branch yet, or is
+done there. Each says how it stands and has one button for what comes next:
+
+| What it says | The button |
+|---|---|
+| Files are not committed | "Review" |
+| Commits are not in the main branch yet | "Open pull request…", which shows the changes and then the box for it |
+| It would conflict with the main branch | "Ask its agent…", which shows a message that you can change, send or copy |
+| It is merged | "Tidy up…", which asks, and then removes the agent from the list and deletes its folder, but not its branch |
+| It may be merged, by other commits than its own, as after a squash | "Review" |
+
+"The main branch" is the one that the worktree was started from, here or at the remote as it was when git last fetched. Vein asks git
+when the list opens, when an agent comes to rest, and when you press "Look again". That changes nothing, and Vein never merges or
+fetches by itself. "Tidy up" looks once more first and deletes nothing if there is new work or somebody still runs there.
+
 A red line joins two agents that have sent each other something in the last minute. The lower part of the view has
 a button for all messages of an agent with another one. They come from `vein send` inside a thread, and from Claude
 Code's own `SendMessage`; what you type yourself is not among them. The server keeps the last 500 in memory and
@@ -476,6 +491,29 @@ does, for what you say yes to.
 - If you stop a turn, a subagent that ended with it may show as working until the next turn is over.
 - In a terminal, only Claude Code tells what it was asked and what it said. Of other agents Vein knows what
   `vein send` and `vein ask` sent them. A chat has both for every agent.
+
+### Pull requests and checks
+
+Vein can show how the pull request of a worktree stands on GitHub. This is off at first. The review of an agent asks once for each
+project: "Show pull requests of this project?" With "Show", Vein asks GitHub through `gh`, with your account, about this project
+once a minute while the window is in front, and every five minutes otherwise. It does not ask while all pull requests of the
+worktrees are merged or closed and nobody works there. With "No" it does not ask you again. To turn it off, open the settings: "Pull
+requests" lists the projects.
+
+The row of the agent then has the number and a sign, and the tip and the review say it in words: checks run, failed or passed,
+approved or changes wanted, merged or closed.
+
+| Button in the review | What it does |
+|---|---|
+| Open on GitHub | Opens the pull request in the browser |
+| Show what failed… | Reads the end of the log of the first failed check, up to 200 lines |
+| Comments… | Reads the comments, the reviews and the remarks on lines that are not resolved |
+
+What others wrote is shown to you first, as the whole message that your agent would get, between fences and with its author. It goes
+to the agent only when you press "Send", and you can change it before. Vein only reads: it writes no comments and runs no check again.
+
+"To merge" uses this too. Work with an open pull request has "Open on GitHub" as its next step, and a pull request that was merged by
+a squash counts as merged, as long as the worktree has no commit after it.
 
 ### Agents from other tools
 
@@ -875,6 +913,12 @@ work on one repository without touching each other's files or yours.
 - If you start an agent in a checkout where others were started that have not ended, the form names them above the
   box for a worktree. The reviews say how many agents were started there and that the changes can be from any of
   them: Vein cannot know who changed a file. They also count those that have ended, as long as they are in the list.
+- If two agents that have not ended change the same file in worktrees of the same project, the rows of both get a sign of two arrows
+  that meet, in the list and in "By turn". Point at it to read who else changes which files. In the review the file itself has the
+  sign, and a click on it shows what the other agent does to that file; with three agents it goes on to the next one. Lock files and files that
+  the project marks as `linguist-generated` do not count. Vein compares the files that differ since each branch began, committed or
+  not, and changes nothing. It looks when an agent comes to rest and when a review opens, at most every 30 seconds for each
+  project, so a sign can come a little late.
 - Tick a file once you have seen it, with a click or with Space. Above the files you read how many that are. When the file changes,
   the tick goes and the file says "changed since"; "Next not seen" or N leads to what is left. You can commit without any tick.
   Ticks belong to a worktree, for at most 200 of them and 2000 files each. Vein keeps them in `seen.json` in its own folder, as

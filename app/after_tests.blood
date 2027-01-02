@@ -1,0 +1,245 @@
+/// What the work of an agent is for the others.
+namespace app
+
+priv fn own_tree(n: u64, repo: str = "C:\\code") -> Option<proto.Tree> { .Some(proto.Tree { repo: repo.clone(), path: "C:\\trees\\${last_part(repo)}$n", branch: "vein/b$n", base: "b$n", into: "main" }) }
+
+/// `n` agents that rest, each in a worktree of its own of one project, which git has not been asked about yet.
+fn own_trees(n: u64) -> App {
+    let a = three()
+    a.resized(1600.0, 900.0, S)
+    a.threads = []
+    a.homes = []
+    let names: Vec<str> = ["fix login", "add tests", "tidy up"]
+    for i in 1..n + 1 {
+        let tree = own_tree(i)
+        a.threads.push(proto.ThreadInfo { name: names.get_cloned(i - 1) ?? "agent $i", tree: tree.clone(), cwd: if tree is .Some(t) { t.path.clone() } else { "" }, ..info("t$i", .Idle) })
+        a.homes.push(Home { thread: "t$i", folder: "C:\\code" })
+    }
+    a
+}
+
+/// The number of the worktree that git is asked about now, or 0.
+fn asks_git(mut a: App, now_ns: u64) -> u64 {
+    a.tick(now_ns)
+    let .Some(q) = a.next_git(now_ns) else { return 0 }
+    let .Touched { tree, .. } = q else { return 0 }
+    std.text.parse_u64(tree.path[tree.path.len() - 1..]) ?? 0
+}
+
+/// What git is asked about from now on, with the files that agent `i + 1` has changed for an answer.
+fn git_lists(mut a: App, files: Vec<Vec<str>>, now_ns: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..20 {
+        a.tick(now_ns)
+        let .Some(q) = a.next_git(now_ns) else { break }
+        // One after the other.
+        assert a.next_git(now_ns) is .None
+        let .Touched { key, tree } = q else { break }
+        let at = (std.text.parse_u64(tree.path[tree.path.len() - 1..]) ?? 1) - 1
+        out.push("${at + 1}")
+        a.git_said(.Touched { key, files: .Ok(if at < files.len() { files[at].clone() } else { [] }) }, now_ns)
+    }
+    std.text.join(out, " ")
+}
+
+priv fn works(mut a: App, id: str, status: proto.Status, now_ns: u64) {
+    let .Some(at) = a.thread(id) else { return }
+    a.receive(note("thread.changed", std.json.encode(proto.ThreadInfo { status, ..a.threads[at].clone() })), now_ns)
+    a.tick(now_ns)
+}
+
+test "two agents that change the same file both say so" {
+    let a = own_trees(2)
+    assert git_lists(mut a, [["src/cart.ts", "a.txt"], ["b.txt", "SRC/Cart.ts"]], S) == "1 2"
+    assert a.overlaps("t1") == .Some("add tests also changes src/cart.ts.") && a.overlaps("t2") == .Some("fix login also changes SRC/Cart.ts.")
+    assert a.also_changes("t1", "src/cart.ts") == ["t2"] && a.also_changes("t2", "src/CART.ts") == ["t1"] && a.also_changes("t1", "a.txt").is_empty()
+}
+
+test "the sentence has all names, and no more files than can be read" {
+    let a = own_trees(3)
+    let _ = git_lists(mut a, [["a", "b", "c", "d", "e"], ["a", "b", "c", "d", "e"], ["e", "x"]], S)
+    assert a.overlaps("t1") == .Some("add tests also changes a, b and 3 more files. tidy up also changes e.")
+    assert a.overlaps("t3") == .Some("fix login and add tests also change e.") && a.also_changes("t3", "e") == ["t1", "t2"]
+}
+
+test "only agents of one project that run in worktrees of their own count" {
+    let same: Vec<Vec<str>> = [["x.ts"], ["x.ts"], ["x.ts"]]
+    // One has ended.
+    let a = own_trees(2)
+    a.threads[1].status = .Exited
+    assert git_lists(mut a, same, S) == "" && a.overlaps("t1") is .None
+    // It ends later.
+    a = own_trees(3)
+    assert git_lists(mut a, same, S) == "1 2 3"
+    works(mut a, "t2", .Exited, 2 * S)
+    assert a.also_changes("t1", "x.ts") == ["t3"] && a.overlaps("t2") is .None
+    // Two in one worktree.
+    a = own_trees(2)
+    a.threads[1].tree = .None
+    a.threads[1].parent = .Some("t1")
+    a.threads[1].cwd = a.threads[0].cwd.clone()
+    assert git_lists(mut a, same, S) == "" && a.overlaps("t1") is .None
+    // And one more in another: it is told of both.
+    a = own_trees(3)
+    a.threads[1] = proto.ThreadInfo { tree: .None, parent: .Some("t1"), cwd: a.threads[0].cwd.clone(), ..a.threads[1].clone() }
+    assert git_lists(mut a, same, S) == "1 3"
+    assert a.overlaps("t3") == .Some("fix login and add tests also change x.ts.") && a.overlaps("t2") == .Some("tidy up also changes x.ts.")
+    // Another project.
+    a = own_trees(2)
+    a.threads[1].tree = own_tree(2, "C:\\other")
+    assert git_lists(mut a, same, S) == "" && a.overlaps("t1") is .None
+    // No agent at all.
+    a = own_trees(2)
+    a.threads[1].agent = "pwsh"
+    assert git_lists(mut a, same, S) == "" && a.overlaps("t1") is .None
+}
+
+test "git is asked when an agent comes to rest, at most once in 30 seconds for each project, and what came too early is made up for" {
+    let a = own_trees(2)
+    a.threads[0].status = .Working
+    // The one that works is looked at when it rests.
+    assert git_lists(mut a, [["x"], ["x"]], S) == "2"
+    works(mut a, "t1", .Idle, 5 * S)
+    assert git_lists(mut a, [["x"], ["x"]], 20 * S) == "" && a.overlaps("t2") is .None
+    assert git_lists(mut a, [["x"], ["x"]], 31 * S) == "1" && a.overlaps("t2") == .Some("fix login also changes x.")
+    // Nothing by the clock alone.
+    assert git_lists(mut a, [[], []], 500 * S) == ""
+    works(mut a, "t2", .Working, 501 * S)
+    assert git_lists(mut a, [[], []], 502 * S) == "" && a.overlaps("t2") is .Some(_)
+    works(mut a, "t2", .Idle, 503 * S)
+    assert git_lists(mut a, [[], []], 503 * S) == "2" && a.overlaps("t2") is .None
+    // Another project has its own time.
+    for i in 3..5 { a.threads.push(proto.ThreadInfo { tree: own_tree(i, "C:\\other"), ..info("t$i", .Idle) }) }
+    assert git_lists(mut a, [[], []], 504 * S) == "3 4"
+}
+
+test "a review that opens has those looked at who work meanwhile" {
+    let a = own_trees(3)
+    assert git_lists(mut a, [[], [], []], S) == "1 2 3"
+    works(mut a, "t3", .Working, 2 * S)
+    a.update(.Review(.Open { id: "t1" }), 40 * S)
+    assert git_lists(mut a, [["x"], [], ["x"]], 40 * S) == "1 3" && a.also_changes("t1", "x") == ["t3"]
+}
+
+test "the looks for reviews and for this are never more than two at once" {
+    let a = own_trees(4)
+    assert asks_git(mut a, S) == 1
+    a.update(.Review(.Open { id: "t1" }), S)
+    // A review has its turn at once, and the second one waits for one of the two.
+    assert a.running.contains(Job.Look { id: "t1" })
+    a.update(.Review(.Open { id: "t2" }), S)
+    assert !a.running.contains(Job.Look { id: "t2" }) && review_of(a).waits
+    a.git_said(.Touched { key: "c:\\trees\\code1", files: .Ok([]) }, 2 * S)
+    assert a.running.contains(Job.Look { id: "t2" }) && !review_of(a).waits && a.next_git(2 * S) is .None
+    a.finished(.Look { id: "t1" }, answer(two_files()), 3 * S)
+    assert a.next_git(3 * S) is .Some(_)
+}
+
+test "an answer about a worktree that is gone is dropped, and one that failed says nothing" {
+    let a = own_trees(3)
+    assert asks_git(mut a, S) == 1
+    a.receive(note("thread.removed", "{\"id\":\"t1\"}"), S)
+    a.git_said(.Touched { key: "c:\\trees\\code1", files: .Ok(["x"]) }, 2 * S)
+    assert git_lists(mut a, [[], ["x"], ["y"]], 2 * S) == "2 3" && a.overlaps("t2") is .None
+    a = own_trees(2)
+    assert asks_git(mut a, S) == 1
+    a.git_said(.Touched { key: "c:\\trees\\code1", files: .Err("the branch has no beginning") }, 2 * S)
+    assert git_lists(mut a, [["x"], ["x"]], 2 * S) == "2" && a.overlaps("t2") is .None
+    // A lost connection does not make room for a third one while git still answers.
+    a = own_trees(2)
+    assert asks_git(mut a, S) == 1
+    a.lost("gone")
+    a.threads = own_trees(2).threads
+    a.link = .Live
+    assert asks_git(mut a, 2 * S) == 0
+    a.git_said(.Touched { key: "c:\\trees\\code1", files: .Ok(["x"]) }, 3 * S)
+    assert git_lists(mut a, [["x"], ["x"]], 3 * S) != ""
+}
+
+test "a hundred worktrees are looked at one after the other, and the signs come with the answers" {
+    let a = own_trees(100)
+    for i in 0..a.threads.len() { if a.threads[i].tree is .Some(t) { a.threads[i].tree = .Some(proto.Tree { path: "${t.path}0", ..t.clone() }) } }
+    let n: u64 = 0
+    while n < 200 {
+        a.tick(S + n * 50_000_000)
+        let .Some(q) = a.next_git(S + n * 50_000_000) else { break }
+        let .Touched { key, .. } = q else { break }
+        a.git_said(.Touched { key, files: .Ok(["same.ts", "own$n.ts"]) }, S + n * 50_000_000)
+        n += 1
+        assert a.overlaps("t1") is .Some(_) == (n > 1)
+    }
+    assert n == 100 && a.overlaps("t100") == .Some("fix login, add tests and 97 more also change same.ts.")
+}
+
+/// Two with the same file, where the changes of `t1` are on screen and `t2` has renamed it.
+priv fn both_change() -> App {
+    let a = own_trees(3)
+    let _ = git_lists(mut a, [["a.txt", "b.txt"], ["A.txt", "moved.txt"], ["a.txt"]], S)
+    a.update(.OpenBeside { id: "t1" }, S)
+    a.update(.Review(.Open { id: "t1" }), S)
+    a.finished(.Look { id: "t1" }, answer(two_files()), S)
+    let _ = done(mut a)
+    a
+}
+
+priv fn moved_there() -> work.Changes {
+    let c = two_files()
+    c.files[0].path = "first.txt"
+    c.files[1].path = "moved.txt"
+    c.files[1].was = "A.txt"
+    c
+}
+
+test "a press on the sign of a file goes to the change of the next one, and pins nothing" {
+    let a = both_change()
+    a.update(.Review(.Other { path: "a.txt" }), 2 * S)
+    assert review_of(a).id == "t2" && a.edge.pin.is_empty()
+    a.finished(.Look { id: "t2" }, answer(moved_there()), 2 * S)
+    // There it has another name.
+    assert review_of(a).file == 1 && a.file_to == .Some(1)
+    // And on to the third, and round.
+    a.update(.Review(.Other { path: "moved.txt" }), 3 * S)
+    assert review_of(a).id == "t3"
+    a.finished(.Look { id: "t3" }, answer(two_files()), 3 * S)
+    assert review_of(a).file == 0
+    a.update(.Review(.Other { path: "a.txt" }), 4 * S)
+    assert review_of(a).id == "t1" && a.edge.pin.is_empty()
+}
+
+test "a pin goes along to the other one, and a file that is not there any more is said" {
+    let a = both_change()
+    a.update(.Edge(.Pin), 2 * S)
+    assert a.edge.pin == "t1"
+    a.update(.Review(.Other { path: "a.txt" }), 2 * S)
+    assert a.edge.pin == "t2" && review_of(a).id == "t2"
+    let c = two_files()
+    c.files[0].path = "else.txt"
+    a.finished(.Look { id: "t2" }, answer(c), 2 * S)
+    assert a.remark is .Some(r) && r.text == "add tests does not change a.txt any more."
+    // Nobody else has this one.
+    a.update(.Review(.Other { path: "else.txt" }), 3 * S)
+    assert review_of(a).id == "t2"
+}
+
+test "the rows and the file have the sign, with a tip, and nobody else has" {
+    let a = both_change()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(8192, a.w, a.h)
+    redraw_all(mut a, mut w, mut sh)
+    let sign = list_id().child("t1").child("row").child("face").child("title").child("also")
+    assert w.rect_of(sign) is .Some(_)
+    assert a.tips().any({ t => t.0 == sign && t.1 == "add tests and tidy up also change a.txt." })
+    assert w.a11y.speak(list_id().child("t1").child("row").child("open")).contains("add tests and tidy up also change a.txt.")
+    // The file has it, and the other one does not.
+    let (first, second) = (file_row(0).child("face").child("also"), file_row(1).child("face").child("also"))
+    assert w.rect_of(first) is .Some(_) && w.rect_of(second) is .None
+    assert a.tips().any({ t => t.0 == first && t.1 == "add tests and tidy up also change this file. Press for what add tests does there." })
+    press(mut w, mut a, first.child("press"))
+    assert review_of(a).id == "t2"
+    // By turn they have it too.
+    a.update(.Edge(.Press { tool: .Agents }), 5 * S)
+    a.update(.Tree(.ByTurn { on: true }), 5 * S)
+    a.tick(5 * S)
+    redraw_all(mut a, mut w, mut sh)
+    assert w.rect_of(turn_place("t1").child("row").child("face").child("words").child("first").child("also")) is .Some(_)
+}

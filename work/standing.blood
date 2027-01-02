@@ -1,0 +1,184 @@
+/// What the work of an agent is for the others and for the main branch: which files it touches, and how it stands. It only looks:
+/// nothing in the repository changes, no remote is asked, and no program is started for it that the repository names, apart from
+/// the filters that `git diff` needs.
+namespace work
+
+/// How long one look takes at most.
+priv const LOOK_NS: u64 = 30_000_000_000
+/// How many bytes of names one command gets. Windows takes no more than 32767 letters.
+priv const MOST_NAMES: u64 = 20_000
+/// Files in which a package manager writes down what it has chosen. Those of the others end with `.lock`.
+priv const LOCK_FILES: [str; 8] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lockb", "packages.lock.json", "gradle.lockfile", "go.sum", "go.work.sum"]
+
+/// A checkout that is looked at, and until when. 0 is for no end. With an `index`, git uses that one in place of its own.
+/// `vars` are the variables of the program: this also runs on threads that cannot read them.
+struct Look { top: str, until_ns: u64, vars: Vec<(str, str)>, index: str = "" }
+
+/// One at which somebody looks for as long as it takes.
+fn unhurried(top: str) -> Look needs { std.sys.Env } { Look { top: top.clone(), until_ns: 0, vars: std.sys.Env.vars() } }
+
+priv fn look_at(cwd: str, vars: Vec<(str, str)>) -> Look needs { std.sys.Process } fails { Problem } {
+    let l = Look { top: cwd.clone(), until_ns: std.perf.now_ns() + LOOK_NS, vars: vars.clone() }
+    // Without its link to the repository, git would answer about one that is around it.
+    if !l.ask(["rev-parse", "--show-prefix"])?.is_empty() { fail Problem { message: "$cwd is no worktree any more" } }
+    l
+}
+
+priv fn Look.outcome(l: Look, args: [str], cwd: str = "") -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let now = std.perf.now_ns()
+    if l.until_ns != 0 && now >= l.until_ns { fail Problem { message: TOO_SLOW } }
+    git_with(l.vars, if cwd.is_empty() { l.top } else { cwd }, quiet(args).view_of(), l.index, if l.until_ns == 0 { 0 } else { l.until_ns - now }, true)?
+}
+
+/// What git printed, without the line breaks at the end.
+fn Look.ask(l: Look, args: [str]) -> str needs { std.sys.Process } fails { Problem } { l.ask_raw(args)?.trim_end().clone() }
+
+priv fn Look.ask_raw(l: Look, args: [str]) -> str needs { std.sys.Process } fails { Problem } {
+    let out = l.outcome(args)?
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail Problem { message: complaint("git", out) }
+}
+
+/// A new folder outside of every repository, for what git has to write down while it looks.
+priv fn Look.scratch(l: Look) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let temp = if l.vars.find_index({ v => v.0.upper() == "TEMP" }) is .Some(at) { l.vars[at].1.clone() } else { "" }
+    if temp.is_empty() { fail Problem { message: "there is no folder for temporary files" } }
+    let dir = beside(std.path.join_in(.Windows, temp, "look"))
+    try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch { e => fail Problem { message: "could not make the folder $dir: $e" } }
+    dir
+}
+
+/// The files that are different since the worktree `tree` in `cwd` left its branch, committed or not, with `/` between their folders.
+/// One that was renamed has both names there. Files that are produced are left out.
+/// `vars` are the variables of this program.
+pub fn touched(cwd: str, tree: proto.Tree, vars: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let l = look_at(cwd, vars)?
+    let dir = l.scratch()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    l.copy_index(dir)?
+    let out = l.names_since(start_of(l, .Some(tree.clone()))?)?
+    for n in names_in(l.ask_raw(["ls-files", "--others", "--exclude-standard", "-z"])?) { if !n.ends_with("/") && !out.contains(n) { out.push(n.clone()) } }
+    out.retain { n => !is_lock_file(n) }
+    let made = l.generated(out)?
+    out.retain { n => !made.contains(n) }
+    out
+}
+
+/// The files in which the folder, or the commit `end`, is different from the commit `start`.
+priv fn Look.names_since(l: Look, start: str, end: str = "") -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", start.clone()]
+    if !end.is_empty() { args.push(end.clone()) }
+    args.push("--")
+    names_in(l.ask_raw(args.view_of())?)
+}
+
+priv fn is_lock_file(path: str) -> bool {
+    let name = std.text.ascii_lower_str(last_part(windows_path(path)))
+    name.ends_with(".lock") || LOCK_FILES.any({ n => n == name })
+}
+
+/// Those of `names` that the project marks as `linguist-generated`.
+priv fn Look.generated(l: Look, names: Vec<str>) -> Set<str> needs { std.sys.Process } fails { Problem } {
+    let out: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < names.len() {
+        let args: Vec<str> = ["check-attr", "-z", "linguist-generated", "--"]
+        let size: u64 = 0
+        while at < names.len() && (size == 0 || size + names[at].len() < MOST_NAMES) { size += names[at].len() + 3; args.push(names[at].clone()); at += 1 }
+        // Three fields for each: the name, the attribute, and what it is set to.
+        let said = l.ask_raw(args.view_of())?.split("\0")
+        for i in 0..said.len() / 3 { if said[3 * i + 2] == "set" || said[3 * i + 2] == "true" { let _ = out.insert(said[3 * i].clone()) } }
+    }
+    out
+}
+
+/// How the work in a worktree stands: the first thing that is left to do before it is in the main branch.
+@derive(Eq, Show) pub enum Standing {
+    /// Files with changes that are not committed.
+    Unsaved { files: u64 },
+    /// Commits that the main branch does not have, and whether a remote has all of them.
+    Ahead { commits: u64, pushed: bool },
+    /// It cannot be merged without somebody deciding what becomes of these files.
+    Conflicts { files: Vec<str> },
+    /// Every commit is in the main branch.
+    Merged,
+    /// All that it does is in the main branch, but by other commits, as after a squash.
+    MayBeMerged,
+    /// It has no work of its own.
+    Nothing,
+}
+
+/// How the work in the worktree `tree` stands. `vars` are the variables of this program, and `merged` is the last commit with which
+/// somebody knows that it was merged, or empty.
+pub fn standing(cwd: str, tree: proto.Tree, vars: Vec<(str, str)>, merged: str = "") -> Standing needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let l = look_at(cwd, vars)?
+    let dir = l.scratch()?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    l.copy_index(dir)?
+    let files = names_in(l.ask_raw(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"])?).len()
+    if files > 0 { return .Unsaved { files } }
+    let head = l.ask(["rev-parse", "-q", "--verify", "HEAD^{commit}"])?
+    if head == tree.base { return .Nothing }
+    let mains = l.mains(tree.into)?
+    for m in mains { if l.is_in(head, m) { return .Merged } }
+    if head == merged { return .Merged }
+    let main = if mains.len() > 1 && l.is_in(mains[0], mains[1]) { mains[1].clone() } else { mains[0].clone() }
+    let args: Vec<str> = ["rev-list", "--count", head.clone(), "--not"]
+    for m in mains { args.push(m.clone()) }
+    let commits = std.num.parse_u64(l.ask(args.view_of())?) ?? 0
+    let (merges, clash) = l.would_merge(dir, main, head)
+    if merges || l.has_each(main, head) { return .MayBeMerged }
+    if !clash.is_empty() { return .Conflicts { files: clash } }
+    .Ahead { commits, pushed: l.ask(["rev-list", "--count", head, "--not", "--remotes"])? == "0" }
+}
+
+/// Uses a copy of the index from now on. Git writes its own one anew when it compares it with the files, whatever it is told about locks.
+priv fn Look.copy_index(mut l: Look, dir: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let index = windows_path(l.ask(["rev-parse", "--path-format=absolute", "--git-path", "index"])?)
+    l.index = "$dir\\index"
+    if std.sys.Fs.exists(index) ?? false { copy(index, l.index)? }
+}
+
+/// The last commits of the main branch, here and at the remote: of `into`, or if there is no such branch, of the one that the remote
+/// says is its main one.
+priv fn Look.mains(l: Look, into: str) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    let out: Vec<str> = []
+    let names: Vec<str> = if into.is_empty() { [] } else { ["refs/heads/$into", "refs/remotes/origin/$into"] }
+    names.push("refs/remotes/origin/HEAD")
+    for i in 0..names.len() {
+        if i + 1 == names.len() && !out.is_empty() { break }
+        let at = l.ask(["rev-parse", "-q", "--verify", "${names[i]}^{commit}"]) ?? ""
+        if !at.is_empty() { out.push(at) }
+    }
+    if out.is_empty() { fail Problem { message: "nobody knows which branch this work goes into" } }
+    out
+}
+
+/// Whether the commit `one` is in the history of `other`.
+priv fn Look.is_in(l: Look, one: str, other: str) -> bool needs { std.sys.Process } { (try l.ask(["merge-base", "--is-ancestor", one.clone(), other.clone()])) is .Ok(_) }
+
+/// Whether merging `head` would change nothing in `main`, and the files that would conflict. An old git cannot say. What a merge writes
+/// down goes into a repository of its own in `dir`, which reads the files of this one. So no merge program of a project runs either.
+priv fn Look.would_merge(l: Look, dir: str, main: str, head: str) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    try { l.merged_apart(dir, main, head)? } catch { Problem { .. } => (false, []) }
+}
+
+priv fn Look.merged_apart(l: Look, dir: str, main: str, head: str) -> (bool, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let apart = "$dir\\apart"
+    let format = l.ask(["rev-parse", "--show-object-format"])?
+    let objects = l.ask(["rev-parse", "--path-format=absolute", "--git-path", "objects"])?
+    let _ = l.ask(["init", "-q", "--bare", "--template=", "--object-format=$format", apart.clone()])?
+    let _ = try { std.sys.Fs.make_dir_all("$apart\\objects\\info")?; std.sys.write_text("$apart\\objects\\info\\alternates", "$objects\n")? } catch { e => fail Problem { message: "could not write in $apart: $e" } }
+    let out = l.outcome(["--git-dir=$apart", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", main.clone(), head.clone()], dir)?
+    let said = names_in(out.stdout)
+    if said.is_empty() { return (false, []) }
+    if out.status is .Code { code: 1 } { return (false, [said[i].clone() for i in 1..said.len()]) }
+    if !(out.status is .Code { code: 0 }) { return (false, []) }
+    (said[0] == l.ask(["rev-parse", "$main^{tree}"])?, [])
+}
+
+/// Whether `main` has a commit that does the same for each of those that only `head` has, as after a rebase.
+priv fn Look.has_each(l: Look, main: str, head: str) -> bool needs { std.sys.Process } {
+    let said = l.ask(["cherry", main.clone(), head.clone()]) ?? ""
+    !said.is_empty() && said.split("\n").all({ line => line.starts_with("-") })
+}

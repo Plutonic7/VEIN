@@ -216,6 +216,8 @@ needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock, 
             if job == .SyncLook { w.app.box.last_at = w.app.last_sync_at() ?? "" }
         }
         if w.app.link == .Live { w.alert() }
+        if w.app.next_git(std.perf.now_ns()) is .Some(q) { w.ask(.Git { ask: q, vars: std.sys.Env.vars() }) }
+        if w.app.next_hub(std.perf.now_ns(), is_in_front(w.sh.host_handle())) is .Some(q) { w.ask(.Hub { ask: q, vars: std.sys.Env.vars() }) }
         w.turn(if events.is_empty() { IDLE_MS } else { 0 })
         if w.app.to_save() is .Some(kept) { kept.save(home) }
         for e in w.take_effects() {
@@ -348,7 +350,7 @@ priv fn Win.ready_fonts(mut w: Win) needs { std.sys.Process, ui.WindowHost } {
 
 /// Asks which editors are there, also one that was installed since the settings were open last, and whether the program is
 /// there that the person has typed.
-priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, Win32 } {
+priv fn Win.ready_editors(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, Win32 } {
     let open = w.app.dialog is .Settings(_)
     if (w.looked is .None) || open && w.looked == .Some(false) { w.app.seeks_editors = w.app.editors.is_empty(); w.app.ask_program_again(); w.ask(.Editors(installed_here())) }
     w.looked = .Some(open)
@@ -371,7 +373,9 @@ priv fn Win.ready_presets(mut w: Win) needs { std.sys.Fs } {
 }
 
 /// Has the disk asked beside the window, and `hear` takes the answer.
-priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, Win32 } {
+priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Process, Win32 } {
+    let git: Option<GitSaid> = if q is .Git { ask, .. } { .Some(ask.failed()) } else { .None }
+    let hub: Option<HubSaid> = if q is .Hub { ask, .. } { .Some(ask.failed()) } else { .None }
     let (typed, seeks) = (q is .Program(_), q is .Editors(_))
     let drafts = (q is .ReadDrafts { .. }) || (q is .KeepDrafts { .. })
     let files: Option<(u64, Vec<str>)> = if q is .Files { n, paths } { .Some((n, paths.clone())) } else { .None }
@@ -379,7 +383,7 @@ priv fn Win.ask(mut w: Win, move q: ToDisk) needs { std.sys.Threads, std.sys.Fs,
     let (ticks, notes) = ((q is .ReadSeen { .. }) || (q is .KeepSeen { .. }), (q is .ReadNotes { .. }) || (q is .KeepNotes { .. }))
     match move std.sys.Thread.spawn(move q, { move q => q.answer() }) {
         .Ok(t) => w.asked.push(move t)
-        .Err(e) => { let _ = move e; if drafts { w.app.drafts_shelf.failed(std.perf.now_ns()); return }; if ticks { w.app.seen_shelf.failed(std.perf.now_ns()); return }; if notes { w.app.notes_shelf.failed(std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
+        .Err(e) => { let _ = move e; if git is .Some(said) { w.app.git_said(said, std.perf.now_ns()); return }; if hub is .Some(said) { w.app.hub_said(said, std.perf.now_ns()); return }; if drafts { w.app.drafts_shelf.failed(std.perf.now_ns()); return }; if ticks { w.app.seen_shelf.failed(std.perf.now_ns()); return }; if notes { w.app.notes_shelf.failed(std.perf.now_ns()); return }; if typed { w.app.asks_program = false }; if seeks { w.app.seeks_editors = false }; if files is .Some((n, paths)) { w.app.files_seen(n, [(p.clone(), false) for p in paths], std.perf.now_ns()) }; if about is .Some(id) { w.app.finished(.Look { id: id.clone() }, Done { code: 1, out: "", problem: "could not read the changes" }, std.perf.now_ns()); return }; w.app.say("Windows could not look at the disk.", std.perf.now_ns()) }
     }
 }
 
@@ -400,6 +404,8 @@ priv fn Win.hear(mut w: Win) {
             .NotesRead(f) => w.app.take_notes(f, std.perf.now_ns())
             .NotesKept { how, now } => w.app.notes_kept(how, now, std.perf.now_ns())
             .Include { top, there } => w.app.include_seen(top, there)
+            .Git(said) => w.app.git_said(said, std.perf.now_ns())
+            .Hub(said) => w.app.hub_said(said, std.perf.now_ns())
             .DraftsRead(f) => w.app.drafts_read(f, std.perf.now_ns())
             .PictureKept { to, path, problem } => w.app.picture_kept(to, path, problem, std.perf.now_ns())
             .PicturesDropped => {}
@@ -410,7 +416,7 @@ priv fn Win.hear(mut w: Win) {
 }
 
 /// Reads and writes what is kept for the next time, beside the window, and says when the texts in the box were written.
-priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, Win32 } {
+priv fn Win.keep_files(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Process, Win32 } {
     if w.app.dialog is .Drafts(b) && w.app.kept_drafts.any({ d => !b.times.any({ t => t.0 == d.key }) }) {
         let times = draft_times(w.app.kept_drafts) ?? [(d.key, "") for d in w.app.kept_drafts]
         w.app.dialog = .Drafts(DraftsBox { times, ..b.clone() })
@@ -469,7 +475,7 @@ priv fn Win.apply(mut w: Win) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs
 }
 
 /// Makes everything in the window `size` percent of its usual size. The window itself stays as it is.
-priv fn Win.set_size(mut w: Win, size: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
+priv fn Win.set_size(mut w: Win, size: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     let host = w.sh.host_handle()
     let old = w.sh.ui_scale()
     let was = window_rect(host)
@@ -521,7 +527,7 @@ fn Win.alert(mut w: Win) needs { ui.WindowHost, Win32 } {
 }
 
 /// Has the picture on the clipboard written to a file for agent `id`, if there is one and it can get it. True if that is so.
-priv fn Win.paste_picture(mut w: Win, id: str, on_card: bool) -> bool needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, Win32 } {
+priv fn Win.paste_picture(mut w: Win, id: str, on_card: bool) -> bool needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Process, Win32 } {
     if w.home.is_empty() || !has_picture() || !w.app.takes_picture(id) { return false }
     match picture_on_clipboard(w.sh.host_handle()) {
         .Ok(p) => w.ask(.KeepPicture { home: w.home.clone(), to: w.app.picture_for(id, on_card), p: move p })
@@ -726,7 +732,7 @@ priv fn Win.tell_peek(mut w: Win) needs { ui.WindowHost } {
 priv fn Win.wants_frame(w: Win) -> bool { w.dirty || w.app.stale || w.scene.wants_frame() || w.sh.has_pending_submit() || w.app.panes.any({ p => p.term.dirty }) }
 
 /// Gives one event to the part of the window it is for.
-priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
+priv fn Win.route(mut w: Win, raw: ui.engine.HostEvent) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     let now = std.perf.now_ns()
     let ev = ui.engine.HostEvent { t_ns: now, ..raw }
     w.app.heed(ev)
@@ -852,7 +858,7 @@ priv fn Win.hold(mut w: Win, now_ns: u64) needs { Win32 } {
     hold_window(w.sh.host_handle(), twice)
 }
 
-priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
+priv fn Win.route_key(mut w: Win, ev: ui.engine.HostEvent, now_ns: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs, ui.WindowHost, Win32 } {
     // A key can only lead to a cross that has been drawn.
     if (ev.kind == ui.engine.EV_KEY && w.app.end_rest()) || w.app.is_pad_behind(w.scene) { w.draw_frame() }
     w.ready_find()
@@ -950,7 +956,7 @@ priv fn on_msg(mut a: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let list = a.open_list()
     a.update(move does, std.perf.now_ns())
     // The list had the keyboard, and what opened it gets it back.
-    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Fonts => "font", .Agents => "program", .Editors => if picks && a.settings.editor == OTHER_EDITOR { "other" } else { "editor" } })) }
+    if list is .Some(which) && a.open_list() is .None && (a.dialog is .Settings(_)) { cmds.focus(settings_part(match which { .Projects => if a.settings.github.is_empty() { "editor" } else { "pulls" }, .Fonts => "font", .Agents => "program", .Editors => if picks && a.settings.editor == OTHER_EDITOR { "other" } else { "editor" } })) }
     if !part.is_empty() && (a.dialog is .Settings(_)) { cmds.focus(settings_part(part)) }
     if goes is .Some(to) && a.sync_move(to) is .Some(id) { a.box.goal = .Some(id) }
     if names && a.renaming is .Some((at, _)) { cmds.focus(name_field(at)) }
