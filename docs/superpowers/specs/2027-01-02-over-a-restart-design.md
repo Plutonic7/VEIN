@@ -36,7 +36,7 @@ Status: written on 2027-01-02. Plan number 23, group H. A simple first version, 
 
 **On the wire.** An agent that sleeps is a thread with `status: exited` and `asleep: true`; `asleep_why` says why it cannot be woken. An older window shows it as ended. `thread.wake` starts it with its old number, and `thread.remove` lets it go. It refuses if the folder is gone, or if an agent that runs has the same conversation.
 
-**In the window.** The row says "asleep". Its pane has what it was, "Wake" and "Remove". Above the rows: "3 are asleep", with "Wake all". That wakes the next one when the one before has come up, or after 15 seconds, and stops if one fails. A worktree with an agent asleep in it is not offered for tidying up. In the command line: `vein wake t3`, and `vein ls` says "asleep".
+**In the window.** The row says "asleep". Its pane has what it was, "Wake" and "Remove". Below the rows: "3 asleep", with "Wake all". That wakes the next one when the one before has come up, or after 15 seconds, and stops if one fails. A worktree with an agent asleep in it is not offered for tidying up. In the command line: `vein wake t3`, and `vein ls` says "asleep".
 
 ## Usage limits
 

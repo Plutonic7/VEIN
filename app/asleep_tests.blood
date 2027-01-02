@@ -1,0 +1,109 @@
+namespace app
+
+priv fn sleeps(id: str, why: str = "") -> proto.ThreadInfo {
+    proto.ThreadInfo { asleep: true, asleep_why: why.clone(), asleep_line: if why.is_empty() { "" } else { "claude --resume a-1" }, ..info(id, .Exited) }
+}
+
+priv fn with_sleepers() -> App {
+    let a = App.new(1000.0, 700.0)
+    one_project(mut a)
+    a.set_threads([info("t1", .Idle), sleeps("t2"), sleeps("t3"), sleeps("t4", "It was started with variables of its own.")], 0)
+    let _ = done(mut a)
+    a
+}
+
+test "an agent that is asleep starts only when a person wakes it, and is shown once it is there" {
+    let a = with_sleepers()
+    for i in 0..5 { a.tick(i * 1_000_000_000) }
+    assert !done(mut a).any({ e => e.starts_with("wake") })
+    a.update(.Open { id: "t2" }, 1)
+    assert !done(mut a).any({ e => e.contains("attach") || e.starts_with("wake") })
+    assert state_of(a.threads[1]) == .Asleep && word_of(a.threads[1]) == "Asleep" && word_of(info("t9", .Exited)) == "Ended"
+    a.update(.Wake { id: "t2" }, 2)
+    a.update(.Wake { id: "t2" }, 3)
+    assert done(mut a) == ["wake t2"]
+    a.woken("t2", "", 4)
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Working))), 5)
+    assert done(mut a).contains("attach t2")
+}
+
+test "all are woken one after the other, and one that cannot be is left out" {
+    let a = with_sleepers()
+    a.update(.WakeAll, 0)
+    assert done(mut a) == ["wake t2"]
+    a.woken("t2", "", 1)
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Working))), 2)
+    a.tick(COMES_UP_NS / 2)
+    assert !done(mut a).any({ e => e.starts_with("wake") })
+    a.receive(note("thread.changed", std.json.encode(info("t2", .Idle))), 3)
+    a.tick(COMES_UP_NS / 2 + 1)
+    assert done(mut a).contains("wake t3")
+    // One that takes long does not hold up the others for ever, but only once the server has answered.
+    a.tick(COMES_UP_NS * 3)
+    assert a.wakes("t3")
+    a.woken("t3", "", COMES_UP_NS * 3)
+    a.tick(COMES_UP_NS * 3 + 1)
+    assert !a.wakes("t3") && !done(mut a).any({ e => e.starts_with("wake") })
+}
+
+test "if one cannot be woken, the others stay asleep and the person hears why" {
+    let a = with_sleepers()
+    a.update(.WakeAll, 0)
+    a.woken("t2", "the folder is gone", 1)
+    a.tick(2)
+    assert [e.clone() for e in done(mut a) if e.starts_with("wake")] == ["wake t2"] && !a.wakes("t3")
+    assert (match a.remark { .Some(r) => r.text.clone(), .None => "" }) == "name-t2 was not woken. The folder is gone. 1 other stays asleep too."
+    // And it can be tried again.
+    a.update(.Wake { id: "t2" }, 3)
+    assert done(mut a) == ["wake t2"]
+    a.lost("gone")
+    assert !a.wakes("t2")
+}
+
+test "the pane of one that is asleep has its buttons, or says why not and gives the command" {
+    provide { std.sys.Host } {
+        for (id, there, gone) in [("t2", "Wake", "Copy the command"), ("t4", "Copy the command", "Wake")] {
+            let a = with_sleepers()
+            a.update(.Open { id: id.clone() }, 1)
+            let w = ui.Scene.open<Msg>(4096, a.w, a.h)
+            let sh = ui.Window.headless(.Dark)
+            redraw_all(mut a, mut w, mut sh)
+            let at = body_id(id).child("screen").child("asleep").child("buttons")
+            assert (w.rect_of(at.child("remove")) is .Some(_)) && (w.rect_of(at.child(if there == "Wake" { "wake" } else { "copy" })) is .Some(_)) && (w.rect_of(at.child(if gone == "Wake" { "wake" } else { "copy" })) is .None)
+            assert w.rect_of(ui.key("all").child("window").child("side").child("asleep").child("row").child("wake all")) is .Some(_)
+        }
+    }
+}
+
+test "a press in the pane of one that is asleep is for its buttons, and in a terminal for the program" {
+    let a = with_sleepers()
+    for (id, keys) in [("t1", true), ("t2", false)] {
+        a.update(.Open { id: id.clone() }, 1)
+        let at = a.pane_of(id) ?? 99
+        let r = a.screens()[at]
+        assert a.takes_keys(at) == keys && (a.text_at(r.x + r.w / 2.0, r.y + r.h / 2.0) is .Some(_)) == keys
+        assert (a.pointer(ui.engine.EV_MOVE, r.x + r.w / 2.0, r.y + r.h / 2.0, 2) == .Controls) != keys
+    }
+}
+
+test "the tabs come back with the agents that are asleep" {
+    let a = with_sleepers()
+    a.meet_server("server-1", 0)
+    a.update(.Open { id: "t2" }, 1)
+    let .Some(kept) = a.to_save() else { assert false; return }
+    let b = App.new(1000.0, 700.0)
+    b.meet_server("server-1", 0)
+    b.saved = .Some(kept.clone())
+    one_project(mut b)
+    b.set_threads([sleeps("t2"), sleeps("t3")], 1)
+    assert b.pane_of("t2") is .Some(_)
+}
+
+test "nobody is told that one is done that has only been woken" {
+    let al = Alerts.new()
+    let s: u64 = 1_000_000_000
+    assert al.step([proto.ThreadInfo { agent: "claude", ..sleeps("t1") }], [], 0).is_empty()
+    for (status, at) in [(proto.Status.Working, 50u64), (.Idle, 53), (.Idle, 60)] { assert al.step([proto.ThreadInfo { agent: "claude", ..info("t1", status) }], [], at * s).is_empty() }
+    for (status, at) in [(proto.Status.Working, 61u64), (.Idle, 63)] { let _ = al.step([proto.ThreadInfo { agent: "claude", ..info("t1", status) }], [], at * s) }
+    assert al.step([proto.ThreadInfo { agent: "claude", ..info("t1", .Idle) }], [], 70 * s).len() == 1
+}

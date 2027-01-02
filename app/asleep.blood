@@ -1,0 +1,113 @@
+/// Agents that ran until the server ended. They are asleep until a person wakes them, one after the other.
+namespace app
+
+/// So long the next one waits for the one before, which needs the disk and the net while it starts.
+priv const COMES_UP_NS: u64 = 15_000_000_000
+/// Without a pane of its own a terminal has this size until it gets one.
+priv const ASLEEP_ROWS: u16 = 40
+priv const ASLEEP_COLS: u16 = 120
+priv const ASLEEP_H: f32 = 36.0
+
+struct Waking {
+    /// Those that are still to come.
+    priv ids: Vec<str> = [],
+    /// The one that is starting, and since when. The server has answered once it is `up`.
+    priv now: str = "",
+    priv since_ns: u64 = 0,
+    priv up: bool = false,
+}
+
+/// Whether the program of `t` runs, or will go on once a person wakes it.
+fn is_there(t: proto.ThreadInfo) -> bool { t.status != .Exited || t.asleep }
+
+/// Why nothing reaches `t`, whose program does not run.
+fn over_why(t: proto.ThreadInfo) -> str { if t.asleep { "It is asleep." } else { "It has ended." } }
+
+fn App.is_asleep(a: App, id: str) -> bool { a.thread(id) is .Some(at) && a.threads[at].asleep }
+
+/// Those that can be woken by a press, in the order of the list.
+fn App.sleepers(a: App) -> Vec<str> { [t.id.clone() for t in a.threads if t.asleep && t.asleep_why.is_empty()] }
+
+fn App.wakes(a: App, id: str) -> bool { a.waking.now == id || a.waking.ids.contains(id) }
+
+fn App.wake_action(a: App, id: str) -> Action {
+    let why = match a.thread(id) { .Some(at) => a.threads[at].asleep_why.clone(), .None => "" }
+    Action { key: "wake", label: "Wake", sign: SIGN_WORKING, why: either(a.server_why(), either(why, unless(a.wakes(id), "It is being woken"))), m: Msg.Wake { id: id.clone() } }
+}
+
+/// Wakes these, after those that wait already.
+fn App.wake(mut a: App, ids: Vec<str>, now_ns: u64) {
+    for id in ids { if a.sleepers().contains(id) && !a.wakes(id) { a.waking.ids.push(id.clone()) } }
+    a.step_waking(now_ns)
+}
+
+/// Starts the next one if the one before has come up, has gone, or has had its time.
+fn App.step_waking(mut a: App, now_ns: u64) {
+    if !a.waking.now.is_empty() {
+        let over = match a.thread(a.waking.now) { .Some(at) => a.waking.up && !a.threads[at].asleep && a.threads[at].status != .Working, .None => true }
+        if !over && (!a.waking.up || now_ns < a.waking.since_ns + COMES_UP_NS) { return }
+        a.waking.now = ""
+        a.stale = true
+    }
+    while !a.waking.ids.is_empty() {
+        let id = a.waking.ids.try_remove(0) ?? ""
+        if !a.sleepers().contains(id) { continue }
+        let (rows, cols) = (ASLEEP_ROWS, ASLEEP_COLS)
+        if a.pane_of(id) is .Some(at) && a.panes[at].w > 0.0 { let g = a.metrics.grid_for(a.panes[at].w, a.panes[at].h); rows = g.rows.to_u16(); cols = g.cols.to_u16() }
+        a.waking.now = id.clone()
+        a.waking.since_ns = now_ns
+        a.waking.up = false
+        a.effects.push(.Wake { id, rows, cols })
+        a.stale = true
+        return
+    }
+}
+
+/// The server has woken `id`, or says in `problem` why not. Then the others stay asleep too, because they would hardly do better.
+fn App.woken(mut a: App, id: str, problem: str, now_ns: u64) {
+    if a.waking.now != id { return }
+    a.stale = true
+    if problem.is_empty() { a.waking.up = true; a.step_waking(now_ns); return }
+    let rest = a.waking.ids.len()
+    a.waking = Waking {}
+    a.say("${a.name_of(id)} was not woken. ${sentence(problem)}${if rest == 0 { "" } else { " ${counted(rest, "other")} ${if rest == 1 { "stays" } else { "stay" }} asleep too." }}", now_ns)
+}
+
+/// Below the list: how many are asleep, and the way to wake them all.
+fn draw_asleep(a: App, mut v: ui.View<Msg>) {
+    let n = a.threads.count({ t => t.asleep })
+    if n == 0 { return }
+    v.col("asleep", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        draw_rule(mut v, "line")
+        v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: ASLEEP_H }, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+            draw_letter(mut v, "sign", SIGN_ASLEEP, 14.0, a.dim())
+            v.text("count", "$n asleep", words(mut v, 12.0, a.grey()))
+            v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+            let busy = !a.waking.now.is_empty()
+            if busy || !a.sleepers().is_empty() {
+                button(mut v, "wake all", if busy { "Waking…" } else if n == 1 { "Wake" } else { "Wake all" }, .Quiet, !busy, Msg.WakeAll)
+            }
+        }
+    }
+}
+
+/// What pane `at` has in the place of an agent that is asleep.
+fn draw_sleeper(a: App, at: u64, mut v: ui.View<Msg>) {
+    let id = a.panes[at].id
+    let .Some(n) = a.thread(id) else { return }
+    let t = a.threads[n]
+    let w = std.num.max<f32>(std.num.min<f32>(a.areas()[at].w - 24.0, 380.0), 1.0)
+    v.col("asleep", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.all(12.0) }) { mut v =>
+        draw_letter(mut v, "sign", SIGN_ASLEEP, 28.0, a.dim())
+        v.text("title", if t.asleep_why.is_empty() { "Asleep since Vein's server ended" } else { "Asleep, and cannot be woken here" }, written(mut v, 14.0, SANS_MEDIUM, TEXT))
+        let says = if t.asleep_why.is_empty() { "Its conversation is kept and goes on where it was." } else { "${t.asleep_why} You can go on with it in a terminal." }
+        v.col("says", ui.Box { w: .Hug, max_w: w, h: .Hug }) { mut v => v.text("text", says, v.style(ui.Style { font: ui.Font.sized(13.0, SANS), color: .Some(color(a.grey())), text_align: .Some(ui.TextAlign.Center) })) }
+        v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if t.asleep_why.is_empty() {
+                let busy = a.wakes(id)
+                button(mut v, "wake", if busy { "Waking…" } else { "Wake" }, .Main, !busy, Msg.Wake { id: id.clone() })
+            } else { button(mut v, "copy", "Copy the command", .Plain, true, Msg.CopyText(t.asleep_line.clone())) }
+            button(mut v, "remove", "Remove", .Plain, !a.wakes(id), Msg.Remove { id: id.clone() })
+        }
+    }
+}
