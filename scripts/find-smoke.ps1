@@ -162,15 +162,15 @@ try {
     $all = (Get-Shown) -replace '^shop: |, \S+ shown$', ''
     if (@($all -split ' \| ').Count -ne 3) { throw "the first space has the tabs $all" }
 
-    # A right click opens a menu and chooses nothing. "Rename" is 214 points below the press, and Escape leaves the name.
+    # A right click opens a menu and chooses nothing. "Rename" is 244 points below the press, and Escape leaves the name.
     Press 100 182 -Right
     Start-Sleep -Milliseconds 500
     Save-Picture
     if ((Get-Shown) -ne "shop: $all, $search shown") { throw "a right click showed '$(Get-Shown)'" }
     Send-Key $Escape
-    Press 100 182 -Right; Press 150 396
+    Press 100 182 -Right; Press 150 426
     Send-Text 'not this'; Send-Key $Escape
-    Press 100 182 -Right; Press 150 396
+    Press 100 182 -Right; Press 150 426
     Send-Text 'sign in'; Send-Key $Enter
     Wait-Until { (Get-Agent $login).name -ne 'fix login' } 'the new name' | Out-Null
     $names = @($login, $tests, $search, $theme | ForEach-Object { (Get-Agent $_).name }) -join ', '

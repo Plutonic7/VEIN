@@ -1,0 +1,130 @@
+/// What was written in the window of one agent, and comes back to the main one.
+namespace app
+
+priv fn news_of_window(a: App, id: str, pid: u32, asleep: bool = false, exited: bool = false) -> jsonrpc.Notification {
+    let t = a.threads[a.thread(id) ?? 0].clone()
+    note("thread.changed", std.json.encode(proto.ThreadInfo { window: if pid == 0 { .None } else { .Some(pid) }, asleep, status: if exited { .Exited } else { .Working }, ..t }))
+}
+
+priv fn small_window(is_chat: bool) -> App {
+    let a = App.new(ONLY_W, ONLY_H)
+    a.only = .Some(Only { id: "t2", pid: 42, name: "t2" })
+    a.server_name = "srv"
+    a.server_run = "77-1234"
+    a.keeps_files = true
+    a.drafts_shelf.read = true
+    a.set_threads([proto.ThreadInfo { chat: is_chat, window: .Some(42), ..info("t2", .Working) }], 0)
+    a
+}
+
+priv fn main_window() -> App {
+    let a = with_chat()
+    a.gives_windows = true
+    a.server_name = "srv"
+    a.server_run = "77-1234"
+    a.keeps_files = true
+    a.drafts_shelf.read = true
+    a.update(.Open { id: "t1" }, 0)
+    a.update(.OpenBeside { id: "t2" }, 0)
+    let _ = done(mut a)
+    a
+}
+
+test "an answer and a change from the small window reach the main one" {
+    let b = small_window(true)
+    let answer = b.draft_for("t2", "my long answer", .Answer { ask: "q1", picked: [], secret: false })
+    let change = b.draft_for("t2", "my change", .Change { item: 3, version: 1 })
+    let plain = b.draft_for("t2", "plain", .Message)
+    let a = main_window()
+    a.receive(news_of_window(a, "t2", 42), S)
+    a.receive(news_of_window(a, "t2", 0), 2 * S)
+    a.tick(2 * S)
+    assert a.drafts_shelf.looks(2 * S)
+    a.drafts_read(.There(DraftsFile { drafts: [KeptDraft { key: 7, ..answer }, KeptDraft { key: 8, ..change }, KeptDraft { key: 9, ..plain }] }), 2 * S)
+    let .Some(w) = a.drafts_to_keep(2 * S) else { assert false; return }
+    assert w.take.len() == 3
+}
+
+test "a text that could not be kept does not go when the agent is taken back" {
+    let b = small_window(true)
+    b.update(.Talk { id: "t2", sub: .Line("not sent") }, S)
+    b.update(.CloseWindow, S)
+    b.tick(2 * S)
+    let .Some(x) = b.drafts_to_keep(2 * S) else { assert false; return }
+    b.drafts_written(x, DraftsDone { how: .Failed("the disk is full.") }, 2 * S)
+    b.tick(3 * S)
+    assert !b.quits && (b.dialog is .Drafts(d) && !d.closes.is_empty())
+    b.receive(news_of_window(b, "t2", 0), 4 * S)
+    assert !b.quits
+}
+
+test "an agent that falls asleep in its own window and is woken is shown again" {
+    for is_chat in [false, true] {
+        let b = small_window(is_chat)
+        let _ = done(mut b)
+        b.receive(news_of_window(b, "t2", 42, true, true), S)
+        b.tick(S)
+        b.update(.Wake { id: "t2" }, S)
+        b.update(.Remove { id: "t2" }, S)
+        b.receive(news_of_window(b, "t2", 42), 2 * S)
+        b.tick(2 * S)
+        let out = done(mut b)
+        b.input(0, .Paste("x"), 2 * S)
+        assert out.contains(if is_chat { "follow t2" } else { "attach t2" })
+    }
+}
+
+test "a text that comes late is looked for when the person comes to the window" {
+    let a = main_window()
+    a.receive(news_of_window(a, "t2", 42), S)
+    a.receive(news_of_window(a, "t2", 0), 2 * S)
+    for n in 2..40u64 { a.tick(n * S); if a.drafts_shelf.looks(n * S) { a.drafts_read(.Nothing, n * S) } }
+    a.activate(true, 41 * S)
+    a.tick(41 * S)
+    assert a.handed.len() == 1 || a.drafts_shelf.look
+}
+
+
+priv fn filed_text(thread: str, key: u64) -> KeptDraft { KeptDraft { key, server: "srv", thread: thread.clone(), name: thread.clone(), folder: "", at: 1, text: "for $thread", place: .Message, unsure: false, seen: false, cut: false } }
+
+test "both texts come if two small windows close one after the other, the main one writes in between" {
+    let a = main_window()
+    a.threads[2].chat = true
+    a.receive(news_of_window(a, "t2", 42), S)
+    a.receive(news_of_window(a, "t3", 43), S)
+    a.receive(news_of_window(a, "t2", 0), 2 * S)
+    a.tick(2 * S)
+    assert a.drafts_shelf.looks(2 * S)
+    a.drafts_read(.There(DraftsFile { drafts: [filed_text("t2", 7)] }), 2 * S)
+    let .Some(w) = a.drafts_to_keep(2 * S) else { assert false; return }
+    // What file_drafts does with the file, in which the window of t3 has just put its text.
+    let r = joined_drafts([filed_text("t2", 7), filed_text("t3", 8)], DraftsWork { now_s: 1, ..w.clone() })
+    a.drafts_written(w, r, 2 * S)
+    a.receive(news_of_window(a, "t3", 0), 2 * S)
+    for n in 3..30u64 {
+        a.tick(n * S)
+        if a.drafts_shelf.looks(n * S) { a.drafts_read(.There(DraftsFile { drafts: [filed_text("t3", 8)] }), n * S) }
+        if a.drafts_to_keep(n * S) is .Some(x) { assert x.take == [8u64]; return }
+    }
+    assert false
+}
+
+test "a text comes if the server ends while both windows have a text" {
+    let a = main_window()
+    a.threads[0].chat = true
+    let threads = a.threads.clone()
+    a.receive(news_of_window(a, "t2", 42), S)
+    a.set_aside(KeptDraft { key: 0, ..filed_text("t1", 0) })
+    a.lost("gone")
+    let .Some(w) = a.drafts_to_keep(2 * S) else { assert false; return }
+    let r = joined_drafts([filed_text("t2", 7)], DraftsWork { now_s: 1, ..w.clone() })
+    a.drafts_written(w, r, 2 * S)
+    a.set_threads(threads, 5 * S)
+    let file = r.now.clone()
+    for n in 5..30u64 {
+        a.tick(n * S)
+        if a.drafts_shelf.looks(n * S) { a.drafts_read(.There(DraftsFile { drafts: file.clone() }), n * S) }
+        if a.drafts_to_keep(n * S) is .Some(x) { if x.take.contains(7) { return }; let d = joined_drafts(file, DraftsWork { now_s: 1, ..x.clone() }); file = d.now.clone(); a.drafts_written(x, d, n * S) }
+    }
+    assert false
+}

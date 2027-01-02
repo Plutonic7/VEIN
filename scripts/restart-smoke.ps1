@@ -150,7 +150,7 @@ try {
     foreach ($id in $ids) { if (-not (Test-Asleep $id)) { throw "$id is not asleep after the restart" } }
     if (@(Get-Started).Count -ne 2) { throw 'an agent started without a press' }
 
-    # "Wake" is in the middle of the pane, and "Wake all" at the lower right of the list.
+    # "Wake" is in the middle of the pane, and that for the others at the lower right of the list.
     $size = Get-Size
     Press (240 + ($size[0] - 280) / 2 - 35) (40 + ($size[1] - 40) / 2 + 45)
     Wait-Until { @(Get-Started).Count -eq 3 } 'the first agent to be woken' | Out-Null
@@ -164,8 +164,13 @@ try {
     $other = @($ids) | Where-Object { $_ -ne $one }
     if (-not (Test-Asleep $other)) { throw 'the other one was woken too' }
 
-    Press 200 ($size[1] - 18)
-    Wait-Until { -not (Test-Asleep $other) } 'the other agent to be woken' | Out-Null
+    # With one left the button is only "Wake", which is 50 points wide. Until the first one is up it says "Waking" and takes no press.
+    foreach ($i in 1..8) {
+        Press 232 ($size[1] - 18)
+        foreach ($j in 1..10) { if (Test-Asleep $other) { Start-Sleep -Milliseconds 100 } }
+        if (-not (Test-Asleep $other)) { break }
+    }
+    if (Test-Asleep $other) { throw 'the other agent was not woken' }
     Wait-Until { @(Get-Started)[3] -match "^$other .*--resume talk-$other$" } 'the conversation of the other agent' | Out-Null
     Start-Sleep -Milliseconds 800
     Save-Picture
